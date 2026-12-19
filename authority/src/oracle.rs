@@ -18,6 +18,7 @@
 /// re-exported here. Root src/oracle.rs is transport only (unix/vsock/
 /// tcp framing for reg.rs); brain/hub/bottle oracle flags are policy
 /// checks, not second oracles. Do not add another oracle module.
+#[cfg(feature = "group-system")]
 pub use crate::donor_oracle::{
     GuestCommand, Health, HealthMonitor, Lifecycle, OracleConfig, OracleError,
     OracleSession,

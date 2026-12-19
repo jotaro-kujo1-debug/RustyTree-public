@@ -1,0 +1,383 @@
+# DONORS.toml — donor freeze manifest (DeepSeek overlap-merge, applied 2026-12-19)
+# Merge on overlap: overwrite same shit with best donor piece, source obvious
+# per part, LGPL parts labelled LGPL. NOT a git merge of 36 histories.
+# DeepSeek corrected record (accepted): NekoNT co-winner proven live
+# (nekogate 5 cycles fails=0), OraKernel retained per-manifest,
+# wineserver authority seat unchanged (authoritative co-located, final
+# deny), Wine is C LGPL-2.1-or-later not a Rust crate, translator sits
+# downstream at the Linux boundary. OraKernel+nanokrnl+NK ONE kernel seam.
+# REJECTED deletions: OraKernel, nanokrnl, NK, NekoNT, wineserver stay.
+# commit = frozen upstream SHA where recorded in donor card/credits;
+# "unrecorded" = pattern-only donor, no code copied, SHA not yet frozen.
+# Licence per donor below; Wine-derived parts LGPL-2.1-or-later
+# (LICENSES/LGPL-2.1.txt, patches/NOTICE-WINE.md). Combined work GPL-3.0.
+
+[donors.2_ship_2_harkinian]
+name = "2 Ship 2 Harkinian"
+repo = "https://github.com/2ship2harkinian/2ship2harkinian"
+commit = "unrecorded"
+licence = "CC0-1.0 repo; game assets proprietary, user-provided only; submodules own licenses"
+group = "compat"
+adapted_into = "donor_compat BYOB"
+status = "pattern_only"
+card = "donors/2-ship-2-harkinian.md"
+
+[donors.acceleration3_lsw]
+name = "acceleration3 LSW"
+repo = "https://github.com/acceleration3/linux-subsystem-windows"
+commit = "unrecorded"
+licence = "Apache-2.0"
+group = "shell"
+adapted_into = "donor_shell"
+status = "pattern_only"
+card = "donors/acceleration3-lsw.md"
+
+[donors.aurora_silicon_aurora_proton_11_9_2]
+name = "aurora-silicon aurora-proton 11.9-2"
+repo = "https://github.com/aurora-silicon/alarm-aurora/pull/691"
+commit = "unrecorded"
+licence = "repo MIT; Wine LGPL GE-Proton FEX MIT components (2026-12-13)"
+group = "compat"
+adapted_into = "donor_compat"
+status = "pattern_only"
+card = "donors/aurora-silicon-aurora-proton-11-9-2.md"
+
+[donors.aya_aya_rs_aya]
+name = "Aya (aya-rs/aya)"
+repo = "https://github.com/aya-rs/aya"
+commit = "unrecorded"
+licence = "MIT OR Apache-2.0 (verified README/Cargo.toml via search 2026-12-13); eBPF-side template code GPL-2.0-or-MIT"
+group = "kernel"
+adapted_into = "donor_kernel"
+status = "pattern_only"
+card = "donors/aya-aya-rs-aya.md"
+
+[donors.barrer_lsw]
+name = "Barrer LSW"
+repo = "https://github.com/barrersoftware/lsw"
+commit = "unrecorded"
+licence = "BFSL-1.2 custom free-only, attribution, no commercialization"
+group = "compat"
+adapted_into = "donor_compat"
+status = "pattern_only"
+card = "donors/barrer-lsw.md"
+
+[donors.creatures_brn_svrules]
+name = "Creatures BRN/SVRules"
+repo = "https://lisdude.com/cdn/25.html"
+commit = "unrecorded"
+licence = "proprietary game/format; public docs only"
+group = "brain"
+adapted_into = "brain"
+status = "docs_only"
+card = "donors/creatures-brn-svrules.md"
+
+[donors.criu]
+name = "CRIU"
+repo = "https://github.com/checkpoint-restore/criu"
+commit = "unrecorded"
+licence = "GPL-2.0-only project; lib/ LGPL-2.1; images/ MIT Expat"
+group = "checkpoint"
+adapted_into = "donor_checkpoint"
+status = "pattern_only"
+card = "donors/criu.md"
+
+[donors.dmtcp]
+name = "DMTCP"
+repo = "https://github.com/dmtcp/dmtcp"
+commit = "unrecorded"
+licence = "LGPL-3.0-or-later (some Apache-2.0 parts)"
+group = "checkpoint"
+adapted_into = "donor_checkpoint"
+status = "pattern_only"
+card = "donors/dmtcp.md"
+
+[donors.dockur_windows]
+name = "dockur/windows"
+repo = "https://github.com/dockur/windows"
+commit = "unrecorded"
+licence = "MIT"
+group = "shell"
+adapted_into = "donor_shell"
+status = "pattern_only"
+card = "donors/dockur-windows.md"
+
+[donors.drawbridge]
+name = "Drawbridge"
+repo = "https://www.microsoft.com/en-us/research/project/drawbridge"
+commit = "unrecorded"
+licence = "research papers; no public code license"
+group = "checkpoint"
+adapted_into = "donor_checkpoint"
+status = "docs_only"
+card = "donors/drawbridge.md"
+
+[donors.dxvk]
+name = "DXVK"
+repo = "https://github.com/doitsujin/dxvk"
+commit = "unrecorded"
+licence = "zlib"
+group = "compat"
+adapted_into = "donor_compat"
+status = "pattern_only"
+card = "donors/dxvk.md"
+
+[donors.gilnett_wstrace]
+name = "gilnett/wstrace"
+repo = "https://github.com/gilnett/wstrace"
+commit = "37b36798"
+licence = "GPL-3.0-or-later @37b36798 (verified 2026-12-13)"
+group = "trace"
+adapted_into = "donor_ipc_trace + live IOCTL"
+status = "pattern_only"
+card = "donors/gilnett-wstrace.md"
+
+[donors.jgarzik_nk]
+name = "jgarzik/nk"
+repo = "https://github.com/jgarzik/nk"
+commit = "72723f8f"
+licence = "MIT (verified repo LICENSE/GitHub 2026-12-13) @72723f8f"
+group = "kernel"
+adapted_into = "nk-om object"
+status = "pattern_only"
+card = "donors/jgarzik-nk.md"
+
+[donors.microsoft_wsl_3_1_relay]
+name = "microsoft/WSL 3.1 relay"
+repo = "https://github.com/microsoft/WSL/pull/42444"
+commit = "unrecorded"
+licence = "relay unverified - secondary reporting only"
+group = "shell"
+adapted_into = "donor_shell"
+status = "pattern_only"
+card = "donors/microsoft-wsl-3-1-relay.md"
+
+[donors.mobtgzhang_nt61_core]
+name = "MobtgZhang/nt61-core"
+repo = "https://github.com/MobtgZhang/nt61-core"
+commit = "bf7fdeab"
+licence = "MIT @bf7fdeab (verified 2026-12-13)"
+group = "kernel"
+adapted_into = "donor_kernel"
+status = "pattern_only"
+card = "donors/mobtgzhang-nt61-core.md"
+
+[donors.nekont]
+name = "NekoNT"
+repo = "https://github.com/m0nnnna/NekoNT"
+commit = "unrecorded"
+licence = "GPL-3.0; LiberNT parts keep own headers"
+group = "kernel"
+adapted_into = "donor_kernel, donor_neko_qpc (qpc_math.h port, live IOCTL 0x222070)"
+status = "pattern_only"
+card = "donors/nekont.md"
+
+[donors.ntlinux]
+name = "ntlinux"
+repo = "https://github.com/nikitasadoviy-wq/ntlinux"
+commit = "unrecorded"
+licence = "GPL-3.0"
+group = "compat"
+adapted_into = "donor_compat"
+status = "pattern_only"
+card = "donors/ntlinux.md"
+
+[donors.ntsync]
+name = "ntsync"
+repo = "https://docs.kernel.org/userspace-api/ntsync.html"
+commit = "unrecorded"
+licence = "GPL-2.0 kernel driver; uAPI documented"
+group = "kernel"
+adapted_into = "ntsync leg"
+status = "pattern_only"
+card = "donors/ntsync.md"
+
+[donors.openc2e_creatures_engine_reimplementation]
+name = "openc2e (Creatures engine reimplementation)"
+repo = "https://github.com/openc2e/openc2e"
+commit = "dfcd46f2d6748f6fedc8ba61c3269bdf02956786"
+licence = "LGPL-2.1 COPYING; per-file headers LGPL-2-or-later (verified clone dfcd46f2d6748f6fedc8ba61c3269bdf02956786)"
+group = "brain"
+adapted_into = "brain"
+status = "pattern_only"
+card = "donors/openc2e-creatures-engine-reimplementation.md"
+
+[donors.opentelemetry]
+name = "OpenTelemetry"
+repo = "https://github.com/open-telemetry"
+commit = "unrecorded"
+licence = "Apache-2.0 spec/SDKs/collector (verified via search 2026-12-13)"
+group = "trace"
+adapted_into = "donor_ipc_trace"
+status = "pattern_only"
+card = "donors/opentelemetry.md"
+
+[donors.ostrich_neptune_win11]
+name = "ostrich/neptune-win11"
+repo = "https://github.com/ostrich/neptune-win11"
+commit = "ca0de6d9"
+licence = "NONE in repo (verified 2026-12-13) @ca0de6d9 - pattern only"
+group = "shell"
+adapted_into = "donor_shell"
+status = "pattern_only"
+card = "donors/ostrich-neptune-win11.md"
+
+[donors.perfetto_google_perfetto]
+name = "Perfetto (google/perfetto)"
+repo = "https://github.com/google/perfetto"
+commit = "unrecorded"
+licence = "Apache-2.0 (verified README/LICENSE via search 2026-12-13)"
+group = "trace"
+adapted_into = "donor_ipc_trace"
+status = "pattern_only"
+card = "donors/perfetto-google-perfetto.md"
+
+[donors.pratech1015_lsw]
+name = "Pratech1015 LSW"
+repo = "https://github.com/Pratech1015/lsw"
+commit = "unrecorded"
+licence = "GPL-3.0"
+group = "kernel"
+adapted_into = "donor_kernel"
+status = "pattern_only"
+card = "donors/pratech1015-lsw.md"
+
+[donors.proton]
+name = "Proton"
+repo = "https://github.com/ValveSoftware/Proton"
+commit = "unrecorded"
+licence = "BSD-3-Clause top-level; components vary"
+group = "compat"
+adapted_into = "donor_compat"
+status = "pattern_only"
+card = "donors/proton.md"
+
+[donors.qemu]
+name = "QEMU"
+repo = "https://gitlab.com/qemu-project/qemu"
+commit = "unrecorded"
+licence = "three ledger entries (see CREDITS.md) \u2014 core per-file LGPL-2.1-or-later/BSD/MIT pieces (TCG mostly BSD/MIT, aggregate GPL-2.0); WHPX + qemu-ga GPL-2.0-or-later, WHPX also proprietary Microsoft SDK headers; virtio-win mixed per-driver (BSD-3-Clause/Apache-2.0/GPL/LGPL/Ms-RL)"
+group = "system"
+adapted_into = "pattern only, fork/oracle legs; invoked as separate `qemu-system-x86_64` process, not linked"
+status = "pattern_only"
+card = "donors/qemu.md"
+
+[donors.raven_mirkobrombin]
+name = "Raven (mirkobrombin)"
+repo = "https://github.com/mirkobrombin/raven"
+commit = "unrecorded"
+licence = "GPL-3.0-or-later Linux runtime; own Windows libraries MIT; upstream parts own licenses"
+group = "kernel"
+adapted_into = "donor_kernel"
+status = "pattern_only"
+card = "donors/raven-mirkobrombin.md"
+
+[donors.raven_project_colony]
+name = "Raven (Project-Colony)"
+repo = "https://github.com/Project-Colony/Raven"
+commit = "unrecorded"
+licence = "GPL-3.0"
+group = "kernel"
+adapted_into = "donor_kernel"
+status = "pattern_only"
+card = "donors/raven-project-colony.md"
+
+[donors.reafuse]
+name = "ReaFuse"
+repo = "https://github.com/sickpyramid/ReaFuse"
+commit = "unrecorded"
+licence = "MIT"
+group = "checkpoint"
+adapted_into = "donor_checkpoint"
+status = "pattern_only"
+card = "donors/reafuse.md"
+
+[donors.shipwright_ship_of_harkinian]
+name = "Shipwright (Ship of Harkinian)"
+repo = "https://github.com/HarbourMasters/Shipwright"
+commit = "unrecorded"
+licence = "no root code license (source-available, not open source); original contributor assets CC BY-NC 4.0 + Ship-project extra permission; game assets remain Nintendo's"
+group = "compat"
+adapted_into = "donor_compat BYOB"
+status = "docs_only"
+card = "donors/shipwright-ship-of-harkinian.md"
+
+[donors.sqlite]
+name = "SQLite"
+repo = "https://sqlite.org"
+commit = "unrecorded"
+licence = "public domain (verified via search 2026-12-13)"
+group = "checkpoint"
+adapted_into = "donor_checkpoint"
+status = "pattern_only"
+card = "donors/sqlite.md"
+
+[donors.tieline_crates_io]
+name = "tieline (crates.io)"
+repo = "https://crates.io/crates/tieline"
+commit = "unrecorded"
+licence = "MIT OR Apache-2.0 0.2.2 (verified 2026-12-13)"
+group = "trace"
+adapted_into = "donor_ipc_trace + live IOCTL"
+status = "pattern_only"
+card = "donors/tieline-crates-io.md"
+
+[donors.vkd3d_proton]
+name = "vkd3d-proton"
+repo = "https://github.com/HansKristian-Work/vkd3d-proton"
+commit = "unrecorded"
+licence = "LGPL-2.1-or-later"
+group = "compat"
+adapted_into = "donor_compat"
+status = "pattern_only"
+card = "donors/vkd3d-proton.md"
+
+[donors.winboat]
+name = "WinBoat"
+repo = "https://github.com/winboat-org/winboat"
+commit = "unrecorded"
+licence = "MIT"
+group = "shell"
+adapted_into = "donor_shell"
+status = "pattern_only"
+card = "donors/winboat.md"
+
+[donors.wine]
+name = "Wine"
+repo = "https://github.com/wine-mirror/wine"
+commit = "unrecorded"
+licence = "LGPL-2.1-or-later"
+group = "system"
+adapted_into = "Wine 12 fork patch + translator"
+status = "derivative_separate"
+card = "donors/wine.md"
+
+[donors.wslg]
+name = "WSLg"
+repo = "https://learn.microsoft.com/en-us/windows/wsl/opensource"
+commit = "unrecorded"
+licence = "MIT (microsoft/wslg)"
+group = "shell"
+adapted_into = "donor_shell"
+status = "pattern_only"
+card = "donors/wslg.md"
+
+[donors.xen_xen3_guest_abi_xen_project_hypervisor]
+name = "Xen (Xen3 guest ABI / Xen Project hypervisor)"
+repo = "https://xenbits.xen.org/git-http/xen.git"
+commit = "unrecorded"
+licence = "GPL-2.0-only whole (only v2, not or-later, unless file states otherwise); xen/include/public interface headers dual GPL + BSD/MIT-style relaxed; some tools/libraries LGPL-2.1; XEN NOTICE: guest OS using normal hypercalls is normal use, not a derived work"
+group = "kernel"
+adapted_into = "donor_kernel"
+status = "pattern_only"
+card = "donors/xen-xen3-guest-abi-xen-project-hypervisor.md"
+
+[seams.kernel]
+name = "OraKernel+nanokrnl+NK one seam (kept, DeepSeek deletion rejected)"
+parts = ["orakernel (root crate, MIT OR Apache-2.0)", "nanokrnl (Matt Suiche pattern, SUD)", "jgarzik/nk nk-object/rtl/ntabi (MIT, vendored third_party/)", "ntlinux classify (GPL-3.0 pattern)", "nt61-core hive shape (MIT)", "NekoNT SUD/QPC (GPL-3.0, donor_neko_qpc live)"]
+licence = "per part above; LGPL parts labelled LGPL"
+
+[seams.wineserver]
+name = "wineserver authoritative co-located (kept, DeepSeek deletion rejected)"
+licence = "LGPL-2.1-or-later (Wine)"
+role = "handles/object lifetime/access-check flow/final deny; translator co-located in wineserver binary"

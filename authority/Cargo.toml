@@ -6,7 +6,18 @@ description = "NT Rust authority translator: token/session/registry/security sta
 license = "MIT OR Apache-2.0"
 
 [features]
-default = []
+# Donor-group gates (DONORS.toml groups). Default = all groups, so the
+# Wine-linked build is unchanged. A group is compiled in or out; no
+# runtime dlopen/daemon seam. Core (access_check/arm/registry_authority/
+# linux_boss/system/hub/brain/bottle/oracle) always compiled.
+default = ["group-kernel", "group-compat", "group-shell", "group-checkpoint", "group-trace", "group-brain", "group-system"]
+group-kernel = []
+group-compat = []
+group-shell = []
+group-checkpoint = []
+group-trace = []
+group-brain = []
+group-system = []
 # vmi-os-windows pulls isr-dl-windows -> reqwest -> aws-lc (TLS stack,
 # 54.6MB staticlib). It is only used for token/session shape reference,
 # so it stays off for the Wine ntdll link and on only when asked for.
