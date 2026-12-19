@@ -610,3 +610,22 @@ Counter never went backwards across republish cycles.
 Honest label: Neko local, not NK heart-backed. NTsync
 selection leg still FAILED in run 50487620034 (separate
 blocker, fallback not counted); this section does not claim it.
+
+## Actions rerun after workflow fix (2026-12-19, Neko local)
+Run 50494717502, push trigger at 86ecaaa, conclusion success,
+all 5 jobs success (proof, ntsync-leg, ntfs-leg,
+iscsi-topology-leg, virtme-ntsync-leg). Artifact
+nkom-wine12-proof-50494717502 counters.txt:
+  nekogate cycles=5 nekogate_fails=0
+  combined cycles=5 combined_fails=0
+  om_probe fails=0
+probe_exit=0, decision_allow=57, decision_deny=7,
+om_probe.log 611461 bytes, wineboot.log 166 bytes with
+0x c000011f (explorer fd loop gone).
+NTsync selection, counted separately (no fallback):
+kernel 7.0.0-1024-azure, CONFIG_NTSYNC=m, modprobe ok,
+/dev/ntsync 10,266, HAVE_LINUX_NTSYNC_H 1,
+ntsync_probe cycles=5 fails=0, ntsync_probe_exit=0,
+ntsync_selection=PASS; lsof shows wine, wineserver,
+services.exe and wineboot holding /dev/ntsync during probe.
+Honest label: Neko local, not NK heart-backed.
