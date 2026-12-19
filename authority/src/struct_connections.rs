@@ -675,6 +675,124 @@ impl StagePlan {
 }
 #[cfg(feature = "container-oci")]
 pub use fam27::*;
+// ---- 28. Podman pod shape (pattern only, daemonless) ----
+// Podman pods: an infra container holds the shared namespaces
+// (net/ipc/uts by default, pid optional), member containers join the
+// infra namespaces, share volumes and a pod-level cgroup, and start/
+// stop as one unit. Podman is daemonless: lifecycle is owned by the
+// invoking process, which here is the translator. No podman/libpod/
+// conmon daemon adopted (new seam); wineserver stays authority,
+// QEMU-thin stays a separate GPL-firewalled process member.
+#[cfg(feature = "container-oci")]
+pub mod fam28 {
+use super::*;
+pub const PODMAN_DAEMON_ADOPTED: bool = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodMemberRole { Infra, Translator, Wineserver, App, QemuThin }
+impl PodMemberRole {
+    fn rank(&self) -> u8 {
+        match self { Self::Infra=>0, Self::Translator=>1, Self::Wineserver=>2,
+                     Self::QemuThin=>3, Self::App=>4 }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPolicy { Never, OnFailure, Always }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodMember {
+    pub name: String,
+    pub role: PodMemberRole,
+    pub spec: Option<WinContainerSpec>, // infra may have none (pause-like)
+    pub join_namespaces: Vec<NamespaceKind>, // subset of pod shared set
+    pub restart: RestartPolicy,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinPod {
+    pub name: String,
+    pub shared_namespaces: Vec<NamespaceKind>, // held by infra member
+    pub members: Vec<PodMember>,
+    pub shared_volumes: Vec<ContainerMount>, // prefix + socket dir
+    pub cgroup: CgroupLimits,                // pod-level parent cgroup
+}
+impl WinPod {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.is_empty() || self.members.is_empty() { return Err("pod name/members empty"); }
+        for need in [NamespaceKind::Network, NamespaceKind::Ipc, NamespaceKind::Uts] {
+            if !self.shared_namespaces.contains(&need) {
+                return Err("pod must share net/ipc/uts (podman default)");
+            }
+        }
+        if self.shared_volumes.is_empty()
+            || self.shared_volumes.iter().any(|m| m.destination.is_empty()) {
+            return Err("shared volume (prefix/sockets) required");
+        }
+        if self.cgroup.memory_bytes == 0 || self.cgroup.pids_max == 0 {
+            return Err("pod cgroup memory/pids limit required");
+        }
+        let count = |r: PodMemberRole| self.members.iter().filter(|m| m.role == r).count();
+        if count(PodMemberRole::Infra) != 1 { return Err("exactly one infra member"); }
+        if count(PodMemberRole::Translator) != 1 { return Err("exactly one translator (lifecycle owner)"); }
+        if count(PodMemberRole::Wineserver) != 1 { return Err("exactly one wineserver (authority)"); }
+        if count(PodMemberRole::App) == 0 { return Err("at least one app member"); }
+        if count(PodMemberRole::QemuThin) > 1 { return Err("at most one qemu-thin member"); }
+        if self.members[0].role != PodMemberRole::Infra {
+            return Err("infra member first (holds shared namespaces)");
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for m in &self.members {
+            if m.name.is_empty() || names.contains(&m.name.as_str()) {
+                return Err("dup/empty member name");
+            }
+            names.push(&m.name);
+            if m.join_namespaces.iter().any(|n| !self.shared_namespaces.contains(n)) {
+                return Err("member joins namespace pod does not share");
+            }
+            match m.role {
+                PodMemberRole::Infra => {
+                    if m.join_namespaces.len() != self.shared_namespaces.len() {
+                        return Err("infra holds all shared namespaces");
+                    }
+                }
+                PodMemberRole::Translator | PodMemberRole::Wineserver | PodMemberRole::App => {
+                    for need in [NamespaceKind::Network, NamespaceKind::Ipc] {
+                        if !m.join_namespaces.contains(&need) {
+                            return Err("translator/wineserver/app join shared net+ipc");
+                        }
+                    }
+                }
+                PodMemberRole::QemuThin => {
+                    // Separate process, GPL firewall: shared net + socket
+                    // volume only, never the pod ipc namespace.
+                    if !m.join_namespaces.contains(&NamespaceKind::Network)
+                        || m.join_namespaces.contains(&NamespaceKind::Ipc) {
+                        return Err("qemu-thin joins net only, not ipc");
+                    }
+                }
+            }
+            if let Some(spec) = &m.spec {
+                spec.validate()?;
+                if m.join_namespaces.iter().any(|n| !spec.namespaces.contains(n)) {
+                    return Err("member spec missing joined namespace");
+                }
+            } else if m.role != PodMemberRole::Infra {
+                return Err("non-infra member needs container spec");
+            }
+        }
+        Ok(())
+    }
+    /// Start infra -> translator -> wineserver -> qemu-thin -> app(s);
+    /// stop is the exact reverse. Pod is one lifecycle unit.
+    pub fn start_order(&self) -> Vec<String> {
+        let mut ms: Vec<&PodMember> = self.members.iter().collect();
+        ms.sort_by_key(|m| m.role.rank());
+        ms.iter().map(|m| m.name.clone()).collect()
+    }
+    pub fn stop_order(&self) -> Vec<String> {
+        self.start_order().into_iter().rev().collect()
+    }
+}
+}
+#[cfg(feature = "container-oci")]
+pub use fam28::*;
 // ---- 24. wineserver-shm: PARKED (new seam, not adopted) ----
 pub const WINESERVER_SHM_ADOPTED: bool = false;
 
@@ -873,5 +991,62 @@ mod tests {
             if bad.validate().is_ok() { fails += 1; } // cache shipped
         }
         assert_eq!(fails, 0, "families_26_27 fails={fails}");
+    }
+
+    #[test]
+    fn family28_podman_pod_5_cycles_fails0() {
+        let mut fails = 0;
+        for _ in 0..5 {
+            let spec = || WinContainerSpec {
+                image: WinContainerImage {
+                    layers: vec![LayerDescriptor { digest: "sha256:base".into(),
+                        media_type: "winroot".into(), size: 10 }],
+                    diff_ids: vec!["sha256:d1".into()],
+                    entrypoint: vec!["C:\\app\\app.exe".into()],
+                    env: vec![], labels: BTreeMap::new() },
+                args: vec![], cwd: "C:\\app".into(), root_read_only: true,
+                writable_overlay: "prefix-overlay".into(), mounts: vec![],
+                namespaces: vec![NamespaceKind::Pid, NamespaceKind::Mount,
+                    NamespaceKind::User, NamespaceKind::Network,
+                    NamespaceKind::Ipc, NamespaceKind::Uts, NamespaceKind::Cgroup],
+                host_namespaces: false, privileged: false,
+                cgroup: CgroupLimits { memory_bytes: 1<<30, cpu_quota_us: 100_000,
+                    cpu_period_us: 100_000, pids_max: 256 },
+                layer_folders: vec!["layers/base".into()] };
+            let shared = vec![NamespaceKind::Network, NamespaceKind::Ipc, NamespaceKind::Uts];
+            let member = |name: &str, role: PodMemberRole, join: Vec<NamespaceKind>| PodMember {
+                name: name.into(), role,
+                spec: if role == PodMemberRole::Infra { None } else { Some(spec()) },
+                join_namespaces: join, restart: RestartPolicy::OnFailure };
+            let pod = WinPod { name: "rustytree-app".into(),
+                shared_namespaces: shared.clone(),
+                members: vec![
+                    member("infra", PodMemberRole::Infra, shared.clone()),
+                    member("app", PodMemberRole::App, shared.clone()),
+                    member("wineserver", PodMemberRole::Wineserver, shared.clone()),
+                    member("qemu-thin", PodMemberRole::QemuThin, vec![NamespaceKind::Network]),
+                    member("translator", PodMemberRole::Translator, shared.clone())],
+                shared_volumes: vec![ContainerMount { source: "prefix".into(),
+                    destination: "/prefix".into(), read_only: false },
+                    ContainerMount { source: "sockets".into(),
+                    destination: "/run/rt".into(), read_only: false }],
+                cgroup: CgroupLimits { memory_bytes: 1<<32, cpu_quota_us: 200_000,
+                    cpu_period_us: 100_000, pids_max: 1024 } };
+            if pod.validate().is_err() { fails += 1; }
+            if pod.start_order() != vec!["infra","translator","wineserver","qemu-thin","app"] { fails += 1; }
+            if pod.stop_order() != vec!["app","qemu-thin","wineserver","translator","infra"] { fails += 1; }
+            let mut bad = pod.clone(); bad.members.retain(|m| m.role != PodMemberRole::Wineserver);
+            if bad.validate().is_ok() { fails += 1; } // authority required
+            let mut bad = pod.clone();
+            bad.members.iter_mut().find(|m| m.role == PodMemberRole::QemuThin)
+                .unwrap().join_namespaces.push(NamespaceKind::Ipc);
+            if bad.validate().is_ok() { fails += 1; } // qemu ipc = firewall breach
+            let mut bad = pod.clone(); bad.shared_namespaces.retain(|n| *n != NamespaceKind::Ipc);
+            if bad.validate().is_ok() { fails += 1; } // pod must share ipc
+            let mut bad = pod.clone(); bad.members.swap(0, 1);
+            if bad.validate().is_ok() { fails += 1; } // infra first
+            if PODMAN_DAEMON_ADOPTED { fails += 1; }
+        }
+        assert_eq!(fails, 0, "family28 fails={fails}");
     }
 }

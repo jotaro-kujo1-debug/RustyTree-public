@@ -615,3 +615,15 @@ plugs_into = "StagePlan/BuildStage: installer stage EXPORT installed app tree, r
 feature_gate = "container-oci"
 status = "implemented_no_new_seam"
 notes = "Docker client/daemon path NOT adopted (new seam); IMPORT without prior EXPORT and cache-exported-into-image rejected; wineserver stays authority"
+
+[donors.family28_podman_pod]
+name = "Podman pod shape (pattern, no code copied)"
+repo = "https://github.com/containers/podman"
+commit = "unrecorded"
+licence = "Apache-2.0; pattern only, combined work GPL-3.0"
+group = "system"
+adapted_into = "authority/src/struct_connections.rs fam28"
+plugs_into = "WinPod/PodMember: infra holds shared net/ipc/uts, translator+wineserver+app join shared net+ipc, qemu-thin joins net only (GPL firewall, not ipc), shared prefix/socket volumes, pod cgroup, start infra->translator->wineserver->qemu-thin->app, stop reverse"
+feature_gate = "container-oci"
+status = "implemented_no_new_seam"
+notes = "podman/libpod/conmon daemon NOT adopted (daemonless: translator owns lifecycle); exactly one infra/translator/wineserver, >=1 app, <=1 qemu-thin; wineserver stays authority"

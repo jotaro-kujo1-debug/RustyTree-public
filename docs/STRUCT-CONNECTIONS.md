@@ -108,3 +108,24 @@ Mapping: installer stage EXPORTs installed app tree, runtime stage
 IMPORTs it into the app layer; MOUNT = installer/prefix cache kept out of
 the shipped image; ATTACH = harness breakpoint only. Rejected: Docker
 client/daemon path. Gate `container-oci` (families 25-27).
+
+## 28. Podman pod shape (implemented, pattern only)
+Podman pods: infra container holds shared namespaces (net/ipc/uts default),
+members join them, share volumes + pod cgroup, start/stop as one unit.
+Daemonless — lifecycle owned by invoking process = translator here.
+```rust
+pub enum PodMemberRole { Infra, Translator, Wineserver, App, QemuThin }
+pub struct PodMember { name: String, role: PodMemberRole,
+    spec: Option<WinContainerSpec>, join_namespaces: Vec<NamespaceKind>,
+    restart: RestartPolicy }
+pub struct WinPod { name: String, shared_namespaces: Vec<NamespaceKind>,
+    members: Vec<PodMember>, shared_volumes: Vec<ContainerMount>,
+    cgroup: CgroupLimits }
+```
+Mapping: infra first holds shared net/ipc/uts; translator+wineserver+app
+join shared net+ipc; qemu-thin joins net only, never ipc (separate-process
+GPL firewall, QMP/virtio-serial via shared socket volume); shared volumes =
+prefix + socket dir; pod-level cgroup wraps all members. Start order
+infra -> translator -> wineserver -> qemu-thin -> app, stop reverse.
+Exactly one infra/translator/wineserver, >=1 app, <=1 qemu-thin.
+Rejected: podman/libpod/conmon daemon (new seam). Gate `container-oci`.
