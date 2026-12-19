@@ -30,7 +30,9 @@ Licenses open per Mikal 2026-12-19.
 | Perfetto (google/perfetto) | Apache-2.0 (verified README/LICENSE via search 2026-12-13) | donor_ipc_trace |
 | Pratech1015 LSW | GPL-3.0 | donor_kernel |
 | Proton | BSD-3-Clause top-level; components vary | donor_compat |
-| QEMU | GPL-2.0 emulator whole; per-file LGPL-2.1/BSD/MIT parts, TCG mostly BSD/MIT | fork/oracle legs |
+| QEMU core (LGPL/BSD pieces) | per-file LGPL-2.1-or-later/BSD-2/3-Clause/MIT parts, TCG mostly BSD/MIT; aggregate emulator GPL-2.0 | pattern only, fork/oracle legs; invoked as separate `qemu-system-x86_64` process, not linked |
+| QEMU GPL components (WHPX, qemu-ga) | GPL-2.0-or-later (WHPX `accel/whpx` SPDX headers verified; qemu-ga GPLv2); WHPX also needs proprietary Microsoft SDK headers (`WinHvPlatform.h`/`WinHvEmulation.h`, all rights reserved) | process-isolated only; NOT statically absorbed, no WHPX/qemu-ga code in tree |
+| virtio-win | mixed per-driver: BSD-3-Clause drivers, Apache-2.0 (qxldod), GPL-2.0/LGPL/Ms-RL parts; audit per driver, never one license | pattern only; accel-lsw ships viofs/virtiofs.exe BSD-3-Clause (see code/accel-lsw/packaging/licenses/virtio-win-LICENSE) |
 | Raven (mirkobrombin) | GPL-3.0-or-later Linux runtime; own Windows libraries MIT; upstream parts own licenses | donor_kernel |
 | Raven (Project-Colony) | GPL-3.0 | donor_kernel |
 | ReaFuse | MIT | donor_checkpoint |
