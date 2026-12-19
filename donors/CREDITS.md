@@ -44,3 +44,4 @@ Licenses open per Mikal 2026-12-19.
 | Wine | LGPL-2.1-or-later (text: LICENSES/LGPL-2.1.txt; notices/source offer: patches/NOTICE-WINE.md) | Wine 12 fork patch + translator |
 | WSLg | MIT (microsoft/wslg) | donor_shell |
 | Xen (Xen3 guest ABI / Xen Project hypervisor) | GPL-2.0-only whole (only v2, not or-later, unless file states otherwise); xen/include/public interface headers dual GPL + BSD/MIT-style relaxed; some tools/libraries LGPL-2.1; XEN NOTICE: guest OS using normal hypercalls is normal use, not a derived work | donor_kernel |
+| GameNative | GPL-3.0 @23668e6 (verified root LICENSE 2026-12-19) | pattern only, parked: donors/gamenative.md |

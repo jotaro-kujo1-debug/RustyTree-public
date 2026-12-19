@@ -627,3 +627,15 @@ plugs_into = "WinPod/PodMember: infra holds shared net/ipc/uts, translator+wines
 feature_gate = "container-oci"
 status = "implemented_no_new_seam"
 notes = "podman/libpod/conmon daemon NOT adopted (daemonless: translator owns lifecycle); exactly one infra/translator/wineserver, >=1 app, <=1 qemu-thin; wineserver stays authority"
+
+[donors.family29_gamenative_parked]
+name = "GameNative (Winlator-derived) bionic container + Proton arm64ec + Wine desktop shell (pattern, no code copied)"
+repo = "https://github.com/utkarshdalal/GameNative"
+commit = "23668e6"
+licence = "GPL-3.0; pattern only, combined work GPL-3.0"
+group = "shell"
+adapted_into = "parked: donors/gamenative.md"
+plugs_into = "later: arch-arm64 bionic container variant (direct exec, no PRoot ptrace tax), per-GPU Turnip/DXVK/Gamescope/Zink config table, explorer Start/taskbar shell patch set downstream, wineserver -k hive flush on stop"
+feature_gate = "arch-arm64"
+status = "parked_note_for_later"
+notes = "not current work (installer EXE first); Android sandbox: app UID, W^X exec only from nativeLibraryDir, phantom-process limit 32 with dev options off; storefront/input-overlay/upscaling NOT adopted; no new seam"
