@@ -14,6 +14,14 @@
 //! single-writer guard fails closed. Contract only; nothing here boots a
 //! guest or proves SMB/SMP live.
 
+/// Single oracle path: session/lifecycle/health live in donor_oracle,
+/// re-exported here. Root src/oracle.rs is transport only (unix/vsock/
+/// tcp framing for reg.rs); brain/hub/bottle oracle flags are policy
+/// checks, not second oracles. Do not add another oracle module.
+pub use crate::donor_oracle::{
+    GuestCommand, Health, HealthMonitor, Lifecycle, OracleConfig, OracleError,
+    OracleSession,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;

@@ -1,4 +1,10 @@
 //! orakernel - userspace NT kernel (nanokrnl) for RustyTree.
+//! OraKernel (first) and nanokrnl (second) are one entity, not separate:
+//! OraKernel is the crate/hosted core, nanokrnl is its NT-kernel face.
+//! Third seam (translator authority/nk-om) merges into same whole.
+//! Source obvious per part: original Rust MIT/Apache; Wine-derived
+//! patch parts LGPL-2.1-or-later (patches/NOTICE-WINE.md); donor parts
+//! credited donors/CREDITS.md with per-part license.
 //!
 //! Modules (per DISPATCH-PLAN-2026-11-29.md):
 //! - sud: SUD arming + NT syscall dispatcher.

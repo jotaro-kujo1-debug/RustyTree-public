@@ -528,7 +528,7 @@ index d99a9a1..a416bd7 100644
 +     * validates the handle first (server_get_unix_fd); slice takes
 +     * no handle/descriptor ownership, writes back status+buffer,
 +     * native execution resumes. Other codes untouched. */
-+    if (code == 0x00222000 || code == 0x00222008 || code == 0x00222010 || code == 0x00222018 || code == 0x00222020 || code == 0x00222028 || code == 0x00222030 || code == 0x00222038 || code == 0x00222040 || code == 0x00222048 || code == 0x00222050 || code == 0x00222058 || code == 0x00222060 || code == 0x00222068 || code == 0x00222070)
++    if (code == 0x00222000 || code == 0x00222008 || code == 0x00222010 || code == 0x00222018 || code == 0x00222020 || code == 0x00222028 || code == 0x00222030 || code == 0x00222038 || code == 0x00222040 || code == 0x00222048 || code == 0x00222050 || code == 0x00222058 || code == 0x00222060 || code == 0x00222068 || code == 0x00222070 || code == 0x00222078 || code == 0x00222080 || code == 0x00222088 || code == 0x00222090 || code == 0x00222098 || code == 0x002220a0 || code == 0x002220a8)
 +    {
 +        int fd, needs_close;
 +        unsigned int ret_len = 0;

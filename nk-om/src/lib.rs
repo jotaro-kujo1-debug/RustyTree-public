@@ -1728,6 +1728,24 @@ pub const IOCTL_RT_PROFILE_GATE: u32 = 0x0022_2068;
 /// Load-bearing: this block is the counter source; it never
 /// goes backwards across republish/stale/sleep.
 pub const IOCTL_RT_NEKO_QPC: u32 = 0x0022_2070;
+/// Finished donor wiring (module-only -> live): input DPI, graphics
+/// classify, file share-access, access MIC, session name, PE parse.
+/// Each calls the authority donor module directly, no inline copy.
+/// 0x222078 input [awareness,sys_dpi,mon_dpi] -> virt|notify<<8
+/// 0x222080 graphics [api] -> vulkan floor packed major|minor<<8
+/// 0x222088 file [exist_grant,exist_share,desired,share] -> 1 ok
+/// 0x222090 access [a_rid,b_rid] -> 0 eq 1 greater 2 less
+/// 0x222098 session [len] + name bytes -> 1 ok
+/// 0x2220A0 pe: raw PE bytes -> sections|machine_is64<<16
+pub const IOCTL_RT_INPUT_GATE: u32 = 0x0022_2078;
+pub const IOCTL_RT_GRAPHICS_GATE: u32 = 0x0022_2080;
+pub const IOCTL_RT_FILE_GATE: u32 = 0x0022_2088;
+pub const IOCTL_RT_ACCESS_GATE: u32 = 0x0022_2090;
+pub const IOCTL_RT_SESSION_GATE: u32 = 0x0022_2098;
+pub const IOCTL_RT_PE_GATE: u32 = 0x0022_20A0;
+/// Oracle gate (single path authority::oracle/donor_oracle):
+/// 0x2220A8 in [from,to] lifecycle -> 1 legal transition.
+pub const IOCTL_RT_ORACLE_GATE: u32 = 0x0022_20A8;
 static NEKO_QPC: Mutex<Option<rustytree_authority::donor_neko_qpc::NkQpc>> = Mutex::new(None);
 static CKPT_STATE: Mutex<u32> = Mutex::new(0); // 0 idle 1 frozen 2 dumped
 static SUD_TABLE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
@@ -1913,6 +1931,69 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
                 _ => Err(STATUS_INVALID_PARAMETER),
             }
         }
+        IOCTL_RT_INPUT_GATE => {
+            use rustytree_authority::donor_input::{dpi_decision, DpiAwareness};
+            let v: Option<Vec<u32>> = (0..3).map(|i| rd(i)).collect();
+            let v = v.ok_or(STATUS_INVALID_PARAMETER)?;
+            let aw = match v[0] { 0=>DpiAwareness::Unaware, 1=>DpiAwareness::System,
+                2=>DpiAwareness::PerMonitorV1, 3=>DpiAwareness::PerMonitorV2,
+                _=>return Err(STATUS_INVALID_PARAMETER) };
+            if v[1]==0 || v[2]==0 { return Err(STATUS_INVALID_PARAMETER); }
+            let d = dpi_decision(aw, v[1], v[2]);
+            Ok((d.virtualized as u64) | ((d.notify as u64) << 8))
+        }
+        IOCTL_RT_GRAPHICS_GATE => {
+            use rustytree_authority::donor_graphics::{vulkan_floor_for, GraphicsApi, TranslationLayer};
+            let api = match rd(0).ok_or(STATUS_INVALID_PARAMETER)? {
+                0=>GraphicsApi::D3d8,1=>GraphicsApi::D3d9,2=>GraphicsApi::D3d10,
+                3=>GraphicsApi::D3d11,4=>GraphicsApi::D3d12,5=>GraphicsApi::Vulkan,
+                6=>GraphicsApi::OpenGl,_=>return Err(STATUS_INVALID_PARAMETER) };
+            let layer = match rd(1).unwrap_or(0) {
+                0=>TranslationLayer::DxvkModern,1=>TranslationLayer::Vkd3dProton,
+                _=>return Err(STATUS_INVALID_PARAMETER) };
+            match vulkan_floor_for(layer, api) {
+                Some(v)=>Ok((v.major as u64)|((v.minor as u64)<<8)),
+                None=>Err(STATUS_NOT_SUPPORTED) }
+        }
+        IOCTL_RT_FILE_GATE => {
+            use rustytree_authority::donor_file::{check_share_access, FileAccess, OpenHandle, ShareMode};
+            let v: Option<Vec<u32>> = (0..4).map(|i| rd(i)).collect();
+            let v = v.ok_or(STATUS_INVALID_PARAMETER)?;
+            let existing=[OpenHandle{granted:FileAccess(v[0]),share:ShareMode(v[1])}];
+            match check_share_access(&existing, FileAccess(v[2]), ShareMode(v[3])) {
+                Ok(())=>Ok(1), Err(_)=>Err(STATUS_ACCESS_DENIED) }
+        }
+        IOCTL_RT_ACCESS_GATE => {
+            use rustytree_authority::donor_access::{mic_compare, IntegrityLevel};
+            let (a,b)=match (rd(0),rd(1)){(Some(a),Some(b))=>(a,b),_=>return Err(STATUS_INVALID_PARAMETER)};
+            Ok(match mic_compare(IntegrityLevel(a),IntegrityLevel(b)) {
+                std::cmp::Ordering::Equal=>0, std::cmp::Ordering::Greater=>1,
+                std::cmp::Ordering::Less=>2 })
+        }
+        IOCTL_RT_SESSION_GATE => {
+            let len = rd(0).ok_or(STATUS_INVALID_PARAMETER)? as usize;
+            let name = inp.get(4..4+len).ok_or(STATUS_INVALID_PARAMETER)?;
+            let name = std::str::from_utf8(name).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            match rustytree_authority::donor_session::validate_object_name(name, 260) {
+                Ok(())=>Ok(1), Err(_)=>Err(STATUS_INVALID_PARAMETER) }
+        }
+        IOCTL_RT_PE_GATE => {
+            match rustytree_authority::donor_pe::PeImage::parse_headers(inp) {
+                Ok(img)=>Ok((img.coff.number_of_sections as u64)
+                    | ((img.is_64bit() as u64)<<16)),
+                Err(_)=>Err(STATUS_INVALID_PARAMETER) }
+        }
+        IOCTL_RT_ORACLE_GATE => {
+            use rustytree_authority::oracle::Lifecycle;
+            let lc=|v:u32| match v {0=>Some(Lifecycle::Created),1=>Some(Lifecycle::Starting),
+                2=>Some(Lifecycle::Booting),3=>Some(Lifecycle::Ready),4=>Some(Lifecycle::Snapshotting),
+                5=>Some(Lifecycle::RollingBack),6=>Some(Lifecycle::Stopping),7=>Some(Lifecycle::Stopped),
+                8=>Some(Lifecycle::Failed),_=>None};
+            match (rd(0).and_then(lc), rd(1).and_then(lc)) {
+                (Some(a),Some(b)) if a.can_go_to(b)=>Ok(1),
+                (Some(_),Some(_))=>Err(STATUS_ACCESS_DENIED),
+                _=>Err(STATUS_INVALID_PARAMETER) }
+        }
         _ => Err(STATUS_NOT_SUPPORTED),
     }.map(|v| { out[..8].copy_from_slice(&v.to_le_bytes()); v })
 }
@@ -1937,11 +2018,11 @@ pub unsafe extern "C" fn rustytree_nkom_driver_slice_ioctl(
     };
     if route(SVC_DRIVER_SLICE, OBJ_DRIVER, code) != Some(RouterBackend::UnicornSlice)
         || !matches!(code, IOCTL_NK_DRIVER_SLICE | IOCTL_NK_DRIVER_SLICE_STATEFUL
-            | IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC)
+            | IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE)
     {
         return STATUS_NOT_SUPPORTED;
     }
-    if matches!(code, IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC) {
+    if matches!(code, IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE) {
         if return_length.is_null() { return STATUS_INVALID_PARAMETER; }
         *return_length = 0;
         if in_buffer.is_null() || out_buffer.is_null() { return STATUS_INVALID_PARAMETER; }
@@ -2097,6 +2178,40 @@ mod driver_slice_tests {
         assert_eq!(u64::from_le_bytes(out), first + 1);
     }
 
+
+    #[test]
+    fn finished_donor_gates_5_cycles() {
+        let call = |code: u32, bytes: &[u8]| {
+            let mut out=[0u8;8]; let mut ret=0u32;
+            let st=unsafe{rustytree_nkom_driver_slice_ioctl(code,bytes.as_ptr(),bytes.len() as u32,out.as_mut_ptr(),8,&mut ret)};
+            (st,u64::from_le_bytes(out)) };
+        let u32s=|v:&[u32]| v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<u8>>();
+        // minimal PE32+ header: MZ, e_lfanew=64, PE sig, amd64, 1 section
+        let mut pe=vec![0u8;0x600];
+        pe[0]=b'M'; pe[1]=b'Z'; pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        pe[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[70..72].copy_from_slice(&1u16.to_le_bytes());
+        pe[84..86].copy_from_slice(&240u16.to_le_bytes());
+        pe[88..90].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[328..333].copy_from_slice(b".text");
+        pe[336..340].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[340..344].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[344..348].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[348..352].copy_from_slice(&0x200u32.to_le_bytes());
+        for _ in 0..5 {
+            assert_eq!(call(IOCTL_RT_INPUT_GATE,&u32s(&[3,96,192])),(STATUS_SUCCESS,0x100));
+            let (st,v)=call(IOCTL_RT_GRAPHICS_GATE,&u32s(&[3,0])); assert_eq!(st,STATUS_SUCCESS); assert!(v>0);
+            assert_eq!(call(IOCTL_RT_FILE_GATE,&u32s(&[1,1,1,1])),(STATUS_SUCCESS,1));
+            assert_eq!(call(IOCTL_RT_FILE_GATE,&u32s(&[2,0,1,1])).0,STATUS_ACCESS_DENIED);
+            assert_eq!(call(IOCTL_RT_ACCESS_GATE,&u32s(&[16384,8192])),(STATUS_SUCCESS,1));
+            let mut nm=5u32.to_le_bytes().to_vec(); nm.extend_from_slice(b"NKObj");
+            assert_eq!(call(IOCTL_RT_SESSION_GATE,&nm),(STATUS_SUCCESS,1));
+            assert_eq!(call(IOCTL_RT_PE_GATE,&pe),(STATUS_SUCCESS,1|(1<<16)));
+            assert_eq!(call(IOCTL_RT_ORACLE_GATE,&u32s(&[0,1])),(STATUS_SUCCESS,1));
+            assert_eq!(call(IOCTL_RT_ORACLE_GATE,&u32s(&[0,3])).0,STATUS_ACCESS_DENIED);
+        }
+    }
     #[test]
     fn donor_trace_and_grant_5_cycles() {
         let call = |code: u32, inp: &[u32]| {

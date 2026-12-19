@@ -1196,6 +1196,47 @@ int main(void){
     printf("checkpoint nekogate fails=%d\n",fails); printf("nekogate cycles=5 nekogate_fails=%d\n",nfails);
     fails+=nfails;
   }
+  /* finished donor gates live: input/graphics/file/access/session/pe/oracle */
+  {
+    int dfails=0;
+    HANDLE h=CreateFileA("C:\\NKTestFile.txt",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);
+    if(h==INVALID_HANDLE_VALUE) dfails++;
+    else {
+      for(int i=0;i<5;i++){
+        struct { NTSTATUS Status; ULONG_PTR Information; } iosb;
+        unsigned __int64 out=0;
+        DWORD inp[3]={3,96,192}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x00222078,inp,sizeof(inp),&out,sizeof(out));
+        if(st||out!=0x100) dfails++;
+        DWORD gfx[2]={3,0}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x00222080,gfx,sizeof(gfx),&out,sizeof(out));
+        if(st||!out) dfails++;
+        DWORD fil[4]={1,1,1,1}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x00222088,fil,sizeof(fil),&out,sizeof(out));
+        if(st||out!=1) dfails++;
+        DWORD filb[4]={2,0,1,1}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x00222088,filb,sizeof(filb),&out,sizeof(out));
+        if(st!=(NTSTATUS)0xC0000022) dfails++;
+        DWORD acc[2]={16384,8192}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x00222090,acc,sizeof(acc),&out,sizeof(out));
+        if(st||out!=1) dfails++;
+        char nm[9]; DWORD nl=5; memcpy(nm,&nl,4); memcpy(nm+4,"NKObj",5);
+        memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x00222098,nm,sizeof(nm),&out,sizeof(out));
+        if(st||out!=1) dfails++;
+        DWORD ora[2]={0,1}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220a8,ora,sizeof(ora),&out,sizeof(out));
+        if(st||out!=1) dfails++;
+        DWORD orab[2]={0,3}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220a8,orab,sizeof(orab),&out,sizeof(out));
+        if(st!=(NTSTATUS)0xC0000022) dfails++;
+        printf("donorgate cycle=%d dfails=%d\n",i,dfails);
+      }
+      CloseHandle(h);
+    }
+    printf("checkpoint donorgate fails=%d\n",fails); printf("donorgate cycles=5 donorgate_fails=%d\n",dfails);
+    fails+=dfails;
+  }
   /* Combined end-to-end authority probe: session + TokenIntegrityLevel
      + file SD/access router + registry + Unicorn slice interleaved in
      each of 5 cycles under one handle/authority contract. Wineserver
