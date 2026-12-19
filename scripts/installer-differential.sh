@@ -16,6 +16,7 @@
 #      RT_OUT (default /tmp/rt-installer-out),
 #      RT_MARKER (path glob under prefix proving install, optional),
 #      RT_RUN (exe path relative to prefix drive_c to smoke-run, optional),
+#      RT_RUN_ARGS / RT_RUN_TIMEOUT (smoke-run args/timeout), RT_WINEDEBUG,
 #      RT_GOLDEN_LOG (lane C reference log, optional)
 set -u
 INSTALLER=${1:?usage: installer-differential.sh <installer> [args...]}
@@ -39,7 +40,7 @@ run_lane() {
     msilog="$OUT/lane-$lane-msi.log"
     rm -rf "$prefix"
     echo "lane=$lane wine=$winebin prefix=$prefix precreate"
-    WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" \
+    WINEPREFIX="$prefix" WINEDEBUG=${RT_WINEDEBUG:--all} WINEDLLOVERRIDES="mscoree,mshtml=" \
         timeout "$BOOT_TIMEOUT" "$winebin" wineboot --init \
         >"$OUT/lane-$lane-wineboot.log" 2>&1
     boot_rc=$?
@@ -64,7 +65,7 @@ run_lane() {
             set -- msiexec /i "$winpath" /l*v "$winlog" "$@" ;;
         *) set -- "$INSTALLER" "$@" ;;
     esac
-    WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" \
+    WINEPREFIX="$prefix" WINEDEBUG=${RT_WINEDEBUG:--all} WINEDLLOVERRIDES="mscoree,mshtml=" \
         timeout "$TIMEOUT" "$winebin" "$@" >"$log" 2>&1
     rc=$?
     # stop only this lane's wineserver (never a running installer elsewhere)
@@ -75,8 +76,9 @@ run_lane() {
     fi
     run_rc=skipped
     if [ "$marker" = yes ] && [ -n "${RT_RUN:-}" ]; then
-        WINEPREFIX="$prefix" WINEDEBUG=-all \
-            timeout 60 "$winebin" "C:\\$RT_RUN" \
+        # RT_RUN_ARGS intentionally word-split (e.g. --no-sandbox)
+        WINEPREFIX="$prefix" WINEDEBUG=${RT_WINEDEBUG:--all} \
+            timeout "${RT_RUN_TIMEOUT:-60}" "$winebin" "C:\\$RT_RUN" ${RT_RUN_ARGS:-} \
             >"$OUT/lane-$lane-run.log" 2>&1
         run_rc=$?
         stop_server "$winebin" "$prefix"

@@ -1,0 +1,130 @@
+name: EXE installer differential RSI Launcher (not MSI)
+
+# Fixture: RSI Launcher-Setup-2.19.2.exe (Star Citizen launcher,
+# NSIS Electron EXE, NOT MSI, no anti-cheat in launcher; user order
+# 2026-12-19 make sure it is not an MSI). Lane A stock Wine must fail
+# install or run; lane B translator-on-Wine (Neko local, not
+# heart-backed) install marker + run alive. Container seccomp kills
+# 32-bit installer stubs locally (SIGSYS); Actions allows 32-bit.
+# Own code + Wine source + RSI EXE fetched on runner only.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/issue14]
+    paths: [.github/workflows/exe-installer-differential.yml, scripts/installer-differential.sh]
+
+concurrency:
+  group: exe-installer-differential-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  exe-installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install deps (stock Wine + build tools + Xvfb)
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            flex bison gettext libfreetype-dev libx11-dev libxext-dev \
+            xvfb wine64 wine32:i386 > /dev/null
+          wine --version; ls -l /usr/lib/wine/ 2>/dev/null | head
+          echo "seccomp=$(grep Seccomp /proc/self/status)"
+
+      - name: nk-om staticlib
+        run: |
+          cargo build --release -p rustytree-nk-om --no-default-features
+          ls -lh target/release/librustytree_nk_om.a
+
+      - name: Fetch + patch Wine 12.0-rc2
+        run: |
+          curl -sL https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz -o wine.tar.xz
+          tar xf wine.tar.xz
+          cd wine-12.0-rc2
+          git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base
+          git apply "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch" || patch -p1 < "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch"
+          grep -rl '/home/hatch/workspace/rustytree-gh' dlls server | xargs sed -i "s|/home/hatch/workspace/rustytree-gh|$GITHUB_WORKSPACE|g"
+
+      - uses: actions/cache/restore@v4
+        id: winecache
+        with:
+          path: wine-build
+          key: wine12rc2-nkom-wow64-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1
+
+      - name: Build translator Wine wow64 (i386+x86_64)
+        if: steps.winecache.outputs.cache-hit != 'true'
+        run: |
+          mkdir wine-build && cd wine-build
+          ../wine-12.0-rc2/configure --enable-archs=i386,x86_64 --with-x \
+            --without-alsa --without-pulse --without-oss --without-cups \
+            --without-gstreamer --without-vulkan --without-opengl \
+            --without-wayland --without-sdl --without-udev --without-dbus \
+            --without-sane --without-v4l2 --without-pcap --without-krb5 \
+            --without-capi --without-gphoto > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
+          make -j"$(nproc)" > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          ls -lh loader/wine server/wineserver dlls/msi/i386-windows/msi.dll
+
+      - name: Save Wine build cache
+        if: steps.winecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: wine-build
+          key: wine12rc2-nkom-wow64-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1
+
+      - name: Download RSI Launcher EXE (official CDN, runner only)
+        run: |
+          curl -sL -o RSI-Launcher-Setup-2.19.2.exe \
+            'https://install.robertsspaceindustries.com/rel/2/RSI%20Launcher-Setup-2.19.2.exe'
+          ls -lh RSI-Launcher-Setup-2.19.2.exe
+          file RSI-Launcher-Setup-2.19.2.exe
+          sha256sum RSI-Launcher-Setup-2.19.2.exe
+
+      - name: Differential lanes A stock / B translator
+        timeout-minutes: 35
+        run: |
+          Xvfb :96 -screen 0 1280x900x24 > xvfb.log 2>&1 &
+          sleep 2
+          mkdir -p proof-out
+          set +e
+          DISPLAY=:96 RT_OUT="$GITHUB_WORKSPACE/proof-out" RT_TIMEOUT=420 RT_BOOT_TIMEOUT=180 \
+            RT_STOCK_WINE=/usr/bin/wine \
+            RT_TRANSLATOR_WINE="$GITHUB_WORKSPACE/wine-build/loader/wine" \
+            RT_WOW64_BUILD="$GITHUB_WORKSPACE/wine-build" \
+            RT_MARKER='Roberts Space Industries/RSI Launcher/RSI Launcher.exe' \
+            RT_RUN='Program Files\Roberts Space Industries\RSI Launcher\RSI Launcher.exe' RT_RUN_ARGS='--no-sandbox --disable-gpu' RT_RUN_TIMEOUT=45 RT_WINEDEBUG=err+all \
+            scripts/installer-differential.sh "$GITHUB_WORKSPACE/RSI-Launcher-Setup-2.19.2.exe" /S \
+            2>&1 | tee proof-out/differential.log
+          echo "differential_exit=$?" | tee -a proof-out/counters.txt
+          cat proof-out/counters.txt
+          for f in proof-out/lane-A.log proof-out/lane-B.log proof-out/lane-A-run.log proof-out/lane-B-run.log; do
+            echo "== $f tail =="; tail -30 "$f" 2>/dev/null || echo absent
+          done
+          find proof-out/prefix-translator proof-out/prefix-stock -iname 'RSI Launcher.exe' 2>/dev/null | tee proof-out/marker-find.txt
+          grep -E 'lane_A_exit|lane_B_exit|lane_A_marker|lane_B_marker|lane_B_run' proof-out/counters.txt
+
+      - name: Verdict
+        if: always()
+        run: |
+          get() { grep "^$1=" proof-out/counters.txt | cut -d= -f2; }
+          A=$(get lane_A_exit); B=$(get lane_B_exit)
+          AM=$(get lane_A_marker); BM=$(get lane_B_marker)
+          AR=$(get lane_A_run_exit); BR=$(get lane_B_run_exit)
+          echo "lane_A_exit=$A lane_B_exit=$B lane_A_marker=$AM lane_B_marker=$BM lane_A_run=$AR lane_B_run=$BR" | tee proof-out/verdict.txt
+          # GUI launcher run success = still alive at timeout (124) or clean 0
+          alive() { [ "$1" = 124 ] || [ "$1" = 0 ]; }
+          if [ "$BM" = yes ] && alive "$BR" && { [ "$AM" != yes ] || ! alive "$AR"; }; then
+            echo "differential=PASS stock-fail translator-install-run fixture=RSI-Launcher-Setup-2.19.2.exe not-msi" | tee -a proof-out/verdict.txt
+          else
+            echo "differential=NOT_PROVEN see lane logs" | tee -a proof-out/verdict.txt
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exe-installer-differential-${{ github.run_id }}
+          path: proof-out/
