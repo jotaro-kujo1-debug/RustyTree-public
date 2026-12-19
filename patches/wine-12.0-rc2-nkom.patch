@@ -1,3 +1,403 @@
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+index e5c18c0..9db7b6d 100644
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -144,6 +144,384 @@ void WINAPI RoUninitialize(void)
+     CoUninitialize();
+ }
+ 
++
++/* ---- RustyTree minimal MRT ResourceManager ----
++ * Windows.ApplicationModel.Resources.Core.ResourceManager activation.
++ * Clean minimal implementation: statics/manager/map/candidate/context
++ * objects with real vtable layouts (IIDs verified from winmd), resource
++ * lookup falling back to the calling app's .mui string table, honest
++ * E_NOTIMPL / null-candidate answers where semantics are unknown.
++ * No zero-filled placeholders. */
++static const GUID IID_MRT_IResourceManagerStatics = {0x1cc0fdfc,0x69ee,0x4e43,{0x99,0x01,0x47,0xf1,0x26,0x87,0xba,0xf7}};
++static const GUID IID_MRT_IResourceManager = {0xf744d97b,0x9988,0x44fb,{0xab,0xd6,0x53,0x78,0x84,0x4c,0xfa,0x8b}};
++static const GUID IID_MRT_IResourceMap = {0x72284824,0xdb8c,0x42f8,{0xb0,0x8c,0x53,0xff,0x35,0x7d,0xad,0x82}};
++static const GUID IID_MRT_IResourceCandidate = {0xaf5207d9,0xc433,0x4764,{0xb3,0xfd,0x8f,0xa6,0xbf,0xbc,0xba,0xdc}};
++static const GUID IID_MRT_IResourceContext = {0x2fa22f4b,0x707e,0x4b27,{0xad,0x0d,0xd0,0xd8,0xcd,0x46,0x8f,0xd2}};
++static const GUID IID_MRT_IUriRuntimeClass = {0x9e365e57,0x48b2,0x4160,{0x95,0x6f,0xc7,0x38,0x51,0x20,0xbb,0xfc}};
++static const GUID IID_MRT_IVectorViewString = {0x2f13c006,0xa03a,0x5f69,{0xb0,0x90,0x75,0xa4,0x3e,0x33,0x42,0x3e}};
++static const GUID IID_MRT_IMapViewStringMap = {0x12900aeb,0x2c7d,0x50ec,{0xac,0x9c,0x11,0xc7,0xc1,0x8d,0xbc,0x97}};
++static const GUID IID_MRT_IVectorViewQualifier = {0xc48bec12,0xd32f,0x5153,{0xb1,0xeb,0xc6,0x50,0xc6,0x8e,0xbe,0xff}};
++
++enum mrt_kind { MRT_STATICS, MRT_MANAGER, MRT_MAP, MRT_CANDIDATE, MRT_CONTEXT, MRT_URI, MRT_LANGVIEW, MRT_MAPVIEW, MRT_QUALVIEW };
++struct mrt_obj { const void *vtbl; LONG ref; enum mrt_kind kind; WCHAR *name; WCHAR *value; };
++
++static const GUID *mrt_kind_iid(enum mrt_kind k)
++{
++    switch (k) {
++    case MRT_STATICS: return &IID_MRT_IResourceManagerStatics;
++    case MRT_MANAGER: return &IID_MRT_IResourceManager;
++    case MRT_MAP: return &IID_MRT_IResourceMap;
++    case MRT_CANDIDATE: return &IID_MRT_IResourceCandidate;
++    case MRT_CONTEXT: return &IID_MRT_IResourceContext;
++    case MRT_URI: return &IID_MRT_IUriRuntimeClass;
++    case MRT_LANGVIEW: return &IID_MRT_IVectorViewString;
++    case MRT_MAPVIEW: return &IID_MRT_IMapViewStringMap;
++    case MRT_QUALVIEW: return &IID_MRT_IVectorViewQualifier;
++    }
++    return &IID_IUnknown;
++}
++static const WCHAR *mrt_kind_class(enum mrt_kind k)
++{
++    switch (k) {
++    case MRT_STATICS: case MRT_MANAGER: return L"Windows.ApplicationModel.Resources.Core.ResourceManager";
++    case MRT_MAP: return L"Windows.ApplicationModel.Resources.Core.ResourceMap";
++    case MRT_CANDIDATE: return L"Windows.ApplicationModel.Resources.Core.ResourceCandidate";
++    case MRT_CONTEXT: return L"Windows.ApplicationModel.Resources.Core.ResourceContext";
++    case MRT_URI: return L"Windows.Foundation.Uri";
++    default: return L"Windows.Foundation.Collections.VectorView";
++    }
++}
++static struct mrt_obj *mrt_new(enum mrt_kind kind, const void *vtbl, const WCHAR *name, const WCHAR *value);
++static HRESULT WINAPI mrt_qi(void *iface, REFIID riid, void **obj)
++{
++    struct mrt_obj *o = iface;
++    if (!riid || !obj) return E_INVALIDARG;
++    *obj = NULL;
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IInspectable) ||
++        IsEqualGUID(riid, mrt_kind_iid(o->kind)) ||
++        (o->kind == MRT_STATICS && IsEqualGUID(riid, &IID_IActivationFactory)))
++    {
++        InterlockedIncrement(&o->ref);
++        *obj = iface;
++        return S_OK;
++    }
++    FIXME("mrt: QI %s on kind %d not implemented\n", debugstr_guid(riid), o->kind);
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI mrt_addref(void *iface) { return InterlockedIncrement(&((struct mrt_obj *)iface)->ref); }
++static ULONG WINAPI mrt_release(void *iface)
++{
++    struct mrt_obj *o = iface; LONG r = InterlockedDecrement(&o->ref);
++    if (!r) { free(o->name); free(o->value); free(o); }
++    return r;
++}
++static HRESULT WINAPI mrt_get_iids(void *iface, ULONG *count, IID **iids)
++{
++    struct mrt_obj *o = iface;
++    if (!count || !iids) return E_POINTER;
++    *iids = CoTaskMemAlloc(2 * sizeof(IID));
++    if (!*iids) return E_OUTOFMEMORY;
++    (*iids)[0] = *mrt_kind_iid(o->kind);
++    (*iids)[1] = IID_IInspectable;
++    *count = 2;
++    return S_OK;
++}
++static HRESULT WINAPI mrt_get_class_name(void *iface, HSTRING *out)
++{
++    struct mrt_obj *o = iface; const WCHAR *n = mrt_kind_class(o->kind);
++    if (!out) return E_POINTER;
++    return WindowsCreateString(n, wcslen(n), out);
++}
++static HRESULT WINAPI mrt_get_trust(void *iface, int *out)
++{
++    if (!out) return E_POINTER;
++    *out = 0; /* BaseTrust */
++    return S_OK;
++}
++#define MRT_INSPECTABLE mrt_qi, mrt_addref, mrt_release, mrt_get_iids, mrt_get_class_name, mrt_get_trust
++
++static HRESULT mrt_hstring(const WCHAR *s, HSTRING *out)
++{
++    if (!out) return E_POINTER;
++    if (!s) { *out = NULL; return S_OK; }
++    return WindowsCreateString(s, wcslen(s), out);
++}
++/* mui fallback: load <exe dir>\en-US\<exe>.mui (then ja-JP, then exe itself)
++ * and LoadStringW by numeric id parsed from the resource name tail. */
++static BOOL mrt_mui_lookup(const WCHAR *name, WCHAR *buf, int buf_len)
++{
++    WCHAR exe[MAX_PATH], path[MAX_PATH], *slash, *dot;
++    const WCHAR *tail = name, *p;
++    UINT id = 0; BOOL have_id = FALSE;
++    static const WCHAR *langs[] = { L"en-US", L"ja-JP", NULL };
++    int i;
++    for (p = name; *p; p++) if (*p == '/' || *p == '\\') tail = p + 1;
++    for (p = tail; *p; p++) if (*p >= '0' && *p <= '9') { id = id * 10 + (*p - '0'); have_id = TRUE; }
++    if (!have_id || !id) return FALSE;
++    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return FALSE;
++    for (i = 0; langs[i]; i++)
++    {
++        HMODULE mod;
++        wcscpy(path, exe);
++        slash = wcsrchr(path, '\\'); if (!slash) return FALSE;
++        slash[1] = 0;
++        wcscat(path, langs[i]); wcscat(path, L"\\");
++        wcscat(path, wcsrchr(exe, '\\') + 1);
++        wcscat(path, L".mui");
++        mod = LoadLibraryExW(path, NULL, LOAD_LIBRARY_AS_DATAFILE);
++        if (mod)
++        {
++            int r = LoadStringW(mod, id, buf, buf_len);
++            FreeLibrary(mod);
++            if (r > 0) return TRUE;
++        }
++    }
++    (void)dot;
++    return LoadStringW(GetModuleHandleW(NULL), id, buf, buf_len) > 0;
++}
++
++/* forward vtables */
++static const void *mrt_vtbl_for(enum mrt_kind kind);
++static struct mrt_obj *mrt_new(enum mrt_kind kind, const void *vtbl, const WCHAR *name, const WCHAR *value)
++{
++    struct mrt_obj *o = calloc(1, sizeof(*o));
++    if (!o) return NULL;
++    o->vtbl = vtbl ? vtbl : mrt_vtbl_for(kind);
++    o->ref = 1; o->kind = kind;
++    o->name = name ? wcsdup(name) : NULL;
++    o->value = value ? wcsdup(value) : NULL;
++    return o;
++}
++static HRESULT mrt_out(enum mrt_kind kind, const WCHAR *name, const WCHAR *value, void **out)
++{
++    struct mrt_obj *o;
++    if (!out) return E_POINTER;
++    o = mrt_new(kind, NULL, name, value);
++    if (!o) return E_OUTOFMEMORY;
++    *out = o;
++    return S_OK;
++}
++
++/* statics */
++static HRESULT WINAPI mrt_statics_current(void *iface, void **out)
++{ TRACE("mrt: ResourceManager.Current\n"); return mrt_out(MRT_MANAGER, NULL, NULL, out); }
++static HRESULT WINAPI mrt_statics_is_ref(void *iface, HSTRING ref, boolean *out)
++{
++    const WCHAR *s = WindowsGetStringRawBuffer(ref, NULL);
++    if (!out) return E_POINTER;
++    *out = s && !wcsncmp(s, L"ms-resource:", 12);
++    return S_OK;
++}
++static HRESULT WINAPI mrt_statics_activate(void *iface, IInspectable **out)
++{ return mrt_out(MRT_MANAGER, NULL, NULL, (void **)out); }
++struct mrt_statics_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*current,*is_ref,*activate; };
++static const struct mrt_statics_vtbl mrt_statics_vtbl = { MRT_INSPECTABLE, mrt_statics_current, mrt_statics_is_ref, mrt_statics_activate };
++
++/* manager */
++static HRESULT WINAPI mrt_mgr_main_map(void *iface, void **out)
++{ return mrt_out(MRT_MAP, L"ms-resource://", NULL, out); }
++static HRESULT WINAPI mrt_mgr_all_maps(void *iface, void **out)
++{ return mrt_out(MRT_MAPVIEW, NULL, NULL, out); }
++static HRESULT WINAPI mrt_mgr_default_context(void *iface, void **out)
++{ return mrt_out(MRT_CONTEXT, NULL, NULL, out); }
++static HRESULT WINAPI mrt_mgr_load_pri(void *iface, void *files)
++{ FIXME("mrt: LoadPriFiles not implemented (mui fallback only)\n"); return E_NOTIMPL; }
++static HRESULT WINAPI mrt_mgr_unload_pri(void *iface, void *files)
++{ FIXME("mrt: UnloadPriFiles not implemented (mui fallback only)\n"); return E_NOTIMPL; }
++struct mrt_manager_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*main_map,*all_maps,*def_ctx,*load,*unload; };
++static const struct mrt_manager_vtbl mrt_manager_vtbl = { MRT_INSPECTABLE, mrt_mgr_main_map, mrt_mgr_all_maps, mrt_mgr_default_context, mrt_mgr_load_pri, mrt_mgr_unload_pri };
++
++/* map */
++static HRESULT WINAPI mrt_map_uri(void *iface, void **out)
++{
++    struct mrt_obj *o = iface;
++    return mrt_out(MRT_URI, o->name ? o->name : L"ms-resource://", NULL, out);
++}
++static HRESULT mrt_map_get_value_common(const WCHAR *name, void **out)
++{
++    WCHAR buf[1024];
++    if (!out) return E_POINTER;
++    *out = NULL;
++    TRACE("mrt: GetValue %s\n", debugstr_w(name));
++    if (name)
++    {
++        /* File resource (e.g. "Files/Resources/notepad.exe.mui"): candidate
++         * value is the on-disk path under the app dir's language folder. */
++        const WCHAR *base = name, *q;
++        WCHAR exe[MAX_PATH], cand[MAX_PATH], *slash;
++        static const WCHAR *langs[] = { L"en-US", L"ja-JP", NULL };
++        int i;
++        for (q = name; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
++        if (GetModuleFileNameW(NULL, exe, MAX_PATH) && (slash = wcsrchr(exe, '\\')))
++        {
++            slash[1] = 0;
++            for (i = 0; langs[i]; i++)
++            {
++                wcscpy(cand, exe); wcscat(cand, langs[i]); wcscat(cand, L"\\"); wcscat(cand, base);
++                if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES)
++                {
++                    TRACE("mrt: file resource %s -> %s\n", debugstr_w(name), debugstr_w(cand));
++                    return mrt_out(MRT_CANDIDATE, name, cand, out);
++                }
++            }
++            wcscpy(cand, exe); wcscat(cand, base);
++            if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES)
++                return mrt_out(MRT_CANDIDATE, name, cand, out);
++        }
++    }
++    if (name && mrt_mui_lookup(name, buf, ARRAY_SIZE(buf)))
++        return mrt_out(MRT_CANDIDATE, name, buf, out);
++    /* Missing resource: WinRT GetValue returns null candidate, S_OK. */
++    FIXME("mrt: resource %s not found in mui fallback, returning null candidate\n", debugstr_w(name));
++    return S_OK;
++}
++static HRESULT WINAPI mrt_map_get_value(void *iface, HSTRING name, void **out)
++{ return mrt_map_get_value_common(WindowsGetStringRawBuffer(name, NULL), out); }
++static HRESULT WINAPI mrt_map_get_value_ctx(void *iface, HSTRING name, void *ctx, void **out)
++{ return mrt_map_get_value_common(WindowsGetStringRawBuffer(name, NULL), out); }
++static HRESULT WINAPI mrt_map_get_subtree(void *iface, HSTRING name, void **out)
++{
++    const WCHAR *s = WindowsGetStringRawBuffer(name, NULL);
++    TRACE("mrt: GetSubtree %s\n", debugstr_w(s));
++    return mrt_out(MRT_MAP, s, NULL, out);
++}
++struct mrt_map_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*uri,*get_value,*get_value_ctx,*get_subtree; };
++static const struct mrt_map_vtbl mrt_map_vtbl = { MRT_INSPECTABLE, mrt_map_uri, mrt_map_get_value, mrt_map_get_value_ctx, mrt_map_get_subtree };
++
++/* candidate */
++static HRESULT WINAPI mrt_cand_qualifiers(void *iface, void **out)
++{ return mrt_out(MRT_QUALVIEW, NULL, NULL, out); }
++static HRESULT WINAPI mrt_cand_true(void *iface, boolean *out)
++{ if (!out) return E_POINTER; *out = TRUE; return S_OK; }
++static HRESULT WINAPI mrt_cand_value_string(void *iface, HSTRING *out)
++{
++    struct mrt_obj *o = iface;
++    if (!o->value) return E_FAIL;
++    return mrt_hstring(o->value, out);
++}
++static HRESULT WINAPI mrt_cand_file_async(void *iface, void **out)
++{ FIXME("mrt: GetValueAsFileAsync not implemented\n"); if (out) *out = NULL; return E_NOTIMPL; }
++static HRESULT WINAPI mrt_cand_qualifier_value(void *iface, HSTRING name, HSTRING *out)
++{
++    const WCHAR *s = WindowsGetStringRawBuffer(name, NULL);
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (s && !wcsicmp(s, L"language")) return mrt_hstring(L"en-US", out);
++    return S_OK; /* unknown qualifier: null, S_OK (real WinRT behavior) */
++}
++static HRESULT WINAPI mrt_cand_stream_async(void *iface, void **out)
++{ FIXME("mrt: GetValueAsStreamAsync not implemented\n"); if (out) *out = NULL; return E_NOTIMPL; }
++static HRESULT WINAPI mrt_cand_kind(void *iface, UINT32 *out)
++{ if (!out) return E_POINTER; *out = 0; return S_OK; } /* ResourceCandidateKind.String = 0 */
++struct mrt_candidate_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*qualifiers,*is_match,*is_match_default,*is_default,*value_string,*file_async,*qualifier_value,*stream_async,*kind; };
++static const struct mrt_candidate_vtbl mrt_candidate_vtbl = { MRT_INSPECTABLE, mrt_cand_qualifiers, mrt_cand_true, mrt_cand_true, mrt_cand_true, mrt_cand_value_string, mrt_cand_file_async, mrt_cand_qualifier_value, mrt_cand_stream_async, mrt_cand_kind };
++
++/* context */
++static HRESULT WINAPI mrt_ctx_qualifier_values(void *iface, void **out)
++{ FIXME("mrt: get_QualifierValues not implemented\n"); if (out) *out = NULL; return E_NOTIMPL; }
++static HRESULT WINAPI mrt_ctx_reset(void *iface) { return S_OK; }
++static HRESULT WINAPI mrt_ctx_reset_q(void *iface, void *q) { return S_OK; }
++static HRESULT WINAPI mrt_ctx_override(void *iface, void *q)
++{ FIXME("mrt: OverrideToMatch not implemented\n"); return E_NOTIMPL; }
++static HRESULT WINAPI mrt_ctx_clone(void *iface, void **out)
++{ return mrt_out(MRT_CONTEXT, NULL, NULL, out); }
++static HRESULT WINAPI mrt_ctx_get_languages(void *iface, void **out)
++{ return mrt_out(MRT_LANGVIEW, NULL, NULL, out); }
++static HRESULT WINAPI mrt_ctx_put_languages(void *iface, void *view) { return S_OK; }
++struct mrt_context_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*qual_values,*reset,*reset_q,*override,*clone,*get_lang,*put_lang; };
++static const struct mrt_context_vtbl mrt_context_vtbl = { MRT_INSPECTABLE, mrt_ctx_qualifier_values, mrt_ctx_reset, mrt_ctx_reset_q, mrt_ctx_override, mrt_ctx_clone, mrt_ctx_get_languages, mrt_ctx_put_languages };
++
++/* uri: IUriRuntimeClass slots after IInspectable: get_AbsoluteUri, get_DisplayUri,
++ * get_Domain, get_Extension, get_Fragment, get_Host, get_Password, get_Path,
++ * get_Query, get_QueryParsed, get_RawUri, get_SchemeName, get_UserName,
++ * get_Port, get_Suspicious, Equals, CombineUri */
++static HRESULT WINAPI mrt_uri_absolute(void *iface, HSTRING *out)
++{ struct mrt_obj *o = iface; return mrt_hstring(o->name ? o->name : L"ms-resource://", out); }
++static HRESULT WINAPI mrt_uri_empty(void *iface, HSTRING *out) { return mrt_hstring(L"", out); }
++static HRESULT WINAPI mrt_uri_notimpl(void *iface, void *out)
++{ FIXME("mrt: Uri method not implemented\n"); return E_NOTIMPL; }
++static HRESULT WINAPI mrt_uri_scheme(void *iface, HSTRING *out) { return mrt_hstring(L"ms-resource", out); }
++static HRESULT WINAPI mrt_uri_port(void *iface, INT32 *out)
++{ if (!out) return E_POINTER; *out = -1; return S_OK; }
++static HRESULT WINAPI mrt_uri_suspicious(void *iface, boolean *out)
++{ if (!out) return E_POINTER; *out = FALSE; return S_OK; }
++static HRESULT WINAPI mrt_uri_equals(void *iface, void *other, boolean *out)
++{ if (!out) return E_POINTER; *out = (other == iface); return S_OK; }
++struct mrt_uri_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*absolute,*display,*domain,*extension,*fragment,*host,*password,*path,*query,*query_parsed,*raw,*scheme,*username,*port,*suspicious,*equals,*combine; };
++static const struct mrt_uri_vtbl mrt_uri_vtbl = { MRT_INSPECTABLE,
++    mrt_uri_absolute, mrt_uri_absolute, mrt_uri_empty, mrt_uri_empty, mrt_uri_empty,
++    mrt_uri_empty, mrt_uri_empty, mrt_uri_empty, mrt_uri_empty, mrt_uri_notimpl,
++    mrt_uri_absolute, mrt_uri_scheme, mrt_uri_empty,
++    mrt_uri_port, mrt_uri_suspicious, mrt_uri_equals, mrt_uri_notimpl };
++
++/* vector view (languages: 1 item en-US; qualifiers: 0 items) */
++static HRESULT WINAPI mrt_vec_get_at(void *iface, UINT32 idx, HSTRING *out)
++{
++    struct mrt_obj *o = iface;
++    if (o->kind == MRT_LANGVIEW && idx == 0) return mrt_hstring(L"en-US", out);
++    return E_BOUNDS;
++}
++static HRESULT WINAPI mrt_vec_size(void *iface, UINT32 *out)
++{
++    struct mrt_obj *o = iface;
++    if (!out) return E_POINTER;
++    *out = (o->kind == MRT_LANGVIEW) ? 1 : 0;
++    return S_OK;
++}
++static HRESULT WINAPI mrt_vec_index_of(void *iface, HSTRING v, UINT32 *idx, boolean *found)
++{
++    if (!found) return E_POINTER;
++    *found = FALSE; if (idx) *idx = 0;
++    return S_OK;
++}
++static HRESULT WINAPI mrt_vec_get_many(void *iface, UINT32 start, UINT32 cap, HSTRING *items, UINT32 *got)
++{
++    if (!got) return E_POINTER;
++    *got = 0;
++    if (start == 0 && cap > 0 && items && ((struct mrt_obj *)iface)->kind == MRT_LANGVIEW)
++    {
++        if (SUCCEEDED(mrt_hstring(L"en-US", &items[0]))) *got = 1;
++    }
++    return S_OK;
++}
++struct mrt_vec_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*get_at,*size,*index_of,*get_many; };
++static const struct mrt_vec_vtbl mrt_vec_vtbl = { MRT_INSPECTABLE, mrt_vec_get_at, mrt_vec_size, mrt_vec_index_of, mrt_vec_get_many };
++
++/* map view AllResourceMaps: single main map under empty key lookup by any key */
++static HRESULT WINAPI mrt_mapview_lookup(void *iface, HSTRING key, void **out)
++{ return mrt_out(MRT_MAP, L"ms-resource://", NULL, out); }
++static HRESULT WINAPI mrt_mapview_size(void *iface, UINT32 *out)
++{ if (!out) return E_POINTER; *out = 1; return S_OK; }
++static HRESULT WINAPI mrt_mapview_has_key(void *iface, HSTRING key, boolean *out)
++{ if (!out) return E_POINTER; *out = TRUE; return S_OK; }
++static HRESULT WINAPI mrt_mapview_split(void *iface, void **a, void **b)
++{ FIXME("mrt: IMapView.Split not implemented\n"); return E_NOTIMPL; }
++struct mrt_mapview_vtbl { void *qi,*addref,*release,*iids,*classname,*trust,*lookup,*size,*has_key,*split; };
++static const struct mrt_mapview_vtbl mrt_mapview_vtbl = { MRT_INSPECTABLE, mrt_mapview_lookup, mrt_mapview_size, mrt_mapview_has_key, mrt_mapview_split };
++
++static const void *mrt_vtbl_for(enum mrt_kind kind)
++{
++    switch (kind) {
++    case MRT_STATICS: return &mrt_statics_vtbl;
++    case MRT_MANAGER: return &mrt_manager_vtbl;
++    case MRT_MAP: return &mrt_map_vtbl;
++    case MRT_CANDIDATE: return &mrt_candidate_vtbl;
++    case MRT_CONTEXT: return &mrt_context_vtbl;
++    case MRT_URI: return &mrt_uri_vtbl;
++    case MRT_MAPVIEW: return &mrt_mapview_vtbl;
++    default: return &mrt_vec_vtbl;
++    }
++}
++static HRESULT mrt_get_activation_factory(HSTRING classid, REFIID iid, void **out)
++{
++    struct mrt_obj *o = mrt_new(MRT_STATICS, NULL, NULL, NULL);
++    HRESULT hr;
++    if (!o) return E_OUTOFMEMORY;
++    hr = mrt_qi(o, iid, out);
++    mrt_release(o);
++    return hr;
++}
++
+ /***********************************************************************
+  *      RoGetActivationFactory (combase.@)
+  */
+@@ -163,6 +541,10 @@ HRESULT WINAPI DECLSPEC_HOTPATCH RoGetActivationFactory(HSTRING classid, REFIID
+     if (FAILED(hr = ensure_mta()))
+         return hr;
+ 
++    if (!wcscmp(WindowsGetStringRawBuffer(classid, NULL),
++                L"Windows.ApplicationModel.Resources.Core.ResourceManager"))
++        return mrt_get_activation_factory(classid, iid, class_factory);
++
+     hr = get_library_for_classid(WindowsGetStringRawBuffer(classid, NULL), &library);
+     if (FAILED(hr))
+     {
 diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
 index 74ccea8..b857bf0 100644
 --- a/dlls/ntdll/Makefile.in

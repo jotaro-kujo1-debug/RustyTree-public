@@ -629,3 +629,41 @@ ntsync_probe cycles=5 fails=0, ntsync_probe_exit=0,
 ntsync_selection=PASS; lsof shows wine, wineserver,
 services.exe and wineboot holding /dev/ntsync during probe.
 Honest label: Neko local, not NK heart-backed.
+
+## Genuine Tiny10 Notepad + MRT ResourceManager (2026-12-19)
+
+Neko local, not heart-backed. Genuine Microsoft notepad.exe (private
+staging only, never committed) run from WinRoot-shaped S: drive
+(S:\Windows\System32\notepad.exe) in Wine 12.0-rc2 build-x prefix
+overlay under Xvfb. Tiny10 qcow2 was converted to a raw copy
+(read-only source, image untouched); container kernel has no NTFS
+driver, so the WinRoot root was staged from the extracted Tiny10
+System32 tree with en-US/ja-JP notepad.exe.mui alongside, S: mapped
+into the writable prefix overlay.
+
+Blocker was RoGetActivationFactory
+Windows.ApplicationModel.Resources.Core.ResourceManager
+{1cc0fdfc-69ee-4e43-9901-47f12687baf7} semi-stub / class not found.
+Fix: minimal MRT in combase roapi.c (in
+patches/wine-12.0-rc2-nkom.patch): IResourceManagerStatics
+(get_Current, IsResourceReference), IResourceManager
+(MainResourceMap/AllResourceMaps/DefaultContext; LoadPriFiles /
+UnloadPriFiles honest E_NOTIMPL), IResourceMap GetValue /
+GetValueWithContext / GetSubtree, IResourceCandidate
+(ValueAsString, qualifiers, kind; file/stream async E_NOTIMPL),
+IResourceContext, IUriRuntimeClass, language/qualifier vector views,
+AllResourceMaps map view. Lookup: file resources resolve to the
+on-disk language-folder path (observed genuine call:
+GetValue "Files/Resources/notepad.exe.mui" ->
+S:\Windows\System32\en-US\notepad.exe.mui), numeric names fall back
+to the app .mui string table, missing resources return null
+candidate + S_OK. No zero placeholders.
+
+Proof: genuine Notepad main window painted (class Notepad 960x675,
+menus, white edit, status 100% / Windows (CRLF) / UTF-8; menu text
+tofu from Japanese mui + missing font), Help menu opened via
+SendInput Alt+H, About dialog painted (#32770 400x329, Wine
+ShellAbout "Running on wine-12.0-rc2"). Screenshots
+docs/proof/genuine-notepad-main.png and
+docs/proof/genuine-notepad-about.png. Regression: om_probe exit 0,
+om_probe fails=0, combined cycles=5 combined_fails=0.
