@@ -9,7 +9,7 @@ name: Epic MSI differential (Actions 32-bit allowed)
 on:
   workflow_dispatch:
   push:
-    branches: [integration/issue14]
+    branches: [main, integration/issue14]
     paths: [.github/workflows/epic-msi-differential.yml]
 
 concurrency:
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   epic-msi:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
