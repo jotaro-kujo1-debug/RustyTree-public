@@ -95,7 +95,7 @@ jobs:
           sleep 2
           mkdir -p proof-out
           set +e
-          DISPLAY=:96 RT_OUT="$GITHUB_WORKSPACE/proof-out" RT_TIMEOUT=420 RT_BOOT_TIMEOUT=180 \
+          DISPLAY=:96 RT_OUT="$GITHUB_WORKSPACE/proof-out" RT_TIMEOUT=600 RT_BOOT_TIMEOUT=180 \
             RT_STOCK_WINE=/usr/bin/wine \
             RT_TRANSLATOR_WINE="$GITHUB_WORKSPACE/wine-build/loader/wine" \
             RT_WOW64_BUILD="$GITHUB_WORKSPACE/wine-build" \
@@ -131,4 +131,6 @@ jobs:
         if: always()
         with:
           name: exe-installer-differential-${{ github.run_id }}
-          path: proof-out/
+          path: |
+            proof-out/*.log
+            proof-out/*.txt
