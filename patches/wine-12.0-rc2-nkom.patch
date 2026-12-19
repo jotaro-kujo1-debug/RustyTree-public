@@ -1,3 +1,9 @@
+RustyTree modifications to Wine 12.0-rc2, made 2026-12-18/19.
+Wine is licensed LGPL-2.1-or-later; these modifications are licensed
+LGPL-2.1-or-later. Full text: ../LICENSES/LGPL-2.1.txt.
+Corresponding source: upstream Wine 12.0-rc2 plus this patch.
+See NOTICE-WINE.md in this directory.
+
 diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
 index e5c18c0..9db7b6d 100644
 --- a/dlls/combase/roapi.c

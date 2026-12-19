@@ -1,3 +1,9 @@
+RustyTree modifications to Wine 10.16, made 2026-12-18.
+Wine is licensed LGPL-2.1-or-later; these modifications are licensed
+LGPL-2.1-or-later. Full text: ../LICENSES/LGPL-2.1.txt.
+Corresponding source: upstream Wine 10.16 plus this patch.
+See NOTICE-WINE.md in this directory.
+
 --- /tmp/wine-pristine/wine-10.16/dlls/ntdll/unix/security.c	2025-10-03 21:01:38.000000000 +0000
 +++ wine-10.16/dlls/ntdll/unix/security.c	2026-12-18 21:18:47.365290057 +0000
 @@ -33,6 +33,8 @@
