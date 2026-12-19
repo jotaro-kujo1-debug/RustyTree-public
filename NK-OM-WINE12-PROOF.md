@@ -667,3 +667,30 @@ ShellAbout "Running on wine-12.0-rc2"). Screenshots
 docs/proof/genuine-notepad-main.png and
 docs/proof/genuine-notepad-about.png. Regression: om_probe exit 0,
 om_probe fails=0, combined cycles=5 combined_fails=0.
+
+### Genuine About overlap fix (2026-12-19)
+
+The About window above was Wine shell32's ShellAbout (authors list,
+"Running on wine-12.0-rc2", wineglass) -- wrong window: genuine
+Notepad calls ShellAboutW and Wine answered with its own dialog.
+Fix in dlls/shell32/shell32_main.c (in the Wine patch): when a
+genuine Windows root is staged privately as WinRoot
+(S:\Windows\System32\shell32.dll, or $RUSTYTREE_WINROOT), ShellAbout
+reads the genuine shell32.dll RT_VERSION resource directly from the
+file bytes and paints its CompanyName/ProductName/ProductVersion/
+FileDescription/FileVersion/LegalCopyright. Direct PE parsing is
+required: GetFileVersionInfo/LoadLibraryEx by that path is answered
+by Wine's builtin shell32 (same module name, already loaded), which
+returned Wine's own version text -- the overlap. No genuine binary
+or Microsoft text is embedded/committed; text is read at runtime
+from the privately staged genuine file. Without a genuine root,
+stock Wine About is unchanged.
+
+Proof (Neko local): genuine Notepad main + Help/About repainted,
+About controls read "Microsoft(R) Windows(R) Operating System
+10.0.19041.2788", "Microsoft Corporation",
+"(c) Microsoft Corporation. All rights reserved.",
+"Windows Shell Common Dll", FileVersion 10.0.19041.2788.
+Screenshots docs/proof/genuine-notepad-main.png and
+genuine-notepad-about.png updated. Regression: om_probe exit 0,
+fails=0, combined cycles=5 combined_fails=0.

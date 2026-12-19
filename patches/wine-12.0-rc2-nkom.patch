@@ -4,6 +4,7 @@ LGPL-2.1-or-later. Full text: ../LICENSES/LGPL-2.1.txt.
 Corresponding source: upstream Wine 12.0-rc2 plus this patch.
 See NOTICE-WINE.md in this directory.
 
+
 diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
 index e5c18c0..9db7b6d 100644
 --- a/dlls/combase/roapi.c
@@ -1229,6 +1230,192 @@ index 269990c..ee2066c 100644
      return status;
  }
  
+diff --git a/dlls/shell32/shell32_main.c b/dlls/shell32/shell32_main.c
+index 3b34292..205d908 100644
+--- a/dlls/shell32/shell32_main.c
++++ b/dlls/shell32/shell32_main.c
+@@ -30,6 +30,7 @@
+ #include "winbase.h"
+ #include "winerror.h"
+ #include "winreg.h"
++#include "winver.h"
+ #include "dlgs.h"
+ #include "shellapi.h"
+ #include "winuser.h"
+@@ -888,6 +889,165 @@ static void add_authors( HWND list )
+     free( strW );
+ }
+ 
++/* RustyTree: when a genuine Windows root is staged privately as the
++ * WinRoot prefix (S:\Windows, or $RUSTYTREE_WINROOT), ShellAbout must
++ * paint the genuine shell's own version-resource text (CompanyName,
++ * ProductName, LegalCopyright, ...) read at runtime from the genuine
++ * shell32.dll, not Wine's authors/"Running on" window.  No genuine
++ * binary or text is embedded here; without a genuine root the stock
++ * Wine About below is used unchanged. */
++static BOOL genuine_about_value( void *info, const WCHAR *name, WCHAR *out, UINT out_len )
++{
++    WCHAR query[128];
++    WCHAR *value = NULL;
++    UINT len = 0;
++    static const WCHAR *langs[] = { L"040904b0", L"040904e4", L"000004b0" };
++    UINT i;
++    for (i = 0; i < ARRAY_SIZE(langs); i++)
++    {
++        swprintf( query, ARRAY_SIZE(query), L"\\StringFileInfo\\%s\\%s", langs[i], name );
++        if (VerQueryValueW( info, query, (void **)&value, &len ) && value && len > 1)
++        {
++            lstrcpynW( out, value, out_len );
++            return TRUE;
++        }
++    }
++    out[0] = 0;
++    return FALSE;
++}
++
++/* Read RT_VERSION straight from the genuine file's bytes.  Going via
++ * GetFileVersionInfo/LoadLibraryEx would be answered by Wine's builtin
++ * shell32 (same module name, already loaded) -- that substitution is
++ * exactly the wrong-window overlap this fixes. */
++static void *read_genuine_version( const WCHAR *path )
++{
++    HANDLE file;
++    DWORD size, read;
++    BYTE *data, *ver = NULL;
++    IMAGE_DOS_HEADER *dos;
++    IMAGE_NT_HEADERS *nt;
++    IMAGE_SECTION_HEADER *sec;
++    IMAGE_RESOURCE_DIRECTORY *root;
++    DWORD rsrc_rva, rsrc_size;
++    UINT i;
++
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL,
++                        OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    size = GetFileSize( file, NULL );
++    if (!size || size > 64 * 1024 * 1024 || !(data = malloc( size )))
++    { CloseHandle( file ); return NULL; }
++    if (!ReadFile( file, data, size, &read, NULL ) || read != size)
++    { free( data ); CloseHandle( file ); return NULL; }
++    CloseHandle( file );
++    dos = (IMAGE_DOS_HEADER *)data;
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE) { free( data ); return NULL; }
++    nt = (IMAGE_NT_HEADERS *)(data + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE) { free( data ); return NULL; }
++    rsrc_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
++    rsrc_size = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size;
++    sec = IMAGE_FIRST_SECTION( nt );
++    for (i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++)
++    {
++        IMAGE_RESOURCE_DIRECTORY_ENTRY *entry;
++        UINT j;
++        if (rsrc_rva < sec->VirtualAddress ||
++            rsrc_rva >= sec->VirtualAddress + sec->Misc.VirtualSize) continue;
++        root = (IMAGE_RESOURCE_DIRECTORY *)(data + sec->PointerToRawData +
++                                            (rsrc_rva - sec->VirtualAddress));
++        entry = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(root + 1);
++        for (j = 0; j < root->NumberOfNamedEntries + root->NumberOfIdEntries; j++, entry++)
++        {
++            IMAGE_RESOURCE_DIRECTORY *lvl;
++            IMAGE_RESOURCE_DIRECTORY_ENTRY *e2;
++            if (entry->Name != (DWORD)(ULONG_PTR)RT_VERSION || !entry->DataIsDirectory) continue;
++            lvl = (IMAGE_RESOURCE_DIRECTORY *)((BYTE *)root + entry->OffsetToDirectory);
++            e2 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(lvl + 1);
++            if (!e2->DataIsDirectory) continue;
++            lvl = (IMAGE_RESOURCE_DIRECTORY *)((BYTE *)root + e2->OffsetToDirectory);
++            e2 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(lvl + 1);
++            if (e2->DataIsDirectory) continue;
++            {
++                IMAGE_RESOURCE_DATA_ENTRY *de =
++                    (IMAGE_RESOURCE_DATA_ENTRY *)((BYTE *)root + e2->OffsetToData);
++                DWORD off = sec->PointerToRawData + (de->OffsetToData - sec->VirtualAddress);
++                if (off + de->Size <= size && (ver = malloc( de->Size )))
++                    memcpy( ver, data + off, de->Size );
++            }
++        }
++        break;
++    }
++    (void)rsrc_size;
++    free( data );
++    return ver;
++}
++
++static BOOL fill_genuine_about( HWND hWnd, ABOUT_INFO *info )
++{
++    static const WCHAR *roots[] = { L"S:\\Windows\\System32\\shell32.dll" };
++    WCHAR path[MAX_PATH], company[128], product[128], prodver[64];
++    WCHAR desc[128], filever[64], copyright[256], line[512];
++    void *verinfo = NULL;
++    HWND list;
++    UINT i;
++
++    if (GetEnvironmentVariableW( L"RUSTYTREE_WINROOT", path, ARRAY_SIZE(path) ))
++    {
++        lstrcatW( path, L"\\Windows\\System32\\shell32.dll" );
++        verinfo = read_genuine_version( path );
++    }
++    for (i = 0; i < ARRAY_SIZE(roots) && !verinfo; i++)
++    {
++        lstrcpynW( path, roots[i], ARRAY_SIZE(path) );
++        verinfo = read_genuine_version( path );
++    }
++    if (!verinfo) return FALSE;
++    genuine_about_value( verinfo, L"CompanyName", company, ARRAY_SIZE(company) );
++    genuine_about_value( verinfo, L"ProductName", product, ARRAY_SIZE(product) );
++    genuine_about_value( verinfo, L"ProductVersion", prodver, ARRAY_SIZE(prodver) );
++    genuine_about_value( verinfo, L"FileDescription", desc, ARRAY_SIZE(desc) );
++    genuine_about_value( verinfo, L"FileVersion", filever, ARRAY_SIZE(filever) );
++    genuine_about_value( verinfo, L"LegalCopyright", copyright, ARRAY_SIZE(copyright) );
++    free( verinfo );
++    if (!company[0] && !product[0]) return FALSE;
++
++    TRACE( "genuine ShellAbout from %s: %s %s\n", debugstr_w(path),
++           debugstr_w(company), debugstr_w(product) );
++    SetWindowTextW( GetDlgItem( hWnd, IDC_ABOUT_STATIC_TEXT1 ), info->szApp );
++    swprintf( line, ARRAY_SIZE(line), L"%s %s", product, prodver );
++    SetWindowTextW( GetDlgItem( hWnd, IDC_ABOUT_STATIC_TEXT2 ), line );
++    SetWindowTextW( GetDlgItem( hWnd, IDC_ABOUT_STATIC_TEXT3 ), company );
++    SetWindowTextW( GetDlgItem( hWnd, IDC_ABOUT_WINE_TEXT ), copyright );
++    ShowWindow( GetDlgItem( hWnd, IDC_ABOUT_LICENSE ), SW_HIDE );
++    list = GetDlgItem( hWnd, IDC_ABOUT_LISTBOX );
++    SendMessageW( list, WM_SETFONT, (WPARAM)info->hFont, 0 );
++    SendMessageW( list, LB_ADDSTRING, -1, (LPARAM)desc );
++    swprintf( line, ARRAY_SIZE(line), L"%s %s", product, prodver );
++    SendMessageW( list, LB_ADDSTRING, -1, (LPARAM)line );
++    swprintf( line, ARRAY_SIZE(line), L"FileVersion %s", filever );
++    SendMessageW( list, LB_ADDSTRING, -1, (LPARAM)line );
++    SendMessageW( list, LB_ADDSTRING, -1, (LPARAM)company );
++    SendMessageW( list, LB_ADDSTRING, -1, (LPARAM)copyright );
++    {
++        /* genuine app icon from the WinRoot notepad, not IDI_WINLOGO */
++        HICON icon = NULL;
++        WCHAR app[MAX_PATH];
++        lstrcpynW( app, path, ARRAY_SIZE(app) );
++        {
++            WCHAR *slash = wcsrchr( app, '\\' );
++            if (slash) lstrcpyW( slash + 1, L"notepad.exe" );
++        }
++        ShowWindow( GetDlgItem( hWnd, stc1 ), SW_HIDE );
++        if (PrivateExtractIconsW( app, 0, 48, 48, &icon, NULL, 1, 0 ) == 1 && icon)
++        {
++            SendDlgItemMessageW( hWnd, stc1, STM_SETICON, (WPARAM)icon, 0 );
++            ShowWindow( GetDlgItem( hWnd, stc1 ), SW_SHOW );
++        }
++    }
++    return TRUE;
++}
++
+ /*************************************************************************
+  * AboutDlgProc            (internal)
+  */
+@@ -914,6 +1074,7 @@ static INT_PTR CALLBACK AboutDlgProc( HWND hWnd, UINT msg, WPARAM wParam,
+                 GetWindowTextW( hWnd, template, ARRAY_SIZE(template) );
+                 swprintf( buffer, ARRAY_SIZE(buffer), template, info->szApp );
+                 SetWindowTextW( hWnd, buffer );
++                if (fill_genuine_about( hWnd, info )) return 1;
+                 SetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT1), info->szApp );
+                 SetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT2), info->szOtherStuff );
+                 GetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT3),
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
 index 68a4049..200f7f7 100644
 --- a/include/wine/server_protocol.h
