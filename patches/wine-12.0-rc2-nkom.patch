@@ -405,6 +405,69 @@ index e5c18c0..9db7b6d 100644
      hr = get_library_for_classid(WindowsGetStringRawBuffer(classid, NULL), &library);
      if (FAILED(hr))
      {
+diff --git a/dlls/msi/custom.c b/dlls/msi/custom.c
+index 5a6c457..a2486d5 100644
+--- a/dlls/msi/custom.c
++++ b/dlls/msi/custom.c
+@@ -596,6 +596,7 @@ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch, USHORT machine
+     SIZE_T size = 1024;
+     USHORT process_machine, native_machine;
+     DWORD flags = 0;
++    BOOL ret;
+ 
+     if ((arch == SCS_32BIT_BINARY && package->custom_server_32_process) ||
+         (arch == SCS_64BIT_BINARY && package->custom_server_64_process))
+@@ -631,14 +632,35 @@ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch, USHORT machine
+     if (is_wow64 && arch == SCS_64BIT_BINARY)
+     {
+         Wow64DisableWow64FsRedirection(&cookie);
+-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
++        ret = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
+         Wow64RevertWow64FsRedirection(cookie);
+     }
+     else
+-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
++        ret = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
++
++    if (!ret && token)
++    {
++        /* RustyTree: linked-token CreateProcessAsUser fails (731) for
++         * the 32-bit custom-action server under the translator token;
++         * the same binary starts fine as the current user.  Fall back
++         * to an unelevated start instead of aborting the install. */
++        ERR("custom action server start with token failed %lu, retrying as current user\n", GetLastError());
++        ret = CreateProcessW(path, cmdline, NULL, NULL, FALSE, flags, NULL, NULL, &si.StartupInfo, &pi);
++    }
+ 
+     if (token) CloseHandle(token);
+     free(si.lpAttributeList);
++    if (!ret)
++    {
++        /* RustyTree: unchecked failure here (e.g. no syswow64 msiexec
++         * for a 32-bit custom action) left ConnectNamedPipe blocking
++         * forever with no client -- installer hung silently.  Fail
++         * honestly instead. */
++        DWORD err = GetLastError();
++        ERR("failed to start custom action server %s: %lu\n", debugstr_w(path), err);
++        CloseHandle(pipe);
++        return err;
++    }
+     CloseHandle(pi.hThread);
+ 
+     if (arch == SCS_32BIT_BINARY)
+@@ -832,7 +854,11 @@ static custom_action_info *do_msidbCustomActionTypeDll(
+         return NULL;
+     }
+ 
+-    custom_start_server(package, info->arch, machine);
++    if (custom_start_server(package, info->arch, machine) != ERROR_SUCCESS)
++    {
++        free_custom_action_data( info );
++        return NULL;
++    }
+ 
+     info->handle = CreateThread(NULL, 0, custom_client_thread, info, 0, NULL);
+     if (!info->handle)
 diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
 index 74ccea8..b857bf0 100644
 --- a/dlls/ntdll/Makefile.in
@@ -419,7 +482,7 @@ index 74ccea8..b857bf0 100644
  EXTRADLLFLAGS = -nodefaultlibs
  
 diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
-index d99a9a1..a416bd7 100644
+index d99a9a1..80d2142 100644
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
 @@ -25,6 +25,7 @@
@@ -1230,6 +1293,47 @@ index 269990c..ee2066c 100644
      return status;
  }
  
+diff --git a/dlls/setupapi/queue.c b/dlls/setupapi/queue.c
+index bea6817..cf0da05 100644
+--- a/dlls/setupapi/queue.c
++++ b/dlls/setupapi/queue.c
+@@ -1804,7 +1804,19 @@ UINT WINAPI SetupDefaultQueueCallbackA( PVOID context, UINT notification,
+     case SPFILENOTIFY_NEEDMEDIA:
+     {
+         const SOURCE_MEDIA_A *media = (const SOURCE_MEDIA_A *)param1;
++        char source[MAX_PATH];
+         TRACE( "need media %s %s\n", debugstr_a(media->SourcePath), debugstr_a(media->SourceFile) );
++        /* RustyTree: the default callback cannot prompt for media, so
++         * returning FILEOP_DOIT with the same path when the source file
++         * is absent makes SetupCommitFileQueue retry forever (wine.inf
++         * prefix init spinning on unbuilt files).  Skip absent sources
++         * honestly instead of looping. */
++        snprintf( source, sizeof(source), "%s\\%s", media->SourcePath, media->SourceFile );
++        if (GetFileAttributesA( source ) == INVALID_FILE_ATTRIBUTES)
++        {
++            ERR( "need media source absent, skipping %s\n", debugstr_a(source) );
++            return FILEOP_SKIP;
++        }
+         strcpy( (char *)param2, media->SourcePath );
+         return FILEOP_DOIT;
+     }
+@@ -1873,7 +1885,16 @@ UINT WINAPI SetupDefaultQueueCallbackW( PVOID context, UINT notification,
+     case SPFILENOTIFY_NEEDMEDIA:
+     {
+         const SOURCE_MEDIA_W *media = (const SOURCE_MEDIA_W *)param1;
++        WCHAR source[MAX_PATH];
+         TRACE( "need media %s %s\n", debugstr_w(media->SourcePath), debugstr_w(media->SourceFile) );
++        /* RustyTree: see SetupDefaultQueueCallbackA -- skip absent
++         * sources instead of retrying the same path forever. */
++        swprintf( source, ARRAY_SIZE(source), L"%s\\%s", media->SourcePath, media->SourceFile );
++        if (GetFileAttributesW( source ) == INVALID_FILE_ATTRIBUTES)
++        {
++            ERR( "need media source absent, skipping %s\n", debugstr_w(source) );
++            return FILEOP_SKIP;
++        }
+         lstrcpyW( (WCHAR *)param2, media->SourcePath );
+         return FILEOP_DOIT;
+     }
 diff --git a/dlls/shell32/shell32_main.c b/dlls/shell32/shell32_main.c
 index 3b34292..205d908 100644
 --- a/dlls/shell32/shell32_main.c
