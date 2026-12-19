@@ -11,7 +11,7 @@ name: EXE installer differential RSI Launcher (not MSI)
 on:
   workflow_dispatch:
   push:
-    branches: [integration/issue14]
+    branches: [integration/issue14, main]
     paths: [.github/workflows/exe-installer-differential.yml, scripts/installer-differential.sh]
 
 concurrency:
