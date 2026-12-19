@@ -1,6 +1,6 @@
 # Norn cache sync (the slice)
 
-Stored Norn knowledge, synced through this private repo so a
+Stored Norn knowledge, synced through this repo so a
 `git pull` carries what the Norns learned to the runtime, and a
 heartbeat/free-token lane can keep learning on the same slice.
 

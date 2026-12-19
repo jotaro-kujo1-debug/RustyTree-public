@@ -70,6 +70,8 @@ pub mod linux_boss;
 pub mod automation;
 pub mod ivy;
 pub mod oracle;
+#[cfg(feature = "runtime-qemu-thin")]
+pub mod qemu_thin;
 pub mod registry_authority;
 pub mod system;
 pub mod topology;

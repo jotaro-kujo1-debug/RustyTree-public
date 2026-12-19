@@ -35,25 +35,41 @@ OraKernel+nanokrnl+NK are one kernel seam.
   Translator/wineserver authority unchanged; guest oracle/thin
   runtime only.
 
-## Installer run (honest, not a pass)
+## Installer run (differential delta, install not yet success)
 
 Installer: Epic Games Launcher MSI x64 (EpicInstaller 20.3.3,
-252MB, known hard under stock Wine), /quiet /norestart, 240s/lane.
-- Lane A stock Wine 9.0: exit=124 timeout, marker=no.
-- Lane B translator Wine 12.0-rc2 build-rc2: exit=124 timeout,
-  marker=no.
-- Lane C golden: absent, not counted.
-Blocker: both lanes hang in fresh-prefix creation / MSI under heavy
-parallel build load (RAM avail ~266MB during run); no Epic files
-installed either lane. Differential delta NOT proven yet. Next:
-rerun with pre-created prefixes + longer timeout on quiet machine,
-capture MSI log (/l*v) failing custom action.
-Earlier fixture rejected: VS Community bootstrapper is 32-bit,
-wow64 ntdll c0000135 both lanes — invalid fixture, not NT semantics.
+252MB, known hard under stock Wine), /quiet /norestart, MSI /l*v log,
+pre-created prefixes (wineboot --init separate, exit=0 both lanes),
+sequential quiet lanes, 600s timeout.
+- Lane A stock Wine 9.0: exit=124 timeout, marker=no. MSI log stops
+  at WixQueryOsWellKnownSID (32-bit WixCA custom action) — hang.
+- Lane B translator-on-Wine (not native, not heart-backed) Wine
+  12.0-rc2 wow64 build, wow64 builtins populated into prefix:
+  exit=91 in seconds, marker=no. Same action fails honestly:
+  custom-action server start error 731, INSTALL return 0.
+Exact blocker: container seccomp (Seccomp:2, 5 filters) kills the
+32-bit custom-action server process with SIGSYS (Bad system call,
+exit 159 running syswow64 cmd/msiexec directly). Stock hangs on the
+pipe; translator fails fast instead. Differential delta proven in
+failure mode; install+run marker NOT proven in this container.
+Next: run lane B where 32-bit processes are allowed (Actions runner
+or host), or native WiX CA semantics in translator msi.
+Lane C golden: absent, not counted.
 
-## Thin QEMU probe (honest label)
+## Thin QEMU probe (locked subset, distinct from heart substrate)
 
-No-disk firmware/QMP probe: QEMU 8.2.2, accel=tcg (no /dev/kvm),
-256MB/1cpu, QMP query-status running=true, clean quit.
-This proves thin runtime starts; it is NOT a Windows boot claim.
-Windows guest boot not attempted this pass (RAM avail ~266MB).
+microvm+pcie=on+qboot.rom, QEMU 8.2.2 (upstream tag v8.2.2),
+accel=tcg, 512MB/1cpu, QMP query-status running=true, clean quit,
+virtio-serial guest channel socket created. GPL firewall: separate
+process, incremental pieces only (vendor/qemu-thin/ patches+recipe,
+DONORS.toml [donors.qemu-thin] per-file manifest + source_offer),
+feature runtime-qemu-thin spec tests 2 passed fails=0.
+This leg is distinct from the TCG heart substrate (q35 Tiny10 guest
+oracle) and does NOT boot a Windows desktop. Paired checkpoint:
+DMTCP translator + savevm guest, one epoch, guest stopped first.
+
+## Licence texts
+
+LICENSES/: LGPL-2.1, LGPL-3.0, Apache-2.0, MIT, BSD-3-Clause,
+GPL-3.0, GPL-2.0 + README mapping donors. GPL-2.0-only donors
+(CRIU, Xen) pattern-only/process-isolated, never linked.

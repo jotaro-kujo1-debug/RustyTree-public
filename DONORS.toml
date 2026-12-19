@@ -255,12 +255,32 @@ card = "donors/proton.md"
 [donors.qemu]
 name = "QEMU"
 repo = "https://gitlab.com/qemu-project/qemu"
-commit = "unrecorded"
+commit = "v8.2.2"
 licence = "three ledger entries (see CREDITS.md) \u2014 core per-file LGPL-2.1-or-later/BSD/MIT pieces (TCG mostly BSD/MIT, aggregate GPL-2.0); WHPX + qemu-ga GPL-2.0-or-later, WHPX also proprietary Microsoft SDK headers; virtio-win mixed per-driver (BSD-3-Clause/Apache-2.0/GPL/LGPL/Ms-RL)"
 group = "system"
 adapted_into = "pattern only, fork/oracle legs; invoked as separate `qemu-system-x86_64` process, not linked"
 status = "pattern_only"
 card = "donors/qemu.md"
+
+[donors.qemu-thin]
+name = "QEMU thin locked subset (microvm+qboot)"
+repo = "https://gitlab.com/qemu-project/qemu"
+commit = "v8.2.2"
+licence = "aggregate GPL-2.0-or-later, per-file manifest below; translator LGPL-clean across process boundary"
+group = "system"
+adapted_into = "runtime-qemu-thin feature (spec/manifest only); scripts/qemu-thin-runtime.sh separate process"
+status = "separate_process_gpl_firewall"
+card = "donors/qemu.md"
+source_offer = "Corresponding source = upstream QEMU v8.2.2 (https://gitlab.com/qemu-project/qemu/-/tags/v8.2.2) + incremental patch set vendor/qemu-thin/patches/ + build recipe vendor/qemu-thin/README.md. No QEMU source vendored into translator; publish incremental pieces only."
+files = [
+  "hw/i386/microvm.c:GPL-2.0-or-later",
+  "include/hw/i386/microvm.h:GPL-2.0-or-later",
+  "pc-bios/qboot.rom:GPL-2.0-or-later",
+  "hw/virtio/virtio-serial-bus.c:GPL-2.0-or-later",
+  "qapi/qmp.json:LGPL-2.1-or-later",
+]
+interfaces = ["QMP unix socket (existing)", "virtio-serial guest channel (existing)"]
+checkpoint = "DMTCP translator image + QEMU savevm guest snapshot, one epoch, guest QMP-stopped before savevm; restore loadvm -> DMTCP restore -> QMP cont"
 
 [donors.raven_mirkobrombin]
 name = "Raven (mirkobrombin)"

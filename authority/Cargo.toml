@@ -18,6 +18,9 @@ group-checkpoint = []
 group-trace = []
 group-brain = []
 group-system = []
+# QEMU thin locked subset (microvm+qboot): spec/manifest only in
+# translator; QEMU itself is a separate GPL process, never linked.
+runtime-qemu-thin = []
 # vmi-os-windows pulls isr-dl-windows -> reqwest -> aws-lc (TLS stack,
 # 54.6MB staticlib). It is only used for token/session shape reference,
 # so it stays off for the Wine ntdll link and on only when asked for.
