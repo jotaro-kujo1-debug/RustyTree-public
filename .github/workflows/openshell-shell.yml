@@ -1,0 +1,114 @@
+name: Open-Shell Classic Shell install+run on translator shell
+
+# Ultimate: open Windows programs in a unified shell without VM on
+# Linux (unified shell, not unified kernel); pod/headless VM fallback
+# only if translator imperfect. Step: Classic Shell successor
+# Open-Shell 4.4.198 installer on translator-on-Wine 12.0-rc2 shell
+# prefix, install marker + StartMenu -open paint screenshot.
+# Setup stub is 32-bit; container seccomp SIGSYS-kills it locally
+# (exit 159 verified), Actions allows 32-bit. Installer fetched on
+# runner only, sha256 pinned. Neko local, not heart-backed, no VM.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/issue14, main]
+    paths: [.github/workflows/openshell-shell.yml, scripts/openshell-shell-proof.sh]
+
+concurrency:
+  group: openshell-shell-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  openshell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install deps
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            flex bison gettext libfreetype-dev libx11-dev libxext-dev \
+            xvfb ffmpeg xdotool imagemagick > /dev/null
+          echo "seccomp=$(grep Seccomp /proc/self/status)"
+
+      - name: nk-om staticlib
+        run: |
+          cargo build --release -p rustytree-nk-om --no-default-features
+          ls -lh target/release/librustytree_nk_om.a
+
+      - name: Fetch + patch Wine 12.0-rc2
+        run: |
+          curl -sL https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz -o wine.tar.xz
+          tar xf wine.tar.xz
+          cd wine-12.0-rc2
+          git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base
+          git apply "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch" || patch -p1 < "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch"
+          grep -rl '/home/hatch/workspace/rustytree-gh' dlls server | xargs sed -i "s|/home/hatch/workspace/rustytree-gh|$GITHUB_WORKSPACE|g"
+
+      - uses: actions/cache/restore@v4
+        id: winecache
+        with:
+          path: wine-build
+          key: wine12rc2-nkom-wow64-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1
+          restore-keys: wine12rc2-nkom-wow64-
+
+      - name: Build translator Wine wow64 (i386+x86_64, incremental on cache)
+        run: |
+          mkdir -p wine-build && cd wine-build
+          # mtime-normalize source so restored cache is incremental:
+          # all source old, only patch-touched files new
+          find ../wine-12.0-rc2 -exec touch -d '2020-01-01 00:00' {} + 2>/dev/null || true
+          grep '^diff --git' "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch" | awk '{print $3}' | sed 's|^a/||' | while read f; do touch "../wine-12.0-rc2/$f" 2>/dev/null || true; done
+          [ -f Makefile ] || ../wine-12.0-rc2/configure --enable-archs=i386,x86_64 --with-x \
+            --without-alsa --without-pulse --without-oss --without-cups \
+            --without-gstreamer --without-vulkan --without-opengl \
+            --without-wayland --without-sdl --without-udev --without-dbus \
+            --without-sane --without-v4l2 --without-pcap --without-krb5 \
+            --without-capi --without-gphoto > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
+          make -j"$(nproc)" > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          ls -lh loader/wine server/wineserver dlls/msi/i386-windows/msi.dll
+
+      - name: Save Wine build cache
+        if: steps.winecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: wine-build
+          key: wine12rc2-nkom-wow64-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1
+
+      - name: Download Open-Shell 4.4.198 (official GitHub release, runner only)
+        run: |
+          curl -sL -o OpenShellSetup_4_4_198.exe \
+            https://github.com/Open-Shell/Open-Shell-Menu/releases/download/v4.4.198/OpenShellSetup_4_4_198.exe
+          ls -lh OpenShellSetup_4_4_198.exe
+          echo "a4d2d4459de55b5e962ba2a14f7bb794170511649138173dfa72949837b48c3f  OpenShellSetup_4_4_198.exe" | sha256sum -c -
+
+      - name: Install + run Open-Shell on translator shell
+        timeout-minutes: 30
+        run: |
+          mkdir -p proof-out
+          chmod +x scripts/openshell-shell-proof.sh
+          set +e
+          WINE="$GITHUB_WORKSPACE/wine-build/loader/wine" \
+          INSTALLER="$GITHUB_WORKSPACE/OpenShellSetup_4_4_198.exe" \
+          WINEPREFIX="$GITHUB_WORKSPACE/proof-out/prefix-openshell" \
+          WOW64_BUILD="$GITHUB_WORKSPACE/wine-build" \
+          OUT="$GITHUB_WORKSPACE/proof-out" FRESH=1 DISPLAY=:97 \
+            scripts/openshell-shell-proof.sh 2>&1 | tee proof-out/openshell.log
+          echo "proof_exit=$?" | tee -a proof-out/counters.txt
+          for f in proof-out/*.png; do echo "$f $(identify -format '%wx%h colors=%k' "$f" 2>/dev/null)"; done | tee proof-out/png-info.txt
+          grep -E "install_exit|marker|startmenu_open" proof-out/counters.txt || true
+          tail -40 proof-out/install.log proof-out/startmenu-run.log proof-out/startmenu-open.log 2>/dev/null
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openshell-shell-${{ github.run_id }}
+          path: |
+            proof-out/*.png
+            proof-out/*.log
+            proof-out/*.txt
