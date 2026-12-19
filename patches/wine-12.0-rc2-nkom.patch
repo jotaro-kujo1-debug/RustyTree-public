@@ -2196,3 +2196,113 @@ index 1a3374e..8cbc269 100644
  DECL_HANDLER(set_token_default_dacl)
  {
      struct token *token;
+diff --git a/programs/powershell/main.c b/programs/powershell/main.c
+index 25a4d13..44747d3 100644
+--- a/programs/powershell/main.c
++++ b/programs/powershell/main.c
+@@ -16,10 +16,92 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <windows.h>
++#include <tlhelp32.h>
++#include <wchar.h>
++
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(powershell);
+ 
++
++/* Minimal real semantics for the process check/kill scripts that
++ * electron-builder NSIS installers run before installing, e.g.
++ *   if ((Get-CimInstance -ClassName Win32_Process |
++ *        ? {$_.Path -and $_.Path.StartsWith('C:\Program Files\App',
++ *           'CurrentCultureIgnoreCase')}).Count -gt 0)
++ *       { exit 0 } else { exit 1 }
++ * and the matching Stop-Process pipeline.  The old stub returned 0
++ * unconditionally, so installers believed the app was already
++ * running, kill attempts also "succeeded", and setup aborted
++ * (RSI Launcher 2.19.2 exit 2, both stock and translator lanes).
++ * Enumerate real processes and answer from their image paths. */
++static BOOL process_path_matches(DWORD pid, const WCHAR *prefix, size_t prefix_len)
++{
++    WCHAR path[MAX_PATH];
++    DWORD size = ARRAY_SIZE(path);
++    HANDLE process;
++    BOOL ret = FALSE;
++
++    if (pid == GetCurrentProcessId()) return FALSE;
++    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
++    if (!process) return FALSE;
++    if (QueryFullProcessImageNameW(process, 0, path, &size))
++        ret = !_wcsnicmp(path, prefix, prefix_len);
++    CloseHandle(process);
++    return ret;
++}
++
++static int run_process_script(const WCHAR *command)
++{
++    const WCHAR *start, *end;
++    WCHAR prefix[MAX_PATH];
++    size_t prefix_len;
++    HANDLE snapshot;
++    PROCESSENTRY32W entry;
++    BOOL kill, found = FALSE;
++
++    if (!wcsstr(command, L"Get-CimInstance") || !wcsstr(command, L"Win32_Process"))
++        return -1;
++    start = wcsstr(command, L"StartsWith('");
++    if (!start) return -1;
++    start += wcslen(L"StartsWith('");
++    end = wcschr(start, '\'');
++    if (!end || end == start || end - start >= MAX_PATH) return -1;
++    prefix_len = end - start;
++    memcpy(prefix, start, prefix_len * sizeof(WCHAR));
++    prefix[prefix_len] = 0;
++    kill = !!wcsstr(command, L"Stop-Process");
++
++    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
++    if (snapshot == INVALID_HANDLE_VALUE) return 1;
++    entry.dwSize = sizeof(entry);
++    if (Process32FirstW(snapshot, &entry))
++    {
++        do
++        {
++            if (!process_path_matches(entry.th32ProcessID, prefix, prefix_len))
++                continue;
++            found = TRUE;
++            if (kill)
++            {
++                HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE,
++                                              entry.th32ProcessID);
++                if (process)
++                {
++                    TerminateProcess(process, 1);
++                    CloseHandle(process);
++                }
++            }
++        } while (Process32NextW(snapshot, &entry));
++    }
++    CloseHandle(snapshot);
++    WINE_FIXME("Win32_Process %s %s: %s\n", kill ? "kill" : "check",
++               wine_dbgstr_w(prefix), found ? "found" : "not found");
++    if (kill) return 0;
++    return found ? 0 : 1;
++}
++
+ int __cdecl wmain(int argc, WCHAR *argv[])
+ {
+     int i;
+@@ -28,6 +110,12 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+     for (i = 0; i < argc; i++)
+     {
+         WINE_FIXME("argv[%d] %s\n", i, wine_dbgstr_w(argv[i]));
++        if ((!wcsicmp(argv[i], L"-C") || !wcsicmp(argv[i], L"-command")) &&
++            i < argc - 1 && wcscmp(argv[i + 1], L"-"))
++        {
++            int ret = run_process_script(argv[i + 1]);
++            if (ret >= 0) return ret;
++        }
+         if (!wcsicmp(argv[i], L"-command") && i < argc - 1 && !wcscmp(argv[i + 1], L"-"))
+         {
+             char command[4096], *p;

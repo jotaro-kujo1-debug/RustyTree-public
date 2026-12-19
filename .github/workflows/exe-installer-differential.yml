@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
   push:
     branches: [integration/issue14, main]
-    paths: [.github/workflows/exe-installer-differential.yml, scripts/installer-differential.sh]
+    paths: [.github/workflows/exe-installer-differential.yml, scripts/installer-differential.sh, patches/wine-12.0-rc2-nkom.patch]
 
 concurrency:
   group: exe-installer-differential-${{ github.ref }}
@@ -55,12 +55,16 @@ jobs:
         with:
           path: wine-build
           key: wine12rc2-nkom-wow64-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1
+          restore-keys: wine12rc2-nkom-wow64-
 
-      - name: Build translator Wine wow64 (i386+x86_64)
-        if: steps.winecache.outputs.cache-hit != 'true'
+      - name: Build translator Wine wow64 (i386+x86_64, incremental on cache)
         run: |
-          mkdir wine-build && cd wine-build
-          ../wine-12.0-rc2/configure --enable-archs=i386,x86_64 --with-x \
+          mkdir -p wine-build && cd wine-build
+          # mtime-normalize source so restored cache is incremental:
+          # all source old, only patch-touched files new
+          find ../wine-12.0-rc2 -exec touch -d '2020-01-01 00:00' {} + 2>/dev/null || true
+          grep '^diff --git' "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch" | awk '{print $3}' | sed 's|^a/||' | while read f; do touch "../wine-12.0-rc2/$f" 2>/dev/null || true; done
+          [ -f Makefile ] || ../wine-12.0-rc2/configure --enable-archs=i386,x86_64 --with-x \
             --without-alsa --without-pulse --without-oss --without-cups \
             --without-gstreamer --without-vulkan --without-opengl \
             --without-wayland --without-sdl --without-udev --without-dbus \

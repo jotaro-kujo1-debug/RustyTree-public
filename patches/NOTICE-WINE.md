@@ -13,10 +13,14 @@ which these patches do not remove.
   (https://www.winehq.org / https://github.com/wine-mirror/wine),
   made 2026-12-18/19. Touched files: `dlls/combase/roapi.c`
   (minimal MRT `Windows.ApplicationModel.Resources.Core.ResourceManager`
-  activation), `dlls/ntdll/Makefile.in`, `dlls/ntdll/unix/file.c`,
-  `dlls/ntdll/unix/registry.c`, `dlls/ntdll/unix/security.c`,
-  `dlls/ntdll/unix/sync.c`, `include/wine/server_protocol.h`,
-  `server/Makefile.in`, `server/protocol.def`,
+  activation), `dlls/msi/custom.c`, `dlls/ntdll/Makefile.in`,
+  `dlls/ntdll/unix/file.c`, `dlls/ntdll/unix/registry.c`,
+  `dlls/ntdll/unix/security.c`, `dlls/ntdll/unix/sync.c`,
+  `dlls/setupapi/queue.c`, `dlls/shell32/shell32_main.c`,
+  `include/wine/server_protocol.h`, `programs/powershell/main.c`
+  (real Win32_Process path check/kill semantics for electron-builder
+  NSIS installer scripts; stub previously returned success
+  unconditionally), `server/Makefile.in`, `server/protocol.def`,
   `server/request_handlers.h`, `server/request_trace.h`,
   `server/token.c`.
 - `wine-10.16-arm.patch` — modifications to Wine 10.16, made
