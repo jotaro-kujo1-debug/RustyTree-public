@@ -392,6 +392,77 @@ adapted_into = "donor_kernel"
 status = "pattern_only"
 card = "donors/xen-xen3-guest-abi-xen-project-hypervisor.md"
 
+# Strangely relevant pattern donors (noted 2026-12-19, no runtime change)
+[donors.sud]
+name = "Syscall User Dispatch (Linux/Wine)"
+repo = "https://www.kernel.org/doc/html/latest/admin-guide/syscall-user-dispatch.html"
+commit = "unrecorded"
+licence = "kernel GPL-2.0; Wine LGPL-2.1-or-later"
+group = "kernel"
+adapted_into = "pattern: NT syscall entry boundary"
+status = "pattern_only"
+card = "docs/STRUCT-CONNECTIONS.md"
+
+[donors.sandlock]
+name = "Sandlock"
+repo = "unrecorded"
+commit = "unrecorded"
+licence = "verify before code reuse"
+group = "brain"
+adapted_into = "pattern: static kernel policy + dynamic supervisor, fail-closed verifier"
+status = "pattern_only"
+card = "docs/STRUCT-CONNECTIONS.md"
+
+[donors.seacomb]
+name = "seacomb"
+repo = "unrecorded"
+commit = "unrecorded"
+licence = "Apache-2.0 OR ISC OR MIT (verify)"
+group = "brain"
+adapted_into = "pattern: proof-carrying policy compilation"
+status = "pattern_only"
+card = "docs/STRUCT-CONNECTIONS.md"
+
+[donors.phnt_rs_sigmd]
+name = "phnt-rs + sigmd"
+repo = "unrecorded"
+commit = "unrecorded"
+licence = "verify per crate"
+group = "trace"
+adapted_into = "pattern: NT syscall metadata + SAL buffer lengths"
+status = "pattern_only"
+card = "docs/STRUCT-CONNECTIONS.md"
+
+[donors.lind_rawposix]
+name = "Lind / RawPOSIX"
+repo = "unrecorded"
+commit = "unrecorded"
+licence = "verify per file"
+group = "kernel"
+adapted_into = "pattern: Rust syscall dispatch table + per-process cage state"
+status = "pattern_only"
+card = "docs/STRUCT-CONNECTIONS.md"
+
+[donors.wineserver_shm]
+name = "wineserver shared-memory object manager proposal"
+repo = "unrecorded"
+commit = "unrecorded"
+licence = "Wine LGPL-2.1-or-later if code used"
+group = "system"
+adapted_into = "parked: requires new seam, not in locked shape"
+status = "pattern_only_parked_new_seam"
+card = "docs/STRUCT-CONNECTIONS.md"
+
+[donors.neurokernel]
+name = "Neurokernel"
+repo = "unrecorded"
+commit = "unrecorded"
+licence = "verify; pattern only"
+group = "brain"
+adapted_into = "parked not now: LPU contract + declared connectivity routing"
+status = "pattern_only_parked_not_now"
+card = "docs/STRUCT-CONNECTIONS.md"
+
 [seams.kernel]
 name = "OraKernel+nanokrnl+NK one seam (kept, DeepSeek deletion rejected)"
 parts = ["orakernel (root crate, MIT OR Apache-2.0)", "nanokrnl (Matt Suiche pattern, SUD)", "jgarzik/nk nk-object/rtl/ntabi (MIT, vendored third_party/)", "ntlinux classify (GPL-3.0 pattern)", "nt61-core hive shape (MIT)", "NekoNT SUD/QPC (GPL-3.0, donor_neko_qpc live)"]
