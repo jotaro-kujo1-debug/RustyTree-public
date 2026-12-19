@@ -56,6 +56,22 @@ Next: run lane B where 32-bit processes are allowed (Actions runner
 or host), or native WiX CA semantics in translator msi.
 Lane C golden: absent, not counted.
 
+Actions result (32-bit allowed, Seccomp:0): private run 50534596704
+built wow64 translator (cache saved), runner died in lanes as private
+Actions minutes exhausted (all private runs then failed in ~8s).
+Public run 50542850454: lane A stock exit=0 marker=yes, lane B
+translator exit=0 marker=yes, INSTALL Return value 1 both lanes;
+artifact upload failed EACCES scanning prefix dosdevices (fixed:
+logs/counters only, run path Program Files not x86).
+Public rerun 50547034685 success, artifact counters: lane_A_exit=0
+marker=yes run_exit=124 (launcher alive, Slate/self-update logs),
+lane_B_exit=0 marker=yes run_exit=46 (empty run log).
+Verdict: Epic MSI install+marker proven on translator where 32-bit
+allowed; differential NOT_PROVEN — stock Wine also installs on
+Actions, fixture invalid there (local stock hang was container
+seccomp, not Wine). Launcher run-alive proven stock, not translator
+(run_exit=46 blocker, next fix).
+
 ## Thin QEMU probe (locked subset, distinct from heart substrate)
 
 microvm+pcie=on+qboot.rom, QEMU 8.2.2 (upstream tag v8.2.2),

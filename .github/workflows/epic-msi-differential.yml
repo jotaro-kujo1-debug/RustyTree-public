@@ -1,6 +1,6 @@
 name: Epic MSI differential (Actions 32-bit allowed)
 
-# Lane A stock Wine must fail; lane B translator-on-Wine (Neko local,
+# Rerun2 cache-hit lanes only. Lane A stock Wine must fail; lane B translator-on-Wine (Neko local,
 # not heart-backed) install+run marker. Container seccomp killed the
 # 32-bit MSI custom-action server locally (SIGSYS); Actions runner
 # allows 32-bit processes. Own code + Wine source + Epic MSI fetched
