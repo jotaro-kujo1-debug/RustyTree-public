@@ -58,5 +58,13 @@ Exact blocker clues in logs:
 - `fixme:secur32:GetUserNameExW NameFormat 3 not implemented`,
   winbrand BrandingFormatString semi-stub.
 
-Next run adds helper presence/imports/re-register diagnostics,
-`StartMenu.exe -settings` paint shot, Programs submenu shot.
+Run 50554837340 (logo patch + diagnostics): install marker=yes,
+StartMenu.exe running, RustyTree logo on Start button in Actions
+frame too (`docs/proof/shell-rustytree-logo-actions-wine12.png`,
+389 colors vs 274 pre-logo), Start > Programs > Open-Shell submenu
+paints (`docs/proof/openshell-programs-wine12.png`).
+`StartMenu.exe -settings` did not paint a settings dialog in frame.
+Helper refined: StartMenuHelper64.dll present (446K), imports only
+system DLLs, loads native under regsvr32 but registration hangs
+(helper64_regsvr32_exit=124 timeout) — DllRegisterServer/hook path
+is the exact menu-paint blocker to fix next, no new seam.
