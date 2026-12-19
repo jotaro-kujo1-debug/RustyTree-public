@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 # Wine-linked build is unchanged. A group is compiled in or out; no
 # runtime dlopen/daemon seam. Core (access_check/arm/registry_authority/
 # linux_boss/system/hub/brain/bottle/oracle) always compiled.
-default = ["group-kernel", "group-compat", "group-shell", "group-checkpoint", "group-trace", "group-brain", "group-system"]
+default = ["group-kernel", "group-compat", "group-shell", "group-checkpoint", "group-trace", "group-brain", "group-system", "handle-truth", "registry-truth", "loader-pe", "peb-teb", "apiset", "alpc-inproc", "trace-etw", "sxs", "harness-mono-gecko", "graphics-hotpath", "arch-arm64"]
 group-kernel = []
 group-compat = []
 group-shell = []
@@ -21,6 +21,18 @@ group-system = []
 # QEMU thin locked subset (microvm+qboot): spec/manifest only in
 # translator; QEMU itself is a separate GPL process, never linked.
 runtime-qemu-thin = []
+# Families 13-23 conditional clauses (no new seam; 24 shm parked)
+handle-truth = []
+registry-truth = []
+loader-pe = []
+peb-teb = []
+apiset = []
+alpc-inproc = []
+trace-etw = []
+sxs = []
+harness-mono-gecko = []
+graphics-hotpath = []
+arch-arm64 = []
 # vmi-os-windows pulls isr-dl-windows -> reqwest -> aws-lc (TLS stack,
 # 54.6MB staticlib). It is only used for token/session shape reference,
 # so it stays off for the Wine ntdll link and on only when asked for.

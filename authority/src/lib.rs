@@ -73,6 +73,7 @@ pub mod oracle;
 #[cfg(feature = "runtime-qemu-thin")]
 pub mod qemu_thin;
 pub mod registry_authority;
+pub mod struct_connections;
 pub mod system;
 pub mod topology;
 

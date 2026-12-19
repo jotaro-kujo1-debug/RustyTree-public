@@ -1,0 +1,589 @@
+//! Fitting struct connections, in-process only — no new seam.
+//! Patterns (no code copied): SUD boundary, Sandlock fail-closed
+//! Decision/Event, seacomb verified policy compile, phnt/sigmd NT
+//! syscall metadata, Lind dispatch/cage. wineserver-shm rejected
+//! (new seam); Neurokernel parked.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Subsystem { Sync, Mem, File, Token, Registry, Object }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchKind { Sync, Mem, WinePassthrough }
+
+// ---- SUD boundary ----
+pub const SIGSYS: i32 = 31;
+pub struct SyscallCrossing { pub nr: u32, pub args: [u64; 4], pub dispatcher: DispatchKind }
+pub struct SudRegion { pub base: usize, pub len: usize, pub selector: i32, pub disabled: AtomicI32 }
+impl SudRegion {
+    pub fn new(base: usize, len: usize) -> Option<Self> {
+        if base == 0 || len == 0 || base.checked_add(len).is_none() { return None; }
+        Some(Self { base, len, selector: SIGSYS, disabled: AtomicI32::new(1) })
+    }
+    /// Native fast path when disabled=1; redirect only inside region.
+    pub fn should_redirect(&self, addr: usize) -> bool {
+        self.disabled.load(Ordering::SeqCst) == 0
+            && addr >= self.base && addr < self.base + self.len
+    }
+    pub fn set_enabled(&self, on: bool) { self.disabled.store(if on {0} else {1}, Ordering::SeqCst); }
+}
+impl SyscallCrossing {
+    pub fn route(&self) -> DispatchKind { self.dispatcher }
+}
+
+// ---- Sandlock Decision/Event, fail-closed Norn ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision { Allow, Deny, Continue }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context { pub pid: u32, pub policy_version: u64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation { HandleClosed, HandleOpened, RegionFreed, Unknown }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event { pub subsystem: Subsystem, pub syscall: u32, pub observed: Observation }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposedAction { CacheAnswer, Invalidate, Passthrough }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proposal { pub subsystem: Subsystem, pub syscall: u32, pub action: ProposedAction, pub confidence: u8 }
+
+pub trait Norn {
+    fn consult(&self, e: &Event) -> Option<Proposal>;
+    fn verify(&self, p: &Proposal) -> bool;
+    fn receive_signal(&mut self, e: &Event) -> Decision;
+}
+
+/// Fail-closed wrapper: unverified / low-confidence / absent proposal
+/// => Deny (ordinary handler runs). Correctness never depends on Norn.
+pub struct FailClosed<N: Norn> { pub inner: N, pub min_confidence: u8 }
+impl<N: Norn> Norn for FailClosed<N> {
+    fn consult(&self, e: &Event) -> Option<Proposal> { self.inner.consult(e) }
+    fn verify(&self, p: &Proposal) -> bool { self.inner.verify(p) }
+    fn receive_signal(&mut self, e: &Event) -> Decision {
+        match self.inner.consult(e) {
+            Some(p) if p.confidence >= self.min_confidence
+                && p.subsystem == e.subsystem && p.syscall == e.syscall
+                && self.inner.verify(&p) => Decision::Continue,
+            _ => Decision::Deny,
+        }
+    }
+}
+
+// ---- seacomb VerifiedPolicy (local witness, not a Verus claim) ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule { pub syscall: u32, pub decision: Decision }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicySource { pub rules: Vec<Rule>, pub default: Decision }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BpfInsn { pub syscall: u32, pub decision: Decision }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPolicy { pub source: PolicySource, pub filter: Vec<BpfInsn>, pub proof: u64 }
+
+fn witness(src: &PolicySource) -> u64 {
+    // FNV-1a over canonical source; tamper-evident local witness.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: u8| { h ^= b as u64; h = h.wrapping_mul(0x100_0000_01b3); };
+    for r in &src.rules { for b in r.syscall.to_le_bytes() { mix(b); } mix(r.decision as u8); }
+    mix(src.default as u8); h
+}
+impl VerifiedPolicy {
+    pub fn compile(source: PolicySource) -> Self {
+        let filter = source.rules.iter().map(|r| BpfInsn { syscall: r.syscall, decision: r.decision }).collect();
+        let proof = witness(&source);
+        Self { source, filter, proof }
+    }
+    pub fn verify(&self) -> bool {
+        self.proof == witness(&self.source)
+            && self.filter.len() == self.source.rules.len()
+            && self.filter.iter().zip(&self.source.rules)
+                .all(|(f, r)| f.syscall == r.syscall && f.decision == r.decision)
+    }
+    pub fn decide(&self, syscall: u32) -> Decision {
+        if !self.verify() { return Decision::Deny; } // fail closed
+        self.filter.iter().find(|f| f.syscall == syscall)
+            .map(|f| f.decision).unwrap_or(self.source.default)
+    }
+}
+
+// ---- phnt/sigmd NtSyscall metadata ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction { In, Out, InOut }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NtType { Handle, Pointer, Ulong, ObjectAttributes, UnicodeString }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtParam { pub name: &'static str, pub ty: NtType, pub direction: Direction,
+                     pub buffer_len: Option<&'static str> }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtSyscall { pub name: &'static str, pub nr: Option<u32>, pub params: &'static [NtParam] }
+
+const P_HANDLE_OUT: &[NtParam] = &[
+    NtParam { name: "Handle", ty: NtType::Handle, direction: Direction::Out, buffer_len: Some("sizeof(HANDLE)") },
+    NtParam { name: "ObjectAttributes", ty: NtType::ObjectAttributes, direction: Direction::In, buffer_len: Some("ObjectAttributes->Length") },
+];
+/// nr is None where build-specific: honest unknown, never guessed.
+pub const NT_SYSCALLS: &[NtSyscall] = &[
+    NtSyscall { name: "NtCreateMutant", nr: None, params: P_HANDLE_OUT },
+    NtSyscall { name: "NtCreateEvent", nr: None, params: P_HANDLE_OUT },
+    NtSyscall { name: "NtCreateFile", nr: None, params: P_HANDLE_OUT },
+    NtSyscall { name: "NtClose", nr: None, params: &[
+        NtParam { name: "Handle", ty: NtType::Handle, direction: Direction::In, buffer_len: None }] },
+];
+pub fn nt_syscall(name: &str) -> Option<&'static NtSyscall> {
+    NT_SYSCALLS.iter().find(|s| s.name == name)
+}
+
+// ---- Lind dispatch / cage ----
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RegionTable { pub regions: BTreeMap<u64, u64> } // base -> len
+impl RegionTable {
+    pub fn contains(&self, addr: u64) -> bool {
+        self.regions.iter().any(|(b, l)| addr >= *b && addr < b + l)
+    }
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HandleTable { pub live: BTreeMap<i64, Subsystem> }
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CageState {
+    pub pid: u32,
+    pub fd_map: BTreeMap<i64, i32>, // NT handle -> Linux fd
+    pub vmem: RegionTable,
+    pub sync: HandleTable,
+}
+pub type Handler = fn(&mut CageState, &[u64]) -> i64;
+pub struct DispatchTable { pub handlers: &'static [Handler] }
+impl DispatchTable {
+    pub fn dispatch(&self, cage: &mut CageState, nr: usize, args: &[u64]) -> i64 {
+        match self.handlers.get(nr) {
+            Some(h) => h(cage, args),
+            None => -1, // honest error, no zero placeholder success
+        }
+    }
+}
+
+
+// ---- 7. ntsync Event/Semaphore ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtSyncEvent { pub signaled: bool, pub manual_reset: bool }
+impl NtSyncEvent {
+    pub fn set(&mut self) { self.signaled = true; }
+    pub fn reset(&mut self) { self.signaled = false; }
+    /// Poll wait: auto-reset consumes signal, manual-reset keeps it.
+    pub fn wait_poll(&mut self) -> bool {
+        if !self.signaled { return false; }
+        if !self.manual_reset { self.signaled = false; }
+        true
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtSyncSemaphore { pub count: u32, pub max: u32 }
+impl NtSyncSemaphore {
+    pub fn acquire(&mut self) -> bool {
+        if self.count == 0 { return false; }
+        self.count -= 1; true
+    }
+    pub fn release(&mut self, n: u32) -> Result<u32, &'static str> {
+        let prev = self.count;
+        if prev.checked_add(n).map_or(true, |v| v > self.max) { return Err("semaphore limit"); }
+        self.count += n; Ok(prev)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NtSyncDevice { pub present: bool }
+impl NtSyncDevice {
+    pub const PATH: &'static str = "/dev/ntsync";
+    pub fn usable(&self) -> bool { self.present }
+}
+
+// ---- 8. DMTCP/CRIU checkpoint state ----
+pub const CRIU_LINKED: bool = false; // GPL-2.0-only: external test tool only
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointSnapshot {
+    pub epoch: u64, pub dmtcp_image_present: bool,
+    pub savevm_present: bool, pub guest_stopped: bool,
+}
+impl CheckpointSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.guest_stopped { return Err("guest not stopped"); }
+        if !self.dmtcp_image_present { return Err("missing DMTCP half"); }
+        if !self.savevm_present { return Err("missing savevm half"); }
+        Ok(())
+    }
+}
+
+// ---- 9. Perfetto/wstrace TracePacket/SyscallEvent ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallEvent { pub ts_ns: u64, pub pid: u32, pub nr: u32, pub args: [u64; 4], pub ret: i64 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TracePacket { pub seq: u64, pub events: Vec<SyscallEvent> }
+impl TracePacket {
+    pub fn checksum(&self) -> u64 {
+        let mut h = self.seq ^ 0x9e37_79b9_7f4a_7c15;
+        for e in &self.events { h = h.wrapping_mul(0x100_0000_01b3) ^ e.ts_ns ^ (e.nr as u64) ^ (e.ret as u64); }
+        h
+    }
+    pub fn monotonic(&self) -> bool { self.events.windows(2).all(|w| w[0].ts_ns <= w[1].ts_ns) }
+}
+
+// ---- 10. sigmd Buffer/Expression ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferExpr { Fixed(u64), ParamTimes(usize, u64), NullTerminated }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferSpec { pub param: usize, pub expr: BufferExpr }
+impl BufferExpr {
+    pub fn eval(&self, params: &[u64]) -> Option<u64> {
+        match *self {
+            BufferExpr::Fixed(n) => Some(n),
+            BufferExpr::ParamTimes(i, k) => params.get(i).and_then(|v| v.checked_mul(k)),
+            BufferExpr::NullTerminated => None, // needs memory scan, honest unknown
+        }
+    }
+}
+impl BufferSpec {
+    pub fn resolve(&self, params: &[u64]) -> Option<u64> {
+        params.get(self.param)?; self.expr.eval(params)
+    }
+}
+
+// ---- 11. seacomb Policy/Action ----
+pub type Action = Decision;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Policy { pub rules: Vec<Rule>, pub default: Action }
+impl Policy {
+    pub fn compile(self) -> VerifiedPolicy {
+        VerifiedPolicy::compile(PolicySource { rules: self.rules, default: self.default })
+    }
+}
+
+// ---- 12. QEMU MicrovmConfig/QmpChannel (separate process) ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicrovmConfig { pub memory_mb: u32, pub vcpus: u32, pub pcie: bool }
+impl MicrovmConfig {
+    pub const MACHINE: &'static str = "microvm";
+    pub const BIOS: &'static str = "qboot.rom";
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.memory_mb < 128 { return Err("memory too small"); }
+        if self.vcpus == 0 || self.vcpus > 64 { return Err("bad vcpus"); }
+        Ok(())
+    }
+    pub fn machine_arg(&self) -> String {
+        if self.pcie { "microvm,pcie=on".into() } else { "microvm".into() }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QmpChannel { pub socket_path: String }
+impl QmpChannel {
+    pub fn command(&self, execute: &str) -> String {
+        format!("{{\"execute\":\"{}\"}}", execute)
+    }
+    pub fn valid(&self) -> bool { self.socket_path.starts_with('/') }
+}
+
+
+#[cfg(feature = "handle-truth")]
+pub mod fam13 {
+use super::*;
+// ---- 13. Handle table (ground truth) ----
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GroundTruthHandles { pub table: BTreeMap<i64, Subsystem>, pub next: i64 }
+impl GroundTruthHandles {
+    pub fn alloc(&mut self, kind: Subsystem) -> i64 {
+        self.next += 4; let h = self.next; self.table.insert(h, kind); h
+    }
+    pub fn close(&mut self, h: i64) -> bool { self.table.remove(&h).is_some() }
+    pub fn live(&self, h: i64) -> Option<Subsystem> { self.table.get(&h).copied() }
+}
+
+}
+#[cfg(feature = "handle-truth")]
+pub use fam13::*;
+#[cfg(feature = "registry-truth")]
+pub mod fam14 {
+use super::*;
+// ---- 14. Registry hive, read-only view ----
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HiveView { pub values: BTreeMap<String, u32>, pub read_only: bool }
+impl HiveView {
+    pub fn get(&self, key: &str) -> Option<u32> { self.values.get(key).copied() }
+    pub fn set(&mut self, key: &str, v: u32) -> Result<(), &'static str> {
+        if self.read_only { return Err("hive read-only"); }
+        self.values.insert(key.into(), v); Ok(())
+    }
+}
+
+}
+#[cfg(feature = "registry-truth")]
+pub use fam14::*;
+#[cfg(feature = "loader-pe")]
+pub mod fam15 {
+use super::*;
+// ---- 15. PE / LDR ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeImage { pub machine: u16, pub sections: u16, pub entry_rva: u32 }
+impl PeImage {
+    pub const MACHINE_AMD64: u16 = 0x8664;
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" { return None; }
+        let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().ok()?) as usize;
+        if bytes.len() < pe + 24 || &bytes[pe..pe+4] != b"PE\0\0" { return None; }
+        let machine = u16::from_le_bytes(bytes[pe+4..pe+6].try_into().ok()?);
+        let sections = u16::from_le_bytes(bytes[pe+6..pe+8].try_into().ok()?);
+        let entry_rva = u32::from_le_bytes(bytes[pe+24+16..pe+24+20].try_into().ok()?);
+        Some(Self { machine, sections, entry_rva })
+    }
+    pub fn is_amd64(&self) -> bool { self.machine == Self::MACHINE_AMD64 }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LdrEntry { pub name: String, pub base: u64, pub size: u64 }
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LdrList { pub entries: Vec<LdrEntry> }
+impl LdrList {
+    pub fn find(&self, name: &str) -> Option<&LdrEntry> {
+        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+    }
+}
+
+}
+#[cfg(feature = "loader-pe")]
+pub use fam15::*;
+#[cfg(feature = "peb-teb")]
+pub mod fam16 {
+use super::*;
+// ---- 16. PEB / TEB shapes ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peb { pub image_base: u64, pub session_id: u32, pub being_debugged: bool }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Teb { pub tid: u32, pub last_error: u32, pub stack_base: u64 }
+impl Peb {
+    pub fn validate(&self) -> bool { self.image_base != 0 && self.session_id != 0 }
+}
+
+}
+#[cfg(feature = "peb-teb")]
+pub use fam16::*;
+#[cfg(feature = "apiset")]
+pub mod fam17 {
+use super::*;
+// ---- 17. API-set ----
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ApiSet { pub map: BTreeMap<String, String> }
+impl ApiSet {
+    pub fn resolve(&self, dll: &str) -> Option<&str> {
+        self.map.get(&dll.to_ascii_lowercase()).map(|s| s.as_str())
+    }
+}
+
+}
+#[cfg(feature = "apiset")]
+pub use fam17::*;
+#[cfg(feature = "alpc-inproc")]
+pub mod fam18 {
+use super::*;
+// ---- 18. ALPC in-process only (no new IPC seam) ----
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AlpcPort { pub name: String, pub queue: Vec<Vec<u8>> }
+impl AlpcPort {
+    pub fn send(&mut self, msg: Vec<u8>) { self.queue.push(msg); }
+    pub fn recv(&mut self) -> Option<Vec<u8>> {
+        if self.queue.is_empty() { None } else { Some(self.queue.remove(0)) }
+    }
+}
+
+}
+#[cfg(feature = "alpc-inproc")]
+pub use fam18::*;
+#[cfg(feature = "trace-etw")]
+pub mod fam19 {
+use super::*;
+// ---- 19. ETW test-only ----
+pub const ETW_RUNTIME_LINKED: bool = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EtwEvent { pub id: u16, pub level: u8 }
+
+}
+#[cfg(feature = "trace-etw")]
+pub use fam19::*;
+#[cfg(feature = "sxs")]
+pub mod fam20 {
+use super::*;
+// ---- 20. SxS ----
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SxsAssembly { pub name: String, pub version: (u16, u16, u16, u16) }
+impl SxsAssembly {
+    pub fn satisfies(&self, min: (u16, u16, u16, u16)) -> bool { self.version >= min }
+}
+
+}
+#[cfg(feature = "sxs")]
+pub use fam20::*;
+#[cfg(feature = "harness-mono-gecko")]
+pub mod fam21 {
+use super::*;
+// ---- 21. Mono/Gecko fixture ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixtureKind { Mono, Gecko }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fixture { pub kind: FixtureKind, pub present: bool, pub version_ok: bool }
+impl Fixture { pub fn usable(&self) -> bool { self.present && self.version_ok } }
+
+}
+#[cfg(feature = "harness-mono-gecko")]
+pub use fam21::*;
+#[cfg(feature = "graphics-hotpath")]
+pub mod fam22 {
+use super::*;
+// ---- 22. vkd3d hot-path ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vkd3dHotPath { pub device_present: bool, pub queue_families: u32 }
+impl Vkd3dHotPath {
+    pub fn ready(&self) -> bool { self.device_present && self.queue_families > 0 }
+}
+
+}
+#[cfg(feature = "graphics-hotpath")]
+pub use fam22::*;
+#[cfg(feature = "arch-arm64")]
+pub mod fam23 {
+use super::*;
+// ---- 23. FEX/Box64 thunk, non-x86 only ----
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostArch { X86_64, Aarch64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThunkLayer { pub host: HostArch }
+impl ThunkLayer {
+    pub fn needed(&self) -> bool { self.host != HostArch::X86_64 }
+}
+
+}
+#[cfg(feature = "arch-arm64")]
+pub use fam23::*;
+// ---- 24. wineserver-shm: PARKED (new seam, not adopted) ----
+pub const WINESERVER_SHM_ADOPTED: bool = false;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Good;
+    impl Norn for Good {
+        fn consult(&self, e: &Event) -> Option<Proposal> {
+            Some(Proposal { subsystem: e.subsystem, syscall: e.syscall,
+                            action: ProposedAction::Invalidate, confidence: 90 })
+        }
+        fn verify(&self, _p: &Proposal) -> bool { true }
+        fn receive_signal(&mut self, _e: &Event) -> Decision { Decision::Allow }
+    }
+    struct Bad;
+    impl Norn for Bad {
+        fn consult(&self, _e: &Event) -> Option<Proposal> { None }
+        fn verify(&self, _p: &Proposal) -> bool { false }
+        fn receive_signal(&mut self, _e: &Event) -> Decision { Decision::Allow }
+    }
+    #[test]
+    fn struct_connections_5_cycles_fails0() {
+        let mut fails = 0;
+        for cycle in 0..5u32 {
+            // SUD
+            let r = SudRegion::new(0x1000, 0x1000).unwrap();
+            if r.should_redirect(0x1500) { fails += 1; } // disabled = native
+            r.set_enabled(true);
+            if !r.should_redirect(0x1500) || r.should_redirect(0x2500) { fails += 1; }
+            let c = SyscallCrossing { nr: cycle, args: [0; 4], dispatcher: DispatchKind::Sync };
+            if c.route() != DispatchKind::Sync { fails += 1; }
+            // Sandlock fail-closed
+            let e = Event { subsystem: Subsystem::Sync, syscall: cycle, observed: Observation::HandleClosed };
+            let mut g = FailClosed { inner: Good, min_confidence: 50 };
+            if g.receive_signal(&e) != Decision::Continue { fails += 1; }
+            let mut b = FailClosed { inner: Bad, min_confidence: 50 };
+            if b.receive_signal(&e) != Decision::Deny { fails += 1; }
+            // seacomb
+            let pol = VerifiedPolicy::compile(PolicySource {
+                rules: vec![Rule { syscall: cycle, decision: Decision::Allow }],
+                default: Decision::Deny });
+            if !pol.verify() || pol.decide(cycle) != Decision::Allow
+                || pol.decide(cycle + 100) != Decision::Deny { fails += 1; }
+            let mut tampered = pol.clone(); tampered.filter[0].decision = Decision::Deny;
+            if tampered.decide(cycle) != Decision::Deny || tampered.verify() { fails += 1; }
+            // phnt/sigmd
+            match nt_syscall("NtCreateMutant") {
+                Some(s) if s.nr.is_none() && s.params[0].buffer_len.is_some() => {}
+                _ => fails += 1,
+            }
+            if nt_syscall("NtNope").is_some() { fails += 1; }
+            // Lind cage/dispatch
+            fn h(cage: &mut CageState, args: &[u64]) -> i64 {
+                cage.fd_map.insert(args[0] as i64, 3); 0
+            }
+            let dt = DispatchTable { handlers: &[h] };
+            let mut cage = CageState { pid: 1, ..Default::default() };
+            cage.vmem.regions.insert(0x10000, 0x1000);
+            if dt.dispatch(&mut cage, 0, &[7]) != 0 || cage.fd_map.get(&7) != Some(&3)
+                || !cage.vmem.contains(0x10800) || dt.dispatch(&mut cage, 9, &[]) != -1 { fails += 1; }
+        }
+        assert_eq!(fails, 0, "struct_connections fails={fails}");
+    }
+    #[test]
+    fn families_7_12_5_cycles_fails0() {
+        let mut fails = 0;
+        for _ in 0..5 {
+            let mut ev = NtSyncEvent { signaled: false, manual_reset: false };
+            if ev.wait_poll() { fails += 1; }
+            ev.set(); if !ev.wait_poll() || ev.wait_poll() { fails += 1; }
+            let mut sem = NtSyncSemaphore { count: 1, max: 2 };
+            if !sem.acquire() || sem.acquire() || sem.release(3).is_ok()
+                || sem.release(2) != Ok(0) { fails += 1; }
+            if !(NtSyncDevice { present: true }).usable() { fails += 1; }
+            let snap = CheckpointSnapshot { epoch: 1, dmtcp_image_present: true,
+                savevm_present: true, guest_stopped: true };
+            if snap.validate().is_err() || CRIU_LINKED { fails += 1; }
+            let pkt = TracePacket { seq: 1, events: vec![
+                SyscallEvent { ts_ns: 1, pid: 1, nr: 1, args: [0;4], ret: 0 },
+                SyscallEvent { ts_ns: 2, pid: 1, nr: 2, args: [0;4], ret: 0 }] };
+            if !pkt.monotonic() || pkt.checksum() == 0 { fails += 1; }
+            let spec = BufferSpec { param: 0, expr: BufferExpr::ParamTimes(1, 2) };
+            if spec.resolve(&[9, 21]) != Some(42)
+                || BufferExpr::NullTerminated.eval(&[1]).is_some() { fails += 1; }
+            let pol = Policy { rules: vec![Rule { syscall: 1, decision: Action::Allow }],
+                               default: Action::Deny }.compile();
+            if pol.decide(1) != Decision::Allow || pol.decide(2) != Decision::Deny { fails += 1; }
+            let cfg = MicrovmConfig { memory_mb: 512, vcpus: 2, pcie: true };
+            if cfg.validate().is_err() || cfg.machine_arg() != "microvm,pcie=on" { fails += 1; }
+            let qmp = QmpChannel { socket_path: "/tmp/qmp.sock".into() };
+            if !qmp.valid() || qmp.command("query-status") != "{\"execute\":\"query-status\"}" { fails += 1; }
+        }
+        assert_eq!(fails, 0, "families_7_12 fails={fails}");
+    }
+    #[test]
+    fn families_13_23_5_cycles_fails0() {
+        let mut fails = 0;
+        for _ in 0..5 {
+            let mut ht = GroundTruthHandles::default();
+            let h = ht.alloc(Subsystem::Sync);
+            if ht.live(h) != Some(Subsystem::Sync) || !ht.close(h) || ht.live(h).is_some() { fails += 1; }
+            let mut hive = HiveView { values: BTreeMap::new(), read_only: true };
+            if hive.set("k", 1).is_ok() { fails += 1; }
+            hive.read_only = false;
+            if hive.set("k", 7).is_err() || hive.get("k") != Some(7) { fails += 1; }
+            let mut pe = vec![0u8; 0x100]; pe[0]=b'M'; pe[1]=b'Z';
+            pe[0x3c]=0x80; pe[0x80]=b'P'; pe[0x81]=b'E';
+            pe[0x84]=0x64; pe[0x85]=0x86; pe[0x86]=3;
+            match PeImage::parse(&pe) { Some(i) if i.is_amd64() && i.sections==3 => {}, _ => fails += 1 }
+            if PeImage::parse(b"nope").is_some() { fails += 1; }
+            let ldr = LdrList { entries: vec![LdrEntry { name: "ntdll.dll".into(), base: 1, size: 2 }] };
+            if ldr.find("NTDLL.DLL").is_none() { fails += 1; }
+            if !(Peb { image_base: 1, session_id: 1, being_debugged: false }).validate() { fails += 1; }
+            let _teb = Teb { tid: 1, last_error: 0, stack_base: 1 };
+            let mut api = ApiSet::default();
+            api.map.insert("api-ms-win-core-file-l1-1-0.dll".into(), "kernelbase.dll".into());
+            if api.resolve("API-MS-WIN-CORE-FILE-L1-1-0.DLL") != Some("kernelbase.dll") { fails += 1; }
+            let mut port = AlpcPort { name: "\\RPC Control\\x".into(), queue: vec![] };
+            port.send(vec![1]); if port.recv() != Some(vec![1]) || port.recv().is_some() { fails += 1; }
+            if ETW_RUNTIME_LINKED { fails += 1; }
+            let _etw = EtwEvent { id: 1, level: 4 };
+            if !(SxsAssembly { name: "a".into(), version: (6,0,0,0) }).satisfies((5,0,0,0)) { fails += 1; }
+            if !(Fixture { kind: FixtureKind::Mono, present: true, version_ok: true }).usable() { fails += 1; }
+            if !(Vkd3dHotPath { device_present: true, queue_families: 1 }).ready() { fails += 1; }
+            if (ThunkLayer { host: HostArch::X86_64 }).needed()
+                || !(ThunkLayer { host: HostArch::Aarch64 }).needed() { fails += 1; }
+            if WINESERVER_SHM_ADOPTED { fails += 1; }
+        }
+        assert_eq!(fails, 0, "families_13_23 fails={fails}");
+    }
+}

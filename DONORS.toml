@@ -472,3 +472,110 @@ licence = "per part above; LGPL parts labelled LGPL"
 name = "wineserver authoritative co-located (kept, DeepSeek deletion rejected)"
 licence = "LGPL-2.1-or-later (Wine)"
 role = "handles/object lifetime/access-check flow/final deny; translator co-located in wineserver binary"
+
+[donors.family13_handle_truth]
+name = "struct family 13 handle-truth (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam13"
+plugs_into = "authority GroundTruthHandles"
+feature_gate = "handle-truth"
+status = "implemented_no_new_seam"
+
+[donors.family14_registry_truth]
+name = "struct family 14 registry-truth (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam14"
+plugs_into = "authority HiveView read-only"
+feature_gate = "registry-truth"
+status = "implemented_no_new_seam"
+
+[donors.family15_loader_pe]
+name = "struct family 15 loader-pe (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam15"
+plugs_into = "authority PeImage/LdrList"
+feature_gate = "loader-pe"
+status = "implemented_no_new_seam"
+
+[donors.family16_peb_teb]
+name = "struct family 16 peb-teb (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam16"
+plugs_into = "authority Peb/Teb"
+feature_gate = "peb-teb"
+status = "implemented_no_new_seam"
+
+[donors.family17_apiset]
+name = "struct family 17 apiset (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam17"
+plugs_into = "authority ApiSet"
+feature_gate = "apiset"
+status = "implemented_no_new_seam"
+
+[donors.family18_alpc_inproc]
+name = "struct family 18 alpc-inproc (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam18"
+plugs_into = "authority AlpcPort in-process only"
+feature_gate = "alpc-inproc"
+status = "implemented_no_new_seam"
+
+[donors.family19_trace_etw]
+name = "struct family 19 trace-etw (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam19"
+plugs_into = "authority EtwEvent test-only"
+feature_gate = "trace-etw"
+status = "implemented_no_new_seam"
+
+[donors.family20_sxs]
+name = "struct family 20 sxs (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam20"
+plugs_into = "authority SxsAssembly"
+feature_gate = "sxs"
+status = "implemented_no_new_seam"
+
+[donors.family21_harness_mono_gecko]
+name = "struct family 21 harness-mono-gecko (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam21"
+plugs_into = "authority Fixture"
+feature_gate = "harness-mono-gecko"
+status = "implemented_no_new_seam"
+
+[donors.family22_graphics_hotpath]
+name = "struct family 22 graphics-hotpath (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam22"
+plugs_into = "authority Vkd3dHotPath"
+feature_gate = "graphics-hotpath"
+status = "implemented_no_new_seam"
+
+[donors.family23_arch_arm64]
+name = "struct family 23 arch-arm64 (pattern, no code copied)"
+licence = "pattern only; combined work GPL-3.0; no GPL-2.0-only linked"
+group = "kernel"
+adapted_into = "authority/src/struct_connections.rs fam23"
+plugs_into = "authority ThunkLayer non-x86 only"
+feature_gate = "arch-arm64"
+status = "implemented_no_new_seam"
+
+[donors.family24_wineserver_shm_parked]
+name = "wineserver shared-memory object manager"
+licence = "Wine LGPL-2.1-or-later if code used"
+adapted_into = "parked"
+plugs_into = "none: new seam"
+status = "parked"
+trigger = "only if differential harness proves wineserver poll-loop is bottleneck"

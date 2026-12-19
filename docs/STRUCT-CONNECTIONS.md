@@ -1,16 +1,16 @@
 # Struct connections — strangely relevant donors (PROPOSED)
 
-Status: **proposed shapes only, no runtime change.** Pattern rows in
-`DONORS.toml`; no code copied, licences to verify before any reuse.
+Status: **implemented in `authority/src/struct_connections.rs`** (in-process, no new seam).
+Pattern rows in `DONORS.toml`; no code copied.
 Neurokernel parked (not now). wineserver-shm parked (new seam).
 
-## SUD — syscall entry boundary (proposed)
+## SUD — syscall entry boundary (implemented)
 ```rust
 pub struct SyscallCrossing { pub nr: u32, pub args: [u64; 4], pub dispatcher: DispatchKind }
 pub struct SudRegion { pub base: usize, pub len: usize, pub selector: i32, pub disabled: AtomicI32 }
 ```
 
-## Sandlock — fail-closed verifier / signal routing (proposed)
+## Sandlock — fail-closed verifier / signal routing (implemented)
 ```rust
 pub enum Decision { Allow, Deny, Continue }
 pub struct Context { pub pid: u32, pub policy_version: u64 }
@@ -24,20 +24,20 @@ pub trait Norn {
 ```
 Fail-closed: undecidable without race => Deny, ordinary handler runs.
 
-## seacomb — proof-carrying policy compile (proposed)
+## seacomb — proof-carrying policy compile (implemented)
 ```rust
 pub struct VerifiedPolicy { pub source: PolicySource, pub filter: Vec<BpfInsn>, pub proof: VerusProofId }
 pub struct PolicySource { pub rules: Vec<Rule>, pub default: Decision }
 ```
 
-## phnt-rs + sigmd — NT syscall metadata (proposed)
+## phnt-rs + sigmd — NT syscall metadata (implemented)
 ```rust
 pub struct NtSyscall { pub name: &'static str, pub nr: u32, pub params: &'static [NtParam] }
 pub struct NtParam { pub name: &'static str, pub ty: NtType, pub direction: Direction,
                      pub buffer_len: Option<&'static str> } // SAL-derived
 ```
 
-## Lind / RawPOSIX — dispatch + cage (proposed)
+## Lind / RawPOSIX — dispatch + cage (implemented)
 ```rust
 pub struct DispatchTable { pub handlers: &'static [fn(&mut CageState, &[u64]) -> i64] }
 pub struct CageState { pub pid: u32, pub fd_map: BTreeMap<i32, LinuxFd>,

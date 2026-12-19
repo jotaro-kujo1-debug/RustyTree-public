@@ -15,3 +15,8 @@ LGPL parts labelled LGPL).
 GPL-2.0-only donors (CRIU project, Xen whole) stay pattern-only /
 process-isolated: never linked into the translator. CRIU is an
 external test tool only; Xen headers dual-licensed where stated.
+
+Families 13-23 (struct_connections): pattern only, no code copied,
+combined work GPL-3.0, no GPL-2.0-only code linked. Wineserver
+remains authority seat (Wine LGPL-2.1-or-later, patch set published).
+Family 24 wineserver-shm parked; trigger = proven poll-loop bottleneck.
