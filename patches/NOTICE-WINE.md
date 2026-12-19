@@ -22,7 +22,10 @@ which these patches do not remove.
   NSIS installer scripts; stub previously returned success
   unconditionally), `server/Makefile.in`, `server/protocol.def`,
   `server/request_handlers.h`, `server/request_trace.h`,
-  `server/token.c`.
+  `server/token.c`, `programs/explorer/{explorer.rc,resource.h,
+  systray.c,resources/rustytree.ico}` (RustyTree logo on the shell
+  Start button instead of the Wine/winlogo icon; branding only,
+  Wine copyright/credit and per-file notices unchanged).
 - `wine-10.16-arm.patch` — modifications to Wine 10.16, made
   2026-12-18. Historical; superseded by the 12.0-rc2 patch.
 

@@ -66,6 +66,17 @@ else
   say "marker=no"
 fi
 
+# Helper diagnostics: install log showed regsvr32 failed to load
+# StartMenuHelper64.dll; record presence/imports/re-register result.
+ls -lh "$WINEPREFIX/drive_c/windows/system32/StartMenuHelper64.dll" \
+       "$WINEPREFIX/drive_c/windows/syswow64/StartMenuHelper32.dll" >"$OUT/helper-files.txt" 2>&1 || true
+cat "$OUT/helper-files.txt"
+objdump -p "$WINEPREFIX/drive_c/windows/system32/StartMenuHelper64.dll" 2>/dev/null | grep -E 'DLL Name' >"$OUT/helper-imports.txt" || true
+cat "$OUT/helper-imports.txt"
+WINEDEBUG=err+all,loaddll timeout 60 "$WINE" regsvr32 'C:\windows\system32\StartMenuHelper64.dll' >"$OUT/helper-regsvr32.log" 2>&1
+say "helper64_regsvr32_exit=$?"
+tail -20 "$OUT/helper-regsvr32.log"
+
 shot() {
   ffmpeg -y -f x11grab -video_size 1280x720 -i "$DISPLAY" -frames:v 1 "$OUT/$1" 2>/dev/null
   say "shot_$1=$?"
@@ -85,6 +96,13 @@ sleep 4
 shot openshell-startmenu.png
 xdotool mousemove 30 705 click 1 2>/dev/null; sleep 4
 shot openshell-startclick.png
+xdotool mousemove 60 618 2>/dev/null; sleep 4
+shot openshell-programs.png
+xdotool key Escape 2>/dev/null; sleep 1
+WINEDEBUG=err+all timeout 60 "$WINE" "$STARTMENU" -settings >"$OUT/startmenu-settings.log" 2>&1 &
+sleep 8
+shot openshell-settings.png
+xdotool key Escape 2>/dev/null; sleep 1
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true
 grep -i -E "startmenu|explorer|cmd" "$OUT/tasklist.txt" | tee -a "$OUT/counters.txt" || true
 tail -20 "$OUT/startmenu-run.log" "$OUT/shell-run.log" 2>/dev/null
