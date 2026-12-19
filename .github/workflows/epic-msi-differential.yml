@@ -93,7 +93,7 @@ jobs:
             RT_TRANSLATOR_WINE="$GITHUB_WORKSPACE/wine-build/loader/wine" \
             RT_WOW64_BUILD="$GITHUB_WORKSPACE/wine-build" \
             RT_MARKER='Epic Games/Launcher/Portal/Binaries/Win64/EpicGamesLauncher.exe' \
-            RT_RUN='Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe' \
+            RT_RUN='Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe' \
             scripts/installer-differential.sh "$GITHUB_WORKSPACE/EpicGamesLauncherInstaller.msi" /quiet /norestart \
             2>&1 | tee proof-out/differential.log
           echo "differential_exit=$?" | tee -a proof-out/counters.txt
@@ -121,4 +121,6 @@ jobs:
         if: always()
         with:
           name: epic-msi-differential-${{ github.run_id }}
-          path: proof-out/
+          path: |
+            proof-out/*.txt
+            proof-out/*.log
