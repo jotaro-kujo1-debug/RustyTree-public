@@ -23,6 +23,7 @@
 //! allowlist validation); wineserver remains authoritative for handles,
 //! access checks and object lifetime.
 
+pub mod kernel_seam;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1746,16 +1747,71 @@ pub const IOCTL_RT_PE_GATE: u32 = 0x0022_20A0;
 /// Oracle gate (single path authority::oracle/donor_oracle):
 /// 0x2220A8 in [from,to] lifecycle -> 1 legal transition.
 pub const IOCTL_RT_ORACLE_GATE: u32 = 0x0022_20A8;
-static NEKO_QPC: Mutex<Option<rustytree_authority::donor_neko_qpc::NkQpc>> = Mutex::new(None);
-static CKPT_STATE: Mutex<u32> = Mutex::new(0); // 0 idle 1 frozen 2 dumped
-static SUD_TABLE: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// Kernel seam gate (OraKernel+nanokrnl+NK object/rtl/ntabi +
+/// ntlinux/nt61/NekoNT, one entity kernel_seam.rs; next piece sync
+/// merged in): 0x2220B0 in [op,nr] op0 boot -> piece mask 255,
+/// op1 dispatch nr -> class code, unknown deny-default.
+pub const IOCTL_RT_KERNEL_SEAM: u32 = 0x0022_20B0;
 const DONOR_TRACE_CAP: usize = 64;
-static DONOR_TRACE: Mutex<(u64, u64, [u32; DONOR_TRACE_CAP])> =
-    Mutex::new((0, 0, [0; DONOR_TRACE_CAP])); // seq, dropped, ring
-static DONOR_GRANTS: Mutex<Vec<(u64, u32, u32, u64)>> = Mutex::new(Vec::new());
-static DONOR_GRANT_SEQ: Mutex<u64> = Mutex::new(0);
+/// One translator entity: every donor group meets here, not
+/// separate gates with separate statics. compat (Proton/DXVK/
+/// vkd3d), shell (dockur/WinBoat/WSLg), checkpoint (CRIU/DMTCP),
+/// kernel (OraKernel+nanokrnl+NK+ntlinux/nt61/NekoNT seam),
+/// trace (wstrace/tieline grants) share this state and one
+/// dispatcher; each call is traced and counted per group.
+/// Sources per part: donors/CREDITS.md; Wine parts LGPL-2.1-or-
+/// later (patches/NOTICE-WINE.md), none copied here.
+pub struct Translator {
+    seam: Option<kernel_seam::KernelSeam>,
+    qpc: Option<rustytree_authority::donor_neko_qpc::NkQpc>,
+    ckpt: u32, // 0 idle 1 frozen 2 dumped
+    sud_table: Vec<(u32, u32)>,
+    trace: (u64, u64, [u32; DONOR_TRACE_CAP]), // seq, dropped, ring
+    grants: Vec<(u64, u32, u32, u64)>,
+    grant_seq: u64,
+    /// compat, shell, checkpoint, kernel, trace, other
+    group_calls: [u64; 6],
+}
+impl Translator {
+    const fn new() -> Self {
+        Self { seam: None, qpc: None, ckpt: 0, sud_table: Vec::new(),
+               trace: (0, 0, [0; DONOR_TRACE_CAP]), grants: Vec::new(),
+               grant_seq: 0, group_calls: [0; 6] }
+    }
+    fn group_of(code: u32) -> usize {
+        match code {
+            IOCTL_RT_COMPAT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_PE_GATE => 0,
+            IOCTL_RT_SHELL_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PROFILE_GATE => 1,
+            IOCTL_RT_CHECKPOINT => 2,
+            IOCTL_RT_KERNEL_SEAM | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_NEKO_QPC
+            | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_ACCESS_GATE
+            | IOCTL_RT_ARM_GATE | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE => 3,
+            IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT => 4,
+            _ => 5,
+        }
+    }
+    fn note(&mut self, code: u32) {
+        self.group_calls[Self::group_of(code)] += 1;
+        self.trace.0 += 1;
+        if self.trace.0 > DONOR_TRACE_CAP as u64 { self.trace.1 += 1; }
+        let idx = ((self.trace.0 - 1) % DONOR_TRACE_CAP as u64) as usize;
+        self.trace.2[idx] = code;
+    }
+    /// Bitmask of donor groups that have met at this dispatcher.
+    fn groups_seen_mask(&self) -> u64 {
+        self.group_calls.iter().enumerate()
+            .filter(|(_, &n)| n > 0).map(|(i, _)| 1u64 << i).sum()
+    }
+}
+static TRANSLATOR: Mutex<Translator> = Mutex::new(Translator::new());
 
 fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
+    let mut t = TRANSLATOR.lock().unwrap();
+    t.note(code);
+    donor_dispatch(&mut t, code, inp, out)
+}
+
+fn donor_dispatch(t: &mut Translator, code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
     let rd = |i: usize| -> Option<u32> {
         inp.get(i*4..i*4+4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     };
@@ -1763,12 +1819,9 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
         IOCTL_RT_DONOR_TRACE_PUSH => {
             let ev = rd(0).ok_or(STATUS_INVALID_PARAMETER)?;
             if ev == 0 { return Err(STATUS_INVALID_PARAMETER); }
-            let mut g = DONOR_TRACE.lock().unwrap();
-            g.0 += 1;
-            if g.0 > DONOR_TRACE_CAP as u64 { g.1 += 1; }
-            let idx = ((g.0 - 1) % DONOR_TRACE_CAP as u64) as usize;
-            g.2[idx] = ev;
-            Ok(g.0 | (g.1 << 32))
+            let idx = ((t.trace.0 - 1) % DONOR_TRACE_CAP as u64) as usize;
+            t.trace.2[idx] = ev;
+            Ok(t.trace.0 | (t.trace.1 << 32))
         }
         IOCTL_RT_DONOR_GRANT => {
             let (op, pid, scope, now, ttl) = (rd(0), rd(1), rd(2), rd(3), rd(4));
@@ -1777,19 +1830,18 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
                 _ => return Err(STATUS_INVALID_PARAMETER),
             };
             if pid == 0 || scope == 0 { return Err(STATUS_INVALID_PARAMETER); }
-            let mut grants = DONOR_GRANTS.lock().unwrap();
-            grants.retain(|&(_, _, _, exp)| exp > now);
+            t.grants.retain(|&(_, _, _, exp)| exp > now);
             match op {
                 0 => {
                     if ttl == 0 { return Err(STATUS_INVALID_PARAMETER); }
-                    let mut seq = DONOR_GRANT_SEQ.lock().unwrap();
-                    *seq += 1;
-                    grants.push((*seq, pid, scope, now + ttl));
-                    Ok(*seq)
+                    t.grant_seq += 1;
+                    let seq = t.grant_seq;
+                    t.grants.push((seq, pid, scope, now + ttl));
+                    Ok(seq)
                 }
                 1 => {
                     let want = rd(5).ok_or(STATUS_INVALID_PARAMETER)? as u64;
-                    let ok = grants.iter().any(|&(id, p, sc, exp)|
+                    let ok = t.grants.iter().any(|&(id, p, sc, exp)|
                         id == want && p == pid && (sc & scope) == scope && exp > now);
                     if ok { Ok(1) } else { Err(STATUS_ACCESS_DENIED) }
                 }
@@ -1802,14 +1854,13 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
                 _ => return Err(STATUS_INVALID_PARAMETER),
             };
             if class == 0 || class > 4 { return Err(STATUS_INVALID_PARAMETER); }
-            let mut t = SUD_TABLE.lock().unwrap();
             match op {
                 0 => {
-                    if t.iter().any(|&(n, _)| n == nr) {
+                    if t.sud_table.iter().any(|&(n, _)| n == nr) {
                         Err(STATUS_ACCESS_DENIED) // duplicate refused
-                    } else { t.push((nr, class)); Ok(class as u64) }
+                    } else { t.sud_table.push((nr, class)); Ok(class as u64) }
                 }
-                1 => t.iter().find(|&&(n, _)| n == nr)
+                1 => t.sud_table.iter().find(|&&(n, _)| n == nr)
                     .map(|&(_, c)| c as u64).ok_or(STATUS_NOT_SUPPORTED),
                 _ => Err(STATUS_INVALID_PARAMETER),
             }
@@ -1839,13 +1890,12 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
                 (Some(a), Some(b)) => (a, b),
                 _ => return Err(STATUS_INVALID_PARAMETER),
             };
-            let mut st = CKPT_STATE.lock().unwrap();
-            match (op, *st) {
+            match (op, t.ckpt) {
                 (0, 0) if gpu == 1 => Err(STATUS_NOT_SUPPORTED),
-                (0, 0) => { *st = 1; Ok(1) }
-                (1, 1) => { *st = 2; Ok(2) }
-                (2, 2) => { *st = 0; Ok(0) }
-                (3, 1) | (3, 2) => { *st = 0; Ok(0) }
+                (0, 0) => { t.ckpt = 1; Ok(1) }
+                (1, 1) => { t.ckpt = 2; Ok(2) }
+                (2, 2) => { t.ckpt = 0; Ok(0) }
+                (3, 1) | (3, 2) => { t.ckpt = 0; Ok(0) }
                 _ => Err(STATUS_ACCESS_DENIED), // illegal transition
             }
         }
@@ -1910,7 +1960,7 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
                 (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
                 _ => return Err(STATUS_INVALID_PARAMETER),
             };
-            let mut g = NEKO_QPC.lock().unwrap();
+            let g = &mut t.qpc;
             match op {
                 0 => {
                     if rate == 0 { return Err(STATUS_INVALID_PARAMETER); }
@@ -1994,6 +2044,25 @@ fn donor_ioctl(code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
                 (Some(_),Some(_))=>Err(STATUS_ACCESS_DENIED),
                 _=>Err(STATUS_INVALID_PARAMETER) }
         }
+        IOCTL_RT_KERNEL_SEAM => {
+            let (op, nr) = match (rd(0), rd(1)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(STATUS_INVALID_PARAMETER),
+            };
+            match op {
+                0 => {
+                    let (seam, mask) = kernel_seam::KernelSeam::boot(1_000_000, 500_000, 1 << 62);
+                    t.seam = Some(seam);
+                    Ok(mask as u64)
+                }
+                2 => Ok(t.groups_seen_mask()),
+                1 => match t.seam.as_mut() {
+                    Some(seam) => Ok(seam.dispatch(nr, 1_000_100, 500_100).0 as u64),
+                    None => Err(STATUS_NOT_SUPPORTED),
+                },
+                _ => Err(STATUS_INVALID_PARAMETER),
+            }
+        }
         _ => Err(STATUS_NOT_SUPPORTED),
     }.map(|v| { out[..8].copy_from_slice(&v.to_le_bytes()); v })
 }
@@ -2018,11 +2087,11 @@ pub unsafe extern "C" fn rustytree_nkom_driver_slice_ioctl(
     };
     if route(SVC_DRIVER_SLICE, OBJ_DRIVER, code) != Some(RouterBackend::UnicornSlice)
         || !matches!(code, IOCTL_NK_DRIVER_SLICE | IOCTL_NK_DRIVER_SLICE_STATEFUL
-            | IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE)
+            | IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_KERNEL_SEAM)
     {
         return STATUS_NOT_SUPPORTED;
     }
-    if matches!(code, IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE) {
+    if matches!(code, IOCTL_RT_DONOR_TRACE_PUSH | IOCTL_RT_DONOR_GRANT | IOCTL_RT_SUD_DISPATCH | IOCTL_RT_SHELL_GATE | IOCTL_RT_COMPAT_GATE | IOCTL_RT_CHECKPOINT | IOCTL_RT_LINUX_BOSS | IOCTL_RT_REG_GATE | IOCTL_RT_ARM_GATE | IOCTL_RT_TOKEN_GATE | IOCTL_RT_SYNC_GATE | IOCTL_RT_PROFILE_GATE | IOCTL_RT_NEKO_QPC | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_INPUT_GATE | IOCTL_RT_GRAPHICS_GATE | IOCTL_RT_FILE_GATE | IOCTL_RT_ACCESS_GATE | IOCTL_RT_SESSION_GATE | IOCTL_RT_PE_GATE | IOCTL_RT_ORACLE_GATE | IOCTL_RT_KERNEL_SEAM) {
         if return_length.is_null() { return STATUS_INVALID_PARAMETER; }
         *return_length = 0;
         if in_buffer.is_null() || out_buffer.is_null() { return STATUS_INVALID_PARAMETER; }

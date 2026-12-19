@@ -1230,6 +1230,19 @@ int main(void){
         DWORD orab[2]={0,3}; memset(&iosb,0,sizeof(iosb));
         st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220a8,orab,sizeof(orab),&out,sizeof(out));
         if(st!=(NTSTATUS)0xC0000022) dfails++;
+        /* kernel seam one entity + all donor groups meet here */
+        DWORD ks[2]={0,0}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220b0,ks,sizeof(ks),&out,sizeof(out));
+        if(st||out!=255) dfails++;
+        DWORD kd[2]={1,0x10}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220b0,kd,sizeof(kd),&out,sizeof(out));
+        if(st||out!=1) dfails++;
+        DWORD ku[2]={1,0xbad}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220b0,ku,sizeof(ku),&out,sizeof(out));
+        if(st||out!=4) dfails++;
+        DWORD kg[2]={2,0}; memset(&iosb,0,sizeof(iosb));
+        st=pIOCTL(h,NULL,NULL,NULL,&iosb,0x002220b0,kg,sizeof(kg),&out,sizeof(out));
+        if(st||out!=63) dfails++;
         printf("donorgate cycle=%d dfails=%d\n",i,dfails);
       }
       CloseHandle(h);

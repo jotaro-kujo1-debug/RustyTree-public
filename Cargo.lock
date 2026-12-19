@@ -1517,7 +1517,9 @@ dependencies = [
 name = "rustytree-nk-om"
 version = "0.1.0"
 dependencies = [
+ "nk-ntabi",
  "nk-object",
+ "nk-rtl",
  "rustytree-authority",
  "rustytree-nk-slice",
 ]

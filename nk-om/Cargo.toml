@@ -19,6 +19,8 @@ unixlib-table = []
 
 [dependencies]
 nk-object = { path = "../third_party/nk-object" }
+nk-rtl = { path = "../third_party/nk-rtl" }
+nk-ntabi = { path = "../third_party/nk-ntabi" }
 rustytree-nk-slice = { path = "../nk-slice" }
 rustytree-authority = { path = "../authority" }
 

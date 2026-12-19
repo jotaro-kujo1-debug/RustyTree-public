@@ -53,3 +53,17 @@ bottle oracle flags are policy checks, not second oracles.
 Merge order: OraKernel first, nanokrnl second, translator seam third —
 one entity. Copied Wine code labeled LGPL-2.1-or-later per part in
 patches/NOTICE-WINE.md; donor adaptations credited per part in CREDITS.md.
+
+Kernel seam compiled into one (2026-12-19): OraKernel + nanokrnl +
+NK nk-object/nk-rtl/nk-ntabi + ntlinux classification + nt61 hive
+shape + NekoNT SUD/QPC = nk-om/src/kernel_seam.rs KernelSeam, one
+entity in translator. Next piece merged too: sync (donor_sync
+wait/event in same struct; /dev/ntsync live leg). All donor groups
+compat/shell/checkpoint/kernel/trace meet at one Translator entity
+in nk-om dispatcher (shared state, per-group counts, every call
+traced), not separate gates/statics. IOCTL 0x2220B0: boot mask 255,
+dispatch translate=1, unknown deny=4, groups-seen mask 63.
+Live Wine12 om_probe exit 0 fails=0, donorgate/combined/nekogate
+5 cycles fails=0. Neko local, not heart-backed.
+Sources per part in kernel_seam.rs header; Wine LGPL-2.1-or-later
+labelled patches/NOTICE-WINE.md.
