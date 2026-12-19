@@ -591,3 +591,27 @@ plugs_into = "WinContainerImage/WinContainerSpec: layers=WinRoot+app, writable o
 feature_gate = "container-oci"
 status = "implemented_no_new_seam"
 notes = "dockerd/containerd/runc daemon NOT adopted (new seam); OCI Windows HyperV isolation not adopted (QEMU-thin is VM leg); privileged/host namespaces rejected; wineserver stays authority"
+
+[donors.family26_dicker_build_manifest]
+name = "Dicker trivial docker build manifest DAG (pattern, no code copied)"
+repo = "https://github.com/mrjj/dicker"
+commit = "9e81aa8"
+licence = "MIT; pattern only, combined work GPL-3.0"
+group = "system"
+adapted_into = "authority/src/struct_connections.rs fam26"
+plugs_into = "BuildManifest/BuildTask: WinContainerImage build plan DAG, dependsOn/skip/tags/args, mixin override by task name, skipped dep of runnable task un-skipped"
+feature_gate = "container-oci"
+status = "implemented_no_new_seam"
+notes = "shelling out to docker build NOT adopted (daemon seam); translator runs build tasks in-process; wineserver stays authority"
+
+[donors.family27_rocker_multistage]
+name = "Rocker multi-stage image build (pattern, no code copied; discontinued 2018)"
+repo = "https://github.com/grammarly/rocker"
+commit = "da7d6d0"
+licence = "Apache-2.0; pattern only, combined work GPL-3.0"
+group = "system"
+adapted_into = "authority/src/struct_connections.rs fam27"
+plugs_into = "StagePlan/BuildStage: installer stage EXPORT installed app tree, runtime stage IMPORT into app layer, MOUNT installer/prefix cache never shipped, template vars, layer size report, ATTACH harness breakpoint only"
+feature_gate = "container-oci"
+status = "implemented_no_new_seam"
+notes = "Docker client/daemon path NOT adopted (new seam); IMPORT without prior EXPORT and cache-exported-into-image rejected; wineserver stays authority"

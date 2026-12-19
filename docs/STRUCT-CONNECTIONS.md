@@ -78,3 +78,33 @@ Linux pid/mnt/user(+net/ipc/uts/cgroup) namespaces + cgroup limits wrap the Wine
 OCI `Windows.layerFolders` = layer dirs. Rejected: dockerd/containerd/runc daemon
 (new seam), OCI Windows HyperV isolation (QEMU-thin is the VM leg), privileged,
 host namespaces. Translator owns lifecycle, wineserver stays authority. Gate `container-oci`.
+
+## 26. Dicker build manifest DAG (implemented, pattern only)
+Source read: mrjj/dicker `9e81aa8` (MIT, `src/tasks.js`/`src/manifest.js`):
+manifest = task list with `dependsOn`/`skip`/`tags`/`args`/context,
+manifest-relative paths, later manifests override by task name, required
+deps of a runnable task are un-skipped.
+```rust
+pub struct BuildTask { name: String, depends_on: Vec<String>, skip: bool,
+    tags: Vec<String>, args: BTreeMap<String,String>, context: String }
+pub struct BuildManifest { tasks: Vec<BuildTask> } // merge() + order() topo
+```
+Mapping: build plan for `WinContainerImage` (WinRoot base -> deps -> app
+layer). Rejected: shelling out to `docker build` (daemon seam).
+
+## 27. Rocker multi-stage build (implemented, pattern only)
+Source read: grammarly/rocker `da7d6d0` (Apache-2.0, discontinued 2018,
+`src/build/commands.go`): client-driven Rockerfile, `MOUNT` cache volume
+not in final image, `EXPORT`/`IMPORT` artifact between stages, template
+vars, per-layer size report, `ATTACH` breakpoint.
+```rust
+pub struct BuildStage { name: String, base: String, exports: Vec<StageExport>,
+    imports: Vec<StageExport>, mount_caches: Vec<String>,
+    template_vars: BTreeMap<String,String>, attach_breakpoint: bool,
+    layer_sizes: Vec<u64> }
+pub struct StagePlan { stages: Vec<BuildStage> }
+```
+Mapping: installer stage EXPORTs installed app tree, runtime stage
+IMPORTs it into the app layer; MOUNT = installer/prefix cache kept out of
+the shipped image; ATTACH = harness breakpoint only. Rejected: Docker
+client/daemon path. Gate `container-oci` (families 25-27).

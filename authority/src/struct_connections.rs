@@ -540,6 +540,141 @@ impl WinContainerSpec {
 }
 #[cfg(feature = "container-oci")]
 pub use fam25::*;
+// ---- 26. Dicker build manifest DAG (pattern only) ----
+// Source read: mrjj/dicker 9e81aa8 (MIT, src/tasks.js, src/manifest.js):
+// YAML/JSON manifest = task list, each task/tags/skip/dependsOn/args/
+// context, paths relative to manifest dir, later manifests override by
+// task name, required deps of a runnable task are un-skipped.
+// Mapping: WinContainerImage build plan (WinRoot base -> deps -> app
+// layer tasks), translator runs tasks in-process. Dicker shelling out to
+// `docker build` is NOT adopted (daemon seam, family 25).
+#[cfg(feature = "container-oci")]
+pub mod fam26 {
+use super::*;
+pub const DICKER_DOCKER_CLI_ADOPTED: bool = false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildTask {
+    pub name: String,
+    pub depends_on: Vec<String>,
+    pub skip: bool,
+    pub tags: Vec<String>,
+    pub args: BTreeMap<String, String>,
+    pub context: String, // manifest-relative, never absolute host path leak
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuildManifest { pub tasks: Vec<BuildTask> }
+impl BuildManifest {
+    /// Later manifest overrides earlier by task name (dicker mixin rule).
+    pub fn merge(&mut self, other: BuildManifest) {
+        for t in other.tasks {
+            if let Some(slot) = self.tasks.iter_mut().find(|x| x.name == t.name) {
+                *slot = t;
+            } else { self.tasks.push(t); }
+        }
+    }
+    /// Topo order of runnable tasks; skipped tasks excluded unless a
+    /// runnable task depends on them (then they run). Err on dup,
+    /// unknown dep, or cycle.
+    pub fn order(&self) -> Result<Vec<String>, &'static str> {
+        let mut names = BTreeMap::new();
+        for t in &self.tasks {
+            if t.name.is_empty() || names.insert(t.name.as_str(), t).is_some() {
+                return Err("dup/empty task");
+            }
+        }
+        let mut needed: BTreeMap<&str, bool> = BTreeMap::new();
+        fn mark<'a>(n: &'a str, names: &BTreeMap<&'a str, &'a BuildTask>,
+                    needed: &mut BTreeMap<&'a str, bool>) -> Result<(), &'static str> {
+            let t = names.get(n).ok_or("unknown dep")?;
+            if needed.insert(n, true).is_some() { return Ok(()); }
+            for d in &t.depends_on { mark(d, names, needed)?; }
+            Ok(())
+        }
+        for t in &self.tasks { if !t.skip { mark(&t.name, &names, &mut needed)?; } }
+        let mut out = Vec::new();
+        let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 1=visiting 2=done
+        fn visit<'a>(n: &'a str, names: &BTreeMap<&'a str, &'a BuildTask>,
+                     needed: &BTreeMap<&'a str, bool>, state: &mut BTreeMap<&'a str, u8>,
+                     out: &mut Vec<String>) -> Result<(), &'static str> {
+            match state.get(n) { Some(2) => return Ok(()), Some(1) => return Err("cycle"), _ => {} }
+            state.insert(n, 1);
+            for d in &names[n].depends_on {
+                if needed.contains_key(d.as_str()) { visit(d, names, needed, state, out)?; }
+            }
+            state.insert(n, 2);
+            out.push(n.to_string());
+            Ok(())
+        }
+        for t in &self.tasks {
+            if needed.contains_key(t.name.as_str()) {
+                visit(&t.name, &names, &needed, &mut state, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+}
+}
+#[cfg(feature = "container-oci")]
+pub use fam26::*;
+// ---- 27. Rocker multi-stage build (pattern only) ----
+// Source read: grammarly/rocker da7d6d0 (Apache-2.0, discontinued 2018,
+// src/build/commands.go): Rockerfile superset of Dockerfile, client-driven
+// (no context upload), MOUNT cache volume not in final image, EXPORT/
+// IMPORT artifact between stages, template vars, TAG in file, ATTACH
+// breakpoint, per-layer size report.
+// Mapping: installer stage EXPORTs installed app tree -> runtime stage
+// IMPORTs it into WinContainerImage app layer; MOUNT = installer/prefix
+// cache kept out of shipped image; ATTACH = harness breakpoint only.
+// Rocker's Docker client/daemon path NOT adopted (family 25 seam rule).
+#[cfg(feature = "container-oci")]
+pub mod fam27 {
+use super::*;
+pub const ROCKER_DOCKER_CLIENT_ADOPTED: bool = false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageExport { pub source: String, pub dest: String }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildStage {
+    pub name: String,
+    pub base: String,                    // FROM: WinRoot base or prior stage
+    pub exports: Vec<StageExport>,       // EXPORT: artifact to next stage
+    pub imports: Vec<StageExport>,       // IMPORT: needs a prior EXPORT
+    pub mount_caches: Vec<String>,       // MOUNT: cache, never shipped
+    pub template_vars: BTreeMap<String, String>,
+    pub attach_breakpoint: bool,         // ATTACH: harness only
+    pub layer_sizes: Vec<u64>,           // per-layer size report
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StagePlan { pub stages: Vec<BuildStage> }
+impl StagePlan {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.stages.is_empty() { return Err("no stages"); }
+        let mut exported: Vec<&str> = Vec::new();
+        for (i, s) in self.stages.iter().enumerate() {
+            if s.name.is_empty() || s.base.is_empty() { return Err("stage name/base empty"); }
+            for imp in &s.imports {
+                if !exported.contains(&imp.source.as_str()) {
+                    return Err("IMPORT without prior EXPORT");
+                }
+            }
+            if s.mount_caches.iter().any(|m| m.is_empty()) { return Err("mount cache empty"); }
+            // Cache must not double as an exported/shipped artifact.
+            if s.exports.iter().any(|e| s.mount_caches.contains(&e.source)) {
+                return Err("mount cache exported into image");
+            }
+            if s.attach_breakpoint && i + 1 == self.stages.len() && self.stages.len() > 1 {
+                return Err("ATTACH in final shipped stage");
+            }
+            exported.extend(s.exports.iter().map(|e| e.dest.as_str()));
+        }
+        Ok(())
+    }
+    pub fn total_layer_bytes(&self) -> u64 {
+        self.stages.iter().flat_map(|s| s.layer_sizes.iter()).sum()
+    }
+}
+}
+#[cfg(feature = "container-oci")]
+pub use fam27::*;
 // ---- 24. wineserver-shm: PARKED (new seam, not adopted) ----
 pub const WINESERVER_SHM_ADOPTED: bool = false;
 
@@ -703,5 +838,40 @@ mod tests {
             if DOCKER_DAEMON_ADOPTED { fails += 1; }
         }
         assert_eq!(fails, 0, "family25 fails={fails}");
+    }
+    #[test]
+    fn families_26_27_dicker_rocker_5_cycles_fails0() {
+        let mut fails = 0;
+        for _ in 0..5 {
+            let task = |name: &str, deps: &[&str], skip: bool| BuildTask {
+                name: name.into(), depends_on: deps.iter().map(|s| s.to_string()).collect(),
+                skip, tags: vec![], args: BTreeMap::new(), context: ".".into() };
+            let mut m = BuildManifest { tasks: vec![
+                task("winroot", &[], false), task("deps", &["winroot"], true),
+                task("app", &["deps"], false), task("extras", &[], true)] };
+            // skipped dep of runnable app is un-skipped; extras stays out
+            if m.order() != Ok(vec!["winroot".into(), "deps".into(), "app".into()]) { fails += 1; }
+            m.merge(BuildManifest { tasks: vec![task("extras", &[], false)] });
+            if m.order().map(|o| o.len()) != Ok(4) { fails += 1; }
+            let cyc = BuildManifest { tasks: vec![task("a", &["b"], false), task("b", &["a"], false)] };
+            if cyc.order().is_ok() { fails += 1; }
+            let unknown = BuildManifest { tasks: vec![task("a", &["nope"], false)] };
+            if unknown.order().is_ok() { fails += 1; }
+            if DICKER_DOCKER_CLI_ADOPTED || ROCKER_DOCKER_CLIENT_ADOPTED { fails += 1; }
+            let stage = |name: &str, exports: Vec<StageExport>, imports: Vec<StageExport>| BuildStage {
+                name: name.into(), base: "winroot".into(), exports, imports,
+                mount_caches: vec!["installer-cache".into()], template_vars: BTreeMap::new(),
+                attach_breakpoint: false, layer_sizes: vec![10, 5] };
+            let plan = StagePlan { stages: vec![
+                stage("install", vec![StageExport { source: "C:\\app".into(), dest: "app-tree".into() }], vec![]),
+                stage("runtime", vec![], vec![StageExport { source: "app-tree".into(), dest: "C:\\app".into() }])] };
+            if plan.validate().is_err() || plan.total_layer_bytes() != 30 { fails += 1; }
+            let mut bad = plan.clone(); bad.stages[0].exports.clear();
+            if bad.validate().is_ok() { fails += 1; } // IMPORT without EXPORT
+            let mut bad = plan.clone();
+            bad.stages[0].exports[0].source = "installer-cache".into();
+            if bad.validate().is_ok() { fails += 1; } // cache shipped
+        }
+        assert_eq!(fails, 0, "families_26_27 fails={fails}");
     }
 }
