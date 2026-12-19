@@ -455,6 +455,91 @@ impl ThunkLayer {
 }
 #[cfg(feature = "arch-arm64")]
 pub use fam23::*;
+#[cfg(feature = "container-oci")]
+pub mod fam25 {
+use super::*;
+// ---- 25. Docker / OCI container shape (pattern only, no daemon) ----
+// Source read: moby/moby a59bf47 (api/types/container Config/HostConfig/
+// Resources), opencontainers/runtime-spec daf62c3 (Spec/Linux/Windows),
+// image-spec 4feed4a (Manifest/RootFS/Image), runc e1a1ad5
+// (libcontainer/configs Config). All Apache-2.0; no code copied.
+// Mapping: image layers = WinRoot base + app layer(s), writable layer =
+// prefix overlay; Linux namespaces+cgroup wrap the Wine process;
+// OCI Windows.layerFolders = layer dirs, HyperV isolation NOT adopted
+// (VM leg is existing QEMU-thin). dockerd/containerd/runc as a daemon
+// would be a new seam: rejected, translator keeps lifecycle, wineserver
+// stays authority.
+pub const DOCKER_DAEMON_ADOPTED: bool = false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerDescriptor { pub digest: String, pub media_type: String, pub size: u64 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinContainerImage {
+    pub layers: Vec<LayerDescriptor>,   // OCI Manifest.layers, bottom..top
+    pub diff_ids: Vec<String>,          // OCI RootFS.diff_ids, same order
+    pub entrypoint: Vec<String>,        // moby Config.Entrypoint/Cmd
+    pub env: Vec<(String, String)>,
+    pub labels: BTreeMap<String, String>,
+}
+impl WinContainerImage {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.layers.is_empty() { return Err("image needs >=1 layer"); }
+        if self.diff_ids.len() != self.layers.len() { return Err("diff_ids != layers"); }
+        if self.layers.iter().any(|l| l.digest.is_empty() || l.size == 0) {
+            return Err("layer digest/size empty");
+        }
+        if self.entrypoint.is_empty() { return Err("entrypoint empty"); }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NamespaceKind { Pid, Network, Mount, Ipc, Uts, User, Cgroup, Time }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupLimits { pub memory_bytes: u64, pub cpu_quota_us: u64,
+                          pub cpu_period_us: u64, pub pids_max: u64 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerMount { pub source: String, pub destination: String, pub read_only: bool }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinContainerSpec {
+    pub image: WinContainerImage,
+    pub args: Vec<String>,              // OCI Process.args
+    pub cwd: String,                    // e.g. C:\app (NT path, translator-owned)
+    pub root_read_only: bool,           // OCI Root.readonly; writes go to overlay
+    pub writable_overlay: String,       // prefix overlay dir (top RW layer)
+    pub mounts: Vec<ContainerMount>,    // OCI Mounts / moby HostConfig.Binds
+    pub namespaces: Vec<NamespaceKind>, // OCI Linux.namespaces
+    pub host_namespaces: bool,          // moby PidMode/NetworkMode=host: rejected
+    pub privileged: bool,               // moby HostConfig.Privileged: rejected
+    pub cgroup: CgroupLimits,           // OCI Linux.resources / moby Resources
+    pub layer_folders: Vec<String>,     // OCI Windows.layerFolders
+}
+impl WinContainerSpec {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.image.validate()?;
+        if self.privileged { return Err("privileged rejected"); }
+        if self.host_namespaces { return Err("host namespaces rejected"); }
+        if self.writable_overlay.is_empty() { return Err("writable overlay required"); }
+        if self.layer_folders.len() != self.image.layers.len() {
+            return Err("layer_folders != layers");
+        }
+        for need in [NamespaceKind::Pid, NamespaceKind::Mount, NamespaceKind::User] {
+            if !self.namespaces.contains(&need) { return Err("missing core namespace"); }
+        }
+        if self.cgroup.memory_bytes == 0 || self.cgroup.pids_max == 0 {
+            return Err("cgroup memory/pids limit required");
+        }
+        if self.cgroup.cpu_period_us > 0
+            && self.cgroup.cpu_quota_us > self.cgroup.cpu_period_us * 64 {
+            return Err("cpu quota implausible");
+        }
+        if self.mounts.iter().any(|m| m.destination.is_empty()) {
+            return Err("mount destination empty");
+        }
+        Ok(())
+    }
+}
+}
+#[cfg(feature = "container-oci")]
+pub use fam25::*;
 // ---- 24. wineserver-shm: PARKED (new seam, not adopted) ----
 pub const WINESERVER_SHM_ADOPTED: bool = false;
 
@@ -585,5 +670,38 @@ mod tests {
             if WINESERVER_SHM_ADOPTED { fails += 1; }
         }
         assert_eq!(fails, 0, "families_13_23 fails={fails}");
+    }
+
+    #[test]
+    fn family25_docker_oci_5_cycles_fails0() {
+        let mut fails = 0;
+        for _ in 0..5 {
+            let img = WinContainerImage {
+                layers: vec![
+                    LayerDescriptor { digest: "sha256:base".into(), media_type: "winroot".into(), size: 10 },
+                    LayerDescriptor { digest: "sha256:app".into(), media_type: "app".into(), size: 5 }],
+                diff_ids: vec!["sha256:d1".into(), "sha256:d2".into()],
+                entrypoint: vec!["C:\\app\\app.exe".into()], env: vec![], labels: BTreeMap::new() };
+            let spec = WinContainerSpec { image: img, args: vec![], cwd: "C:\\app".into(),
+                root_read_only: true, writable_overlay: "prefix-overlay".into(), mounts: vec![],
+                namespaces: vec![NamespaceKind::Pid, NamespaceKind::Mount, NamespaceKind::User,
+                                 NamespaceKind::Network, NamespaceKind::Ipc, NamespaceKind::Uts,
+                                 NamespaceKind::Cgroup],
+                host_namespaces: false, privileged: false,
+                cgroup: CgroupLimits { memory_bytes: 1<<31, cpu_quota_us: 100_000,
+                                       cpu_period_us: 100_000, pids_max: 512 },
+                layer_folders: vec!["layers/base".into(), "layers/app".into()] };
+            if spec.validate().is_err() { fails += 1; }
+            let mut bad = spec.clone(); bad.privileged = true;
+            if bad.validate().is_ok() { fails += 1; }
+            let mut bad = spec.clone(); bad.host_namespaces = true;
+            if bad.validate().is_ok() { fails += 1; }
+            let mut bad = spec.clone(); bad.image.diff_ids.pop();
+            if bad.validate().is_ok() { fails += 1; }
+            let mut bad = spec.clone(); bad.cgroup.memory_bytes = 0;
+            if bad.validate().is_ok() { fails += 1; }
+            if DOCKER_DAEMON_ADOPTED { fails += 1; }
+        }
+        assert_eq!(fails, 0, "family25 fails={fails}");
     }
 }

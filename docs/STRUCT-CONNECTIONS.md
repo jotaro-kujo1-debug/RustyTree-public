@@ -60,3 +60,21 @@ pub struct Route { pub from: Subsystem, pub signal: SignalKind,
 ## wineserver-shm — parked new seam (not adopted)
 Shared-memory object-manager map would change wineserver IPC model.
 Locked shape forbids; pattern row only, no struct adopted.
+
+## 25. Docker / OCI container shape (implemented, pattern only)
+Source read: moby/moby `a59bf47` (`api/types/container` Config/HostConfig/Resources),
+opencontainers/runtime-spec `daf62c3` (Spec/Linux/Windows), image-spec `4feed4a`
+(Manifest/RootFS/Image), runc `e1a1ad5` (libcontainer/configs). All Apache-2.0, no code copied.
+```rust
+pub struct WinContainerImage { layers: Vec<LayerDescriptor>, diff_ids: Vec<String>,
+    entrypoint: Vec<String>, env: Vec<(String,String)>, labels: BTreeMap<String,String> }
+pub struct WinContainerSpec { image: WinContainerImage, args: Vec<String>, cwd: String,
+    root_read_only: bool, writable_overlay: String, mounts: Vec<ContainerMount>,
+    namespaces: Vec<NamespaceKind>, host_namespaces: bool, privileged: bool,
+    cgroup: CgroupLimits, layer_folders: Vec<String> }
+```
+Mapping: layers = WinRoot base + app layer(s); writable overlay = prefix (top RW layer);
+Linux pid/mnt/user(+net/ipc/uts/cgroup) namespaces + cgroup limits wrap the Wine process;
+OCI `Windows.layerFolders` = layer dirs. Rejected: dockerd/containerd/runc daemon
+(new seam), OCI Windows HyperV isolation (QEMU-thin is the VM leg), privileged,
+host namespaces. Translator owns lifecycle, wineserver stays authority. Gate `container-oci`.
