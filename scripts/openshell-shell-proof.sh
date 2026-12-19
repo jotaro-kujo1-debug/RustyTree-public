@@ -47,19 +47,23 @@ fi
 # Silent install, Start menu component only. Setup stub is 32-bit and
 # extracts the 64-bit MSI; container seccomp SIGSYS-kills it locally
 # (exit 159), Actions allows 32-bit.
-WINEDEBUG=err+all timeout 300 "$WINE" "$INSTALLER" /qn ADDLOCAL=ClassicStartMenu \
+# No ADDLOCAL: ADDLOCAL=ClassicStartMenu installed nothing on 4.4.198
+# (install_exit=0 INSTALL Return 1, marker absent, run 50553681503).
+WINEDEBUG=err+all timeout 300 "$WINE" "$INSTALLER" /qn \
   /l*v 'C:\openshell-install.log' >"$OUT/install.log" 2>&1
 say "install_exit=$?"
 "${WINE%/*}/../server/wineserver" -k 2>/dev/null || true
 sleep 2
-grep -E "Return value [0-9]" "$WINEPREFIX/drive_c/openshell-install.log" 2>/dev/null | tail -3 | tee -a "$OUT/counters.txt" || true
-ls -la "$WINEPREFIX/drive_c/Program Files/Open-Shell/" >"$OUT/installed-files.txt" 2>&1 || true
-cat "$OUT/installed-files.txt"
-if [ -f "$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenu.exe" ]; then
+cp "$WINEPREFIX/drive_c/openshell-install.log" "$OUT/openshell-install.log" 2>/dev/null || true
+grep -E "Return value [0-9]|ADDLOCAL|Feature:.*(StartMenu|Classic)" "$OUT/openshell-install.log" 2>/dev/null | tail -20 | tee -a "$OUT/counters.txt" || true
+find "$WINEPREFIX/drive_c" \( -iname 'StartMenu.exe' -o -iname '*Open-Shell*' -o -iname 'ClassicExplorer*' \) 2>/dev/null | tee "$OUT/installed-files.txt"
+STARTMENU=$(find "$WINEPREFIX/drive_c" -iname 'StartMenu.exe' -print -quit 2>/dev/null)
+if [ -n "$STARTMENU" ]; then
   say "marker=yes"
+  say "startmenu_path=$STARTMENU"
+  ls -la "$(dirname "$STARTMENU")/"
 else
   say "marker=no"
-  find "$WINEPREFIX/drive_c" -iname '*shell*' -o -iname 'StartMenu*' 2>/dev/null | head -20
 fi
 
 shot() {
@@ -72,10 +76,10 @@ shot() {
 WINEDEBUG=err+all timeout 120 "$WINE" explorer /desktop=shell,1280x720 cmd.exe >"$OUT/shell-run.log" 2>&1 &
 sleep 14
 shot shell-before-openshell.png
-WINEDEBUG=err+all timeout 100 "$WINE" 'C:\Program Files\Open-Shell\StartMenu.exe' >"$OUT/startmenu-run.log" 2>&1 &
+WINEDEBUG=err+all timeout 100 "$WINE" "$STARTMENU" >"$OUT/startmenu-run.log" 2>&1 &
 sleep 10
 shot openshell-hooked.png
-WINEDEBUG=err+all timeout 30 "$WINE" 'C:\Program Files\Open-Shell\StartMenu.exe' -open >"$OUT/startmenu-open.log" 2>&1
+WINEDEBUG=err+all timeout 30 "$WINE" "$STARTMENU" -open >"$OUT/startmenu-open.log" 2>&1
 say "startmenu_open_exit=$?"
 sleep 4
 shot openshell-startmenu.png

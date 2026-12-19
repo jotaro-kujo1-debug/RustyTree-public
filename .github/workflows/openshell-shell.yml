@@ -102,7 +102,8 @@ jobs:
           echo "proof_exit=$?" | tee -a proof-out/counters.txt
           for f in proof-out/*.png; do echo "$f $(identify -format '%wx%h colors=%k' "$f" 2>/dev/null)"; done | tee proof-out/png-info.txt
           grep -E "install_exit|marker|startmenu_open" proof-out/counters.txt || true
-          tail -40 proof-out/install.log proof-out/startmenu-run.log proof-out/startmenu-open.log 2>/dev/null
+          tail -40 proof-out/install.log proof-out/startmenu-run.log proof-out/startmenu-open.log 2>/dev/null || true
+          grep -E 'Feature:|Return value|ADDLOCAL' proof-out/openshell-install.log 2>/dev/null | tail -30 || true
 
       - uses: actions/upload-artifact@v4
         if: always()
