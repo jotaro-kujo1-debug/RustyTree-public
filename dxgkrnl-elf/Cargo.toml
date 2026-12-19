@@ -1,0 +1,10 @@
+[package]
+name = "dxgkrnl-elf"
+version = "0.1.0"
+edition = "2021"
+description = "dxgkrnl.elf — the .elf bouncer for RustyTree: D3DKMT interface, fence-signal loop, present on Wayland"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# std only. No external crates (builds offline, same as dxgkrnl-stub).
+# Vulkan is reached via dlopen("libvulkan.so.1") + raw FFI, not a crate.

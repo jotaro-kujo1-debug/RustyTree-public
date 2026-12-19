@@ -1,0 +1,7 @@
+# The thread switch does not restore extended FP/XMM state (`xstate_restore`),
+# so a thread comes back with another thread's `xmm6`..`xmm15` values.
+scenario: x86_64
+fails: thread.registers
+file: kernel/kcore/thread.rs
+replace:     unsafe { arch::xstate_restore(restore_area) };
+with:     let _ = restore_area;

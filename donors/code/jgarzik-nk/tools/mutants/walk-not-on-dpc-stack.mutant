@@ -1,0 +1,8 @@
+# A stack walk reads only the running thread's stack, not the stack DPC
+# routines run on: a walk begun in a DPC routine cannot read its own
+# frames.
+scenario: x86_64
+fails: seh.walk.dpc
+file: kernel/kcore/unwind.rs
+replace:         stacks[2 * super::thread::MAX_SEGMENTS + 2] = Some(arch::percpu().dpcs().stack());
+with:         stacks[2 * super::thread::MAX_SEGMENTS + 2] = None;

@@ -1,0 +1,3 @@
+local   local
+test    test@192.168.1.199
+accel   accel@192.168.1.15 disk-cache=writeback

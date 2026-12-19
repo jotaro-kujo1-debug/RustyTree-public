@@ -1,0 +1,13 @@
+[package]
+name = "nornnt-sync"
+version = "0.1.0"
+edition = "2021"
+description = "NornNT Synchronization Norn: learns to maintain NtCreateMutant / NtCreateEvent / NtCreateSemaphore (CreateMutexExW, the API Notepad needs)."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "nornnt_sync"
+path = "src/lib.rs"
+
+[dependencies]
+nornnt = { path = "../nornnt" }

@@ -1,0 +1,7 @@
+# If key_security_procedure drops a registry key's persisted security descriptor
+# on QUERY_SECURITY_DESCRIPTOR before ob::check_access runs, se.acl must fail.
+scenario: x86_64-se-acl
+fails: se.acl
+file: kernel/registry/mod.rs
+replace:                 if sd_slice.is_empty() {
+with:                 if true || sd_slice.is_empty() {

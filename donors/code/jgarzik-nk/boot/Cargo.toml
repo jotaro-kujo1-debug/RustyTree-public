@@ -1,0 +1,27 @@
+[package]
+name = "nkload"
+description = "NK's UEFI loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nkload"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+nk-acpi = { path = "../lib/acpi" }
+nk-bootinfo = { path = "../lib/bootinfo" }
+nk-registry = { path = "../lib/registry" }
+nk-memory = { path = "../lib/memory" }
+nk-ntabi = { path = "../lib/ntabi" }
+nk-pe = { path = "../lib/pe" }
+nk-security = { path = "../lib/security" }
+nk-wim = { path = "../lib/wim" }
+
+[lints]
+workspace = true

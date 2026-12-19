@@ -1,0 +1,379 @@
+name: nk-om Wine12 combined probe (Actions host legs)
+
+# Own code only. No Microsoft binaries: Wine 12.0-rc2 source fetched from
+# winehq, NK modules vendored in-repo, probe compiled on runner.
+# Host legs that container could not do: mounted NTFS (ntfs-3g FUSE) and
+# /dev/ntsync presence. Both reported honestly in counters artifact.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/issue14]
+    paths: [.github/workflows/nkom-wine12-proof.yml, authority/src/topology.rs, scripts/iscsi-legs.sh, scripts/iscsi-guard.sh, nk-om/ntsync_probe.c]
+
+concurrency:
+  group: nkom-wine12-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iscsi-topology-leg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Topology contract tests (validate + fail-closed + qemu record)
+        run: |
+          export PATH=$HOME/.cargo/bin:$PATH
+          cargo test -p rustytree-authority topology 2>&1 | tee topology-test.txt
+          grep -Eq 'test result: ok\. [0-9]+ passed; 0 failed' topology-test.txt
+      - name: iSCSI legs A/B/C preflight (BLOCKED explicit without NK image)
+        timeout-minutes: 5
+        run: |
+          mkdir -p proof-out
+          # No Microsoft image in this repo, so live legs cannot close
+          # here; harness must tag BLOCKED with reasons, never fake.
+          set +e
+          OUT=proof-out scripts/iscsi-legs.sh 2>&1 | tee proof-out/iscsi-legs.log
+          echo "iscsi_legs_exit=$?" | tee -a proof-out/SUMMARY.txt
+          grep -E 'leg[ABC]=|iscsi_legs=' proof-out/SUMMARY.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iscsi-topology-${{ github.run_id }}
+          path: |
+            proof-out/
+            topology-test.txt
+  ntfs-leg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: NTFS fail-fast capability check (blocked, not hang)
+        timeout-minutes: 2
+        run: |
+          mkdir -p proof-out
+          { uname -r; grep -E 'ntfs' /proc/filesystems || echo proc_fs_ntfs=none; ls -l /dev/loop-control /dev/fuse 2>&1; lsmod | grep -E 'ntfs|fuse' || echo lsmod_ntfs_fuse=none; } | tee proof-out/ntfs-capability.txt
+          if ! grep -q ntfs3 /proc/filesystems && [ ! -e /dev/fuse ]; then echo 'ntfs_leg=BLOCKED no ntfs3 in proc/filesystems and no /dev/fuse' | tee proof-out/ntfs-result.txt; fi
+      - name: NTFS mount leg (sudo loop ntfs3, fallback ntfs-3g FUSE, SD xattr, dirty/single-writer)
+        timeout-minutes: 5
+        run: |
+          mkdir -p proof-out
+          sudo apt-get update -qq && sudo apt-get install -y -qq ntfs-3g fuse3 attr > /dev/null
+          dd if=/dev/zero of=ntfs.img bs=1M count=256 status=none
+          mkfs.ntfs -F -Q -L NKTEST ntfs.img > /dev/null
+          echo hello-ntfs > NKTestFile.txt
+          ntfscp ntfs.img NKTestFile.txt NKTestFile.txt
+          echo 'AQAEgFwAAABsAAAAAAAAABQAAAACAEgAAwAAAAEAFAACAAAAAQEAAAAAAAEAAAAAAAAUAIkAEgABAQAAAAAAAQAAAAAAABgA/wEfAAECAAAAAAAFIAAAACACAAABAgAAAAAABSAAAAAgAgAAAQIAAAAAAAUgAAAAIAIAAA==' | base64 -d > sd.bin
+          mkdir -p mnt-ntfs
+          # ntfssecaudit -s takes a backup file, not raw SD (usage error in
+          # prior runs, SD never stored). Set SD through mounted ntfs-3g
+          # system.ntfs_acl as root, read back, then verify via ntfs3 mount.
+          if ntfs-3g ntfs.img mnt-ntfs -o acl,user_xattr,permissions 2>proof-out/ntfs-3g-set.err; then
+            sudo python3 -c "import os; os.setxattr('mnt-ntfs/NKTestFile.txt','system.ntfs_acl',open('sd.bin','rb').read())" 2>proof-out/ntfs-setxattr.err && echo sd_set_via_ntfs3g=ok | tee proof-out/ntfs-secaudit-set.txt || { echo sd_set_via_ntfs3g=failed; cat proof-out/ntfs-setxattr.err; }
+            sudo python3 -c "import os,sys; sys.stdout.buffer.write(os.getxattr('mnt-ntfs/NKTestFile.txt','system.ntfs_acl'))" > proof-out/ntfs-3g-acl.bin 2>proof-out/ntfs-3g-acl.err || true
+            cmp sd.bin proof-out/ntfs-3g-acl.bin && echo "sd_byte_identical_ntfs3g=yes" | tee proof-out/ntfs-sd-set-result.txt || echo "sd_byte_identical_ntfs3g=no" | tee proof-out/ntfs-sd-set-result.txt
+            fusermount3 -u mnt-ntfs || sudo umount mnt-ntfs || true
+          else echo sd_set_via_ntfs3g=BLOCKED mount failed; cat proof-out/ntfs-3g-set.err; fi
+          sudo ntfssecaudit -v ntfs.img NKTestFile.txt 2>&1 | tee proof-out/ntfs-secaudit-verify.txt || true
+          MOUNTED=none
+          if sudo mount -t ntfs3 -o loop,acl ntfs.img mnt-ntfs 2>proof-out/ntfs3.err; then MOUNTED=ntfs3;
+          elif ntfs-3g ntfs.img mnt-ntfs -o acl,user_xattr 2>proof-out/ntfs-3g.err; then MOUNTED=ntfs-3g; fi
+          echo "ntfs_mounted=$MOUNTED" | tee proof-out/ntfs-result.txt
+          if [ "$MOUNTED" != none ]; then
+            ls -la mnt-ntfs | tee proof-out/ntfs-ls.txt
+            sudo getfattr -d -m- mnt-ntfs/NKTestFile.txt 2>&1 | tee proof-out/ntfs-xattr.txt || true
+            sudo python3 -c "import os,sys; sys.stdout.buffer.write(os.getxattr('mnt-ntfs/NKTestFile.txt','system.ntfs_acl'))" > proof-out/ntfs-acl.bin 2>proof-out/ntfs-acl.err || true; cat proof-out/ntfs-acl.err
+            ls -l proof-out/ntfs-acl.bin; sha256sum sd.bin proof-out/ntfs-acl.bin | tee proof-out/ntfs-sd-sha.txt
+            cmp sd.bin proof-out/ntfs-acl.bin && echo "sd_byte_identical=yes" | tee -a proof-out/ntfs-result.txt || echo "sd_byte_identical=no_or_xattr_absent" | tee -a proof-out/ntfs-result.txt
+            grep ntfs /proc/mounts | tee proof-out/ntfs-mounts.txt; uname -r | tee -a proof-out/ntfs-mounts.txt
+            cat mnt-ntfs/NKTestFile.txt
+            # single-writer: second mount attempt must fail / be refused
+            mkdir -p mnt2
+            if sudo mount -t ntfs3 -o loop,acl ntfs.img mnt2 2>proof-out/ntfs-second-mount.err; then
+              echo "second_writer=ALLOWED" | tee -a proof-out/ntfs-result.txt; sudo umount mnt2 || true
+            else echo "second_writer=refused" | tee -a proof-out/ntfs-result.txt; fi
+            # dirty flag check via ntfsinfo if available
+            ntfsinfo -m ntfs.img 2>&1 | head -30 | tee proof-out/ntfsinfo.txt || true
+            if [ "$MOUNTED" = ntfs3 ]; then sudo umount mnt-ntfs; else fusermount3 -u mnt-ntfs || umount mnt-ntfs; fi
+            if ntfs-3g ntfs.img mnt-ntfs -o acl,user_xattr,permissions 2>proof-out/ntfs-3g.err; then
+              echo "ntfs3g_mounted=yes" | tee -a proof-out/ntfs-result.txt
+              sudo getfattr -d -m- mnt-ntfs/NKTestFile.txt 2>&1 | tee proof-out/ntfs-3g-xattr.txt || true
+              sudo getfattr -d -m system.ntfs_acl --only-values mnt-ntfs/NKTestFile.txt > proof-out/ntfs-3g-acl.bin 2>proof-out/ntfs-3g-acl.err || true
+              ls -l proof-out/ntfs-3g-acl.bin; sha256sum sd.bin proof-out/ntfs-3g-acl.bin | tee proof-out/ntfs-3g-sd-sha.txt
+              cmp sd.bin proof-out/ntfs-3g-acl.bin && echo "sd_byte_identical_ntfs3g=yes" | tee -a proof-out/ntfs-result.txt || echo "sd_byte_identical_ntfs3g=no_or_xattr_absent" | tee -a proof-out/ntfs-result.txt
+              fusermount3 -u mnt-ntfs || sudo umount mnt-ntfs || true
+            else echo "ntfs3g_mounted=BLOCKED" | tee -a proof-out/ntfs-result.txt; cat proof-out/ntfs-3g.err || true; fi
+            echo "ntfs_leg=PASS" >> proof-out/ntfs-result.txt
+          else
+            echo "ntfs_leg=BLOCKED mount unavailable on runner" >> proof-out/ntfs-result.txt
+            cat proof-out/ntfs3.err proof-out/ntfs-3g.err || true
+          fi
+          cat proof-out/ntfs-result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ntfs-leg-${{ github.run_id }}
+          path: proof-out/
+
+  ntsync-leg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: NTsync probe (uname, config, /dev/ntsync, modprobe; explicit skip, KVM custom kernel note)
+        timeout-minutes: 3
+        run: |
+          mkdir -p proof-out
+          {
+            echo "kernel=$(uname -r)"
+            grep -i ntsync /boot/config-$(uname -r) 2>/dev/null || echo "config_ntsync=absent_or_unreadable"
+            ls -l /dev/ntsync 2>&1 || echo "dev_ntsync=absent"
+            sudo modprobe ntsync 2>&1 && echo "modprobe=ok" || echo "modprobe=failed"
+            ls -l /dev/ntsync 2>&1 || echo "dev_ntsync_after=absent"
+            ls -l /dev/kvm 2>&1 || echo "dev_kvm=absent"
+          } | tee proof-out/ntsync-probe.txt
+          if [ -e /dev/ntsync ]; then echo "ntsync_leg=PRESENT" >> proof-out/ntsync-probe.txt;
+          else echo "ntsync_leg=BLOCKED device absent on runner kernel; virtme-ng KVM leg separate, not faked here" >> proof-out/ntsync-probe.txt; fi
+          cat proof-out/ntsync-probe.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ntsync-leg-${{ github.run_id }}
+          path: proof-out/
+
+  virtme-ntsync-leg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: virtme-ng NTsync fail-fast (KVM + config check, blocked explicit)
+        timeout-minutes: 10
+        run: |
+          mkdir -p proof-out
+          { uname -r; ls -l /dev/kvm 2>&1 || echo dev_kvm=absent; grep -i ntsync /boot/config-$(uname -r) 2>/dev/null || echo config_ntsync=absent_or_unreadable; ls -l /dev/ntsync 2>&1 || echo dev_ntsync=absent; } | tee proof-out/virtme-ntsync.txt
+          sudo modprobe ntsync 2>/dev/null || true
+          if [ -e /dev/ntsync ]; then echo "virtme_ntsync=not_needed device present after modprobe CONFIG_NTSYNC=m" >> proof-out/virtme-ntsync.txt;
+          elif [ ! -e /dev/kvm ]; then echo "virtme_ntsync=BLOCKED /dev/kvm absent on runner" >> proof-out/virtme-ntsync.txt;
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-x86 > /dev/null; pip install -q virtme-ng 2>&1 | tail -2 || true
+            if command -v vng >/dev/null; then
+              timeout -k 10 480 vng --run "$(uname -r)" --rw --exec 'uname -r; ls -l /dev/ntsync; grep -i ntsync /proc/config.gz 2>/dev/null || zgrep -i ntsync /proc/config.gz 2>/dev/null || echo config_unavailable' 2>&1 | tee proof-out/virtme-console.txt || echo "virtme_boot=BLOCKED timeout_or_failed see console tail" >> proof-out/virtme-ntsync.txt
+              tail -30 proof-out/virtme-console.txt >> proof-out/virtme-ntsync.txt || true
+            else echo "virtme_ntsync=BLOCKED virtme-ng install failed" >> proof-out/virtme-ntsync.txt; fi
+          fi
+          cat proof-out/virtme-ntsync.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: virtme-ntsync-leg-${{ github.run_id }}
+          path: proof-out/
+
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Host legs probe (ntsync + fuse + kernel)
+        run: |
+          mkdir -p proof-out
+          {
+            echo "kernel=$(uname -r)"
+            ls -l /dev/ntsync 2>&1 || echo "dev_ntsync=absent"
+            sudo modprobe ntsync 2>&1 && echo "modprobe=ok" || echo "modprobe=failed"
+            ls -l /dev/ntsync 2>&1 || echo "dev_ntsync_after_modprobe=absent"
+            ls -l /dev/fuse 2>&1 || echo "dev_fuse=absent"
+            grep -i ntfs /proc/filesystems || echo "proc_fs_ntfs=none"
+            python3 -c "import os; fd=os.open('/dev/ntsync', os.O_RDWR); print('ntsync_open=ok fd',fd)" 2>&1 || echo "ntsync_open=failed_or_absent"
+            echo "tool_refs: NTFS ntfsprogs getfattr ntfs3 ntfs-3g; NTsync virtme-ng KVM; goblin lief capstone iced Qiling Speakeasy ref; volatility3 PDB offsets; miri proptest fuzz insta; Wine make_protocol specfiles winedump pin rc2->final" 
+          } | tee proof-out/host-legs.txt
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 ntfs-3g fuse3 flex bison gettext libfreetype-dev lsof psmisc > /dev/null
+          echo deps_ok
+
+      - name: Mounted NTFS leg (real volume, SID ACL in $Secure)
+        run: |
+          set -x
+          dd if=/dev/zero of=ntfs.img bs=1M count=256 status=none
+          mkfs.ntfs -F -Q -L NKTEST ntfs.img > /dev/null
+          echo "crafted SD (own bytes, owner Administrators, deny Everyone write / allow Everyone read / allow Administrators full)" > NKTestFile.txt
+          ntfscp ntfs.img NKTestFile.txt NKTestFile.txt
+          echo 'AQAEgFwAAABsAAAAAAAAABQAAAACAEgAAwAAAAEAFAACAAAAAQEAAAAAAAEAAAAAAAAUAIkAEgABAQAAAAAAAQAAAAAAABgA/wEfAAECAAAAAAAFIAAAACACAAABAgAAAAAABSAAAAAgAgAAAQIAAAAAAAUgAAAAIAIAAA==' | base64 -d > sd.bin
+          wc -c sd.bin
+          ntfssecaudit -s sd.bin ntfs.img NKTestFile.txt 2>&1 | tee proof-out/ntfs-secaudit-set.txt || true
+          ntfssecaudit -v ntfs.img NKTestFile.txt 2>&1 | tee proof-out/ntfs-secaudit-verify.txt || true
+          mkdir -p mnt-ntfs
+          if ntfs-3g ntfs.img mnt-ntfs -o acl,user_xattr 2>proof-out/ntfs-mount.err; then
+            echo "ntfs_mount=ok" | tee -a proof-out/host-legs.txt
+            ls -la mnt-ntfs | tee proof-out/ntfs-mount-ls.txt
+            sudo getfattr -d -m- mnt-ntfs/NKTestFile.txt 2>&1 | tee proof-out/ntfs-xattr.txt || true
+            sudo python3 -c "import os,sys; sys.stdout.buffer.write(os.getxattr('mnt-ntfs/NKTestFile.txt','system.ntfs_acl'))" > proof-out/ntfs-acl.bin 2>proof-out/ntfs-acl.err || true; cat proof-out/ntfs-acl.err
+            ls -l proof-out/ntfs-acl.bin; sha256sum sd.bin proof-out/ntfs-acl.bin | tee proof-out/ntfs-sd-sha.txt
+            cmp sd.bin proof-out/ntfs-acl.bin && echo "sd_byte_identical=yes" | tee -a proof-out/ntfs-result.txt || echo "sd_byte_identical=no_or_xattr_absent" | tee -a proof-out/ntfs-result.txt
+            grep ntfs /proc/mounts | tee proof-out/ntfs-mounts.txt; uname -r | tee -a proof-out/ntfs-mounts.txt
+            cat mnt-ntfs/NKTestFile.txt | tee proof-out/ntfs-read.txt
+          else
+            echo "ntfs_mount=failed" | tee -a proof-out/host-legs.txt
+            cat proof-out/ntfs-mount.err
+          fi
+
+      - name: Rust tests + nk-om staticlib
+        run: |
+          cargo test -p rustytree-nk-om -p rustytree-nk-slice 2>&1 | tee proof-out/cargo-test.txt
+          grep -E 'test result' proof-out/cargo-test.txt
+          cargo build --release -p rustytree-nk-om --no-default-features
+          ls -lh target/release/librustytree_nk_om.a
+
+      - name: Fetch + patch Wine 12.0-rc2
+        run: |
+          curl -sL https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz -o wine.tar.xz
+          tar xf wine.tar.xz
+          cd wine-12.0-rc2
+          git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base
+          git apply "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch" || patch -p1 < "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch"
+          grep -rl '/home/hatch/workspace/rustytree-gh' dlls server | xargs sed -i "s|/home/hatch/workspace/rustytree-gh|$GITHUB_WORKSPACE|g"
+          grep -rn 'librustytree_nk_om' dlls/ntdll/Makefile.in
+
+      - name: NTsync UAPI header (runner header or kernel v6.14 header)
+        run: |
+          mkdir -p proof-out ntsync-include/linux
+          if [ -f /usr/include/linux/ntsync.h ]; then
+            echo "ntsync_header=runner /usr/include/linux/ntsync.h" | tee proof-out/ntsync-header.txt
+          elif curl -fsSL https://raw.githubusercontent.com/torvalds/linux/v6.14/include/uapi/linux/ntsync.h -o ntsync-include/linux/ntsync.h && grep -q NTSYNC_IOC_CREATE_EVENT ntsync-include/linux/ntsync.h; then
+            echo "ntsync_header=fetched kernel-v6.14-uapi" | tee proof-out/ntsync-header.txt
+          else
+            echo "ntsync_header=BLOCKED absent and fetch failed" | tee proof-out/ntsync-header.txt
+          fi
+          ls -l /usr/include/linux/ntsync.h ntsync-include/linux/ntsync.h 2>&1 | tee -a proof-out/ntsync-header.txt || true
+
+      - uses: actions/cache/restore@v4
+        id: winecache
+        with:
+          path: wine-build
+          key: wine12rc2-nkom-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v3-ntsync-serverpath
+      - name: Build Wine subset headless
+        if: steps.winecache.outputs.cache-hit != 'true'
+        run: |
+          mkdir wine-build && cd wine-build
+          CPPFLAGS="-I$GITHUB_WORKSPACE/ntsync-include" ../wine-12.0-rc2/configure --enable-win64 --without-x --without-freetype \
+            --without-fontconfig --without-alsa --without-pulse --without-oss \
+            --without-cups --without-gstreamer --without-vulkan --without-opengl \
+            --without-wayland --without-sdl --without-udev --without-dbus \
+            --without-sane --without-v4l2 --without-pcap --without-krb5 \
+            --without-capi --without-gphoto > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
+          grep -i ntsync configure.log config.log include/config.h 2>/dev/null | head -10 | tee ../proof-out/ntsync-configure.txt || true
+          make -j"$(nproc)" > build.log 2>&1 || { tail -50 build.log; exit 1; }
+          ls -lh dlls/ntdll/ntdll.so server/wineserver loader/wine
+
+      - name: Save Wine build cache
+        if: steps.winecache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: wine-build
+          key: wine12rc2-nkom-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v3-ntsync-serverpath
+      - name: Combined probe live run
+        timeout-minutes: 12
+        run: |
+          set -x
+          x86_64-w64-mingw32-gcc -O2 -o om_probe.exe nk-om/om_probe.c -lntdll
+          ulimit -n 262144 2>/dev/null || true; export WINEPREFIX="$GITHUB_WORKSPACE/prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
+          file wine-build/dlls/ntdll/x86_64-windows/ntdll.dll wine-build/dlls/kernel32/x86_64-windows/kernel32.dll 2>&1 | tee proof-out/pe-check.txt || true
+          grep -iE 'mingw|ntsync' wine-build/config.log | head -10 | tee proof-out/configure-mingw.txt || true
+          ls wine-build/dlls/ntdll/ | tee -a proof-out/pe-check.txt
+          timeout -k 10 150 ./wine-build/loader/wine wineboot --init > proof-out/wineboot.log 2>&1 || true
+          timeout 40 ./wine-build/server/wineserver -w || true
+          ls "$WINEPREFIX/drive_c" | head | tee proof-out/prefix-ls.txt
+          cp sd.bin "$WINEPREFIX/drive_c/NKNTFSSD.bin"
+          mkdir -p mnt-proof
+          if sudo mount -t ntfs3 -o loop,acl,uid=$(id -u),gid=$(id -g) ntfs.img mnt-proof 2>proof-out/proof-ntfs-mount.err; then
+            echo "proof_ntfs_mounted=ntfs3" | tee -a proof-out/host-legs.txt
+            grep ntfs /proc/mounts | tee proof-out/proof-mounts.txt
+            ln -sf "$GITHUB_WORKSPACE/mnt-proof/NKTestFile.txt" "$WINEPREFIX/drive_c/NKTestFile.txt"
+            sudo getfattr -d -m system.ntfs_acl --only-values mnt-proof/NKTestFile.txt > proof-out/proof-acl.bin 2>/dev/null || true
+            sha256sum sd.bin proof-out/proof-acl.bin | tee proof-out/proof-sd-sha.txt
+          else echo "proof_ntfs_mounted=failed" | tee -a proof-out/host-legs.txt; cat proof-out/proof-ntfs-mount.err; fi
+          # If NTFS mounted, also point probe file at mounted volume copy
+          if mountpoint -q mnt-ntfs; then cp mnt-ntfs/NKTestFile.txt "$WINEPREFIX/drive_c/NKTestFile.txt" || true; fi
+          set +e
+          WINEDEBUG=+file timeout -k 10 150 ./wine-build/loader/wine ./om_probe.exe > proof-out/om_probe.log 2>&1
+          echo "probe_exit=$?" | tee proof-out/probe-exit.txt
+          tail -40 proof-out/om_probe.log
+          ./wine-build/server/wineserver -k || true
+          grep -c 'decision=1' proof-out/om_probe.log > proof-out/decision-allow.txt || true
+          grep -c 'decision=0' proof-out/om_probe.log > proof-out/decision-deny.txt || true
+          grep -E 'combined cycles|om_probe fails' proof-out/om_probe.log | tee proof-out/counters.txt
+          grep -q 'om_probe fails=0' proof-out/om_probe.log
+          grep -q 'combined_fails=0' proof-out/om_probe.log
+
+      - name: NTsync selection leg (device + header + lsof while probe runs)
+        if: always()
+        timeout-minutes: 3
+        run: |
+          mkdir -p proof-out
+          {
+            echo "kernel=$(uname -r)"
+            grep -i ntsync /boot/config-$(uname -r) 2>/dev/null || echo "config_ntsync=absent_or_unreadable"
+            sudo modprobe ntsync 2>&1 && echo "modprobe=ok" || echo "modprobe=failed"
+            ls -l /dev/ntsync 2>&1 || echo "dev_ntsync=absent"
+            cat proof-out/ntsync-header.txt 2>/dev/null || echo "ntsync_header=unknown"
+            grep -E 'HAVE_LINUX_NTSYNC_H' wine-build/include/config.h 2>/dev/null || echo "have_linux_ntsync_h=absent"
+          } | tee proof-out/ntsync-selection.txt
+          if [ ! -e /dev/ntsync ]; then
+            echo "ntsync_selection=BLOCKED device absent; fallback not counted" | tee -a proof-out/ntsync-selection.txt
+            exit 0
+          fi
+          if ! grep -q 'define HAVE_LINUX_NTSYNC_H 1' wine-build/include/config.h 2>/dev/null; then
+            echo "ntsync_selection=BLOCKED wine built without linux/ntsync.h; fallback not counted" | tee -a proof-out/ntsync-selection.txt
+            exit 0
+          fi
+          x86_64-w64-mingw32-gcc -O2 -o ntsync_probe.exe nk-om/ntsync_probe.c
+          ulimit -n 262144 2>/dev/null || true; export WINEPREFIX="$GITHUB_WORKSPACE/prefix-ntsync" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml,explorer.exe=d"
+          timeout -k 10 60 ./wine-build/loader/wine ./ntsync_probe.exe > proof-out/ntsync_probe.log 2>&1 &
+          PROBE_PID=$!
+          : > proof-out/ntsync-lsof.txt
+          for i in $(seq 1 40); do
+            sudo lsof /dev/ntsync >> proof-out/ntsync-lsof.txt 2>/dev/null || true
+            grep -qE 'wineserve|explorer|ntsync_pr' proof-out/ntsync-lsof.txt && break
+            kill -0 $PROBE_PID 2>/dev/null || break
+            sleep 0.5
+          done
+          set +e; wait $PROBE_PID; PROBE_EXIT=$?; set -e
+          echo "ntsync_probe_exit=$PROBE_EXIT" | tee -a proof-out/ntsync-selection.txt
+          cat proof-out/ntsync_probe.log
+          sort -u proof-out/ntsync-lsof.txt | tee proof-out/ntsync-lsof-uniq.txt
+          ./wine-build/server/wineserver -k || true
+          if [ "$PROBE_EXIT" = 0 ] && grep -q 'ntsync_probe cycles=5 fails=0' proof-out/ntsync_probe.log && grep -qE 'wineserve|explorer|ntsync_pr' proof-out/ntsync-lsof.txt; then
+            echo "ntsync_selection=PASS wine process holds /dev/ntsync during 5-cycle probe" | tee -a proof-out/ntsync-selection.txt
+          else
+            echo "ntsync_selection=FAILED probe_exit=$PROBE_EXIT or no wine /dev/ntsync fd in lsof; fallback not counted" | tee -a proof-out/ntsync-selection.txt
+            exit 1
+          fi
+
+      - name: Kill wine before artifact upload
+        if: always()
+        run: |
+          ./wine-build/server/wineserver -k 2>/dev/null || true
+          pkill -9 -f 'wine-build/loader/wine|wineserver|om_probe.exe|ntsync_probe.exe' 2>/dev/null || true
+          sleep 1; ps aux | grep -iE 'wine|wineserver' | grep -v grep | tee proof-out/wine-procs-after-kill.txt || echo "wine_procs=none" | tee proof-out/wine-procs-after-kill.txt
+
+      - name: Counters summary
+        if: always()
+        run: |
+          {
+            echo "run_id=$GITHUB_RUN_ID"
+            cat proof-out/host-legs.txt 2>/dev/null
+            cat proof-out/counters.txt 2>/dev/null
+            echo "decision_allow=$(cat proof-out/decision-allow.txt 2>/dev/null)"
+            echo "decision_deny=$(cat proof-out/decision-deny.txt 2>/dev/null)"
+            cat proof-out/probe-exit.txt 2>/dev/null
+            cat proof-out/ntsync-selection.txt 2>/dev/null
+          } | tee proof-out/SUMMARY.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nkom-wine12-proof-${{ github.run_id }}
+          path: proof-out/

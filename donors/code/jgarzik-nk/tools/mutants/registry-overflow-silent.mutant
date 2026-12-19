@@ -1,0 +1,8 @@
+# A query reports success when only part of an information structure
+# fitted the caller's buffer: the driver takes a cut-off value for the
+# whole.
+scenario: x86_64
+fails: cm.values
+file: kernel/registry/syscalls.rs
+replace:         Fit::Part => Err(nk_ntabi::nt_err!(STATUS_BUFFER_OVERFLOW)),
+with:         Fit::Part => Ok(NtSuccess::SUCCESS),

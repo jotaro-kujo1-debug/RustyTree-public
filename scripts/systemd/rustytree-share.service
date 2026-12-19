@@ -1,0 +1,13 @@
+[Unit]
+Description=RustyTree guest SMB share (fail-closed, dies with guest)
+BindsTo=rustytree-qemu.service
+After=rustytree-qemu.service rustytree-iscsi.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/local/lib/rustytree/scripts/smb-guard.sh /tmp/rustytree-guest.pid /var/lib/rustytree/win10-root.raw
+ExecStart=/bin/true
+# Share must die immediately if QEMU dies: lazy unmount on stop.
+ExecStopPost=/bin/sh -c 'umount -l /mnt/rustytree-win || true'
+[Install]
+WantedBy=multi-user.target

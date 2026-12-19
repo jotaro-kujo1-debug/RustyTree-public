@@ -1,0 +1,7 @@
+# A driver's dispatch routine is called outside a critical region: it
+# finds kernel APCs enabled, where on Windows they are off.
+scenario: x86_64
+fails: oracle.nkc-mutex
+file: kernel/io/file/request.rs
+replace:         critical_region: true,
+with:         critical_region: false,

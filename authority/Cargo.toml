@@ -1,0 +1,22 @@
+[package]
+name = "rustytree-authority"
+version = "0.1.0"
+edition = "2021"
+description = "NT Rust authority translator: token/session/registry/security standalone, NK big-three structs only"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# vmi-os-windows pulls isr-dl-windows -> reqwest -> aws-lc (TLS stack,
+# 54.6MB staticlib). It is only used for token/session shape reference,
+# so it stays off for the Wine ntdll link and on only when asked for.
+vmi-shapes = ["dep:vmi-os-windows", "dep:vmi-core"]
+
+[dependencies]
+viva-uefi-regf = "0.1.7"
+windows-sddl = "0.1.4"
+vmi-os-windows = { version = "0.13", optional = true }
+vmi-core = { version = "0.13", optional = true }
+
+[lib]
+crate-type = ["rlib", "staticlib"]

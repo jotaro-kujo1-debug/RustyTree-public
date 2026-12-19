@@ -1,0 +1,14 @@
+[package]
+name = "ourdlls-ntdll"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ntdll"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+ourdlls-common = { path = "../common" }

@@ -1,0 +1,7 @@
+# An idle processor takes a waiting thread without asking whether the
+# thread may run there.
+scenario: x86_64
+fails: scenario
+file: kernel/kcore/thread.rs
+replace:             ga.group == my_group && (ga.mask & my_bit) != 0
+with:             !link.is_null()

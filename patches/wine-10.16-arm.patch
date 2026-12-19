@@ -1,0 +1,41 @@
+--- /tmp/wine-pristine/wine-10.16/dlls/ntdll/unix/security.c	2025-10-03 21:01:38.000000000 +0000
++++ wine-10.16/dlls/ntdll/unix/security.c	2026-12-18 21:18:47.365290057 +0000
+@@ -33,6 +33,8 @@
+ #include "winternl.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
++#include "rustytree_arm.h"
++#include <stdio.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
+ 
+@@ -657,6 +659,18 @@
+         break;
+ 
+     default:
++        {
++            /* RustyTree arm: wakes only at STATUS_NOT_IMPLEMENTED.
++             * Neko local authority answers token identity; unknown
++             * class still returns honest STATUS_NOT_IMPLEMENTED. */
++            unsigned int required = 0, arm_session = 0, arm_integrity = 0;
++            unsigned int arm_status = rustytree_arm_token_identity(
++                STATUS_NOT_IMPLEMENTED, 1, 16384, length,
++                &required, &arm_session, &arm_integrity );
++            fprintf( stderr, "rustytree-arm: wake=%d class=%u arm_status=0x%08x session=%u integrity=%u required=%u\n",
++                     rustytree_arm_wakes( STATUS_NOT_IMPLEMENTED ), class,
++                     arm_status, arm_session, arm_integrity, required );
++        }
+         ERR( "Unhandled token information class %s\n", debugstr_TokenInformationClass(class) );
+         return STATUS_NOT_IMPLEMENTED;
+     }
+--- /tmp/wine-pristine/wine-10.16/dlls/ntdll/Makefile.in	2025-10-03 21:01:38.000000000 +0000
++++ wine-10.16/dlls/ntdll/Makefile.in	2026-12-18 21:18:47.370943762 +0000
+@@ -5,7 +5,7 @@
+ IMPORTS   = $(TOMCRYPT_PE_LIBS) $(MUSL_PE_LIBS)
+ EXTRAINCL = $(TOMCRYPT_PE_CFLAGS)
+ UNIX_CFLAGS  = $(UNWIND_CFLAGS)
+-UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(UNWIND_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS)
++UNIX_LIBS    = /home/hatch/workspace/rustytree-gh/target/release/librustytree_authority.a -ldl -lm $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(UNWIND_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS)
+ 
+ EXTRADLLFLAGS = -nodefaultlibs
+ i386_EXTRADLLFLAGS = -Wl,--image-base,0x7bc00000

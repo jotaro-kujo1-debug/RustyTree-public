@@ -1,0 +1,17 @@
+name: Shell window-position tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [shell-windowpos]
+  workflow_dispatch:
+
+jobs:
+  win32k:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run win32k window lifecycle and SetWindowPos gates
+        run: cargo run --package orakernel --bin win32k-test

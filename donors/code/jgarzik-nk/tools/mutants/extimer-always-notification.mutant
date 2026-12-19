@@ -1,0 +1,8 @@
+# An executive timer allocated without EX_TIMER_NOTIFICATION is left a
+# notification timer: satisfying a wait does not reset it, and a thread
+# that waits again does not wait.
+scenario: aarch64
+fails: ex.timer.wait
+file: kernel/executive/timer.rs
+replace:     timer::initialize(ktimer_slot, u32::from(!kind.notification));
+with:     timer::initialize(ktimer_slot, 0);

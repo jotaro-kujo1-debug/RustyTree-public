@@ -1,0 +1,5 @@
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+# Our DLLs define the same symbols the mingw system import libs provide
+# (GetProcAddress, VirtualAlloc, ...). Our definitions must win.
+rustflags = ["-C", "link-arg=-Wl,--allow-multiple-definition", "-C", "link-arg=-Wl,-u,rust_eh_personality"]

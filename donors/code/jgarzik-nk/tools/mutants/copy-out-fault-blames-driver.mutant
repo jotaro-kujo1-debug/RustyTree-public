@@ -1,0 +1,8 @@
+# A driver is held to the status it completed its request with, not to
+# the final status, which is a fault of the requestor's buffer when the
+# results could not be copied out.
+scenario: x86_64
+fails: io.user.copy-out-fault
+file: kernel/io/file/request.rs
+replace:         let completed = outcome.completed_status;
+with:         let completed = outcome.iosb_status;

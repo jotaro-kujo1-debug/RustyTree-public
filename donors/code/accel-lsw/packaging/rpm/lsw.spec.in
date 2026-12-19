@@ -1,0 +1,49 @@
+%global debug_package %{nil}
+%global _build_id_links none
+%global __strip /bin/true
+%global __provides_exclude_from ^%{_prefix}/lib/lsw/.*$
+%global __requires_exclude ^(@BUNDLED@)
+
+Name:           lsw
+Version:        @VERSION@
+Release:        1%{?dist}
+Summary:        Linux Subsystem for Windows: Windows applications as native windows
+License:        Apache-2.0 AND GPL-2.0-only AND LGPL-2.1-or-later AND Zlib AND BSD-3-Clause AND GPL-3.0-only AND LicenseRef-WinFsp-FLOSS-exception
+URL:            https://github.com/acceleration3/linux-subsystem-windows
+ExclusiveArch:  x86_64
+
+Requires:       libvirt-daemon-driver-qemu
+Requires:       edk2-ovmf
+Requires:       qemu-img
+Requires:       7zip
+Requires:       curl
+Requires:       hicolor-icon-theme
+Requires:       SDL3
+Recommends:     virtiofsd
+Recommends:     polkit
+Recommends:     mesa-vulkan-drivers
+
+%description
+Windows applications as native windows, from a KVM guest with a
+paravirtual GPU that runs the guest's Direct3D, Vulkan, OpenGL and
+OpenCL on the host GPU. LSW sets up the Windows guest itself, under the
+user's own libvirt session (qemu:///session), and carries the patched
+QEMU, DXVK and vkd3d-proton it needs. Shared folders need virtiofsd;
+OpenCL in the guest needs an OpenCL driver on the host.
+
+%prep
+
+%build
+
+%install
+cp -a %{_stage}/usr %{buildroot}/
+
+%files
+%license %{_datadir}/licenses/lsw
+%{_bindir}/lsw-manager
+%{_bindir}/lsw-qemu-system-x86_64
+%{_prefix}/lib/lsw
+%{_datadir}/lsw
+%{_datadir}/applications/lsw-manager.desktop
+%{_datadir}/icons/hicolor/scalable/apps/*
+%{_datadir}/polkit-1/actions/org.lsw.usb-access.policy

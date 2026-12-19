@@ -1,0 +1,21 @@
+name: NK adapter tests
+
+on:
+  pull_request:
+    branches: [main, nk-norn-adapter]
+  push:
+    branches: [nk-puppeteer-serial]
+  workflow_dispatch:
+
+jobs:
+  nk-adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Syntax-check upstream NK puppeteer shim
+        run: python3 -m py_compile tools/nk_puppeteer.py
+      - name: Check nanokrnl NK puppeteer binary
+        run: cargo check --bin nk-puppeteer
+      - name: Run NK adapter and puppeteer unit tests
+        run: cargo test --package orakernel --lib nk_

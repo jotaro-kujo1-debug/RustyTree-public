@@ -1,0 +1,4 @@
+# cargo-unkernel runner pattern: Windows-target test binaries execute
+# inside the Wine translator environment via cargo test itself.
+[target.x86_64-pc-windows-gnu]
+runner = "scripts/cargo-wine-runner.sh"

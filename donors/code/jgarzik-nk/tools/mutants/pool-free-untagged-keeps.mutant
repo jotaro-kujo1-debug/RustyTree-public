@@ -1,0 +1,7 @@
+# ExFreePool returns without freeing: every block a driver frees that
+# way is lost, and nothing says so.
+scenario: x86_64
+fails: ex.pool.variants
+file: kernel/memory/exports/pool_ddi.rs
+occurrence: 2
+remove:     check_free_result(p.addr(), unsafe { free(p.cast()) });

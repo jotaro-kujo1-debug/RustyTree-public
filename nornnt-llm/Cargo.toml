@@ -1,0 +1,22 @@
+[package]
+name = "nornnt-llm"
+version = "0.1.0"
+edition = "2021"
+description = "NornNT cognitive organ: a shared tiny local model (Qwen2.5-Coder 1.5B via Ollama) that a Norn consults on unfamiliar failures. A helper the Norn uses, part of the RustyTree subsystem — not its own system. Std-only; the Norn crates and the NanoKernel core never depend on this crate."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "nornnt_llm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hybrid-norn-test"
+path = "src/bin/hybrid-norn-test.rs"
+
+[[bin]]
+name = "person-norn-test"
+path = "src/bin/person-norn-test.rs"
+
+[dependencies]
+nornnt = { path = "../nornnt" }
+nornnt-mem = { path = "../nornnt-mem" }

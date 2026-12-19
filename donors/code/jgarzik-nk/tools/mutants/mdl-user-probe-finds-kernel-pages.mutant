@@ -1,0 +1,7 @@
+# A user-mode probe of an MDL accepts any mapped page: a driver that
+# locks a requestor's "buffer" in the kernel's half is given it.
+scenario: aarch64
+fails: sioctl.neither
+file: kernel/io/mdl.rs
+replace:     if mode.is_user() && user::frame_of(va).is_none() {
+with:     if false {

@@ -1,0 +1,5 @@
+# A thread is not told which process it belongs to.
+scenario: aarch64
+fails: ps.system
+file: kernel/kcore/thread.rs
+remove:             unsafe { process_field.write(AtomicPtr::new(process.cast())) };

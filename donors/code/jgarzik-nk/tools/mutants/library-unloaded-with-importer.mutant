@@ -1,0 +1,7 @@
+# A library is unloaded as soon as any one of its importers goes, not
+# when the last does: the importers left call into memory that is gone.
+scenario: x86_64
+fails: ldr.lib.counts
+file: lib/pe/modules.rs
+replace:         module.references = module.references.checked_add_signed(by)?;
+with:         module.references = if by < 0 { 0 } else { module.references.checked_add_signed(by)? };

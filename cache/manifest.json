@@ -1,0 +1,14 @@
+{
+ "entries": [
+  {
+   "dependency_hash": "1dcf9424a2cbf96232699fb26b9acff51b95e9bc646cfdc85a8900292ced19c6",
+   "entry_hash": "653e6c4f509f885f50c12967183eccea54e5dd1915de24b7f23d08fbc4573778",
+   "epoch": 1,
+   "file": "charmap-epoch1-7b7ecc597bff.json",
+   "program": "charmap.exe",
+   "record_hash": "7b7ecc597bffceba61343d6260c7bd19c7558b80596182dda9d36770b5063165"
+  }
+ ],
+ "manifest_hash": "79281fbed98ec88cb8d538718f6061cae8746b76d02e81c6701a189380a921fb",
+ "schema": "rt-cache-manifest/1"
+}

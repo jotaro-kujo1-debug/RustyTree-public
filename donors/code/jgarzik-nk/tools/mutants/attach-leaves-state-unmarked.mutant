@@ -1,0 +1,8 @@
+# An attach to the thread's own process leaves the caller's saved state
+# as it was: the detach that follows reads whatever the stack held and
+# takes it for a process to go back to.
+scenario: x86_64
+fails: ps.attach
+file: kernel/process/process.rs
+replace:             proc_slot.write_unaligned(sentinel);
+with:             let _: *mut c_void = sentinel; let _ = proc_slot.read_unaligned();

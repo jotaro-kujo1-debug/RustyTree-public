@@ -1,0 +1,14 @@
+[package]
+name = "ourdlls-kernel32"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "kernel32"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+ourdlls-common = { path = "../common" }

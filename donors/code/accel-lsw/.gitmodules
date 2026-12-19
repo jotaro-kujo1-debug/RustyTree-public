@@ -1,0 +1,6 @@
+[submodule "external/remotewin"]
+	path = external/remotewin
+	url = ../remotewin
+[submodule "external/accel-virt"]
+	path = external/accel-virt
+	url = ../accel-virt

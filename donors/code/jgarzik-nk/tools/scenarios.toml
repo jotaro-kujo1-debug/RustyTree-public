@@ -1,0 +1,2691 @@
+# Boot scenarios: one QEMU run each, judged by tools/judge.py.
+#
+#   arch      x86_64 | aarch64
+#   tier      which runs include it: "gate" (the three gates, each a
+#             selection of the tier, below) or "soak"
+#   paths     list of files, and of directories ending in `/`, whose
+#             change selects the scenario (x86-64, tier "gate"): the code
+#             the scenario is there to prove. Each must exist
+#   smp       guest CPUs (default: $QEMU_SMP, else 4). The harness adds
+#             `cpus=<smp>` to the command line unless the scenario sets it,
+#             and the kernel checks it found that many
+#   cmdline   kernel command line (\NK\cmdline.txt); see kernel/test.rs
+#   expect    "ok" (default), "bugcheck" or "fail"
+#   match     expect = "bugcheck": regular expression the BUGCHECK line
+#             must contain
+#   then      expect = "bugcheck": regular expression a line printed after
+#             the BUGCHECK line must contain (a bugcheck callback's)
+#   must_fail expect = "fail": exactly these tests fail
+#   accel     "tcg": emulate the processor even where the host could run
+#             it directly (x86-64 only; arm64 is always emulated)
+#   disk      "ahci": the machine has a data disk on an AHCI controller
+#             (the one q35 has; one added to arm64's `virt`). It is a raw
+#             file made for each boot, every sector holding a pattern the
+#             kernel can compute (tools/datadisk.py, doc/TESTING.md)
+#   disk_size the disk's size in MiB (default 64)
+#   disk_image  with `disk`, a FAT32 volume in place of the pattern:
+#             "fat32-mbr" or "fat32-gpt", one partition at 1 MiB holding
+#             known files (tools/fatdisk.py)
+#   disk_expect  with `disk`, what the disk must hold after the boot:
+#             "unchanged": every sector its original pattern;
+#             "written": the sectors of the write range the written
+#             pattern, every other sector its original one;
+#             with `disk_image`, "fat-unchanged": fsck.fat finds the
+#             volume clean and its files as they were made
+#   registry  list of names: fixtures/registry-<name>.txt is laid over the
+#             hive too, after registry-overlay.txt
+#   golden    directory in tools/golden/ listing every test and its verdict
+#   canonical true: this run's log and export list are kept as
+#             target/qemu/serial-<arch>.log and exports-<arch>.txt (the
+#             ledger is generated from the latter)
+#
+# `make check` / `check-arm` run the scenario named after the architecture.
+#
+# What each gate boots of the tier "gate" (tools/boot_test.py, `select`):
+#
+#   make gate-fast  `x86_64`, and each x86-64 scenario with `paths` that
+#                   name a file changed since the branch left `updates`.
+#                   A scenario without `paths` is not in this gate
+#   make gate       every x86-64 scenario with expect = "ok"; one that
+#                   expects a bugcheck or a failure only when its `paths`
+#                   name a file changed since this gate last passed, or
+#                   when that is not known (CI): then all of x86-64
+#   make gate-full  every scenario, both architectures
+
+[x86_64]
+arch = "x86_64"
+tier = "gate"
+golden = "x86_64"
+canonical = true
+
+[aarch64]
+arch = "aarch64"
+tier = "gate"
+golden = "aarch64"
+canonical = true
+
+# One processor: nothing may depend on there being others.
+
+[x86_64-smp1]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/", "kernel/arch/x86_64/", "kernel/hal/", "lib/kcore/"]
+smp = 1
+golden = "x86_64"
+
+[aarch64-smp1]
+arch = "aarch64"
+tier = "gate"
+smp = 1
+golden = "aarch64"
+
+# Multi-group processor topology (4 CPUs split into 2 groups x 2 CPUs via
+# Windows-style `groupsize=2`, plus a real >64 CPU 68-vCPU x86-64 boot split
+# into 2 groups x 34 CPUs with default `groupsize=64`).
+
+[x86_64-multigroup]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/smp.rs",
+    "kernel/kcore/ipi.rs",
+    "kernel/kcore/dpc.rs",
+    "kernel/kcore/pcr.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/kinterrupt.rs",
+    "kernel/hal/platform.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/query.rs",
+    "kernel/process/",
+    "kernel/executive/sysinfo.rs",
+    "kernel/executive/sysinfo_ex.rs",
+    "kernel/selftest/smp.rs",
+    "lib/kcore/topology.rs",
+    "lib/kcore/sched.rs",
+]
+smp = 4
+cmdline = "groupsize=2"
+golden = "x86_64"
+
+[aarch64-multigroup]
+arch = "aarch64"
+tier = "gate"
+smp = 4
+cmdline = "groupsize=2"
+golden = "aarch64"
+
+[x86_64-smp68]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/smp.rs",
+    "kernel/kcore/ipi.rs",
+    "kernel/kcore/dpc.rs",
+    "kernel/kcore/pcr.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/hal/platform.rs",
+    "kernel/arch/x86_64/cpu.rs",
+    "kernel/arch/x86_64/smp.rs",
+    "kernel/selftest/smp.rs",
+    "lib/kcore/topology.rs",
+]
+smp = 68
+cmdline = "test=smp.*"
+
+# Kernel APCs on their own: the order of delivery, what holds it back,
+# and a wait interrupted for them and resumed; once on one processor,
+# where the busy thread is only ever ready, not running elsewhere.
+
+[x86_64-ke-apc]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/apc.rs", "kernel/kcore/wait.rs", "kernel/kcore/interrupt.rs", "lib/kcore/apc.rs"]
+cmdline = "test=ke.apc.*"
+
+[x86_64-ke-apc-smp1]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/apc.rs", "kernel/kcore/wait.rs", "kernel/kcore/interrupt.rs", "lib/kcore/apc.rs"]
+smp = 1
+cmdline = "test=ke.apc.*"
+
+[aarch64-ke-apc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=ke.apc.*"
+
+[aarch64-ke-apc-smp1]
+arch = "aarch64"
+tier = "gate"
+smp = 1
+cmdline = "test=ke.apc.*"
+
+# The mount path with nkfs's mount half: a file system registered on the
+# disk queue mounted by a first open, its stream file object's cleanup
+# and close, a create on a 0x6000 stack expansion, a raise across one,
+# and a read split into associated requests; the mount path traced.
+
+[x86_64-io-mount]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/io/", "lib/io/", "kernel/kcore/expand.rs", "kernel/selftest/nkfs_mount.rs"]
+cmdline = "test=io.mount.* trace=mount"
+
+[aarch64-io-mount]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=io.mount.* trace=mount"
+
+# A data disk on the machine changes nothing for a kernel that does not
+# write it: the boot passes, and the disk is as it was made. This is the
+# harness's own proof that the disk is attached, kept and compared.
+
+[x86_64-disk-present]
+arch = "x86_64"
+tier = "gate"
+paths = ["tools/"]
+smp = 1
+cmdline = "test=mm.frames"
+disk = "ahci"
+disk_expect = "unchanged"
+
+[aarch64-disk-present]
+arch = "aarch64"
+tier = "gate"
+smp = 1
+cmdline = "test=mm.frames"
+disk = "ahci"
+disk_expect = "unchanged"
+
+# The soak tier (`make soak`): the whole test list again and again, with
+# other numbers of processors and both ways of running x86-64, on a host
+# given more to do than it can do at once.
+
+[x86_64-soak-smp2]
+arch = "x86_64"
+tier = "soak"
+smp = 2
+golden = "x86_64"
+
+[x86_64-soak-smp3]
+arch = "x86_64"
+tier = "soak"
+smp = 3
+golden = "x86_64"
+
+[x86_64-soak-smp8]
+arch = "x86_64"
+tier = "soak"
+smp = 8
+golden = "x86_64"
+
+[x86_64-soak-smp4]
+arch = "x86_64"
+tier = "soak"
+golden = "x86_64"
+
+[x86_64-soak-smp1]
+arch = "x86_64"
+tier = "soak"
+smp = 1
+golden = "x86_64"
+
+[aarch64-soak-smp2]
+arch = "aarch64"
+tier = "soak"
+smp = 2
+golden = "aarch64"
+
+[aarch64-soak-smp3]
+arch = "aarch64"
+tier = "soak"
+smp = 3
+golden = "aarch64"
+
+[aarch64-soak-smp8]
+arch = "aarch64"
+tier = "soak"
+smp = 8
+golden = "aarch64"
+
+[aarch64-soak-smp4]
+arch = "aarch64"
+tier = "soak"
+golden = "aarch64"
+
+[aarch64-soak-smp1]
+arch = "aarch64"
+tier = "soak"
+smp = 1
+golden = "aarch64"
+
+[x86_64-soak-tcg]
+arch = "x86_64"
+tier = "soak"
+accel = "tcg"
+golden = "x86_64"
+
+[x86_64-soak-tcg-smp8]
+arch = "x86_64"
+tier = "soak"
+accel = "tcg"
+smp = 8
+golden = "x86_64"
+
+# The harness must tell a kernel bug from a pass: a Rust panic and a stray
+# memory access each have to end the boot with a bugcheck. A stray access
+# to kernel memory is Windows' page-fault bugcheck; one to the user half
+# is an access violation nothing handles.
+
+[x86_64-neg-panic]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/debug/",
+    "kernel/kcore/bugcheck.rs",
+    "lib/kcore/bugcheck.rs",
+    "kernel/selftest/neg.rs",
+    "tools/",
+]
+cmdline = "test=neg.panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=4 tid=[1-9][0-9]*$"
+
+[aarch64-neg-panic]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=4 tid=[1-9][0-9]*$"
+
+# A stop before the boot processor has a thread is reported once: the
+# report must not itself stop on the thread that is not there yet, and
+# names no thread.
+[x86_64-neg-early-panic]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/main.rs",
+    "kernel/debug/",
+    "kernel/kcore/unwind.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.early-panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=0 tid=0$"
+
+[aarch64-neg-early-panic]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.early-panic"
+expect = "bugcheck"
+match = "KERNEL PANIC: panicked at kernel/selftest/neg\\.rs"
+then = "^THREAD: pid=0 tid=0$"
+
+[x86_64-neg-fault]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "kernel/kcore/bugcheck.rs",
+    "lib/kcore/bugcheck.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.fault"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[aarch64-neg-fault]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.fault"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[x86_64-neg-direct-ro]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "lib/memory/",
+    "kernel/loader/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.direct-ro"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[aarch64-neg-direct-ro]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.direct-ro"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[x86_64-neg-direct-nx]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "lib/memory/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.direct-nx"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+[aarch64-neg-direct-nx]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.direct-nx"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA"
+
+# The memory manager's data sections, system-cache views and paging
+# I/O, driven as the cache manager drives them over nkfs, the test-only
+# file system: what each paging request looked like, and every page and
+# block given back.
+
+[x86_64-mm-section]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/memory/",
+    "lib/memory/",
+    "kernel/io/paging.rs",
+    "kernel/io/irp.rs",
+    "kernel/io/mdl.rs",
+    "kernel/selftest/nkfs.rs",
+    "kernel/selftest/nkfs_mm.rs",
+]
+cmdline = "test=mm.section trace=mm"
+golden = "x86_64-mm-section"
+
+[aarch64-mm-section]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=mm.section trace=mm"
+golden = "aarch64-mm-section"
+
+# The cache manager over nkfs, called as a file system calls it: cache
+# maps made and deleted, maps and pins, and what each reads and writes.
+
+[x86_64-cc]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cache/",
+    "lib/cache/",
+    "kernel/fsrtl/acquire.rs",
+    "kernel/fsrtl/fastio.rs",
+    "kernel/io/shutdown.rs",
+    "kernel/selftest/nkfs.rs",
+    "kernel/selftest/nkfs_cc.rs",
+]
+cmdline = "test=cc.* trace=cc"
+golden = "x86_64-cc"
+
+[aarch64-cc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=cc.* trace=cc"
+golden = "aarch64-cc"
+
+# Unmapping system address space a mapping does not hold stops the
+# system as Windows does.
+
+[x86_64-neg-unmap-io-space]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/memory/", "lib/memory/", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.unmap-io-space"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
+
+[aarch64-neg-unmap-io-space]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.unmap-io-space"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000DA SYSTEM_PTE_MISUSE"
+
+# A fatal hardware error handed to the HAL (`HalBugCheckSystem`) stops
+# the system with Windows' code for it, the error's source, its record
+# and the machine check's status.
+
+[x86_64-neg-hardware-error]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/hwerror/",
+    "kernel/hal/",
+    "lib/hwerror/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.hardware-error"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000124 WHEA_UNCORRECTABLE_ERROR: KeBugCheckEx \\(parameter 1 0x0000000000000004, parameter 2 0x[0-9a-f]{16}, parameter 3 0x00000000deadbeef, parameter 4 0x0000000012345678\\)"
+
+[aarch64-neg-hardware-error]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.hardware-error"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000124 WHEA_UNCORRECTABLE_ERROR: KeBugCheckEx \\(parameter 1 0x0000000000000004, parameter 2 0x[0-9a-f]{16}, parameter 3 0x00000000deadbeef, parameter 4 0x0000000012345678\\)"
+
+# The low half of the address space is NK's own on both architectures:
+# a null pointer faults, and so does ordinary memory at its physical
+# address, which firmware's map of the low half made readable. One
+# processor for the latter, so that it is the boot processor's low half
+# that is tried: the one that was firmware's.
+
+[x86_64-neg-low-memory]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "kernel/kcore/seh.rs",
+    "kernel/selftest/neg.rs",
+]
+smp = 1
+cmdline = "test=neg.low-memory"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xC0000005"
+
+[aarch64-neg-low-memory]
+arch = "aarch64"
+tier = "gate"
+smp = 1
+cmdline = "test=neg.low-memory"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xC0000005"
+
+[x86_64-neg-null]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/memory/",
+    "kernel/kcore/seh.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.null"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xC0000005"
+
+[aarch64-neg-null]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.null"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xC0000005"
+
+# Running off the kernel stack must be named as that.
+
+[x86_64-neg-stack-overflow]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/memory/stack.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.stack-overflow"
+expect = "bugcheck"
+match = "BUGCHECK: kernel stack overflow"
+
+[aarch64-neg-stack-overflow]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.stack-overflow"
+expect = "bugcheck"
+match = "BUGCHECK: kernel stack overflow"
+
+# So must running off a processor's DPC stack, in a DPC routine.
+
+[x86_64-neg-dpc-stack-overflow]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/memory/stack.rs",
+    "kernel/kcore/dpc.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.dpc-stack-overflow"
+expect = "bugcheck"
+match = "BUGCHECK: kernel stack overflow"
+
+[aarch64-neg-dpc-stack-overflow]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.dpc-stack-overflow"
+expect = "bugcheck"
+match = "BUGCHECK: kernel stack overflow"
+
+# Broken IRQL and locking rules must stop the system, with Windows'
+# bugcheck code where Windows has one.
+
+[x86_64-neg-lock-order]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/spinlock.rs",
+    "kernel/kcore/kspin.rs",
+    "lib/kcore/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.lock-order"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation"
+
+[x86_64-neg-lock-twice]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/spinlock.rs",
+    "kernel/kcore/kspin.rs",
+    "lib/kcore/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.lock-twice"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000F SPIN_LOCK_ALREADY_OWNED"
+
+[x86_64-neg-irql-lower]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/irql.rs",
+    "kernel/arch/x86_64/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.irql-lower"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL"
+
+[x86_64-neg-irql-lifo]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/irql.rs",
+    "lib/kcore/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.irql-lifo"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation: NotInnermost"
+
+[x86_64-neg-seh-live-guard]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/irql.rs",
+    "kernel/selftest/neg.rs",
+    "kernel/selftest/except.rs",
+]
+cmdline = "test=neg.seh-live-guard"
+expect = "bugcheck"
+match = "uncovered thread RAII guard"
+
+[aarch64-neg-irql-lifo]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.irql-lifo"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation: NotInnermost"
+
+[aarch64-neg-seh-live-guard]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-live-guard"
+expect = "bugcheck"
+match = "uncovered thread RAII guard"
+
+[aarch64-neg-lock-order]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.lock-order"
+expect = "bugcheck"
+match = "BUGCHECK: lock order violation"
+
+[aarch64-neg-lock-twice]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.lock-twice"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000F SPIN_LOCK_ALREADY_OWNED"
+
+[aarch64-neg-irql-lower]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.irql-lower"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL"
+
+# And a failing test must fail the run.
+
+[x86_64-known-bad]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/test.rs",
+    "lib/selftest/",
+    "kernel/selftest/neg.rs",
+    "tools/",
+]
+cmdline = "test=meta.fail"
+expect = "fail"
+must_fail = ["meta.fail"]
+
+[aarch64-known-bad]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=meta.fail"
+expect = "fail"
+must_fail = ["meta.fail"]
+
+# A processor that goes missing must fail a test: tell the kernel the
+# machine has three while QEMU gives it four.
+
+[x86_64-wrong-cpus]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/hal/",
+    "kernel/kcore/smp.rs",
+    "lib/hal/",
+    "lib/kcore/topology.rs",
+    "tools/",
+]
+smp = 4
+cmdline = "test=hal.cpus cpus=3"
+expect = "fail"
+must_fail = ["hal.cpus"]
+
+[aarch64-wrong-cpus]
+arch = "aarch64"
+tier = "gate"
+smp = 4
+cmdline = "test=hal.cpus cpus=3"
+expect = "fail"
+must_fail = ["hal.cpus"]
+
+[x86_64-neg-cpu-stuck]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/smp.rs",
+    "kernel/kcore/ipi.rs",
+    "kernel/kcore/time.rs",
+    "kernel/arch/x86_64/",
+]
+cmdline = "test=neg.cpu-stuck"
+expect = "bugcheck"
+match = "BUGCHECK: processor 1 did not answer an interprocessor interrupt"
+
+[aarch64-neg-cpu-stuck]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.cpu-stuck"
+expect = "bugcheck"
+match = "BUGCHECK: processor 1 did not answer an interprocessor interrupt"
+
+[x86_64-neg-dpc-watchdog]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/dpc.rs", "kernel/kcore/time.rs"]
+cmdline = "test=neg.dpc-watchdog dpc-limit=32"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000133 DPC_WATCHDOG_VIOLATION"
+
+[aarch64-neg-dpc-watchdog]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.dpc-watchdog dpc-limit=32"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000133 DPC_WATCHDOG_VIOLATION"
+
+[x86_64-neg-wait-at-dispatch]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/wait.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/dpc.rs",
+    "lib/kcore/",
+]
+cmdline = "test=neg.wait-at-dispatch"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL: a wait that must block at IRQL 2"
+
+[x86_64-neg-wait-in-dpc]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/wait.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/dpc.rs",
+    "lib/kcore/",
+]
+cmdline = "test=neg.wait-in-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a DPC routine waited"
+
+[aarch64-neg-wait-at-dispatch]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.wait-at-dispatch"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL: a wait that must block at IRQL 2"
+
+[aarch64-neg-wait-in-dpc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.wait-in-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a DPC routine waited"
+
+# A DPC routine that lowers the IRQL can begin a wait; the thread switch
+# would leave the thread on the processor's DPC stack, and is refused.
+
+[x86_64-neg-switch-in-dpc]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/wait.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/dpc.rs",
+    "lib/kcore/",
+]
+cmdline = "test=neg.switch-in-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a thread switch"
+
+[aarch64-neg-switch-in-dpc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.switch-in-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000B8 ATTEMPTED_SWITCH_FROM_DPC: a thread switch"
+
+[x86_64-neg-mutex-held-at-exit]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/mutex.rs", "kernel/kcore/thread.rs", "kernel/process/"]
+cmdline = "test=neg.mutex-held-at-exit"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000004E THREAD_TERMINATE_HELD_MUTEX"
+
+[aarch64-neg-mutex-held-at-exit]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.mutex-held-at-exit"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000004E THREAD_TERMINATE_HELD_MUTEX"
+
+[x86_64-neg-work-bad-irql]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/executive/work.rs"]
+cmdline = "test=neg.work-bad-irql"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000E1 WORKER_THREAD_RETURNED_AT_BAD_IRQL"
+
+[aarch64-neg-work-bad-irql]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.work-bad-irql"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000E1 WORKER_THREAD_RETURNED_AT_BAD_IRQL"
+
+[x86_64-neg-information-overstated]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/io/"]
+cmdline = "test=neg.information-overstated"
+expect = "bugcheck"
+match = "BUGCHECK: a driver completed a buffered request with Information=0x40"
+
+[aarch64-neg-information-overstated]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.information-overstated"
+expect = "bugcheck"
+match = "BUGCHECK: a driver completed a buffered request with Information=0x40"
+
+# A dispatch routine returns success for a create request it has not
+# completed.
+
+[x86_64-neg-create-not-completed]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/io/"]
+cmdline = "test=neg.create-not-completed"
+expect = "bugcheck"
+match = "BUGCHECK: a driver's dispatch routine at ntoskrnl.exe\\+0x[0-9a-f]+ returned 0x0 for a create request it had not completed"
+
+[aarch64-neg-create-not-completed]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.create-not-completed"
+expect = "bugcheck"
+match = "BUGCHECK: a driver's dispatch routine at ntoskrnl.exe\\+0x[0-9a-f]+ returned 0x0 for a create request it had not completed"
+
+[x86_64-neg-smap-violation]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/arch/x86_64/", "kernel/memory/user.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.smap-violation"
+expect = "bugcheck"
+match = "BUGCHECK: SMAP violation: kernel access to user address 0x00007ffffffec000"
+
+[aarch64-neg-smap-violation]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.smap-violation"
+expect = "bugcheck"
+match = "BUGCHECK: PAN violation: kernel access to user address 0x00007ffffffec000"
+
+[x86_64-neg-seh-undo-blessing]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/seh.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.seh-undo-blessing"
+expect = "bugcheck"
+match = "BUGCHECK: seh::drop_on_unwind"
+
+[x86_64-neg-seh-raise-guard]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/seh.rs", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.seh-raise-guard"
+expect = "bugcheck"
+match = "BUGCHECK: seh::raise"
+
+[x86_64-neg-breakpoint]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
+    "kernel/arch/x86_64/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.breakpoint"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0x80000003"
+
+[x86_64-debugger-breakpoint]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
+    "kernel/arch/x86_64/",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.breakpoint debug=on"
+
+[aarch64-neg-breakpoint]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.breakpoint"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0x80000003"
+
+[aarch64-debugger-breakpoint]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.breakpoint debug=on"
+
+# Microsoft's event sample breaks into the debugger as it starts. With
+# no debugger Windows stops with bugcheck 0x7E (oracle/event.txt); so
+# must NK, at the same step.
+
+[x86_64-oracle-event]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
+    "kernel/arch/x86_64/",
+    "lib/oracle/",
+    "oracle/",
+]
+cmdline = "test=oracle.event"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0x80000003"
+
+[aarch64-oracle-event]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.event"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0x80000003"
+
+# The same sample with a debugger attached that says go: it runs, and
+# must do what it does on Windows (oracle/event-debug.txt).
+
+[x86_64-oracle-event-debug]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/debug/",
+    "kernel/kcore/seh.rs",
+    "kernel/arch/x86_64/",
+    "lib/oracle/",
+    "oracle/",
+]
+cmdline = "test=oracle.event-debug debug=on"
+
+[aarch64-oracle-event-debug]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.event-debug debug=on"
+
+# Kernel code that closes a kernel handle protected from close stops
+# the system, as on Windows; user mode is refused with a status.
+
+[x86_64-neg-protected-close]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/object/", "lib/object/", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.protected-close"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000093 INVALID_KERNEL_HANDLE"
+
+[aarch64-neg-protected-close]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.protected-close"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000093 INVALID_KERNEL_HANDLE"
+
+# A routine exported as a trap (trap_list! in kernel/export/mod.rs) stops the system
+# naming itself when called through the address an import of it binds to.
+
+[x86_64-neg-trap]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/export/", "kernel/selftest/neg.rs"]
+cmdline = "test=neg.trap"
+expect = "bugcheck"
+match = "BUGCHECK: IoAssignResources: NK does not implement this routine"
+
+[aarch64-neg-trap]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.trap"
+expect = "bugcheck"
+match = "BUGCHECK: IoAssignResources: NK does not implement this routine"
+
+# FsRtlTeardownPerStreamContexts stops the system at a list of contexts
+# whose links do not lead back, as Windows' fast fail does.
+
+[x86_64-neg-stream-context-list]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/fsrtl/mod.rs"]
+cmdline = "test=neg.stream-context-list"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts"
+
+[aarch64-neg-stream-context-list]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.stream-context-list"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000139 KERNEL_SECURITY_CHECK_FAILURE: the stream contexts"
+
+# A driver's KeBugCheckEx stops the system with its code and parameters.
+# A stop calls the bugcheck callbacks Windows calls on a system that
+# writes no crash dump, and the last of them says what was called.
+
+[x86_64-neg-bugcheck-ex]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/bugcheck.rs", "lib/kcore/bugcheck.rs"]
+cmdline = "test=neg.bugcheck-ex"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(parameter 1 0x0000000000000011, parameter 2 0x0000000000000022, parameter 3 0x0000000000000033, parameter 4 0xfffff88000000044\\)"
+
+[aarch64-neg-bugcheck-ex]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.bugcheck-ex"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(parameter 1 0x0000000000000011, parameter 2 0x0000000000000022, parameter 3 0x0000000000000033, parameter 4 0xfffff88000000044\\)"
+
+[x86_64-neg-bugcheck-callback]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/kcore/bugcheck.rs", "lib/kcore/bugcheck.rs"]
+cmdline = "test=neg.bugcheck-callback"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(parameter 1 0x0000000000001001,"
+then = "^NK-STOP-CALLBACK reserved1=2 order=21 triage=1 finished=3 wrong=0 others=0$"
+
+[aarch64-neg-bugcheck-callback]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.bugcheck-callback"
+expect = "bugcheck"
+match = "BUGCHECK: 0x000000E2 MANUALLY_INITIATED_CRASH: KeBugCheckEx \\(parameter 1 0x0000000000001001,"
+then = "^NK-STOP-CALLBACK reserved1=2 order=21 triage=1 finished=3 wrong=0 others=0$"
+
+# A trace provider unregistered twice stops the system: the second
+# handle is no registration.
+
+[x86_64-neg-etw-unregister-twice]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/tracing/", "lib/tracing/"]
+cmdline = "test=neg.etw-unregister-twice"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000011D EVENT_TRACING_FATAL_ERROR: KeBugCheckEx \\(parameter 1 0x0000000000000004,"
+
+[aarch64-neg-etw-unregister-twice]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.etw-unregister-twice"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000011D EVENT_TRACING_FATAL_ERROR: KeBugCheckEx \\(parameter 1 0x0000000000000004,"
+
+# An exception no handler takes stops the system with Windows' bugcheck
+# for where it was raised: in a system thread, in a system service made
+# for user mode (the exception's code not widened with its sign), in a
+# DPC routine, whose exception is not offered to the code the DPC
+# interrupted.
+
+[x86_64-neg-seh-thread]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+]
+cmdline = "test=neg.seh-thread"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B21 \\(parameter 1 0xffffffffe04e4b21\\)"
+
+[x86_64-neg-seh-service]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+]
+cmdline = "test=neg.seh-service"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000003B SYSTEM_SERVICE_EXCEPTION: 0xE04E4B22 \\(parameter 1 0x00000000e04e4b22\\)"
+
+[x86_64-neg-seh-dpc]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+]
+cmdline = "test=neg.seh-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B23 \\(parameter 1 0xffffffffe04e4b23\\)"
+
+[aarch64-neg-seh-thread]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-thread"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B21 \\(parameter 1 0xffffffffe04e4b21\\)"
+
+[aarch64-neg-seh-service]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-service"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000003B SYSTEM_SERVICE_EXCEPTION: 0xE04E4B22 \\(parameter 1 0x00000000e04e4b22\\)"
+
+[aarch64-neg-seh-dpc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B23 \\(parameter 1 0xffffffffe04e4b23\\)"
+
+# A function with no unwind entry between a raise and a willing handler
+# stops the system, named: never a guess at its frame.
+
+[x86_64-neg-seh-no-entry]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+]
+cmdline = "test=neg.seh-no-entry"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B24 .*the stack cannot be searched: ntoskrnl\\.exe\\+0x[0-9a-f]+ has no unwind entry"
+
+[aarch64-neg-seh-no-entry]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-no-entry"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B24 .*the stack cannot be searched: ntoskrnl\\.exe\\+0x[0-9a-f]+ has no unwind entry"
+
+# A memory fault that is no exception on Windows is none here, whatever
+# `__try` surrounds it: on a kernel address, and at DISPATCH_LEVEL.
+
+[x86_64-neg-seh-kernel-fault]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+]
+cmdline = "test=neg.seh-kernel-fault"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA: 0x[0-9A-F]{8} \\(parameter 1 0xfffff88[0-9a-f]{9}, parameter 2 0x0\\)"
+
+[x86_64-neg-seh-fault-at-dispatch]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+]
+cmdline = "test=neg.seh-fault-at-dispatch"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL: 0x00008000 .*at IRQL 2"
+
+[aarch64-neg-seh-kernel-fault]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-kernel-fault"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA: 0x[0-9A-F]{8} \\(parameter 1 0xfffff88[0-9a-f]{9}, parameter 2 0x0\\)"
+
+[aarch64-neg-seh-fault-at-dispatch]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=neg.seh-fault-at-dispatch"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000000A IRQL_NOT_LESS_OR_EQUAL: 0x00008000 .*at IRQL 2"
+
+# The conformance driver nkc-seh-fatal: each request stops Windows
+# (oracle/nkc-seh-fatal-*.txt) with the bugcheck for where its exception
+# was raised, or for the fault that is no exception. NK must stop the
+# same way at the same step; arm64 is held to the x86-64 recording.
+
+[x86_64-oracle-nkc-seh-fatal-dispatch]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+    "oracle/",
+]
+cmdline = "test=oracle.nkc-seh-fatal-dispatch"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000003B SYSTEM_SERVICE_EXCEPTION: 0xE04E4B11 \\(parameter 1 0x00000000e04e4b11\\)"
+
+[aarch64-oracle-nkc-seh-fatal-dispatch]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.nkc-seh-fatal-dispatch"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000003B SYSTEM_SERVICE_EXCEPTION: 0xE04E4B11 \\(parameter 1 0x00000000e04e4b11\\)"
+
+[x86_64-oracle-nkc-seh-fatal-work]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+    "oracle/",
+]
+cmdline = "test=oracle.nkc-seh-fatal-work"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B12 \\(parameter 1 0xffffffffe04e4b12\\)"
+
+[aarch64-oracle-nkc-seh-fatal-work]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.nkc-seh-fatal-work"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B12 \\(parameter 1 0xffffffffe04e4b12\\)"
+
+[x86_64-oracle-nkc-seh-fatal-dpc]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+    "oracle/",
+]
+cmdline = "test=oracle.nkc-seh-fatal-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B13 \\(parameter 1 0xffffffffe04e4b13\\)"
+
+[aarch64-oracle-nkc-seh-fatal-dpc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.nkc-seh-fatal-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B13 \\(parameter 1 0xffffffffe04e4b13\\)"
+
+[x86_64-oracle-nkc-seh-fatal-kernel-read]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+    "oracle/",
+]
+cmdline = "test=oracle.nkc-seh-fatal-kernel-read"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA: 0x4E4B0000 \\(parameter 1 0xfffff7804e4b0000, parameter 2 0x0\\)"
+
+[aarch64-oracle-nkc-seh-fatal-kernel-read]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.nkc-seh-fatal-kernel-read"
+expect = "bugcheck"
+match = "BUGCHECK: 0x00000050 PAGE_FAULT_IN_NONPAGED_AREA: 0x4E4B0000 \\(parameter 1 0xfffff7804e4b0000, parameter 2 0x0\\)"
+
+[x86_64-oracle-nkc-seh-fatal-thread]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+    "oracle/",
+]
+cmdline = "test=oracle.nkc-seh-fatal-thread"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B15 \\(parameter 1 0xffffffffe04e4b15\\)"
+
+[aarch64-oracle-nkc-seh-fatal-thread]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.nkc-seh-fatal-thread"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000007E SYSTEM_THREAD_EXCEPTION_NOT_HANDLED: 0xE04E4B15 \\(parameter 1 0xffffffffe04e4b15\\)"
+
+# A DPC routine of nkc-cross raises while the thread that queued the DPC
+# is inside a __try: the exception is the DPC's, nothing handles it, and
+# NK stops as Windows did.
+
+[x86_64-oracle-nkc-cross-dpc]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/kcore/seh.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/arch/x86_64/",
+    "lib/unwind/",
+    "kernel/kcore/dpc.rs",
+    "oracle/",
+]
+cmdline = "test=oracle.nkc-cross-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B41 \\(parameter 1 0xffffffffe04e4b41\\)"
+
+[aarch64-oracle-nkc-cross-dpc]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=oracle.nkc-cross-dpc"
+expect = "bugcheck"
+match = "BUGCHECK: 0x0000001E KMODE_EXCEPTION_NOT_HANDLED: 0xE04E4B41 \\(parameter 1 0xffffffffe04e4b41\\)"
+
+# Microsoft's storage stack on the machine's AHCI controller and disk.
+
+[x86_64-storage]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=stor.load without=partmgr.sys"
+registry = ["storage"]
+disk = "ahci"
+disk_expect = "written"
+
+# The same stack above a bus driver of the test's own, which enumerates
+# the controller in place of pci.sys (doc/TESTING.md).
+
+[x86_64-storage-direct]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=stor.direct without=pci.sys,partmgr.sys"
+registry = ["storage"]
+disk = "ahci"
+disk_expect = "written"
+
+# And on one processor: the interrupt, its DPC and the threads that
+# wait for them share it.
+
+[x86_64-storage-direct-smp1]
+arch = "x86_64"
+tier = "gate"
+smp = 1
+cmdline = "test=stor.direct without=pci.sys,partmgr.sys"
+registry = ["storage"]
+disk = "ahci"
+disk_expect = "written"
+
+# Microsoft's partition manager over the same stack, on a disk holding a
+# FAT32 volume: partmgr.sys reads the MBR and answers for the disk.
+
+[x86_64-volumes-partmgr]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=vol.partmgr"
+registry = ["storage"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# And the volume manager: volmgr.sys makes a volume of the partition,
+# volume.sys serves it.
+
+[x86_64-volumes-volmgr]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=vol.volume"
+registry = ["storage", "volumes"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# And the mount manager: mountmgr.sys names the volume and, from its
+# reinitialisation routine, gives it C:.
+
+[x86_64-volumes-mountmgr]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=vol.mount"
+registry = ["storage", "volumes", "mount"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# The same on a disk with a GUID partition table.
+
+[x86_64-volumes-gpt]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=vol.mount"
+registry = ["storage", "volumes", "mount"]
+disk = "ahci"
+disk_image = "fat32-gpt"
+disk_expect = "fat-unchanged"
+
+# Microsoft's FAT file system: fastfat.sys starts with the boot drivers
+# and mounts the volume mountmgr.sys names C: on the first open of a
+# file there; the host's files read back as written.
+
+[x86_64-fat-volume]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=fat.read"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# And writing through it: a new file over a hole and across two of the
+# cache manager's views, rewritten in part, cut short and flushed; a
+# file renamed and one deleted. The host checks the image afterwards.
+
+[x86_64-fat-write]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=fat.write"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-written"
+
+# The same writes on the disk with a GUID partition table.
+
+[x86_64-fat-write-gpt]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=fat.write"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+
+# A file written and closed without a flush: only the lazy writer, or
+# the cache manager's flush at shutdown, writes it to the disk.
+
+[x86_64-fat-lazy]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=fat.lazy"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-lazy"
+
+# Real disk-backed paging file (NtCreatePagingFile) over fastfat.sys:
+# swaps 4 MiB of anonymous private user pages out to C:\PAGEFILE.SYS in
+# contiguous clusters, reclaims RAM, faults them back in bit-exact, and
+# verifies fsck.fat clean + non-zero swapped data on disk.
+
+[x86_64-mm-pagefile]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/memory/", "lib/memory/", "kernel/fsrtl/", "kernel/io/", "kernel/cache/", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+cmdline = "test=fat.pagefile"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-pagefile"
+
+# Live FsRtl integration proof over unmodified fastfat.sys: Level 1 oplock
+# grant/break/ack, directory change notification (NtNotifyChangeDirectoryFile),
+# blocking byte-range lock wait + unlock wakeup, stack-overflow workers, and
+# KeAllocateCalloutStackEx + >32 KiB callout stack expansion.
+
+[x86_64-fat-fsrtl]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/fsrtl/", "lib/fsrtl/", "kernel/kcore/expand.rs", "kernel/memory/stack.rs", "kernel/io/", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.fsrtl"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-fsrtl"
+
+# File system recognizer (fs_rec.sys) with Fastfat configured as demand-start:
+# opening C:\hello.txt triggers STATUS_FS_DRIVER_REQUIRED ->
+# IRP_MN_LOAD_FILE_SYSTEM -> ZwLoadDriver(Fastfat) -> fastfat mount & read.
+
+[x86_64-fs-rec]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/io/fs.rs", "kernel/io/service.rs", "lib/io/mount.rs", "fixtures/registry-fsrec.txt", "kernel/selftest/fat.rs"]
+cmdline = "test=fat.fsrec"
+registry = ["storage", "volumes", "mount", "fsrec"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# Live unmodified clfs.sys + fltmgr.sys + fastfat.sys + Kernel Transaction
+# Manager (KTM) 2PC commit & vote-abort proof.
+
+[x86_64-clfs-ktm]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/transaction/", "lib/transaction/", "lib/ntabi/clfs.rs", "kernel/kcore/seh.rs", "kernel/kcore/queue.rs", "kernel/rtl/avl.rs", "fixtures/registry-clfs.txt", "kernel/selftest/fat.rs", "tools/fatdisk.py"]
+cmdline = "test=fat.clfs_ktm"
+registry = ["storage", "volumes", "mount", "fat", "clfs"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-clfs-ktm"
+
+# fastfat.sys started with pcw.sys, cng.sys and ksecdd.sys, as on
+# Windows: its reinitialisation routine runs EFS initialisation and
+# creates \EFSInitEvent, and C: mounts and reads cleanly.
+
+[x86_64-fat-efs]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=fat.efs"
+registry = ["storage", "volumes", "mount", "fat", "crypto"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# Microsoft's kernel cryptography and security drivers start as boot
+# drivers, as on Windows: pcw.sys, cng.sys, then ksecdd.sys, which
+# opens \Device\CNG and registers performance counters with pcw.sys.
+
+[x86_64-crypto-boot]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/registry-crypto.txt"]
+cmdline = "test=crypto.boot"
+registry = ["crypto"]
+
+# Microsoft's inbox NVMe miniport (stornvme.sys) on QEMU's PCIe NVMe
+# controller with a GPT FAT32 volume: verifies NVMe PCI ancestry, reads
+# known files, and persists bounded writes verified offline by fatdisk.py.
+
+[x86_64-nvme-fat]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=nvme.load"
+registry = ["storage", "nvme", "volumes", "mount", "fat"]
+disk = "nvme"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+
+# Microsoft's inbox KMDF runtime (wdfldr.sys, wdf01000.sys, sleepstudyhelper.sys)
+# running Microsoft's WDK Echo (AutoSync) sample driver on ROOT\ECHO\0000:
+# verifies standard PnP root enumeration, device interface creation, and two
+# distinct write/read echo round-trips.
+
+[x86_64-kmdf-echo]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=echo.load"
+registry = ["kmdf", "echo"]
+
+# Microsoft's inbox serial.sys (+ serenum.sys upper filter) on a secondary
+# ISA 16550 UART (COM2, 0x2F8) enumerated beneath the ICH9 LPC/ISA bridge
+# (msisadrv.sys, KMDF), verifying COM1 (0x3F8) remains NK's log port and
+# bidirectional transfer matches the host socket peer.
+
+[x86_64-serial]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=serial.load"
+registry = ["storage", "kmdf", "serial"]
+serial2 = true
+
+# Microsoft's inbox USB 3.0 (usbxhci.sys, ucx01000.sys, usbhub3.sys, usbd.sys)
+# and HID keyboard (hidusb.sys, hidclass.sys, hidparse.sys, kbdhid.sys,
+# kbdclass.sys) stack on QEMU qemu-xhci with host-driven QMP hotplug:
+# empty boot -> device_add usb-kbd -> seq1 keys -> device_del with in-flight
+# read -> reattach -> distinct seq2 keys.
+
+[x86_64-usb-kbd-hotplug]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=usb.boot"
+registry = ["storage", "crypto", "kmdf", "usb"]
+usb = "xhci"
+hotplug = true
+
+# Integrated Phase 5 QEMU q35 boot: NVMe GPT FAT32 read + writeback verified
+# offline by fatdisk.py, COM2 serial (msisadrv + serial + serenum) with host
+# socket peer, and xHCI USB 3.0 + HID keyboard hotplug (attach, seq1, unplug
+# with in-flight read, reattach, seq2) in one boot.
+
+[x86_64-phase5-q35]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/", "lib/", "boot/", "fixtures/"]
+cmdline = "test=phase5.nvme"
+registry = ["storage", "nvme", "volumes", "mount", "fat", "crypto", "kmdf", "serial", "usb"]
+disk = "nvme"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+usb = "xhci"
+hotplug = true
+serial2 = true
+
+# Phase 6 user-mode proof: unmodified Microsoft ntdll.dll (10.0.19041.1949)
+# initializes and executes NK's in-tree native user-mode test binary (nkt.exe)
+# from a GPT FAT32 system partition (\SystemRoot\System32\).
+
+[x86_64-user-nkt]
+arch = "x86_64"
+tier = "gate"
+tcg_no_smap = true
+paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/completion.rs", "kernel/syscall/", "kernel/selftest/user.rs", "user/"]
+cmdline = "test=user.nkt"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
+# Table-driven hostile Ring 3 system-call storm: invokes all 471 NT services
+# (plus shadow and out-of-range numbers) with adversarial pointers, lengths,
+# handles, and a concurrent Ring 3 mutator thread flipping shared input buffers.
+[x86_64-syscall-storm]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/arch/x86_64/",
+    "kernel/syscall/",
+    "kernel/memory/",
+    "kernel/object/",
+    "kernel/process/",
+    "kernel/security/",
+    "kernel/registry/",
+    "kernel/io/",
+    "kernel/executive/",
+    "kernel/alpc/",
+    "kernel/tracing/",
+    "kernel/power/",
+    "kernel/transaction/",
+    "kernel/pnp/",
+    "kernel/selftest/user.rs",
+    "user/nkt/",
+]
+cmdline = "test=user.syscall-storm"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
+# Phase 6 user-mode proof: unmodified Microsoft autochk.exe (10.0.19041.1266)
+# runs against a clean FAT32 GPT system partition and reports clean.
+
+[x86_64-autochk-clean]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/", "kernel/object/", "kernel/syscall/", "kernel/selftest/user.rs"]
+cmdline = "test=user.autochk.clean"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
+# Phase 6 user-mode proof: unmodified Microsoft autochk.exe repairs a
+# host-corrupted second FAT32 partition (dirty bit + orphan cluster chain)
+# and host verifies BOOTEX.LOG + fsck.fat clean.
+
+[x86_64-autochk-dirty]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/arch/x86_64/", "kernel/memory/", "kernel/process/", "kernel/kcore/", "kernel/executive/tp.rs", "kernel/io/", "kernel/object/", "kernel/syscall/", "kernel/selftest/user.rs"]
+cmdline = "test=user.autochk.dirty"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-autochk-dirty-gpt"
+disk_expect = "autochk-dirty"
+
+# Ring 3 unregistered SSDT contract: unimplemented in-range SSDT slots
+# return STATUS_NOT_IMPLEMENTED without bugchecking the kernel, and out-of-range
+# indices return STATUS_INVALID_SYSTEM_SERVICE.
+
+[x86_64-neg-svc-trap]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/arch/x86_64/user.rs", "kernel/syscall/", "kernel/selftest/user.rs"]
+cmdline = "test=user.svc_trap"
+
+[aarch64-neg-svc-trap]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=user.svc_trap"
+
+# Phase 6 low-memory proof: 72 MiB RW + RO mapped data-file views backed by
+# \Device\NkFsLarge inside a memory-constrained VM prove working-set trimming,
+# mapped-page writer flushing without explicit NtFlushVirtualMemory, and
+# standby reclaim with zero data corruption and zero leaks.
+
+[x86_64-user-lowmem]
+arch = "x86_64"
+tier = "gate"
+paths = ["kernel/memory/writer.rs", "kernel/memory/trim.rs", "kernel/memory/view.rs", "kernel/memory/pfn.rs", "kernel/selftest/nkfs.rs", "kernel/selftest/user.rs"]
+memory = "100M"
+cmdline = "test=user.lowmem"
+
+# Hardening regression suite proving PreviousMode access checks, Ring 3 trap
+# safety & NtContinue validation, IDT DPL=3 gates, bounded buffered I/O,
+# sparse sections, checked arithmetic, PFN pinning, dirty-bit preservation,
+# fault-vs-unmap concurrency, kernel stack-guard growth, multi-thread
+# NtTerminateProcess teardown + handle close, exact-slot inheritance, and
+# persisted set/query info classes.
+
+[x86_64-user-hardening]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/alpc/",
+    "kernel/arch/x86_64/",
+    "kernel/registry/",
+    "kernel/io/",
+    "kernel/memory/",
+    "kernel/object/",
+    "kernel/process/",
+    "kernel/security/",
+    "kernel/selftest/hardening.rs",
+    "lib/alpc/",
+    "lib/memory/pfn.rs",
+    "lib/object/handles.rs",
+]
+cmdline = "test=user.hardening"
+
+# Phase 7 Stage 1 proof: Microsoft's inbox NDIS 6.x wrapper (ndis.sys),
+# NetIO subsystem (netio.sys), and Intel PRO/1000 MT NDIS 6.0 miniport
+# (e1g6032e.sys) on QEMU's e1000 NIC (PCI\VEN_8086&DEV_100E).
+
+[x86_64-net-ndis]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "boot/",
+    "fixtures/registry-net.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=net.ndis.boot"
+registry = ["storage", "crypto", "net"]
+nic = "e1000"
+net_peer = "ndis-echo"
+
+[x86_64-net-tcpip]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "boot/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=net.tcpip.boot"
+registry = ["storage", "crypto", "net", "tcpip"]
+nic = "e1000"
+net_peer = "tcpip-peer"
+
+# Phase 8 Session Manager proof: unmodified Windows 10 22H2 smss.exe boots
+# from a disk-backed REGF hive on FAT32, executes BootExecute, flushes the
+# SYSTEM hive with Windows 10 .LOG1/.LOG2 HvLE transaction logs, sets up
+# \SmApiPort + \Sessions\0 + \GLOBAL?? DOS devices + system environment, and
+# spawns nkt.exe --sm-subsys which completes a live \SmApiPort ALPC handshake.
+
+[x86_64-smss]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/alpc/",
+    "kernel/registry/",
+    "kernel/process/",
+    "kernel/object/",
+    "kernel/security/",
+    "kernel/syscall/",
+    "kernel/selftest/user.rs",
+    "lib/alpc/",
+    "lib/registry/",
+    "lib/ntabi/alpc.rs",
+    "user/nkt/",
+    "fixtures/registry-smss.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+]
+cmdline = "test=user.smss"
+registry = ["storage", "volumes", "mount", "fat", "smss"]
+disk = "ahci"
+disk_image = "fat32-smss-gpt"
+disk_expect = "smss-hive"
+
+# Phase 11 self-test-free OS release boot proof: nkkrnl built with
+# `--no-default-features` (zero selftest code compiled in) boots directly into
+# unmodified Windows 10 smss.exe -> autochk.exe -> nkt.exe --sm-subsys ->
+# NtShutdownSystem(ShutdownPowerOff) with clean ACPI power-off and verified
+# on-disk hive/transcript state.
+
+[x86_64-os-boot]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+expect = "os-boot"
+paths = [
+    "kernel/main.rs",
+    "kernel/Cargo.toml",
+    "kernel/process/",
+    "user/nkt/",
+    "tools/mkesp.py",
+    "tools/judge.py",
+]
+registry = ["storage", "volumes", "mount", "fat", "smss"]
+disk = "ahci"
+disk_image = "fat32-smss-gpt"
+disk_expect = "smss-hive"
+
+# Self-test-free OS release kernel (`--no-default-features`) exercising driver
+# load, FAT32 mount, unmodified ntdll.dll, VM/sections/sync/threads/VEH/OB/
+# process-spawn directly via nkt.exe.
+
+[x86_64-os-nkt]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+tcg_no_smap = true
+expect = "os-boot"
+paths = [
+    "kernel/main.rs",
+    "kernel/process/",
+    "kernel/memory/",
+    "kernel/object/",
+    "kernel/io/",
+    "kernel/registry/",
+    "kernel/syscall/",
+    "user/nkt/",
+]
+cmdline = "init=\\SystemRoot\\System32\\nkt.exe"
+registry = ["storage", "volumes", "mount", "fat"]
+disk = "ahci"
+disk_image = "fat32-sys-gpt"
+disk_expect = "sys-clean"
+
+# Phase 9 Win32 base proof: unmodified Windows 10 22H2 smss.exe -> csrss.exe
+# (csrsrv + basesrv, no winsrv) -> wininit.exe -> detached cmd.exe proofs
+# (`ver`, `echo`/`dir`/`type`, `kernel32!CreateProcessW` `cmd /c ver`, `exit 7`).
+# Requires WinVM-extracted `cmd.exe.mui` / `locale.nls` / `SortDefault.nls`
+# (`python3 tools/extract_winvm_data.py`); skips cleanly when absent unless
+# `NK_REQUIRE_WINVM=1` is set for strict milestone proof runs.
+
+[x86_64-win32-cmd]
+arch = "x86_64"
+tier = "gate"
+tcg_no_smap = true
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkwin/",
+    "fixtures/registry-win32.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/extract_winvm_data.py",
+]
+cmdline = "test=user.win32.cmd"
+registry = ["storage", "volumes", "mount", "fat", "win32"]
+disk = "ahci"
+disk_image = "fat32-win32-gpt"
+disk_expect = "win32-cmd"
+allow_skip = "winvm"
+
+# Phase 9 Stage 3 / Phase 11 Stage 4 dual-stack userspace networking proof:
+# unmodified Windows 10 22H2 ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll
+# over afd.sys + tcpip.sys + e1g6032e.sys proving loopback and external IPv4 &
+# IPv6 (NDP + ICMPv6 + TCPv6 + UDPv6) echo over QEMU e1000 against host
+# `winsock-peer`.
+# Requires WinVM-extracted `locale.nls` (`python3 tools/extract_winvm_data.py`);
+# skips cleanly when absent unless `NK_REQUIRE_WINVM=1` is set.
+
+[x86_64-net-winsock]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkws/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/registry-win32.txt",
+    "fixtures/registry-winsock.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=user.net.winsock"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock"]
+nic = "e1000"
+net_peer = "winsock-peer"
+disk = "ahci"
+disk_image = "fat32-winsock-gpt"
+disk_expect = "sys-clean"
+allow_skip = "winvm"
+
+# Phase 11 Stage 4 networking proof: nsiproxy.sys (\Device\Nsi) + iphlpapi.dll +
+# dnsapi.dll + ws2_32.dll + mswsock.dll + wshtcpip.dll + wship6.dll over
+# afd.sys + tcpip.sys + e1g6032e.sys proving live DHCPv4 DORA lease acquisition,
+# AddIPAddress lease activation, live DNS A + AAAA resolution (DnsQuery_W and
+# getaddrinfo), and outbound IPv4 TCP + IPv6 UDP echo against host `stage4-peer`.
+
+[x86_64-net-stage4]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkws/",
+    "fixtures/registry-net.txt",
+    "fixtures/registry-tcpip.txt",
+    "fixtures/registry-win32.txt",
+    "fixtures/registry-winsock.txt",
+    "fixtures/registry-net-stage4.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=user.net.stage4"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "net", "tcpip", "win32", "winsock", "net-stage4"]
+nic = "e1000"
+net_peer = "stage4-peer"
+disk = "ahci"
+disk_image = "fat32-winsock-gpt"
+disk_expect = "sys-clean"
+allow_skip = "winvm"
+
+# Phase 10 display stack proof: UEFI GOP framebuffer handoff + unmodified
+# Windows 10 22H2 watchdog.sys + dxgkrnl.sys + BasicDisplay.sys + BasicRender.sys
+# on QEMU -vga std.
+
+[x86_64-display]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "boot/",
+    "lib/bootinfo/",
+    "kernel/executive/bootgfx.rs",
+    "kernel/hal/exports/x86bios.rs",
+    "kernel/memory/session.rs",
+    "kernel/pnp/",
+    "kernel/selftest/display.rs",
+    "fixtures/registry-display.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=display.gop"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "display"]
+disk = "ahci"
+disk_image = "fat32-display-gpt"
+disk_expect = "sys-clean"
+
+# Phase 10 Win32 GUI, DWM composition, and WinSxS ComCtl v6 proof:
+# unmodified Windows 10 22H2 smss.exe -> win32k*.sys -> Session 0 & Session 1
+# csrss.exe (basesrv + winsrv + sxssrv) -> stock winlogon.exe (Setup/WinPE mode)
+# -> dwm.exe + fontdrvhost.exe -> nkgui.exe (CreateWindowExW/SendMessageW
+# KeUserModeCallback round-trip + WinSxS ComCtl v6 positive & negative proofs).
+# Skips cleanly without local WinVM extracted fonts/MUI/manifests unless
+# NK_REQUIRE_WINVM=1 is set.
+
+[x86_64-win32-gui]
+arch = "x86_64"
+tier = "gate"
+tcg_no_smap = true
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkgui/",
+    "fixtures/registry-display.txt",
+    "fixtures/registry-win32-gui.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/extract_winvm_data.py",
+]
+cmdline = "test=user.win32.gui"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "display", "win32-gui"]
+disk = "ahci"
+disk_image = "fat32-gui-gpt"
+disk_expect = "win32-gui"
+allow_skip = "winvm"
+memory = "1536M"
+
+# Phase 10 interactive console + video/keyboard visual proof:
+# unmodified smss.exe -> win32k*.sys -> csrss -> winlogon.exe -> nkcon.exe
+# -> unredirected cmd.exe (CREATE_NEW_CONSOLE) -> live condrv.sys + conhost.exe
+# on WinSta0\Default, with PS/2 disabled (`i8042=off`) so all host QMP
+# `send-key` keystrokes travel over QEMU xHCI USB HID (`usb-kbd`), verified by
+# QMP `screendump` pixel-diff + deterministic raster glyph matching on output
+# lines distinct from echoed commands + offline FAT32 witness `nk/p10.txt`.
+# Skips cleanly without local WinVM extracted fonts/MUI unless
+# NK_REQUIRE_WINVM=1 is set.
+
+[x86_64-win32-console]
+arch = "x86_64"
+tier = "gate"
+tcg_no_smap = true
+paths = [
+    "kernel/",
+    "lib/",
+    "user/nkcon/",
+    "fixtures/registry-display.txt",
+    "fixtures/registry-kmdf.txt",
+    "fixtures/registry-usb.txt",
+    "fixtures/registry-win32-gui.txt",
+    "fixtures/registry-win32-console.txt",
+    "fixtures/manifest.toml",
+    "tools/fatdisk.py",
+    "tools/mkesp.py",
+    "tools/boot_test.py",
+    "tools/screendump.py",
+    "tools/extract_winvm_data.py",
+]
+cmdline = "test=user.win32.console"
+registry = ["storage", "volumes", "mount", "fat", "crypto", "kmdf", "usb", "display", "win32-gui", "win32-console"]
+disk = "ahci"
+disk_image = "fat32-console-gpt"
+disk_expect = "win32-console"
+allow_skip = "winvm"
+usb = "xhci"
+usb_kbd = true
+no_i8042 = true
+vga = "std"
+hotplug = true
+memory = "1536M"
+
+# Live unmodified Microsoft NTFS (ntfs.sys 10.0.19041.1949) scenarios.
+
+[x86_64-ntfs-read]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cache/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/memory/",
+    "kernel/rtl/",
+    "kernel/security/",
+    "kernel/transaction/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.read"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-unchanged"
+
+[x86_64-ntfs-write]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cache/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/memory/",
+    "kernel/rtl/",
+    "kernel/security/",
+    "kernel/transaction/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.write"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-written"
+
+[x86_64-ntfs-recovery]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cache/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/transaction/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.recovery"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-recovery"
+
+# Two-boot unclean NTFS crash-replay proof: Boot 1 writes/flushes files and
+# abruptly powers off without dismounting (`hal::power_off_or_halt`), leaving
+# the NTFS volume dirty; Boot 2 mounts the same disk under unmodified ntfs.sys
+# so `$LogFile` replays cleanly, verifies seeded files, writes a post-replay
+# file, dismounts cleanly, and host `ntfsfix -n` + `ntfscat` checks the volume.
+[x86_64-ntfs-crash-replay]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/cache/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/transaction/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+    "tools/boot_test.py",
+]
+cmdline = "test=ntfs.crash_seed"
+cmdline2 = "test=ntfs.crash_replay"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-crash-replay"
+
+[x86_64-ntfs-pagefile]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/memory/",
+    "kernel/cache/",
+    "kernel/fsrtl/",
+    "kernel/io/",
+    "kernel/selftest/ntfs.rs",
+    "fixtures/registry-ntfs.txt",
+    "tools/ntfsdisk.py",
+]
+cmdline = "test=ntfs.pagefile"
+registry = ["storage", "volumes", "mount", "crypto", "clfs", "ntfs"]
+disk = "ahci"
+disk_image = "ntfs-gpt"
+disk_expect = "ntfs-pagefile"
+
+# Live unmodified ramdisk.sys + fltmgr.sys + wimmount.sys + fastfat.sys:
+# verifies RAM disk controller device creation/IOCTL dispatch and WIM mount
+# minifilter registration (\PFPort) + filtered volume I/O on C:.
+
+[x86_64-ramdisk-wim]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/rtl/crt.rs",
+    "kernel/io/",
+    "kernel/memory/",
+    "kernel/selftest/ramdisk.rs",
+    "fixtures/registry-ramdisk.txt",
+]
+cmdline = "test=ramdisk.load"
+registry = ["storage", "volumes", "mount", "fat", "clfs", "ramdisk"]
+disk = "ahci"
+disk_image = "fat32-mbr"
+disk_expect = "fat-unchanged"
+
+# Live unmodified Microsoft kdcom.dll (10.0.19041.1) import & load proof.
+
+[x86_64-kdcom]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/rtl/crt.rs",
+    "kernel/hal/description.rs",
+    "kernel/selftest/mslib.rs",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=ms.kdcom"
+
+# Live unmodified Microsoft PS/2 keyboard stack (i8042prt.sys + kbdclass.sys)
+# on QEMU q35 i8042 with live QMP send-key scancode verification.
+
+[x86_64-ps2-kbd]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/io/controller.rs",
+    "kernel/debug/exports.rs",
+    "kernel/selftest/ps2_kbd.rs",
+    "fixtures/registry-i8042.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=ps2.kbd"
+registry = ["storage", "kmdf", "serial", "i8042"]
+hotplug = true
+
+# Live unmodified Microsoft Multiple UNC Provider (mup.sys 10.0.19041.844):
+# verifies \Device\Mup creation, FsRtlRegisterMupCalls, and live open/close.
+
+[x86_64-mup]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/executive/pushlock.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/process/silo.rs",
+    "kernel/rtl/exports/ip.rs",
+    "kernel/rtl/prefix.rs",
+    "kernel/rtl/mod.rs",
+    "kernel/selftest/mup.rs",
+    "fixtures/registry-mup.txt",
+    "fixtures/manifest.toml",
+]
+cmdline = "test=mup.load"
+registry = ["mup"]
+
+# Non-System user-token DACL enforcement across OB (event, section, OBJ_OPENIF),
+# CM (persisted registry key SD + NtSetSecurityObject), and IO (FILE_DEVICE_SECURE_OPEN).
+
+[x86_64-se-acl]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/security/",
+    "kernel/object/",
+    "kernel/registry/",
+    "kernel/memory/view.rs",
+    "kernel/io/file/",
+    "kernel/syscall/capture.rs",
+    "kernel/selftest/setoken.rs",
+]
+cmdline = "test=se.acl"
+
+[aarch64-se-acl]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=se.acl"
+
+# PCIe root-port bridge-window arbitration and multi-queue MSI-X CPU affinity
+# with unmodified Microsoft pci.sys + stornvme.sys + fastfat.sys on 4-CPU q35.
+
+[x86_64-pci-bridge-msix]
+arch = "x86_64"
+tier = "gate"
+smp = 4
+paths = [
+    "lib/hal/pci.rs",
+    "lib/pnp/assign.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/pci.rs",
+    "kernel/kcore/kinterrupt.rs",
+    "kernel/io/interrupt.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/selftest/nvme.rs",
+    "fixtures/registry-storage.txt",
+]
+cmdline = "test=pci.bridge_msix"
+registry = ["storage", "nvme", "volumes", "mount", "fat"]
+disk = "nvme-bridge"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+
+# Phase 11: flat-boot unmodified Microsoft Windows PE 19041.1 GPT/FAT32 volume
+# (`nkload` + self-test-free `nkkrnl` `build-os`, only `winpeshl.ini` deleted)
+# on QEMU q35 with AHCI + xHCI USB keyboard + e1000 user-mode NAT.
+# Verifies end-to-end WinPE boot (`smss` -> `csrss` -> `wininit` -> `services`
+# -> `winlogon` -> `winpeshl` -> `cmd` -> `wpeinit` -> `DrvInst` -> `NetSetupSvc`
+# -> `E1G6032E.sys`), live DHCP (`ipconfig` -> `10.0.2.15`), live ICMP echo
+# (`ping -n 2 10.0.2.2`), FAT32 witness (`X:\nk-witness.txt`), and GOP output.
+# Skips cleanly when no WinPE WIM is installed unless `NK_REQUIRE_WINPE=1`.
+
+[x86_64-winpe-flat]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+tcg_no_smap = true
+expect = "winpe-flat"
+allow_skip = "winpe"
+cmdline = "winpe=1"
+memory = "1536M"
+vga = "std"
+usb = "xhci"
+usb_kbd = true
+nic = "e1000"
+paths = [
+    "boot/",
+    "kernel/process/user.rs",
+    "lib/process/params.rs",
+    "kernel/pnp/devapi.rs",
+    "kernel/pnp/devquery.rs",
+    "kernel/tracing/trace.rs",
+    "kernel/process/create.rs",
+    "tools/winpe.py",
+]
+
+# Phase 11b: untouched Microsoft Windows 10 `boot.wim` + `boot.sdi` RAM-disk
+# boot (`nkload` + self-test-free `nkkrnl` `build-os`, unmodified `ramdisk.sys`
+# + `ntfs.sys` + `fltmgr.sys` + `wimfsf.sys` + `fbwf.sys`) on QEMU q35 with
+# AHCI + xHCI USB keyboard + e1000 user-mode NAT. Verifies live RAM-disk
+# overlay writes (`X:\nk-witness.txt` -> `C:\nk-witness.txt`), `wpeinit` ->
+# `E1G6032E.sys`, DHCP `10.0.2.15`, `ping 10.0.2.2`, GOP output, and clean
+# `wpeutil shutdown`. On Setup media the host opens the Shift+F10 prompt and
+# runs the stock `startnet.cmd`. Skips when untouched `boot.wim`+`boot.sdi` are
+# absent unless `NK_REQUIRE_WINPE=1`.
+
+[x86_64-winpe-wim]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+tcg_no_smap = true
+expect = "winpe-wim"
+allow_skip = "winpe"
+cmdline = "winpe=1 trace=miss"
+smp = 2
+memory = "2560M"
+vga = "std"
+usb = "xhci"
+usb_kbd = true
+nic = "e1000"
+paths = [
+    "boot/",
+    "kernel/process/user.rs",
+    "lib/process/params.rs",
+    "lib/wim/",
+    "lib/bootinfo/lib.rs",
+    "kernel/registry/mod.rs",
+    "kernel/hal/description.rs",
+    "kernel/io/service.rs",
+    "kernel/io/irp.rs",
+    "kernel/tracing/trace.rs",
+    "kernel/executive/tp.rs",
+    "tools/boot_test.py",
+    "tools/judge.py",
+    "tools/winpe.py",
+]
+
+# Early UEFI GOP framebuffer text console (`kd::console` + `kd::fbcon` +
+# `nk_bootinfo::fbcon`): driver-free proof of WC framebuffer mapping, glyph
+# rendering, `InbvNotifyDisplayOwnershipChange` ownership pause/resume, and
+# shadow-buffer scrolling on QEMU `-vga std` with `fbcon=on`.
+
+[x86_64-fbcon]
+arch = "x86_64"
+tier = "gate"
+vga = "std"
+cmdline = "test=fbcon.render fbcon=on"
+paths = [
+    "lib/bootinfo/fbcon.rs",
+    "lib/bootinfo/font8x16.rs",
+    "kernel/debug/console.rs",
+    "kernel/debug/fbcon.rs",
+    "kernel/debug/mod.rs",
+    "kernel/executive/bootgfx.rs",
+    "kernel/selftest/fbcon.rs",
+]
+
+# Kernel Code Integrity & UEFI Secure Boot enforcement (`ci=enforce`):
+# live Authenticode verification, tamper rejection, UEFI db/dbx handling,
+# SystemCodeIntegrityInformation (0x67), SystemSecureBootInformation (0x91),
+# and loader::load STATUS_INVALID_IMAGE_HASH enforcement on x86-64 and arm64.
+
+[x86_64-neg-null-free]
+arch = "x86_64"
+tier = "gate"
+paths = [
+    "kernel/memory/pool.rs",
+    "kernel/memory/contig.rs",
+    "kernel/executive/work.rs",
+    "kernel/security/access.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/selftest/neg.rs",
+]
+cmdline = "test=neg.null-free"
+expect = "bugcheck"
+match = "0x000000C2 BAD_POOL_CALLER"
+
+[x86_64-ci]
+arch = "x86_64"
+tier = "gate"
+cmdline = "test=ci.verify.x64 ci=enforce"
+paths = [
+    "boot/efi.rs",
+    "boot/main.rs",
+    "lib/bootinfo/lib.rs",
+    "lib/security/ci.rs",
+    "lib/security/ci_roots.rs",
+    "kernel/security/ci.rs",
+    "kernel/loader/mod.rs",
+    "kernel/executive/sysinfo.rs",
+    "kernel/selftest/ci.rs",
+]
+
+[aarch64-ci]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=ci.verify ci=enforce"
+
+# Hardware IOMMU & strict per-device DMA remapping proofs:
+# - Intel VT-d (`DMAR`) on x86-64 q35 (`-device intel-iommu,intremap=on`)
+# - ARM SMMUv3 Stage-1 (`IORT`) on arm64 virt (`iommu=smmuv3`)
+# Proves non-identity IOVA translation (`>= 0x8000_0000`), Intel VT-d Interrupt
+# Remapping (IRTE + Queued Invalidation + CFI=0 + SID verification), live
+# hardware DMA and IR fault blocking (`FRCD` / Event Queue) on raw-PA bypass,
+# unmapped stale IOVAs, and spoofed/non-present/compatibility interrupts,
+# unmodified Microsoft storage + FAT32 stack DMA + IRTE interrupts under VT-d,
+# `IoGetIommuInterface` v1 + `DMA_OPERATIONS` domains, and `iommu=off`.
+
+[x86_64-iommu-hw]
+arch = "x86_64"
+tier = "gate"
+iommu = true
+disk = "ahci"
+disk_expect = "unchanged"
+cmdline = "test=iommu.hw.active"
+paths = [
+    "lib/acpi/dmar.rs",
+    "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/kcore/time.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/hal/platform.rs",
+    "kernel/selftest/iommu.rs",
+    "tools/boot_test.py",
+]
+
+[x86_64-iommu]
+arch = "x86_64"
+tier = "gate"
+iommu = true
+disk = "ahci"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+registry = ["storage", "volumes", "mount", "fat"]
+cmdline = "test=iommu.fat.active"
+paths = [
+    "lib/acpi/dmar.rs",
+    "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/kcore/time.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/export.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+[x86_64-iommu-off]
+arch = "x86_64"
+tier = "gate"
+iommu = true
+cmdline = "test=iommu.off iommu=off"
+paths = [
+    "kernel/arch/x86_64/vtd.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/kcore/time.rs",
+    "kernel/hal/dma.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+# AMD-Vi (`IVRS`) on x86-64 q35 (`-device amd-iommu,intremap=on`): the same
+# three proofs as the Intel VT-d scenarios above, check for check.
+
+[x86_64-amdvi-hw]
+arch = "x86_64"
+tier = "gate"
+iommu = "amd"
+disk = "ahci"
+disk_expect = "unchanged"
+cmdline = "test=iommu.hw.active"
+paths = [
+    "lib/acpi/ivrs.rs",
+    "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/amdvi.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/kcore/time.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/hal/platform.rs",
+    "kernel/selftest/iommu.rs",
+    "tools/boot_test.py",
+]
+
+[x86_64-amdvi]
+arch = "x86_64"
+tier = "gate"
+iommu = "amd"
+disk = "ahci"
+disk_image = "fat32-gpt"
+disk_expect = "fat-written"
+registry = ["storage", "volumes", "mount", "fat"]
+cmdline = "test=iommu.fat.active"
+paths = [
+    "lib/acpi/ivrs.rs",
+    "lib/hal/iommu.rs",
+    "lib/hal/x86.rs",
+    "lib/ntabi/dma.rs",
+    "kernel/arch/x86_64/amdvi.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/arch/x86_64/ioapic.rs",
+    "kernel/arch/x86_64/apic.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/kcore/time.rs",
+    "kernel/hal/interrupt.rs",
+    "kernel/hal/dma.rs",
+    "kernel/hal/sysinfo.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/export.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+[x86_64-amdvi-off]
+arch = "x86_64"
+tier = "gate"
+iommu = "amd"
+cmdline = "test=iommu.off iommu=off"
+paths = [
+    "kernel/arch/x86_64/amdvi.rs",
+    "kernel/arch/x86_64/iommu.rs",
+    "kernel/hal/iommu.rs",
+    "kernel/kcore/time.rs",
+    "kernel/hal/dma.rs",
+    "kernel/selftest/iommu.rs",
+]
+
+[aarch64-iommu]
+arch = "aarch64"
+tier = "gate"
+iommu = true
+disk = "ahci"
+disk_expect = "unchanged"
+cmdline = "test=iommu.hw.active"
+
+# Phase 13: PnP stop, dynamic resource rebalance (self, peer, PCI bridge window
+# expansion, live unmodified pci.sys on x86-64) and full eject closure
+# (descendants + RemovalRelations + EjectionRelations + target-device
+# QUERY_REMOVE/REMOVE_CANCELLED + SET_LOCK unlock/re-lock + IRP_MN_EJECT).
+
+[x86_64-pnp-rebalance-eject]
+arch = "x86_64"
+tier = "gate"
+cmdline = "test=pnp.rebalance.self"
+paths = [
+    "lib/pnp/lifecycle.rs",
+    "lib/pnp/relations.rs",
+    "lib/pnp/assign.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/notify.rs",
+    "kernel/pnp/query.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/pnp_rebalance.rs",
+]
+
+[x86_64-pnp-pci-rebalance]
+arch = "x86_64"
+tier = "gate"
+cmdline = "test=pnp.rebalance.pci_live"
+registry = ["storage", "nvme"]
+disk = "nvme-bridge"
+disk_expect = "unchanged"
+paths = [
+    "lib/pnp/lifecycle.rs",
+    "lib/pnp/assign.rs",
+    "kernel/pnp/engine.rs",
+    "kernel/pnp/query.rs",
+    "kernel/pnp/node.rs",
+    "kernel/selftest/pnp_rebalance.rs",
+]
+
+[aarch64-pnp-rebalance-eject]
+arch = "aarch64"
+tier = "gate"
+cmdline = "test=pnp.rebalance.self"
+
+# Phase 13: installed Windows 10 NTFS system-volume boot checkpoint via a
+# disposable qcow2 overlay of the licensed image (`tools/win10.py`). Skips
+# cleanly when the image is absent unless `NK_REQUIRE_WIN10=1`.
+
+[x86_64-win10-ntfs]
+arch = "x86_64"
+tier = "gate"
+kernel = "os"
+tcg_no_smap = true
+expect = "win10-ntfs"
+allow_skip = "win10"
+cmdline = "trace=miss,token"
+smp = 4
+memory = "2560M"
+vga = "std"
+usb = "xhci"
+usb_kbd = true
+paths = [
+    "boot/",
+    "kernel/executive/sysinfo.rs",
+    "kernel/process/create.rs",
+    "kernel/process/user.rs",
+    "kernel/security/zwtoken.rs",
+    "kernel/security/token.rs",
+    "kernel/security/mod.rs",
+    "kernel/object/event.rs",
+    "kernel/object/object.rs",
+    "kernel/io/completion.rs",
+    "kernel/executive/misc.rs",
+    "kernel/executive/tp.rs",
+    "kernel/alpc/",
+    "lib/alpc/",
+    "kernel/security/access.rs",
+    "kernel/debug/",
+    "lib/security/assign.rs",
+    "lib/ntabi/sysinfo.rs",
+    "tools/win10.py",
+    "tools/boot_test.py",
+    "tools/judge.py",
+]

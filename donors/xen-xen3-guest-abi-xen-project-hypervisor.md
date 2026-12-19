@@ -1,0 +1,9 @@
+# Xen (Xen3 guest ABI / Xen Project hypervisor)
+
+- URL: https://xenbits.xen.org/git-http/xen.git
+- License: GPL-2.0-only whole (only v2, not or-later, unless file states otherwise); xen/include/public interface headers dual GPL + BSD/MIT-style relaxed; some tools/libraries LGPL-2.1; XEN NOTICE: guest OS using normal hypercalls is normal use, not a derived work
+- Status: pattern_only
+- Mapping: pattern only; Linux main shell stays host/membrane (dom0 analogue inverted), Tiny10 heart stays QEMU/KVM domU-analogue truth paused warm, Norns own doors; Xen substrate swap not adopted
+- Blocker: GPL-2.0-only: invoke/boot as separate substrate only, never copy/link into private core; adopting Xen replaces host boot chain (Linux becomes dom0 guest, KDE shell inside dom0), HVM Windows needs VT-x, GPU passthrough needs VT-d/IOMMU (3770K has none), no TCG-equivalent container proof; does not fix sihost/UserManager/Calculator doors
+- Pieces: type-1 hypervisor, no device drivers in hypervisor; dom0 privileged control/device domain, domU guests, split frontend/backend drivers: shared descriptor ring + grant-table capability pages + event-channel notification, xenstore discovery/watch/state negotiation, PV (ported guest, Xen3 ABI) vs HVM (unmodified guest, VT-x/SVM) vs PVH hybrid; Windows heart can only be HVM + optional PV drivers, driver domains and stub domains (device model / xenstored isolated, restartable), XSM/FLASK per-domain hypercall/resource policy, xl save/restore/checkpoint and live migration with dirty-page logging (libxc contents, libxl emulator state)
+- Jobs: Norn door transport shape: grant = capability-scoped shared continuation page, ring = descriptors only, event channel = knock/wake, xenstore watch = door registry/state machine, disaggregation shape: narrow restartable service/device domains instead of one privileged boss; XSM policy = boss-precedence capability gate, heart checkpoint/migration comparison vs QEMU QMP stop/cont/snapshot

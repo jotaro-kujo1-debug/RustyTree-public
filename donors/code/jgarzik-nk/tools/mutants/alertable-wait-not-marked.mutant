@@ -1,0 +1,7 @@
+# A thread in an alertable wait is not marked as such: an alert is left
+# for a later wait and the one in progress sleeps on.
+scenario: x86_64
+fails: wait.alert
+file: kernel/kcore/wait.rs
+replace:         .fetch_or(MISC_FLAG_ALERTABLE, Ordering::Release);
+with:         .fetch_or(0, Ordering::Release);

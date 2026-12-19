@@ -1,0 +1,13 @@
+[package]
+name = "nornnt-mem"
+version = "0.1.0"
+edition = "2021"
+description = "NornNT Memory Norn: learns to maintain NtAllocateVirtualMemory / NtFreeVirtualMemory / NtProtectVirtualMemory / NtQueryVirtualMemory / NtReadVirtualMemory / NtWriteVirtualMemory."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "nornnt_mem"
+path = "src/lib.rs"
+
+[dependencies]
+nornnt = { path = "../nornnt" }

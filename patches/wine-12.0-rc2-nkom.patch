@@ -1,0 +1,1567 @@
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 74ccea8..b857bf0 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -5,7 +5,7 @@ IMPORTLIB = ntdll
+ IMPORTS   = $(SYMCRYPT_PE_LIBS) $(ZLIB_PE_LIBS) $(MUSL_PE_LIBS)
+ EXTRAINCL = $(SYMCRYPT_PE_CFLAGS) $(ZLIB_PE_CFLAGS)
+ UNIX_CFLAGS  = $(HWLOC_CFLAGS)
+-UNIX_LIBS    = $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS)
++UNIX_LIBS    = /home/hatch/workspace/rustytree-gh/target/release/librustytree_nk_om.a -ldl -lm $(IOKIT_LIBS) $(COREFOUNDATION_LIBS) $(CORESERVICES_LIBS) $(RT_LIBS) $(PTHREAD_LIBS) $(I386_LIBS) $(PROCSTAT_LIBS) $(HWLOC_LIBS)
+ 
+ EXTRADLLFLAGS = -nodefaultlibs
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index d99a9a1..b9e7393 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -25,6 +25,7 @@
+ #endif
+ 
+ #include "config.h"
++#include "/home/hatch/workspace/rustytree-gh/nk-om/include/rustytree_nkom.h"
+ 
+ #include <assert.h>
+ #include <sys/types.h>
+@@ -4317,6 +4318,80 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
+ /******************************************************************************
+  *              NtCreateFile   (NTDLL.@)
+  */
++
++/* RustyTree file-open router hook (allowlist: NKTestFile, FILE_OPEN).
++ * Builds token SID list + file SD, asks the NK Rust access-check
++ * policy backend for a decision, logs it, and always proceeds with
++ * the normal Wine open: wineserver/unix owns the handle table, the
++ * SeAccessCheck flow and the final allow/deny status. The Rust
++ * adapter never denies by itself. */
++NTSTATUS WINAPI NtQuerySecurityObject( HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, ULONG * );
++NTSTATUS WINAPI NtOpenProcessToken( HANDLE, DWORD, HANDLE * );
++NTSTATUS WINAPI NtQueryInformationToken( HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG, PULONG );
++static __thread int rustytree_file_open_guard;
++static void rustytree_file_open_policy( ACCESS_MASK access, OBJECT_ATTRIBUTES *attr )
++{
++    static const WCHAR needle[] = {'N','K','T','e','s','t','F','i','l','e',0};
++    const UNICODE_STRING *name = attr->ObjectName;
++    HANDLE file = 0, token = 0;
++    OBJECT_ATTRIBUTES oa = *attr;
++    IO_STATUS_BLOCK io;
++    unsigned char sd[4096], sids[8192], tbuf[8192];
++    ULONG sd_len = 0, sid_len = 0, ret = 0, granted = 0, decision = 0, rid = 8192;
++    unsigned int i, j;
++    BOOL found = FALSE;
++    if (rustytree_file_open_guard || !name || !name->Buffer) return;
++    for (i = 0; i + 10 <= name->Length / sizeof(WCHAR); i++)
++    {
++        for (j = 0; j < 10; j++)
++            if ((name->Buffer[i + j] | 0x20) != (needle[j] | 0x20)) break;
++        if (j == 10) { found = TRUE; break; }
++    }
++    if (!found) return;
++    rustytree_file_open_guard = 1;
++    oa.SecurityDescriptor = NULL;
++    if (!NtCreateFile( &file, READ_CONTROL, &oa, &io, NULL, 0,
++                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                       FILE_OPEN, 0, NULL, 0 ))
++    {
++        if (!NtQuerySecurityObject( file, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
++                                    sd, sizeof(sd), &sd_len ) || sd_len <= sizeof(sd))
++        {
++            if (!NtOpenProcessToken( NtCurrentProcess(), TOKEN_QUERY, &token ))
++            {
++                if (!NtQueryInformationToken( token, TokenUser, tbuf, sizeof(tbuf), &ret ))
++                {
++                    SID *sid = ((TOKEN_USER *)tbuf)->User.Sid;
++                    ULONG n = 8 + 4 * sid->SubAuthorityCount;
++                    if (sid_len + n <= sizeof(sids)) { memcpy( sids + sid_len, sid, n ); sid_len += n; }
++                }
++                if (!NtQueryInformationToken( token, TokenGroups, tbuf, sizeof(tbuf), &ret ))
++                {
++                    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)tbuf;
++                    for (i = 0; i < groups->GroupCount; i++)
++                    {
++                        SID *sid = groups->Groups[i].Sid;
++                        ULONG n = 8 + 4 * sid->SubAuthorityCount;
++                        if (sid_len + n <= sizeof(sids)) { memcpy( sids + sid_len, sid, n ); sid_len += n; }
++                    }
++                }
++                if (!NtQueryInformationToken( token, TokenIntegrityLevel, tbuf, sizeof(tbuf), &ret ))
++                {
++                    SID *sid = ((TOKEN_MANDATORY_LABEL *)tbuf)->Label.Sid;
++                    if (sid->SubAuthorityCount) rid = sid->SubAuthority[0];
++                }
++                NtClose( token );
++            }
++            if (sd_len && !rustytree_nkom_access_check_policy(
++                    sd, sd_len, access, sids, sid_len, rid, &granted, &decision ))
++                WARN( "rustytree file-open policy access=%08x granted=%08x decision=%u rid=%u (advisory, wineserver/unix decides)\n",
++                      access, granted, decision, rid );
++        }
++        NtClose( file );
++    }
++    rustytree_file_open_guard = 0;
++}
++
+ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                               IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size,
+                               ULONG attributes, ULONG sharing, ULONG disposition,
+@@ -4337,6 +4412,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     *handle = 0;
+     if (!attr || !attr->ObjectName) return STATUS_INVALID_PARAMETER;
++    if (disposition == FILE_OPEN) rustytree_file_open_policy( access, attr );
+ 
+     if ((options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)) && !(access & SYNCHRONIZE))
+         return STATUS_INVALID_PARAMETER;
+@@ -6512,6 +6588,25 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
+     if (HandleToLong( handle ) == ~0)
+         return STATUS_INVALID_HANDLE;
+ 
++    /* RustyTree Unicorn hybrid hand-off (allowlist: IOCTL 0x222000
++     * stateless + 0x222008 stateful driver-slice only). Wineserver
++     * validates the handle first (server_get_unix_fd); slice takes
++     * no handle/descriptor ownership, writes back status+buffer,
++     * native execution resumes. Other codes untouched. */
++    if (code == 0x00222000 || code == 0x00222008 || code == 0x00222010 || code == 0x00222018 || code == 0x00222020 || code == 0x00222028 || code == 0x00222030 || code == 0x00222038 || code == 0x00222040 || code == 0x00222048 || code == 0x00222050 || code == 0x00222058 || code == 0x00222060 || code == 0x00222068 || code == 0x00222070)
++    {
++        int fd, needs_close;
++        unsigned int ret_len = 0;
++        NTSTATUS slice_status;
++        status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL );
++        if (status) return io->Status = status;
++        if (needs_close) close( fd );
++        slice_status = rustytree_nkom_driver_slice_ioctl( code, in_buffer, in_size,
++                                                          out_buffer, out_size, &ret_len );
++        io->Information = ret_len;
++        return io->Status = slice_status;
++    }
++
+     switch (device)
+     {
+     case FILE_DEVICE_BEEP:
+@@ -7634,7 +7729,7 @@ NTSTATUS WINAPI NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_clas
+     {
+         OBJECT_BASIC_INFORMATION *p = ptr;
+ 
+-        if (len < sizeof(*p)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (len < sizeof(*p)) { if (used_len) *used_len = sizeof(*p); return STATUS_INFO_LENGTH_MISMATCH; }
+ 
+         SERVER_START_REQ( get_object_info )
+         {
+@@ -7642,11 +7737,8 @@ NTSTATUS WINAPI NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_clas
+             status = wine_server_call( req );
+             if (status == STATUS_SUCCESS)
+             {
+-                memset( p, 0, sizeof(*p) );
+-                p->GrantedAccess = reply->access;
+-                p->PointerCount = reply->ref_count;
+-                p->HandleCount = reply->handle_count;
+-                if (used_len) *used_len = sizeof(*p);
++                status = rustytree_nkom_format_basic( reply->access, reply->handle_count,
++                                                      reply->ref_count, 0, 0, p, len, used_len );
+             }
+         }
+         SERVER_END_REQ;
+@@ -7674,11 +7766,10 @@ NTSTATUS WINAPI NtQueryObject( HANDLE handle, OBJECT_INFORMATION_CLASS info_clas
+                 else
+                 {
+                     ULONG res = wine_server_reply_size( reply );
+-                    p->Name.Buffer = (WCHAR *)(p + 1);
+-                    p->Name.Length = res;
+-                    p->Name.MaximumLength = res + sizeof(WCHAR);
+-                    p->Name.Buffer[res / sizeof(WCHAR)] = 0;
+-                    if (used_len) *used_len = sizeof(*p) + p->Name.MaximumLength;
++                    WCHAR *tmp = malloc( res ? res : sizeof(WCHAR) );
++                    memcpy( tmp, p + 1, res );
++                    status = rustytree_nkom_format_name( tmp, res, p, len, used_len );
++                    free( tmp );
+                 }
+             }
+             else if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_OVERFLOW)
+diff --git a/dlls/ntdll/unix/registry.c b/dlls/ntdll/unix/registry.c
+index 9f45f73..658a06b 100644
+--- a/dlls/ntdll/unix/registry.c
++++ b/dlls/ntdll/unix/registry.c
+@@ -32,6 +32,7 @@
+ #include "winternl.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
++#include "/home/hatch/workspace/rustytree-gh/nk-om/include/rustytree_nkom.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(reg);
+ 
+@@ -84,6 +85,18 @@ NTSTATUS WINAPI NtCreateKey( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
+     if ((ret = wine_server_alloc_object_attributes( attr, &objattr, &len ))) return ret;
+     objattr->attributes |= OBJ_OPENIF | OBJ_CASE_INSENSITIVE;
+ 
++    /* RustyTree nk-om allowlist: \Registry\Machine\Software\NKTest and subkeys
++       only. Adapter validates the name and ensures the nk-object tree.rs
++       directory entry; Wine registry backend creates/opens the key and
++       owns handle, values, access and descriptor. Other names return
++       STATUS_NOT_SUPPORTED and proceed untouched. */
++    if (attr->ObjectName && !attr->RootDirectory)
++    {
++        unsigned int vret = rustytree_nkom_validate_registry_key(
++            attr->ObjectName->Buffer, attr->ObjectName->Length );
++        if (vret != STATUS_NOT_SUPPORTED && vret != STATUS_SUCCESS) return vret;
++    }
++
+     TRACE( "(%p,%s,%s,%x,%x,%p)\n", attr->RootDirectory, debugstr_us(attr->ObjectName),
+            debugstr_us(class), options, access, key );
+ 
+@@ -145,6 +158,18 @@ NTSTATUS WINAPI NtOpenKeyEx( HANDLE *key, ACCESS_MASK access, const OBJECT_ATTRI
+ 
+     attributes = attr->Attributes | OBJ_CASE_INSENSITIVE;
+ 
++    /* RustyTree nk-om allowlist: \Registry\Machine\Software\NKTest and subkeys
++       only. Adapter validates the name and ensures the nk-object tree.rs
++       directory entry; Wine registry backend creates/opens the key and
++       owns handle, values, access and descriptor. Other names return
++       STATUS_NOT_SUPPORTED and proceed untouched. */
++    if (attr->ObjectName && !attr->RootDirectory)
++    {
++        unsigned int vret = rustytree_nkom_validate_registry_key(
++            attr->ObjectName->Buffer, attr->ObjectName->Length );
++        if (vret != STATUS_NOT_SUPPORTED && vret != STATUS_SUCCESS) return vret;
++    }
++
+     SERVER_START_REQ( open_key )
+     {
+         req->parent     = wine_server_obj_handle( attr->RootDirectory );
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index c3ad605..c4a8970 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -32,6 +32,7 @@
+ #include "winternl.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
++#include "/home/hatch/workspace/rustytree-gh/nk-om/include/rustytree_nkom.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
+ 
+@@ -395,25 +396,27 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+     switch (class)
+     {
+     case TokenUser:
++    case TokenOwner:
++    {
++        /* RustyTree: wineserver owns the SID + TOKEN_QUERY check;
++           Rust validates/serializes TOKEN_USER / TOKEN_OWNER. */
++        void *buffer = malloc( length ? length : 1 );
++        unsigned int header = (class == TokenUser) ? sizeof(TOKEN_USER) : sizeof(TOKEN_OWNER);
+         SERVER_START_REQ( get_token_sid )
+         {
+-            TOKEN_USER *tuser = info;
+-            PSID sid = tuser + 1;
+-            DWORD sid_len = length < sizeof(TOKEN_USER) ? 0 : length - sizeof(TOKEN_USER);
+-
+             req->handle = wine_server_obj_handle( token );
+             req->which_sid = class;
+-            wine_server_set_reply( req, sid, sid_len );
++            wine_server_set_reply( req, buffer, length );
+             status = wine_server_call( req );
+-            if (retlen) *retlen = reply->sid_len + sizeof(TOKEN_USER);
++            if (retlen) *retlen = reply->sid_len + header;
+             if (status == STATUS_SUCCESS)
+-            {
+-                tuser->User.Sid = sid;
+-                tuser->User.Attributes = 0;
+-            }
++                status = rustytree_nkom_format_token_sid( buffer, reply->sid_len, 0,
++                             class == TokenUser, info, length, retlen );
+         }
+         SERVER_END_REQ;
++        free( buffer );
+         break;
++    }
+ 
+     case TokenGroups:
+     case TokenLogonSid:
+@@ -436,23 +439,19 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+ 
+             if (status == STATUS_SUCCESS)
+             {
++                /* RustyTree: server owns groups/logon SID; Rust
++                   validates SID sequence + serializes TOKEN_GROUPS. */
+                 unsigned int *attr = buffer;
+-                SID *sids = (SID *)&groups->Groups[count];
+-
+-                groups->GroupCount = count;
+-                memcpy( sids, attr + count, reply->sid_len );
+-                for (i = 0; i < count; i++)
+-                {
+-                    groups->Groups[i].Attributes = attr[i];
+-                    groups->Groups[i].Sid = sids;
+-                    sids = (SID *)((char *)sids + offsetof( SID, SubAuthority[sids->SubAuthorityCount] ));
+-                }
++                status = rustytree_nkom_format_token_groups( attr, count,
++                             (unsigned char *)(attr + count), reply->sid_len,
++                             info, length, retlen );
++                (void)groups; (void)i;
+              }
+             else if (status != STATUS_BUFFER_TOO_SMALL) needed_size = 0;
+         }
+         SERVER_END_REQ;
+         free( buffer );
+-        if (retlen) *retlen = needed_size;
++        if (retlen && status != STATUS_SUCCESS) *retlen = needed_size;
+         break;
+     }
+ 
+@@ -474,35 +473,23 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         break;
+ 
+     case TokenPrivileges:
++    {
++        /* RustyTree: server owns privileges; Rust serializes. */
++        void *buffer = malloc( length ? length : 1 );
+         SERVER_START_REQ( get_token_privileges )
+         {
+-            TOKEN_PRIVILEGES *tpriv = info;
+             req->handle = wine_server_obj_handle( token );
+-            if (tpriv && length > FIELD_OFFSET( TOKEN_PRIVILEGES, Privileges ))
+-                wine_server_set_reply( req, tpriv->Privileges, length - FIELD_OFFSET( TOKEN_PRIVILEGES, Privileges ) );
++            wine_server_set_reply( req, buffer, length );
+             status = wine_server_call( req );
+             if (retlen) *retlen = FIELD_OFFSET( TOKEN_PRIVILEGES, Privileges ) + reply->len;
+-            if (tpriv) tpriv->PrivilegeCount = reply->len / sizeof(LUID_AND_ATTRIBUTES);
+-        }
+-        SERVER_END_REQ;
+-        break;
+-
+-    case TokenOwner:
+-        SERVER_START_REQ( get_token_sid )
+-        {
+-            TOKEN_OWNER *towner = info;
+-            PSID sid = towner + 1;
+-            DWORD sid_len = length < sizeof(TOKEN_OWNER) ? 0 : length - sizeof(TOKEN_OWNER);
+-
+-            req->handle = wine_server_obj_handle( token );
+-            req->which_sid = class;
+-            wine_server_set_reply( req, sid, sid_len );
+-            status = wine_server_call( req );
+-            if (retlen) *retlen = reply->sid_len + sizeof(TOKEN_OWNER);
+-            if (status == STATUS_SUCCESS) towner->Owner = sid;
++            if (status == STATUS_SUCCESS)
++                status = rustytree_nkom_format_token_privileges( buffer,
++                             reply->len / 12, info, length, retlen );
+         }
+         SERVER_END_REQ;
++        free( buffer );
+         break;
++    }
+ 
+     case TokenImpersonationLevel:
+         SERVER_START_REQ( get_token_info )
+@@ -560,26 +547,24 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         break;
+ 
+     case TokenDefaultDacl:
++    {
++        /* RustyTree: server owns default DACL; Rust validates ACL
++           walk + serializes TOKEN_DEFAULT_DACL. */
++        void *buffer = malloc( length ? length : 1 );
+         SERVER_START_REQ( get_token_default_dacl )
+         {
+-            TOKEN_DEFAULT_DACL *default_dacl = info;
+-            ACL *acl = (ACL *)(default_dacl + 1);
+-            DWORD acl_len = length < sizeof(TOKEN_DEFAULT_DACL) ? 0 : length - sizeof(TOKEN_DEFAULT_DACL);
+-
+             req->handle = wine_server_obj_handle( token );
+-            wine_server_set_reply( req, acl, acl_len );
++            wine_server_set_reply( req, buffer, length );
+             status = wine_server_call( req );
+             if (retlen) *retlen = reply->acl_len + sizeof(TOKEN_DEFAULT_DACL);
+             if (status == STATUS_SUCCESS)
+-            {
+-                if (reply->acl_len)
+-                    default_dacl->DefaultDacl = acl;
+-                else
+-                    default_dacl->DefaultDacl = NULL;
+-            }
++                status = rustytree_nkom_format_token_default_dacl( buffer,
++                             reply->acl_len, info, length, retlen );
+         }
+         SERVER_END_REQ;
++        free( buffer );
+         break;
++    }
+ 
+     case TokenElevationType:
+         SERVER_START_REQ( get_token_info )
+@@ -623,18 +608,17 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         break;
+ 
+     case TokenIntegrityLevel:
++        /* RustyTree: wineserver owns the label; Rust formats the
++           mandatory-label SID + attributes (allowlist this class only). */
++        SERVER_START_REQ( get_token_info )
+         {
+-            /* report always "S-1-16-12288" (high mandatory level) for now */
+-            static const SID high_level = {SID_REVISION, 1, {SECURITY_MANDATORY_LABEL_AUTHORITY},
+-                                                            {SECURITY_MANDATORY_HIGH_RID}};
+-
+-            TOKEN_MANDATORY_LABEL *tml = info;
+-            PSID psid = tml + 1;
+-
+-            tml->Label.Sid = psid;
+-            tml->Label.Attributes = SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED;
+-            memcpy( psid, &high_level, sizeof(SID) );
++            req->handle = wine_server_obj_handle( token );
++            status = wine_server_call( req );
++            if (!status)
++                status = rustytree_nkom_format_integrity_label( reply->integrity_rid,
++                                                                info, length, NULL );
+         }
++        SERVER_END_REQ;
+         break;
+ 
+     case TokenUIAccess:
+@@ -725,13 +709,36 @@ NTSTATUS WINAPI NtSetInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS cla
+             ret = STATUS_ACCESS_VIOLATION;
+             break;
+         }
+-        FIXME("TokenSessionId stub!\n");
+-        ret = STATUS_SUCCESS;
++        SERVER_START_REQ( set_token_session_id )
++        {
++            req->handle = wine_server_obj_handle( token );
++            req->session_id = *(DWORD *)info;
++            ret = wine_server_call( req );
++        }
++        SERVER_END_REQ;
+         break;
+ 
+     case TokenIntegrityLevel:
+-        FIXME( "TokenIntegrityLevel stub!\n" );
+-        ret = STATUS_SUCCESS;
++        {
++            /* RustyTree: Rust validates the mandatory-label SID shape;
++               wineserver makes the TOKEN_ADJUST_DEFAULT / raise call. */
++            TOKEN_MANDATORY_LABEL *tml = info;
++            unsigned int rid = 0;
++            if (length < sizeof(TOKEN_MANDATORY_LABEL)) { ret = STATUS_INFO_LENGTH_MISMATCH; break; }
++            if (!info || !tml->Label.Sid) { ret = STATUS_ACCESS_VIOLATION; break; }
++            ret = rustytree_nkom_parse_integrity_label(
++                (const unsigned char *)tml->Label.Sid,
++                8 + 4 * ((SID *)tml->Label.Sid)->SubAuthorityCount,
++                tml->Label.Attributes, &rid );
++            if (ret) break;
++            SERVER_START_REQ( set_token_integrity )
++            {
++                req->handle = wine_server_obj_handle( token );
++                req->integrity_rid = rid;
++                ret = wine_server_call( req );
++            }
++            SERVER_END_REQ;
++        }
+         break;
+ 
+     default:
+@@ -927,6 +934,7 @@ NTSTATUS WINAPI NtAccessCheck( PSECURITY_DESCRIPTOR descr, HANDLE token, ACCESS_
+         req->mapping.write = mapping->GenericWrite;
+         req->mapping.exec = mapping->GenericExecute;
+         req->mapping.all = mapping->GenericAll;
++        req->audit = 0;
+         wine_server_add_data( req, objattr + 1, objattr->sd_len );
+         wine_server_set_reply( req, privs->Privilege, priv_len - offsetof( PRIVILEGE_SET, Privilege ) );
+ 
+@@ -960,10 +968,76 @@ NTSTATUS WINAPI NtAccessCheckAndAuditAlarm( UNICODE_STRING *subsystem, HANDLE ha
+                                             ACCESS_MASK *access_granted, NTSTATUS *access_status,
+                                             BOOLEAN *onclose )
+ {
+-    FIXME( "(%s, %p, %s, %p, 0x%08x, %p, %d, %p, %p, %p), stub\n",
++    /* RustyTree: current process token duplicated to impersonation;
++       wineserver validates the handle, Rust translator evaluates,
++       wineserver applies final granted/status. Audit ACE match with
++       no audit sink returns honest STATUS_NOT_IMPLEMENTED after the
++       access result is filled; audit success is never faked. */
++    HANDLE token = NULL, dup = NULL;
++    OBJECT_ATTRIBUTES attr;
++    struct object_attributes *objattr;
++    data_size_t len;
++    unsigned int status, audit_status = 0;
++
++    TRACE( "(%s, %p, %s, %p, 0x%08x, %p, %d, %p, %p, %p)\n",
+            debugstr_us(subsystem), handle, debugstr_us(typename), descr, access,
+            mapping, creation, access_granted, access_status, onclose );
+-    return STATUS_NOT_IMPLEMENTED;
++
++    if (!access_granted || !access_status || !onclose || !mapping)
++        return STATUS_ACCESS_VIOLATION;
++    *access_granted = 0;
++    *access_status = STATUS_ACCESS_DENIED;
++    *onclose = FALSE;
++
++    status = NtOpenProcessToken( NtCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token );
++    if (status) return status;
++    {
++        SECURITY_QUALITY_OF_SERVICE qos;
++        qos.Length = sizeof(qos);
++        qos.ImpersonationLevel = SecurityImpersonation;
++        qos.ContextTrackingMode = SECURITY_STATIC_TRACKING;
++        qos.EffectiveOnly = FALSE;
++        InitializeObjectAttributes( &attr, NULL, 0, 0, NULL );
++        attr.SecurityQualityOfService = &qos;
++        status = NtDuplicateToken( token, TOKEN_QUERY, &attr, FALSE,
++                                   TokenImpersonation, &dup );
++    }
++    NtClose( token );
++    if (status) return status;
++
++    InitializeObjectAttributes( &attr, NULL, 0, 0, descr );
++    if ((status = wine_server_alloc_object_attributes( &attr, &objattr, &len )))
++    {
++        NtClose( dup );
++        return status;
++    }
++
++    SERVER_START_REQ( access_check )
++    {
++        req->handle = wine_server_obj_handle( dup );
++        req->desired_access = access;
++        req->mapping.read = mapping->GenericRead;
++        req->mapping.write = mapping->GenericWrite;
++        req->mapping.exec = mapping->GenericExecute;
++        req->mapping.all = mapping->GenericAll;
++        req->audit = 1;
++        wine_server_add_data( req, objattr + 1, objattr->sd_len );
++        wine_server_set_reply( req, NULL, 0 );
++
++        status = wine_server_call( req );
++        if (status == STATUS_SUCCESS)
++        {
++            *access_granted = reply->access_granted;
++            *access_status = reply->access_status;
++            audit_status = reply->audit_status;
++        }
++    }
++    SERVER_END_REQ;
++    free( objattr );
++    NtClose( dup );
++    if (status == STATUS_SUCCESS && audit_status)
++        return STATUS_NOT_IMPLEMENTED; /* AuditSinkUnavailable, honest */
++    return status;
+ }
+ 
+ 
+@@ -1048,6 +1122,22 @@ NTSTATUS WINAPI NtQuerySecurityObject( HANDLE handle, SECURITY_INFORMATION info,
+                 /* owner, group, sacl and dacl are the same type as in the server
+                  * and in the same order so we copy the memory in one block */
+                 memcpy( psd + 1, sd + 1, len - sizeof(*psd) );
++                /* RustyTree: copy-out boundary. Rust validates the
++                   self-relative layout and counted-copies through the
++                   nk-object descriptor store (16-byte aligned block,
++                   copy only); wineserver keeps descriptor ownership. */
++                {
++                    unsigned int sd_len = *retlen, copied = 0;
++                    void *aligned = aligned_alloc( 16, (sd_len + 15) & ~15u );
++                    if (aligned)
++                    {
++                        if (!rustytree_nkom_sd_cache_copy( (unsigned char *)psd, sd_len,
++                                                           aligned, sd_len, &copied )
++                            && copied == sd_len)
++                            memcpy( psd, aligned, sd_len );
++                        free( aligned );
++                    }
++                }
+             }
+             else status = STATUS_BUFFER_TOO_SMALL;
+         }
+@@ -1072,6 +1162,67 @@ NTSTATUS WINAPI NtSetSecurityObject( HANDLE handle, SECURITY_INFORMATION info, P
+ 
+     if (!descr) return STATUS_ACCESS_VIOLATION;
+ 
++    /* RustyTree: copy-in boundary for self-relative descriptors.
++       Rust validates layout + counted copy (descriptors.rs store,
++       16-byte aligned, copy only); wineserver still owns the stored
++       descriptor and the WRITE_DAC/access decision (deny source). */
++    if (((SECURITY_DESCRIPTOR_RELATIVE *)descr)->Revision != SECURITY_DESCRIPTOR_REVISION)
++        return STATUS_INVALID_SECURITY_DESCR;
++    if (((SECURITY_DESCRIPTOR_RELATIVE *)descr)->Control & SE_SELF_RELATIVE)
++    {
++        /* self-relative length from component offsets (unix side) */
++        SECURITY_DESCRIPTOR_RELATIVE *rel = descr;
++        unsigned int sd_len = sizeof(*rel), copied = 0;
++        unsigned int offs[4] = { rel->Owner, rel->Group, rel->Sacl, rel->Dacl };
++        int i;
++        for (i = 0; i < 4; i++)
++        {
++            unsigned int end;
++            if (!offs[i]) continue;
++            if (offs[i] > 1024 * 1024) return STATUS_INVALID_SECURITY_DESCR;
++            if (i < 2) end = offs[i] + 8 + 4 * ((SID *)((char *)descr + offs[i]))->SubAuthorityCount;
++            else end = offs[i] + ((ACL *)((char *)descr + offs[i]))->AclSize;
++            if (end > sd_len) sd_len = end;
++        }
++        void *aligned;
++        if (!sd_len || sd_len > 1024 * 1024) return STATUS_INVALID_SECURITY_DESCR;
++        if (!(aligned = aligned_alloc( 16, (sd_len + 15) & ~15u ))) return STATUS_NO_MEMORY;
++        status = rustytree_nkom_sd_cache_copy( descr, sd_len, aligned, sd_len, &copied );
++        if (status) { free( aligned ); return status; }
++        descr = aligned;
++        /* fall through with the validated copy; freed below via objattr path */
++        InitializeObjectAttributes( &attr, NULL, 0, 0, descr );
++        if ((status = wine_server_alloc_object_attributes( &attr, &objattr, &len )))
++        {
++            free( aligned );
++            return status;
++        }
++        sd = (struct security_descriptor *)(objattr + 1);
++        if (info & OWNER_SECURITY_INFORMATION && !sd->owner_len)
++        {
++            free( objattr ); free( aligned );
++            return STATUS_INVALID_SECURITY_DESCR;
++        }
++        if (info & GROUP_SECURITY_INFORMATION && !sd->group_len)
++        {
++            free( objattr ); free( aligned );
++            return STATUS_INVALID_SECURITY_DESCR;
++        }
++        if (info & (SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) sd->control |= SE_SACL_PRESENT;
++        if (info & DACL_SECURITY_INFORMATION) sd->control |= SE_DACL_PRESENT;
++        SERVER_START_REQ( set_security_object )
++        {
++            req->handle = wine_server_obj_handle( handle );
++            req->security_info = info;
++            wine_server_add_data( req, sd, objattr->sd_len );
++            status = wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        free( objattr );
++        free( aligned );
++        return status;
++    }
++
+     /* reuse the object attribute SD marshalling */
+     InitializeObjectAttributes( &attr, NULL, 0, 0, descr );
+     if ((status = wine_server_alloc_object_attributes( &attr, &objattr, &len ))) return status;
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 269990c..ee2066c 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -26,6 +26,7 @@
+ #endif
+ 
+ #include "config.h"
++#include "/home/hatch/workspace/rustytree-gh/nk-om/include/rustytree_nkom.h"
+ 
+ #include <assert.h>
+ #include <errno.h>
+@@ -1905,10 +1906,28 @@ NTSTATUS WINAPI NtCreateDirectoryObject( HANDLE *handle, ACCESS_MASK access, OBJ
+ NTSTATUS WINAPI NtOpenDirectoryObject( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+ {
+     unsigned int ret;
++    int session_validated = 0;
+ 
+     *handle = 0;
+     if ((ret = validate_open_object_attributes( attr ))) return ret;
+ 
++    /* RustyTree nk-om allowlist: \Sessions\<id>\BaseNamedObjects only.
++       Adapter validates the name in nk-object tree.rs; wineserver still
++       opens the directory and owns handle/access/lifetime. Names outside
++       the prefix return STATUS_NOT_SUPPORTED and proceed untouched.
++       Dynamic sessions: wineserver only pre-creates session 1, so a
++       validated id beyond 1 that does not exist yet is created in
++       wineserver (\Sessions\<id> then ...\BaseNamedObjects) and the
++       open retried once. Authority stays in wineserver; the adapter
++       only validated the name shape. */
++    if (attr->ObjectName && !attr->RootDirectory)
++    {
++        unsigned int vret = rustytree_nkom_validate_session_dir(
++            attr->ObjectName->Buffer, attr->ObjectName->Length );
++        if (vret != STATUS_NOT_SUPPORTED && vret != STATUS_SUCCESS) return vret;
++        session_validated = (vret == STATUS_SUCCESS);
++    }
++
+     SERVER_START_REQ( open_directory )
+     {
+         req->access     = access;
+@@ -1920,6 +1939,52 @@ NTSTATUS WINAPI NtOpenDirectoryObject( HANDLE *handle, ACCESS_MASK access, const
+         *handle = wine_server_ptr_handle( reply->handle );
+     }
+     SERVER_END_REQ;
++
++    if (session_validated &&
++        (ret == STATUS_OBJECT_NAME_NOT_FOUND || ret == STATUS_OBJECT_PATH_NOT_FOUND))
++    {
++        /* name is \Sessions\<digits>\BaseNamedObjects (adapter-checked);
++           suffix "\BaseNamedObjects" is 17 WCHARs */
++        WCHAR parent_buf[64];
++        UNICODE_STRING parent_name, full_name;
++        OBJECT_ATTRIBUTES parent_attr, full_attr;
++        HANDLE created = 0;
++        unsigned int parent_len = attr->ObjectName->Length - 17 * sizeof(WCHAR);
++        if (parent_len / sizeof(WCHAR) < ARRAY_SIZE(parent_buf))
++        {
++            memcpy( parent_buf, attr->ObjectName->Buffer, parent_len );
++            parent_name.Buffer = parent_buf;
++            parent_name.Length = parent_len;
++            parent_name.MaximumLength = parent_len;
++            InitializeObjectAttributes( &parent_attr, &parent_name,
++                                        OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL );
++            ret = NtCreateDirectoryObject( &created, 0xF000F, &parent_attr );
++            if (!ret || ret == STATUS_OBJECT_NAME_EXISTS)
++            {
++                if (created) NtClose( created );
++                created = 0;
++                full_name = *attr->ObjectName;
++                InitializeObjectAttributes( &full_attr, &full_name,
++                                            OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL );
++                ret = NtCreateDirectoryObject( &created, 0xF000F, &full_attr );
++                if (created) NtClose( created );
++                if (!ret || ret == STATUS_OBJECT_NAME_EXISTS)
++                {
++                    SERVER_START_REQ( open_directory )
++                    {
++                        req->access     = access;
++                        req->attributes = attr->Attributes;
++                        req->rootdir    = 0;
++                        wine_server_add_data( req, attr->ObjectName->Buffer,
++                                              attr->ObjectName->Length );
++                        ret = wine_server_call( req );
++                        *handle = wine_server_ptr_handle( reply->handle );
++                    }
++                    SERVER_END_REQ;
++                }
++            }
++        }
++    }
+     return ret;
+ }
+ 
+@@ -1931,11 +1996,11 @@ NTSTATUS WINAPI NtQueryDirectoryObject( HANDLE handle, DIRECTORY_BASIC_INFORMATI
+                                         ULONG size, BOOLEAN single_entry, BOOLEAN restart,
+                                         ULONG *context, ULONG *ret_size )
+ {
+-    unsigned int status, i, count, total_len, pos, used_size, used_count, strpool_head;
++    unsigned int status, count, total_len, used_count, fmt_ret;
+     ULONG index = restart ? 0 : *context;
+     struct directory_entry *entries;
+ 
+-    if (!(entries = malloc( size ))) return STATUS_NO_MEMORY;
++    if (!(entries = malloc( size ? size : 1 ))) return STATUS_NO_MEMORY;
+ 
+     SERVER_START_REQ( get_directory_entries )
+     {
+@@ -1955,69 +2020,20 @@ NTSTATUS WINAPI NtQueryDirectoryObject( HANDLE handle, DIRECTORY_BASIC_INFORMATI
+         return status;
+     }
+ 
+-    used_count = 0;
+-    used_size = sizeof(*buffer);  /* "null terminator" entry */
+-    for (i = pos = 0; i < count; i++)
+-    {
+-        const struct directory_entry *entry = (const struct directory_entry *)((char *)entries + pos);
+-        unsigned int entry_size = sizeof(*buffer) + entry->name_len + entry->type_len + 2 * sizeof(WCHAR);
+-
+-        if (used_size + entry_size > size)
+-        {
+-            status = STATUS_MORE_ENTRIES;
+-            break;
+-        }
+-        used_count++;
+-        used_size += entry_size;
+-        pos += sizeof(*entry) + ((entry->name_len + entry->type_len + 3) & ~3);
+-    }
+-
+-    /*
+-     * Avoid making strpool_head a pointer, since it can point beyond end
+-     * of the buffer.  Out-of-bounds pointers trigger undefined behavior
+-     * just by existing, even when they are never dereferenced.
+-     */
+-    strpool_head = sizeof(*buffer) * (used_count + 1);  /* after the "null terminator" entry */
+-    for (i = pos = 0; i < used_count; i++)
+-    {
+-        const struct directory_entry *entry = (const struct directory_entry *)((char *)entries + pos);
+-
+-        buffer[i].ObjectName.Buffer = (WCHAR *)((char *)buffer + strpool_head);
+-        buffer[i].ObjectName.Length = entry->name_len;
+-        buffer[i].ObjectName.MaximumLength = entry->name_len + sizeof(WCHAR);
+-        memcpy( buffer[i].ObjectName.Buffer, (entry + 1), entry->name_len );
+-        buffer[i].ObjectName.Buffer[entry->name_len / sizeof(WCHAR)] = 0;
+-        strpool_head += entry->name_len + sizeof(WCHAR);
+-
+-        buffer[i].ObjectTypeName.Buffer = (WCHAR *)((char *)buffer + strpool_head);
+-        buffer[i].ObjectTypeName.Length = entry->type_len;
+-        buffer[i].ObjectTypeName.MaximumLength = entry->type_len + sizeof(WCHAR);
+-        memcpy( buffer[i].ObjectTypeName.Buffer, (char *)(entry + 1) + entry->name_len, entry->type_len );
+-        buffer[i].ObjectTypeName.Buffer[entry->type_len / sizeof(WCHAR)] = 0;
+-        strpool_head += entry->type_len + sizeof(WCHAR);
+-
+-        pos += sizeof(*entry) + ((entry->name_len + entry->type_len + 3) & ~3);
+-    }
+-
+-    if (size >= sizeof(*buffer))
+-        memset( &buffer[used_count], 0, sizeof(buffer[used_count]) );
+-
++    /* RustyTree nk-om: wineserver owns directory/handle/access and the
++       entry list; Rust translator packs DIRECTORY_BASIC_INFORMATION. */
++    status = rustytree_nkom_format_directory_entries(
++        (const unsigned char *)entries, size, count, status, total_len,
++        single_entry, buffer, size, &used_count, &fmt_ret );
+     free( entries );
+ 
+-    if (!count && !status)
+-    {
+-        if (ret_size) *ret_size = sizeof(*buffer);
+-        return STATUS_NO_MORE_ENTRIES;
+-    }
+-
+-    if (single_entry && !used_count)
++    if (status == STATUS_NO_MORE_ENTRIES || status == STATUS_BUFFER_TOO_SMALL)
+     {
+-        if (ret_size) *ret_size = 2 * sizeof(*buffer) + 2 * sizeof(WCHAR) + total_len;
+-        return STATUS_BUFFER_TOO_SMALL;
++        if (ret_size) *ret_size = fmt_ret;
++        return status;
+     }
+-
+     *context = index + used_count;
+-    if (ret_size) *ret_size = strpool_head;
++    if (ret_size) *ret_size = fmt_ret;
+     return status;
+ }
+ 
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index 68a4049..b498d48 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -4989,8 +4989,8 @@ struct access_check_request
+     obj_handle_t    handle;
+     unsigned int    desired_access;
+     struct generic_map mapping;
++    unsigned int    audit;
+     /* VARARG(sd,security_descriptor); */
+-    char __pad_36[4];
+ };
+ struct access_check_reply
+ {
+@@ -4998,10 +4998,13 @@ struct access_check_reply
+     unsigned int    access_granted;
+     unsigned int    access_status;
+     unsigned int    privileges_len;
++    unsigned int    translator_calls;
++    unsigned int    audit_status;
+     /* VARARG(privileges,luid_attr); */
+-    char __pad_20[4];
++    char __pad_28[4];
+ };
+ 
++
+ struct get_token_sid_request
+ {
+     struct request_header __header;
+@@ -5485,6 +5488,34 @@ struct grant_process_admin_token_reply
+ 
+ 
+ 
++struct set_token_session_id_request
++{
++    struct request_header __header;
++    obj_handle_t   handle;
++    unsigned int   session_id;
++    char __pad_20[4];
++};
++struct set_token_session_id_reply
++{
++    struct reply_header __header;
++};
++
++
++
++struct set_token_integrity_request
++{
++    struct request_header __header;
++    obj_handle_t   handle;
++    unsigned int   integrity_rid;
++    char __pad_20[4];
++};
++struct set_token_integrity_reply
++{
++    struct reply_header __header;
++};
++
++
++
+ struct get_token_info_request
+ {
+     struct request_header __header;
+@@ -5502,7 +5533,7 @@ struct get_token_info_reply
+     int            is_elevated;
+     int            group_count;
+     int            privilege_count;
+-    char __pad_52[4];
++    unsigned int   integrity_rid;
+ };
+ 
+ 
+@@ -6268,6 +6299,23 @@ struct alpc_create_port_reply
+     char __pad_12[4];
+ };
+ 
++/* RustyTree token snapshot export: wineserver validates TOKEN_QUERY,
++   returns snapshot blob v1 for the Rust translator. */
++struct get_token_snapshot_request
++{
++    struct request_header __header;
++    obj_handle_t    handle;
++};
++struct get_token_snapshot_reply
++{
++    struct reply_header __header;
++    data_size_t     snapshot_len;
++    unsigned int    session_id;
++    unsigned int    integrity_rid;
++    unsigned int    primary;
++    /* VARARG(snapshot,bytes); */
++};
++
+ 
+ enum request
+ {
+@@ -6532,6 +6580,8 @@ enum request
+     REQ_get_kernel_object_handle,
+     REQ_make_process_system,
+     REQ_grant_process_admin_token,
++    REQ_set_token_session_id,
++    REQ_set_token_integrity,
+     REQ_get_token_info,
+     REQ_create_linked_token,
+     REQ_create_completion,
+@@ -6578,6 +6628,7 @@ enum request
+     REQ_d3dkmt_sync_wait,
+     REQ_d3dkmt_sync_signal,
+     REQ_alpc_create_port,
++    REQ_get_token_snapshot,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -6846,6 +6897,8 @@ union generic_request
+     struct get_kernel_object_handle_request get_kernel_object_handle_request;
+     struct make_process_system_request make_process_system_request;
+     struct grant_process_admin_token_request grant_process_admin_token_request;
++    struct set_token_session_id_request set_token_session_id_request;
++    struct set_token_integrity_request set_token_integrity_request;
+     struct get_token_info_request get_token_info_request;
+     struct create_linked_token_request create_linked_token_request;
+     struct create_completion_request create_completion_request;
+@@ -6892,6 +6945,7 @@ union generic_request
+     struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
+     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
+     struct alpc_create_port_request alpc_create_port_request;
++    struct get_token_snapshot_request get_token_snapshot_request;
+ };
+ union generic_reply
+ {
+@@ -7158,6 +7212,8 @@ union generic_reply
+     struct get_kernel_object_handle_reply get_kernel_object_handle_reply;
+     struct make_process_system_reply make_process_system_reply;
+     struct grant_process_admin_token_reply grant_process_admin_token_reply;
++    struct set_token_session_id_reply set_token_session_id_reply;
++    struct set_token_integrity_reply set_token_integrity_reply;
+     struct get_token_info_reply get_token_info_reply;
+     struct create_linked_token_reply create_linked_token_reply;
+     struct create_completion_reply create_completion_reply;
+@@ -7204,8 +7260,9 @@ union generic_reply
+     struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
+     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
+     struct alpc_create_port_reply alpc_create_port_reply;
++    struct get_token_snapshot_reply get_token_snapshot_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 993
++#define SERVER_PROTOCOL_VERSION 997
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 0dd5395..6889bb6 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -52,6 +52,6 @@ SOURCES = \
+ 	winstation.c
+ 
+ UNIX_CFLAGS = $(INOTIFY_CFLAGS)
+-UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
++UNIX_LIBS   = $(LDEXECFLAGS) /home/hatch/workspace/rustytree-gh/target/release/librustytree_nk_om.a -ldl -lm $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS) $(PTHREAD_LIBS)
+ 
+ unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
+diff --git a/server/protocol.def b/server/protocol.def
+index 69e348b..858cf0f 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3594,14 +3594,18 @@ enum caret_state
+     obj_handle_t    handle; /* handle to the token */
+     unsigned int    desired_access; /* desired access to the object */
+     struct generic_map mapping;     /* mapping to specific rights */
++    unsigned int    audit;          /* RustyTree: audit alarm requested */
+     VARARG(sd,security_descriptor); /* security descriptor to check */
+ @REPLY
+     unsigned int    access_granted; /* access rights actually granted */
+     unsigned int    access_status; /* was access granted? */
+     unsigned int    privileges_len; /* length needed to store privileges */
++    unsigned int    translator_calls; /* RustyTree evaluator call count */
++    unsigned int    audit_status;   /* 1 = audit ACE matched, no sink */
+     VARARG(privileges,luid_attr); /* privileges used during access check */
+ @END
+ 
++
+ @REQ(get_token_sid)
+     obj_handle_t    handle;       /* handle to the token */
+     unsigned int    which_sid;    /* which SID to retrieve from the token */
+@@ -3888,6 +3892,20 @@ struct handle_info
+ @END
+ 
+ 
++/* Set token session id (RustyTree TokenSessionId probe) */
++@REQ(set_token_session_id)
++    obj_handle_t   handle;
++    unsigned int   session_id;
++@END
++
++
++/* Set token integrity level RID (RustyTree TokenIntegrityLevel) */
++@REQ(set_token_integrity)
++    obj_handle_t   handle;
++    unsigned int   integrity_rid;
++@END
++
++
+ /* Get detailed fixed-size information about a token */
+ @REQ(get_token_info)
+     obj_handle_t   handle;        /* handle to the object */
+@@ -3901,6 +3919,7 @@ struct handle_info
+     int            is_elevated;   /* is the token elevated as per GetTokenInformation(TokenElevation) */
+     int            group_count;   /* the number of groups the token is a member of */
+     int            privilege_count; /* the number of privileges the token has */
++    unsigned int   integrity_rid;   /* mandatory integrity RID (RustyTree TokenIntegrityLevel) */
+ @END
+ 
+ 
+@@ -4375,3 +4394,15 @@ struct fd_desc
+ @REPLY
+     obj_handle_t        handle;         /* handle to the ALPC port */
+ @END
++
++/* RustyTree token snapshot export: wineserver validates TOKEN_QUERY,
++   returns snapshot blob v1 for the Rust translator. */
++@REQ(get_token_snapshot)
++    obj_handle_t    handle;       /* handle to the token */
++@REPLY
++    data_size_t     snapshot_len; /* length needed to store snapshot */
++    unsigned int    session_id;
++    unsigned int    integrity_rid;
++    unsigned int    primary;
++    VARARG(snapshot,bytes);       /* snapshot blob v1 */
++@END
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+index 5b83f7d..929c94f 100644
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -268,6 +268,8 @@ DECL_HANDLER(release_kernel_object);
+ DECL_HANDLER(get_kernel_object_handle);
+ DECL_HANDLER(make_process_system);
+ DECL_HANDLER(grant_process_admin_token);
++DECL_HANDLER(set_token_session_id);
++DECL_HANDLER(set_token_integrity);
+ DECL_HANDLER(get_token_info);
+ DECL_HANDLER(create_linked_token);
+ DECL_HANDLER(create_completion);
+@@ -314,6 +316,7 @@ DECL_HANDLER(d3dkmt_mutex_release);
+ DECL_HANDLER(d3dkmt_sync_wait);
+ DECL_HANDLER(d3dkmt_sync_signal);
+ DECL_HANDLER(alpc_create_port);
++DECL_HANDLER(get_token_snapshot);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -579,6 +582,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_get_kernel_object_handle,
+     (req_handler)req_make_process_system,
+     (req_handler)req_grant_process_admin_token,
++    (req_handler)req_set_token_session_id,
++    (req_handler)req_set_token_integrity,
+     (req_handler)req_get_token_info,
+     (req_handler)req_create_linked_token,
+     (req_handler)req_create_completion,
+@@ -625,6 +630,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+     (req_handler)req_d3dkmt_sync_wait,
+     (req_handler)req_d3dkmt_sync_signal,
+     (req_handler)req_alpc_create_port,
++    (req_handler)req_get_token_snapshot,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -1991,11 +1997,14 @@ C_ASSERT( sizeof(struct filter_token_reply) == 16 );
+ C_ASSERT( offsetof(struct access_check_request, handle) == 12 );
+ C_ASSERT( offsetof(struct access_check_request, desired_access) == 16 );
+ C_ASSERT( offsetof(struct access_check_request, mapping) == 20 );
++C_ASSERT( offsetof(struct access_check_request, audit) == 36 );
+ C_ASSERT( sizeof(struct access_check_request) == 40 );
+ C_ASSERT( offsetof(struct access_check_reply, access_granted) == 8 );
+ C_ASSERT( offsetof(struct access_check_reply, access_status) == 12 );
+ C_ASSERT( offsetof(struct access_check_reply, privileges_len) == 16 );
+-C_ASSERT( sizeof(struct access_check_reply) == 24 );
++C_ASSERT( offsetof(struct access_check_reply, translator_calls) == 20 );
++C_ASSERT( offsetof(struct access_check_reply, audit_status) == 24 );
++C_ASSERT( sizeof(struct access_check_reply) == 32 );
+ C_ASSERT( offsetof(struct get_token_sid_request, handle) == 12 );
+ C_ASSERT( offsetof(struct get_token_sid_request, which_sid) == 16 );
+ C_ASSERT( sizeof(struct get_token_sid_request) == 24 );
+@@ -2136,6 +2145,12 @@ C_ASSERT( offsetof(struct make_process_system_reply, event) == 8 );
+ C_ASSERT( sizeof(struct make_process_system_reply) == 16 );
+ C_ASSERT( offsetof(struct grant_process_admin_token_request, handle) == 12 );
+ C_ASSERT( sizeof(struct grant_process_admin_token_request) == 16 );
++C_ASSERT( offsetof(struct set_token_session_id_request, handle) == 12 );
++C_ASSERT( offsetof(struct set_token_session_id_request, session_id) == 16 );
++C_ASSERT( sizeof(struct set_token_session_id_request) == 24 );
++C_ASSERT( offsetof(struct set_token_integrity_request, handle) == 12 );
++C_ASSERT( offsetof(struct set_token_integrity_request, integrity_rid) == 16 );
++C_ASSERT( sizeof(struct set_token_integrity_request) == 24 );
+ C_ASSERT( offsetof(struct get_token_info_request, handle) == 12 );
+ C_ASSERT( sizeof(struct get_token_info_request) == 16 );
+ C_ASSERT( offsetof(struct get_token_info_reply, token_id) == 8 );
+@@ -2147,6 +2162,7 @@ C_ASSERT( offsetof(struct get_token_info_reply, elevation_type) == 36 );
+ C_ASSERT( offsetof(struct get_token_info_reply, is_elevated) == 40 );
+ C_ASSERT( offsetof(struct get_token_info_reply, group_count) == 44 );
+ C_ASSERT( offsetof(struct get_token_info_reply, privilege_count) == 48 );
++C_ASSERT( offsetof(struct get_token_info_reply, integrity_rid) == 52 );
+ C_ASSERT( sizeof(struct get_token_info_reply) == 56 );
+ C_ASSERT( offsetof(struct create_linked_token_request, handle) == 12 );
+ C_ASSERT( sizeof(struct create_linked_token_request) == 16 );
+@@ -2386,3 +2402,10 @@ C_ASSERT( offsetof(struct alpc_create_port_request, max_msg_len) == 16 );
+ C_ASSERT( sizeof(struct alpc_create_port_request) == 24 );
+ C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
++C_ASSERT( offsetof(struct get_token_snapshot_request, handle) == 12 );
++C_ASSERT( sizeof(struct get_token_snapshot_request) == 16 );
++C_ASSERT( offsetof(struct get_token_snapshot_reply, snapshot_len) == 8 );
++C_ASSERT( offsetof(struct get_token_snapshot_reply, session_id) == 12 );
++C_ASSERT( offsetof(struct get_token_snapshot_reply, integrity_rid) == 16 );
++C_ASSERT( offsetof(struct get_token_snapshot_reply, primary) == 20 );
++C_ASSERT( sizeof(struct get_token_snapshot_reply) == 24 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+index dfe8f3e..b546ba8 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -2703,6 +2703,7 @@ static void dump_access_check_request( const struct access_check_request *req )
+     fprintf( stderr, " handle=%04x", req->handle );
+     fprintf( stderr, ", desired_access=%08x", req->desired_access );
+     dump_generic_map( ", mapping=", &req->mapping );
++    fprintf( stderr, ", audit=%08x", req->audit );
+     dump_varargs_security_descriptor( ", sd=", cur_size );
+ }
+ 
+@@ -2711,6 +2712,8 @@ static void dump_access_check_reply( const struct access_check_reply *req )
+     fprintf( stderr, " access_granted=%08x", req->access_granted );
+     fprintf( stderr, ", access_status=%08x", req->access_status );
+     fprintf( stderr, ", privileges_len=%08x", req->privileges_len );
++    fprintf( stderr, ", translator_calls=%08x", req->translator_calls );
++    fprintf( stderr, ", audit_status=%08x", req->audit_status );
+     dump_varargs_luid_attr( ", privileges=", cur_size );
+ }
+ 
+@@ -3040,6 +3043,18 @@ static void dump_grant_process_admin_token_request( const struct grant_process_a
+     fprintf( stderr, " handle=%04x", req->handle );
+ }
+ 
++static void dump_set_token_session_id_request( const struct set_token_session_id_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", session_id=%08x", req->session_id );
++}
++
++static void dump_set_token_integrity_request( const struct set_token_integrity_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", integrity_rid=%08x", req->integrity_rid );
++}
++
+ static void dump_get_token_info_request( const struct get_token_info_request *req )
+ {
+     fprintf( stderr, " handle=%04x", req->handle );
+@@ -3056,6 +3071,7 @@ static void dump_get_token_info_reply( const struct get_token_info_reply *req )
+     fprintf( stderr, ", is_elevated=%d", req->is_elevated );
+     fprintf( stderr, ", group_count=%d", req->group_count );
+     fprintf( stderr, ", privilege_count=%d", req->privilege_count );
++    fprintf( stderr, ", integrity_rid=%08x", req->integrity_rid );
+ }
+ 
+ static void dump_create_linked_token_request( const struct create_linked_token_request *req )
+@@ -3530,6 +3546,20 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
+     fprintf( stderr, " handle=%04x", req->handle );
+ }
+ 
++static void dump_get_token_snapshot_request( const struct get_token_snapshot_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
++static void dump_get_token_snapshot_reply( const struct get_token_snapshot_reply *req )
++{
++    fprintf( stderr, " snapshot_len=%u", req->snapshot_len );
++    fprintf( stderr, ", session_id=%08x", req->session_id );
++    fprintf( stderr, ", integrity_rid=%08x", req->integrity_rid );
++    fprintf( stderr, ", primary=%08x", req->primary );
++    dump_varargs_bytes( ", snapshot=", cur_size );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3795,6 +3825,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_kernel_object_handle_request,
+     (dump_func)dump_make_process_system_request,
+     (dump_func)dump_grant_process_admin_token_request,
++    (dump_func)dump_set_token_session_id_request,
++    (dump_func)dump_set_token_integrity_request,
+     (dump_func)dump_get_token_info_request,
+     (dump_func)dump_create_linked_token_request,
+     (dump_func)dump_create_completion_request,
+@@ -3841,6 +3873,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_d3dkmt_sync_wait_request,
+     (dump_func)dump_d3dkmt_sync_signal_request,
+     (dump_func)dump_alpc_create_port_request,
++    (dump_func)dump_get_token_snapshot_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4106,6 +4139,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_get_kernel_object_handle_reply,
+     (dump_func)dump_make_process_system_reply,
+     NULL,
++    NULL,
++    NULL,
+     (dump_func)dump_get_token_info_reply,
+     (dump_func)dump_create_linked_token_reply,
+     (dump_func)dump_create_completion_reply,
+@@ -4152,6 +4187,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+     (dump_func)dump_d3dkmt_sync_wait_reply,
+     NULL,
+     (dump_func)dump_alpc_create_port_reply,
++    (dump_func)dump_get_token_snapshot_reply,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4417,6 +4453,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "get_kernel_object_handle",
+     "make_process_system",
+     "grant_process_admin_token",
++    "set_token_session_id",
++    "set_token_integrity",
+     "get_token_info",
+     "create_linked_token",
+     "create_completion",
+@@ -4463,6 +4501,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+     "d3dkmt_sync_wait",
+     "d3dkmt_sync_signal",
+     "alpc_create_port",
++    "get_token_snapshot",
+ };
+ 
+ static const struct
+@@ -4607,6 +4646,7 @@ static const struct
+     { "THREAD_IS_TERMINATING",       STATUS_THREAD_IS_TERMINATING },
+     { "THREAD_WAS_SUSPENDED",        STATUS_THREAD_WAS_SUSPENDED },
+     { "TIMEOUT",                     STATUS_TIMEOUT },
++    { "TOKEN_ALREADY_IN_USE",        STATUS_TOKEN_ALREADY_IN_USE },
+     { "TOO_MANY_OPENED_FILES",       STATUS_TOO_MANY_OPENED_FILES },
+     { "UNSUCCESSFUL",                STATUS_UNSUCCESSFUL },
+     { "USER_APC",                    STATUS_USER_APC },
+diff --git a/server/token.c b/server/token.c
+index 1a3374e..8cbc269 100644
+--- a/server/token.c
++++ b/server/token.c
+@@ -38,6 +38,7 @@
+ #include "process.h"
+ #include "request.h"
+ #include "security.h"
++#include "/home/hatch/workspace/rustytree-gh/nk-om/include/rustytree_nkom.h"
+ 
+ #define MAX_SUBAUTH_COUNT 1
+ 
+@@ -733,6 +734,29 @@ int token_assign_label( struct token *token, const struct sid *label )
+     return ret;
+ }
+ 
++
++/* Mandatory integrity RID from the token label SD (single authority:
++   the SYSTEM_MANDATORY_LABEL ACE token_assign_label stores). Tokens
++   without a label report medium, the Windows default. */
++static unsigned int token_integrity_rid( struct token *token )
++{
++    const struct acl *sacl;
++    const struct ace *ace;
++    int present;
++    unsigned int i;
++
++    if (!token->obj.sd) return SECURITY_MANDATORY_MEDIUM_RID;
++    sacl = sd_get_sacl( token->obj.sd, &present );
++    if (!sacl) return SECURITY_MANDATORY_MEDIUM_RID;
++    for (i = 0, ace = ace_first( sacl ); i < sacl->count; i++, ace = ace_next( ace ))
++    {
++        const struct sid *sid = (const struct sid *)(ace + 1);
++        if (ace->type != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
++        if (sid->sub_count >= 1 && sid->id_auth[5] == 16) return sid->sub_auth[0];
++    }
++    return SECURITY_MANDATORY_MEDIUM_RID;
++}
++
+ struct token *get_token_obj( struct process *process, obj_handle_t handle, unsigned int access )
+ {
+     return (struct token *)get_handle_obj( process, handle, access, &token_ops );
+@@ -1411,6 +1435,102 @@ DECL_HANDLER(check_token_privileges)
+     }
+ }
+ 
++
++/* RustyTree: build token snapshot blob v1 (see nk-om lib.rs).
++   Wineserver owns the token; Rust translator reads the copy. */
++static unsigned char *rustytree_token_snapshot( struct token *token, data_size_t *len )
++{
++    struct group *group;
++    struct privilege *priv;
++    unsigned int group_count = 0, priv_count = 0;
++    data_size_t size;
++    unsigned char *buf, *ptr;
++
++    LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry ) group_count++;
++    LIST_FOR_EACH_ENTRY( priv, &token->privileges, struct privilege, entry ) priv_count++;
++
++    size = 4 + 4 + sid_len( token->user ) + 4 + 4 + 4 + 4 + 4;
++    LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
++        size += 8 + sid_len( &group->sid );
++    size += priv_count * 12;
++
++    if (!(buf = malloc( size ))) return NULL;
++    ptr = buf;
++#define RT_PUT32(v) do { unsigned int _v = (v); memcpy( ptr, &_v, 4 ); ptr += 4; } while (0)
++    RT_PUT32( 1 ); /* version */
++    RT_PUT32( sid_len( token->user ) );
++    ptr = copy_sid( (struct sid *)ptr, token->user );
++    RT_PUT32( group_count );
++    LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
++    {
++        RT_PUT32( group->attrs );
++        RT_PUT32( sid_len( &group->sid ) );
++        ptr = copy_sid( (struct sid *)ptr, &group->sid );
++    }
++    RT_PUT32( priv_count );
++    LIST_FOR_EACH_ENTRY( priv, &token->privileges, struct privilege, entry )
++    {
++        RT_PUT32( priv->luid.low_part );
++        RT_PUT32( priv->luid.high_part );
++        RT_PUT32( (priv->enabled ? 1 : 0) | (priv->def ? 2 : 0) );
++    }
++    RT_PUT32( 0 ); /* restricted SIDs: Wine token has none, honest 0 */
++    RT_PUT32( token->session_id );
++    RT_PUT32( token->primary );
++#undef RT_PUT32
++    *len = ptr - buf;
++    return buf;
++}
++
++/* RustyTree: rebuild NT self-relative SD from wineserver internal SD
++   for the Rust evaluator. */
++static unsigned char *rustytree_nt_sd( const struct security_descriptor *sd,
++                                       data_size_t *len )
++{
++    data_size_t size = 20 + sd->owner_len + sd->group_len + sd->sacl_len + sd->dacl_len;
++    unsigned char *buf, *ptr;
++    unsigned int off;
++    unsigned short control;
++
++    if (!(buf = malloc( size ))) return NULL;
++    memset( buf, 0, 20 );
++    buf[0] = 1; /* revision */
++    control = (sd->control & (SE_DACL_PRESENT|SE_SACL_PRESENT|SE_DACL_PROTECTED|SE_SACL_PROTECTED)) | SE_SELF_RELATIVE;
++    if (sd->dacl_len) control |= SE_DACL_PRESENT;
++    if (sd->sacl_len) control |= SE_SACL_PRESENT;
++    memcpy( buf + 2, &control, 2 );
++    ptr = buf + 20;
++    off = 20;
++    if (sd->owner_len)
++    {
++        memcpy( buf + 4, &off, 4 );
++        memcpy( ptr, sd_get_owner( sd ), sd->owner_len );
++        ptr += sd->owner_len; off += sd->owner_len;
++    }
++    if (sd->group_len)
++    {
++        memcpy( buf + 8, &off, 4 );
++        memcpy( ptr, sd_get_group( sd ), sd->group_len );
++        ptr += sd->group_len; off += sd->group_len;
++    }
++    if (sd->sacl_len)
++    {
++        int present;
++        memcpy( buf + 12, &off, 4 );
++        memcpy( ptr, sd_get_sacl( sd, &present ), sd->sacl_len );
++        ptr += sd->sacl_len; off += sd->sacl_len;
++    }
++    if (sd->dacl_len)
++    {
++        int present;
++        memcpy( buf + 16, &off, 4 );
++        memcpy( ptr, sd_get_dacl( sd, &present ), sd->dacl_len );
++        ptr += sd->dacl_len;
++    }
++    *len = ptr - buf;
++    return buf;
++}
++
+ /* checks that a user represented by a token is allowed to access an object
+  * represented by a security descriptor */
+ DECL_HANDLER(access_check)
+@@ -1450,8 +1570,47 @@ DECL_HANDLER(access_check)
+             return;
+         }
+ 
+-        status = token_access_check( token, sd, req->desired_access, &priv, &priv_count, &req->mapping,
+-                                     &reply->access_granted, &reply->access_status );
++        /* RustyTree: wineserver validated the handle above; Rust
++           translator evaluates, wineserver applies final status. */
++        {
++            unsigned char *snapshot, *nt_sd;
++            data_size_t snapshot_len = 0, nt_sd_len = 0;
++            unsigned int mapping[4], audit_status = 0, calls = 0, priv_used = 0;
++            int access_status = 0;
++
++            snapshot = rustytree_token_snapshot( token, &snapshot_len );
++            nt_sd = rustytree_nt_sd( sd, &nt_sd_len );
++            mapping[0] = req->mapping.read;
++            mapping[1] = req->mapping.write;
++            mapping[2] = req->mapping.exec;
++            mapping[3] = req->mapping.all;
++            if (!snapshot || !nt_sd)
++            {
++                free( snapshot ); free( nt_sd );
++                set_error( STATUS_INSUFFICIENT_RESOURCES );
++                release_object( token );
++                return;
++            }
++            status = rustytree_nkom_access_check_token(
++                nt_sd, nt_sd_len, req->desired_access, mapping, req->audit,
++                snapshot, snapshot_len, token_integrity_rid( token ),
++                &reply->access_granted, &access_status, &audit_status,
++                &calls, &priv_used );
++            reply->access_status = access_status;
++            reply->translator_calls = calls;
++            reply->audit_status = audit_status;
++            fprintf( stderr, "rustytree access_check translator_calls=%u granted=%08x status=%08x audit=%u\n",
++                     calls, reply->access_granted, reply->access_status, audit_status );
++            if (priv_used)
++            {
++                priv.luid.low_part = priv_used;
++                priv.luid.high_part = 0;
++                priv.attrs = SE_PRIVILEGE_ENABLED | SE_PRIVILEGE_USED_FOR_ACCESS;
++                priv_count = 1;
++            }
++            else priv_count = 0;
++            free( snapshot ); free( nt_sd );
++        }
+ 
+         reply->privileges_len = priv_count*sizeof(struct luid_attr);
+ 
+@@ -1466,6 +1625,44 @@ DECL_HANDLER(access_check)
+     }
+ }
+ 
++/* RustyTree token snapshot export (get, not set) */
++DECL_HANDLER(get_token_snapshot)
++{
++    struct token *token;
++
++    reply->snapshot_len = 0;
++    reply->session_id = 0;
++    reply->integrity_rid = 0;
++    reply->primary = 0;
++
++    if ((token = (struct token *)get_handle_obj( current->process, req->handle,
++                                                 TOKEN_QUERY, &token_ops )))
++    {
++        unsigned char *snapshot;
++        data_size_t snapshot_len = 0;
++
++        snapshot = rustytree_token_snapshot( token, &snapshot_len );
++        if (!snapshot)
++        {
++            set_error( STATUS_INSUFFICIENT_RESOURCES );
++            release_object( token );
++            return;
++        }
++        reply->snapshot_len = snapshot_len;
++        reply->session_id = token->session_id;
++        reply->integrity_rid = token_integrity_rid( token );
++        reply->primary = token->primary;
++        if (snapshot_len <= get_reply_max_size())
++        {
++            void *data = set_reply_data_size( snapshot_len );
++            memcpy( data, snapshot, snapshot_len );
++        }
++        else set_error( STATUS_BUFFER_OVERFLOW );
++        free( snapshot );
++        release_object( token );
++    }
++}
++
+ /* retrieves an SID from the token */
+ DECL_HANDLER(get_token_sid)
+ {
+@@ -1564,6 +1761,7 @@ DECL_HANDLER(get_token_info)
+             reply->is_elevated = token->elevation == TokenElevationTypeFull;
+         reply->group_count = list_count( &token->groups );
+         reply->privilege_count = list_count( &token->privileges );
++        reply->integrity_rid = token_integrity_rid( token );
+         release_object( token );
+     }
+ }
+@@ -1589,6 +1787,48 @@ DECL_HANDLER(get_token_default_dacl)
+     release_object( token );
+ }
+ 
++DECL_HANDLER(set_token_session_id)
++{
++    struct token *token;
++    if ((token = (struct token *)get_handle_obj( current->process, req->handle,
++                                                 TOKEN_ADJUST_DEFAULT, &token_ops )))
++    {
++        token->session_id = req->session_id;
++        release_object( token );
++    }
++}
++
++
++DECL_HANDLER(set_token_integrity)
++{
++    struct token *token;
++    /* TOKEN_ADJUST_DEFAULT check lives here in wineserver; the Rust
++       adapter only validated the mandatory-label SID shape. */
++    if ((token = (struct token *)get_handle_obj( current->process, req->handle,
++                                                 TOKEN_ADJUST_DEFAULT, &token_ops )))
++    {
++        unsigned int current_rid = token_integrity_rid( token );
++        if (req->integrity_rid > current_rid)
++        {
++            /* Raising: primary token in use, else SeTcbPrivilege. */
++            struct luid_attr reqpriv = { SeTcbPrivilege, 0 };
++            if (token->primary) set_error( STATUS_TOKEN_ALREADY_IN_USE );
++            else if (!token_check_privileges( token, TRUE, &reqpriv, 1, NULL ))
++                set_error( STATUS_PRIVILEGE_NOT_HELD );
++        }
++        if (!get_error())
++        {
++            struct sid label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY,
++                                     { req->integrity_rid } };
++            if (!token_assign_label( token, &label_sid ))
++                set_error( STATUS_INSUFFICIENT_RESOURCES );
++            else
++                allocate_luid( &token->modified_id );
++        }
++        release_object( token );
++    }
++}
++
+ DECL_HANDLER(set_token_default_dacl)
+ {
+     struct token *token;

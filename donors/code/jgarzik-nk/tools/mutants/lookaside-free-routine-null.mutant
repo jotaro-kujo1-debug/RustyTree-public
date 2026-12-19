@@ -1,0 +1,8 @@
+# A lookaside list initialised without a free routine is left with none:
+# the driver's in-line code calls through the null pointer the first
+# time the list is full.
+scenario: x86_64
+fails: ex.lookaside.fields
+file: kernel/executive/lookaside.rs
+replace:     let free_fn = DriverFn::some(free.unwrap_or(crate::memory::exports::ExFreePool));
+with:     let free_fn = DriverFn::new(free);

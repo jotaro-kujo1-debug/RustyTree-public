@@ -1,0 +1,33 @@
+# Build artifacts (regenerable via cargo build)
+target/
+ourdlls/target/
+ourdlls/override/*.dll
+*.exe
+*.o
+# Logs and debug output
+*.log
+*.out
+*.err
+gdb*.out
+# Stale snapshot (superseded by orakernel-snapshot-20261201.tar.gz)
+orakernel.tar.gz
+# Secrets / machine-specific (defensive; none found in source)
+.env
+*.pem
+*.key
+*secret*
+*credential*
+# Qt shell build dir (regenerable via cmake)
+qt-shell/build/
+# Binary PDB (reference data; preserved in Phase 1 snapshot, not in git)
+*.pdb
+# Windows binaries/hives/media never sync (BYOB, read-only local)
+*.dll
+*.sys
+*.dat
+*.iso
+*.qcow2
+# Norn brain checkpoints are local runtime artifacts; the synced
+# cache form is diffable JSON under cache/entries/
+*.brn
+__pycache__/

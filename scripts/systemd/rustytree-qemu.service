@@ -1,0 +1,11 @@
+[Unit]
+Description=RustyTree NK/Win10 guest (QMP /run/rustytree/qemu.qmp)
+After=rustytree-iscsi.service
+Requires=rustytree-iscsi.service
+[Service]
+RuntimeDirectory=rustytree
+ExecStart=/usr/local/lib/rustytree/scripts/bootctl.sh /usr/local/lib/rustytree/topology.toml
+ExecStop=/usr/local/lib/rustytree/scripts/teardown.sh /mnt/rustytree-win
+Restart=no
+[Install]
+WantedBy=multi-user.target

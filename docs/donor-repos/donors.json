@@ -1,0 +1,619 @@
+[
+ {
+  "name": "Wine",
+  "url": "https://github.com/wine-mirror/wine",
+  "license": "LGPL-2.1-or-later",
+  "status": "derivative_separate",
+  "pieces": [
+   "PE loader",
+   "Win32 API libraries",
+   "wineserver",
+   "prefix/registry shape"
+  ],
+  "jobs": [
+   "load genuine DLLs in main shell",
+   "answer Win32 doors membrane-side"
+  ],
+  "mapping": "membrane",
+  "blocker": "fork stays LGPL and separate from private core"
+ },
+ {
+  "name": "Proton",
+  "url": "https://github.com/ValveSoftware/Proton",
+  "license": "BSD-3-Clause top-level; components vary",
+  "status": "pattern_only",
+  "pieces": [
+   "per-game prefix/runner orchestration",
+   "compat config switches",
+   "fsync/ntsync toggles"
+  ],
+  "jobs": [
+   "per-app membrane configuration",
+   "sync backend selection"
+  ],
+  "mapping": "membrane orchestration",
+  "blocker": "Steam coupling; Heroic slot-in needs sibling wineserver and auto-DXVK off"
+ },
+ {
+  "name": "DXVK",
+  "url": "https://github.com/doitsujin/dxvk",
+  "license": "zlib",
+  "status": "pattern_only",
+  "pieces": [
+   "D3D8/9/10/11 to Vulkan translation",
+   "DXGI implementation",
+   "shader state cache"
+  ],
+  "jobs": [
+   "reference for avgpu D3D11 path",
+   "fallback graphics door"
+  ],
+  "mapping": "avgpu reference; genuine d3d11/dxgi stay user-provided, never overwritten by default",
+  "blocker": "installing its DLLs replaces genuine DLLs; RustyTree default is genuine + avgpu"
+ },
+ {
+  "name": "vkd3d-proton",
+  "url": "https://github.com/HansKristian-Work/vkd3d-proton",
+  "license": "LGPL-2.1-or-later",
+  "status": "pattern_only",
+  "pieces": [
+   "D3D12 to Vulkan",
+   "descriptor heap mapping",
+   "DXIL to SPIR-V"
+  ],
+  "jobs": [
+   "reference for avgpu D3D12 gap"
+  ],
+  "mapping": "avgpu D3D12 reference",
+  "blocker": "genuine D3D12 path in avgpu still open; Vulkan 1.3 descriptor-indexing floor"
+ },
+ {
+  "name": "ntsync",
+  "url": "https://docs.kernel.org/userspace-api/ntsync.html",
+  "license": "GPL-2.0 kernel driver; uAPI documented",
+  "status": "pattern_only",
+  "pieces": [
+   "/dev/ntsync char device",
+   "semaphore/mutex/event ioctls",
+   "wait-any/wait-all semantics"
+  ],
+  "jobs": [
+   "NT sync semantics at membrane speed",
+   "synchronous heart escalation event"
+  ],
+  "mapping": "membrane sync backend",
+  "blocker": "needs host kernel support; container has no /dev/ntsync proof yet"
+ },
+ {
+  "name": "Drawbridge",
+  "url": "https://www.microsoft.com/en-us/research/project/drawbridge",
+  "license": "research papers; no public code license",
+  "status": "docs_only",
+  "pieces": [
+   "picoprocess isolation container",
+   "library OS (NTUM + Win32 as libraries)",
+   "closed downcall ABI, threads/VM/IO streams"
+  ],
+  "jobs": [
+   "isolation boundary shape for membrane",
+   "narrow door ABI discipline"
+  ],
+  "mapping": "membrane isolation pattern; heart stays a real VM, not a library OS",
+  "blocker": "concluded research prototype; nothing to take but the pattern"
+ },
+ {
+  "name": "Creatures BRN/SVRules",
+  "url": "https://lisdude.com/cdn/25.html",
+  "license": "proprietary game/format; public docs only",
+  "status": "docs_only",
+  "pieces": [
+   "lobes of neurons",
+   "tracts/dendrites",
+   "chemicals with half-lives",
+   "SVRules: 16-entry opcode/operand/value rules",
+   "drives and instincts"
+  ],
+  "jobs": [
+   "Norn brain shape: subsystems, tasks, IPC, system state, scheduling drives, policy"
+  ],
+  "mapping": "Norns reasoning layer; no game assets, no .brn/.gen files shipped",
+  "blocker": "format docs are community reverse notes; assets/genomes are not ours to ship"
+ },
+ {
+  "name": "ReaFuse",
+  "url": "https://github.com/sickpyramid/ReaFuse",
+  "license": "MIT",
+  "status": "pattern_only",
+  "pieces": [
+   "dissect two projects into capability cards",
+   "propose hybrid architectures",
+   "write fresh code, verify with tests"
+  ],
+  "jobs": [
+   "donor mining workflow itself"
+  ],
+  "mapping": "process, not runtime; output graded, original code only",
+  "blocker": "JS/TS alpha tool; its proposals are pattern ore, not proof"
+ },
+ {
+  "name": "NekoNT",
+  "url": "https://github.com/m0nnnna/NekoNT",
+  "license": "GPL-3.0; LiberNT parts keep own headers",
+  "status": "pattern_only",
+  "pieces": [
+   "NT syscalls trapped with Linux Syscall User Dispatch, answered by ntlayer userspace process",
+   "handles/memory/threads/files/registry stand-ins, LiberNT hive engine registry",
+   "win32k.sys host, shared window-station session arena",
+   "ntview-wl Wayland windows/input, ntgpu Vulkan bridge or direct driver",
+   "64-bit and WoW64 programs, Qt app manager"
+  ],
+  "jobs": [
+   "membrane NT-door answering shape",
+   "HWND to Wayland surface pattern",
+   "GPU bridge versus direct-driver tradeoff"
+  ],
+  "mapping": "membrane pattern only; Tiny10 heart stays truth, genuine user DLLs stay genuine, LiberNT DLLs never replace them",
+  "blocker": "GPL-3.0 code never copied into private core; LiberNT is ReactOS-derived, not genuine Windows; experimental, one machine, anti-cheat unassessed"
+ },
+ {
+  "name": "dockur/windows",
+  "url": "https://github.com/dockur/windows",
+  "license": "MIT",
+  "status": "pattern_only",
+  "pieces": [
+   "QEMU/KVM Windows in a container",
+   "unattended ISO install",
+   "CPU/RAM/storage/balloon config",
+   "NAT/macvlan networking, web viewer/RDP"
+  ],
+  "jobs": [
+   "heart packaging and provisioning shape"
+  ],
+  "mapping": "Tiny10 heart packaging; heart itself is user-provided Windows, never redistributed",
+  "blocker": "needs /dev/kvm; container has none; Docker layer is packaging, not runtime"
+ },
+ {
+  "name": "WSLg",
+  "url": "https://learn.microsoft.com/en-us/windows/wsl/opensource",
+  "license": "MIT (microsoft/wslg)",
+  "status": "pattern_only",
+  "pieces": [
+   "Weston compositor with RDP backend",
+   "RAIL/VAIL app remoting",
+   "clipboard, audio in/out, per-monitor DPI"
+  ],
+  "jobs": [
+   "secondary-shell window remoting shape",
+   "clipboard/audio/DPI door patterns"
+  ],
+  "mapping": "secondary shell only; main shell apps stay native Wayland via membrane/avgpu",
+  "blocker": "reverse direction (Linux GUI on Windows); Tiny10 has no RDP/TermService, WGC dropped"
+ },
+ {
+  "name": "WinBoat",
+  "url": "https://github.com/winboat-org/winboat",
+  "license": "MIT",
+  "status": "pattern_only",
+  "pieces": [
+   "Electron setup/dashboard over dockur/windows Docker/Podman compose",
+   "Go guest server: apps/health/version/metrics/RDP status/icon, loopback bearer auth",
+   "FreeRDP RemoteApp individual windows or full desktop, sound/mic/scale/multimon/smartcard",
+   "QMP control, USB passthrough, home shared into guest, OEM guest-agent seeding"
+  ],
+  "jobs": [
+   "secondary-shell install/launcher UX shape",
+   "heart app discovery and health/metrics shape",
+   "fallback individual-window remoting shape"
+  ],
+  "mapping": "secondary shell only; Linux main shell, Wine membrane and avgpu stay primary, Norns decide escalation, Tiny10 heart stays truth",
+  "blocker": "beta; makes full Windows VM primary, contrary to canonical shape; Tiny10 has no RDP/TermService/RemoteApp; privileged container, NET_ADMIN, whole-home share, default credentials, cert-ignore and password-in-argv refused; needs KVM, Docker/Podman, FreeRDP 3"
+ },
+ {
+  "name": "acceleration3 LSW",
+  "url": "https://github.com/acceleration3/linux-subsystem-windows",
+  "license": "Apache-2.0",
+  "status": "pattern_only",
+  "pieces": [
+   "Windows 11 VM via libvirt session, guest agent service, manager app list",
+   "remotewin per-app Wayland window mirror, menus/popups/taskbar identity",
+   "accel-virt WDDM driver + patched QEMU device, host Vulkan/EGL/OpenCL, DXVK/vkd3d D3D",
+   "virtiofs shared folders, balloon, USB, file-open association share-or-copy prompt"
+  ],
+  "jobs": [
+   "secondary-shell per-app window shape",
+   "heart guest-agent/manager provisioning shape",
+   "avgpu guest-driver boundary reference"
+  ],
+  "mapping": "heart mirror/secondary shell pattern; Linux main shell membrane/Norns stay primary, Tiny10 heart stays truth",
+  "blocker": "full Windows VM primary contrary canonical; test-signed driver, Secure Boot off, Win11 24H2 floor; MCP guest control refused unbounded; early/rough"
+ },
+ {
+  "name": "Pratech1015 LSW",
+  "url": "https://github.com/Pratech1015/lsw",
+  "license": "GPL-3.0",
+  "status": "pattern_only",
+  "pieces": [
+   "LSW1 branch ntll PE loader/NT syscall/Win32 stack design",
+   "LSW2 branch real Windows kernel VM design",
+   "branch policy comparing translation vs VM"
+  ],
+  "jobs": [
+   "two-line architecture comparison pattern"
+  ],
+  "mapping": "design comparison only; membrane plus heart already combine both lines, heart stays truth",
+  "blocker": "early scaffold, nothing implemented, placeholder CLI; GPL code never copied"
+ },
+ {
+  "name": "ntlinux",
+  "url": "https://github.com/nikitasadoviy-wq/ntlinux",
+  "license": "GPL-3.0",
+  "status": "pattern_only",
+  "pieces": [
+   "ntinspect PE/.sys static analysis: imports/exports/relocs/strings/driver profile",
+   "NT kernel API import classification",
+   ".pdata runtime functions, Capstone disasm, CALL/IAT resolution"
+  ],
+  "jobs": [
+   "driver classification evidence shape",
+   "PE import/dependency closure analysis shape"
+  ],
+  "mapping": "Norn driver-classification evidence only; no kernel driver execution, heart stays truth",
+  "blocker": "analysis stage only, executes no drivers; GPL code never copied; kernel-mode execution goal refused host-side"
+ },
+ {
+  "name": "Barrer LSW",
+  "url": "https://github.com/barrersoftware/lsw",
+  "license": "BFSL-1.2 custom free-only, attribution, no commercialization",
+  "status": "pattern_only",
+  "pieces": [
+   "PE loader sections/imports/exports/relocations/IAT patching, DLL chain",
+   "1235+ Win32 stubs 15 DLLs, TEB/PEB/registry emulation, path translation, x64 ABI crossing",
+   "optional kernel module syscall routing, MSI installer, .NET CLR bridge claim"
+  ],
+  "jobs": [
+   "membrane PE-loader/stub coverage reference",
+   "console System32 target checklist shape"
+  ],
+  "mapping": "membrane pattern only; genuine DLLs and Tiny10 heart stay truth, stubs never replace genuine DLLs by default",
+  "blocker": "custom BFSL not standard FOSS, derivative must stay free/attributed; kernel module never straight host; GUI/DirectX thin, claims unverified by us"
+ },
+ {
+  "name": "2 Ship 2 Harkinian",
+  "url": "https://github.com/2ship2harkinian/2ship2harkinian",
+  "license": "CC0-1.0 repo; game assets proprietary, user-provided only; submodules own licenses",
+  "status": "pattern_only",
+  "pieces": [
+   "Majora's Mask decompilation native PC port, separate from RustyTree runtime",
+   "supported user ROM dump verified by sha1, no copyrighted assets included",
+   "OTRExporter/ZAPDTR local asset extraction to .o2r/.otr archives, mods folder alternate assets",
+   "libultraship platform layer: graphics backends, input, audio, menus/settings",
+   "enhancements, restoration options, debug/cheat toggles, built-in randomizer, frame interpolation"
+  ],
+  "jobs": [
+   "bring-your-own proprietary assets pattern: hash-gate, extract locally, never redistribute",
+   "engine/assets separation and mod overlay shape",
+   "vanilla-default enhancement toggles, beta/restoration content only from the user's own copy"
+  ],
+  "mapping": "separate pattern donor, not RustyTree runtime; BYOB Windows media/DLL provenance, local staging, opt-in enhancement doors; Tiny10 heart stays truth",
+  "blocker": "Nintendo game assets never copied or shipped; decompilation code/assets not taken; beta or locked content stays local to user's copy, no online cheat or anti-cheat use"
+ },
+ {
+  "name": "Shipwright (Ship of Harkinian)",
+  "url": "https://github.com/HarbourMasters/Shipwright",
+  "license": "no root code license (source-available, not open source); original contributor assets CC BY-NC 4.0 + Ship-project extra permission; game assets remain Nintendo's",
+  "status": "docs_only",
+  "pieces": [
+   "Ocarina of Time decompilation-derived native port on libultraship SDK stand-in",
+   "no game assets shipped; user provides supported ROM, sha1 checked against supported list, assets extracted locally into .o2r archive",
+   "enhancements/randomizer/cheats/debug behind toggles, vanilla behavior by default",
+   "mod/custom asset .otr/.o2r archives overlay, alternate assets toggle"
+  ],
+  "jobs": [
+   "BYOB user-media provenance shape: hash-verified supported media, local extraction, engine/assets separation, no redistribution",
+   "enhancement-toggle discipline: genuine behavior default, deviations explicit opt-in",
+   "beta/locked-content evidence shape: complete-but-locked vs incomplete, offline only"
+  ],
+  "mapping": "separate pattern donor, not RustyTree runtime; user-provided Windows media/DLLs hash-verified, staged locally, never redistributed; Tiny10 heart stays truth",
+  "blocker": "unlicensed decompilation-derived code never copied; Nintendo assets never shipped; locked-content unlocking is offline mod territory, never online/anti-cheat, never aimbot"
+ },
+ {
+  "name": "QEMU",
+  "url": "https://gitlab.com/qemu-project/qemu",
+  "license": "GPL-2.0 emulator whole; per-file LGPL-2.1/BSD/MIT parts, TCG mostly BSD/MIT",
+  "status": "pattern_only",
+  "pieces": [
+   "TCG software CPU emulation",
+   "QMP stop/cont/snapshot-save/load",
+   "migration dirty-page iteration shape"
+  ],
+  "jobs": [
+   "Tiny10 heart substrate",
+   "Pacer freeze/capture primitives"
+  ],
+  "mapping": "heart substrate invoke separate process; snapshot explicit rollback only",
+  "blocker": "GPL whole; invoke, do not link/copy into private core; GPU state not snapshot-faithful"
+ },
+ {
+  "name": "CRIU",
+  "url": "https://github.com/checkpoint-restore/criu",
+  "license": "GPL-2.0-only project; lib/ LGPL-2.1; images/ MIT Expat",
+  "status": "pattern_only",
+  "pieces": [
+   "freeze process tree ptrace seize",
+   "dump memory/fds/threads to images",
+   "restore via restorer blob sigreturn",
+   "TCP socket state libsoccr"
+  ],
+  "jobs": [
+   "Linux-side membrane checkpoint pattern",
+   "verifier farm portable ref shape"
+  ],
+  "mapping": "ContainerRuntime checkpoint pattern; invoke separate process",
+  "blocker": "Linux tasks only, no Windows semantics; parasite injection; GPU state not checkpointable plain"
+ },
+ {
+  "name": "DMTCP",
+  "url": "https://github.com/dmtcp/dmtcp",
+  "license": "LGPL-3.0-or-later (some Apache-2.0 parts)",
+  "status": "pattern_only",
+  "pieces": [
+   "coordinator tells clients checkpoint",
+   "LD_PRELOAD interposition, no kernel module",
+   "dmtcp_launch/command/restart, plugins dmtcp_checkpoint"
+  ],
+  "jobs": [
+   "cooperative checkpoint coordinator pattern",
+   "distributed continuation shape"
+  ],
+  "mapping": "Pacer coordinator pattern only",
+  "blocker": "Linux user binaries; interposition fragile Wine/GPU; pattern only"
+ },
+ {
+  "name": "Raven (mirkobrombin)",
+  "url": "https://github.com/mirkobrombin/raven",
+  "license": "GPL-3.0-or-later Linux runtime; own Windows libraries MIT; upstream parts own licenses",
+  "status": "pattern_only",
+  "pieces": [
+   "supervised guest process, runtime answers Windows syscalls",
+   "own Windows libraries, ReactOS-derived controls/installer",
+   "Wayland/Vulkan DXVK vkd3d-proton"
+  ],
+  "jobs": [
+   "split-kernel door-answering comparison",
+   "sandboxed guest shape"
+  ],
+  "mapping": "membrane pattern only; heart truth/genuine DLLs stay",
+  "blocker": "GPL runtime, ReactOS-derived parts; no code copied; claims unverified by us"
+ },
+ {
+  "name": "Raven (Project-Colony)",
+  "url": "https://github.com/Project-Colony/Raven",
+  "license": "GPL-3.0",
+  "status": "pattern_only",
+  "pieces": [
+   "real Windows install mounted C: read-only overlay write",
+   "Wine ntdll/win32u syscall boundary only",
+   "registry hive projection, binfmt_misc"
+  ],
+  "jobs": [
+   "genuine winroot overlay comparison",
+   "shadow-only-boundary-DLL shape"
+  ],
+  "mapping": "winroot pattern only; symlink winroot + heart truth stay",
+  "blocker": "GPL; full-tree mount write risk vs our read-only winroot/staged writes; claims unverified"
+ },
+ {
+  "name": "Xen (Xen3 guest ABI / Xen Project hypervisor)",
+  "url": "https://xenbits.xen.org/git-http/xen.git",
+  "license": "GPL-2.0-only whole (only v2, not or-later, unless file states otherwise); xen/include/public interface headers dual GPL + BSD/MIT-style relaxed; some tools/libraries LGPL-2.1; XEN NOTICE: guest OS using normal hypercalls is normal use, not a derived work",
+  "status": "pattern_only",
+  "pieces": [
+   "type-1 hypervisor, no device drivers in hypervisor; dom0 privileged control/device domain, domU guests",
+   "split frontend/backend drivers: shared descriptor ring + grant-table capability pages + event-channel notification, xenstore discovery/watch/state negotiation",
+   "PV (ported guest, Xen3 ABI) vs HVM (unmodified guest, VT-x/SVM) vs PVH hybrid; Windows heart can only be HVM + optional PV drivers",
+   "driver domains and stub domains (device model / xenstored isolated, restartable), XSM/FLASK per-domain hypercall/resource policy",
+   "xl save/restore/checkpoint and live migration with dirty-page logging (libxc contents, libxl emulator state)"
+  ],
+  "jobs": [
+   "Norn door transport shape: grant = capability-scoped shared continuation page, ring = descriptors only, event channel = knock/wake, xenstore watch = door registry/state machine",
+   "disaggregation shape: narrow restartable service/device domains instead of one privileged boss; XSM policy = boss-precedence capability gate",
+   "heart checkpoint/migration comparison vs QEMU QMP stop/cont/snapshot"
+  ],
+  "mapping": "pattern only; Linux main shell stays host/membrane (dom0 analogue inverted), Tiny10 heart stays QEMU/KVM domU-analogue truth paused warm, Norns own doors; Xen substrate swap not adopted",
+  "blocker": "GPL-2.0-only: invoke/boot as separate substrate only, never copy/link into private core; adopting Xen replaces host boot chain (Linux becomes dom0 guest, KDE shell inside dom0), HVM Windows needs VT-x, GPU passthrough needs VT-d/IOMMU (3770K has none), no TCG-equivalent container proof; does not fix sihost/UserManager/Calculator doors"
+ },
+ {
+  "name": "openc2e (Creatures engine reimplementation)",
+  "url": "https://github.com/openc2e/openc2e",
+  "license": "LGPL-2.1 COPYING; per-file headers LGPL-2-or-later (verified clone dfcd46f2d6748f6fedc8ba61c3269bdf02956786)",
+  "status": "pattern_only",
+  "pieces": [
+   "brain fragmented into lobes (neuron grids, gene-defined) connected by tracts (dendrites src->dest)",
+   "SVRules per neuron, biochemistry chemicals with decay, component update order",
+   "CAOS parser/runtime, agents, genome/creature code; C++/SDL/Qt",
+   "C3+ creatures somewhat, C1/C2 creatures not working (upstream status)"
+  ],
+  "jobs": [
+   "NORNBRAIN fragmentation pattern"
+  ],
+  "mapping": "NORNBRAIN fragmentation: perception/concept/drive/attention/decision lobes, typed tracts learned from verified outcomes only, dirty-lobe incremental recompute, chemical decay; original norn_brain.py, no code/assets copied",
+  "blocker": "LGPL code not copied into private core; Creatures game assets/genomes proprietary, never shipped; learning never overrides boss order or instinct refuse classes"
+ },
+ {
+  "name": "Perfetto (google/perfetto)",
+  "url": "https://github.com/google/perfetto",
+  "license": "Apache-2.0 (verified README/LICENSE via search 2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "trace recording/visualization/analysis, Android+Chromium default",
+   "ingests Chrome JSON, perf, pprof, systrace; trace_processor SQL over traces",
+   "protobuf trace format, per-producer sharded ring buffers"
+  ],
+  "jobs": [
+   "optional trace export format"
+  ],
+  "mapping": "Chrome JSON exporter norn-fix/trace_export.py (original, flag-gated, Perfetto-UI-ingestible); no Perfetto code/dependency, native protobuf SDK deferred",
+  "blocker": "Linux app tracing support reduced vs Android/Chromium; daemon/SDK weight not justified yet"
+ },
+ {
+  "name": "Aya (aya-rs/aya)",
+  "url": "https://github.com/aya-rs/aya",
+  "license": "MIT OR Apache-2.0 (verified README/Cargo.toml via search 2026-12-13); eBPF-side template code GPL-2.0-or-MIT",
+  "status": "pattern_only",
+  "pieces": [
+   "pure-Rust eBPF loader/library, no libbpf/bcc, libc syscalls only",
+   "aya-ebpf program crates, BTF portability, maps, async integration"
+  ],
+  "jobs": [
+   "future Tier-0 eBPF observer"
+  ],
+  "mapping": "candidate loader if/when eBPF observer is built (container/VM first, never straight on Mikal PC); nothing built, no code copied",
+  "blocker": "needs privileged loader + kernel BPF; container has no such access; observer-only scope"
+ },
+ {
+  "name": "SQLite",
+  "url": "https://sqlite.org",
+  "license": "public domain (verified via search 2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "embedded single-file ACID DB, WAL mode readers-dont-block-writer",
+   "synchronous=FULL durability, checkpointing, busy_timeout single-writer"
+  ],
+  "jobs": [
+   "durable orchestration store"
+  ],
+  "mapping": "already the chosen shape: SQLite WAL synchronous=FULL inbox/outbox, transition-before-side-effect; stdlib sqlite3, no donor code",
+  "blocker": "single writer; WAL same-host only, not network FS"
+ },
+ {
+  "name": "OpenTelemetry",
+  "url": "https://github.com/open-telemetry",
+  "license": "Apache-2.0 spec/SDKs/collector (verified via search 2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "vendor-neutral traces/metrics/logs APIs+SDKs, OTLP wire protocol",
+   "collector receive/process/export pipeline, semantic conventions"
+  ],
+  "jobs": [
+   "telemetry naming/export shape"
+  ],
+  "mapping": "naming/attribute discipline only if external export ever needed; collector/SDK not adopted (weight, network surface) - local Chrome JSON first",
+  "blocker": "collector is a daemon with network export; RustyTree telemetry stays local by default"
+ },
+ {
+  "name": "jgarzik/nk",
+  "url": "https://github.com/jgarzik/nk",
+  "license": "MIT (verified repo LICENSE/GitHub 2026-12-13) @72723f8f",
+  "status": "pattern_only",
+  "pieces": [
+   "clean-room no_std Rust NT kernel+HAL nkkrnl.exe/nkload drop-in ntoskrnl/hal x86-64+arm64",
+   "SSDT471+shadow1316 ALPC registry IRQL/SMP/SEH, unmodified Win10 19041-19045 drivers/user-mode claimed QEMU",
+   "oracle-diff vs Win10 19045.2006, trapped-import ledger no-fake-success, lib/ portable state machines"
+  ],
+  "jobs": [
+   "NT semantics reference",
+   "heart shrink-target proof shape",
+   "oracle verification pattern"
+  ],
+  "mapping": "reference only; genuine Tiny10 NT heart canonical, NK adoption would replace genuine NT truth - not adopted",
+  "blocker": "full NTFS interactive desktop shell not yet upstream; clean-room claims unverified by us, no code run"
+ },
+ {
+  "name": "ostrich/neptune-win11",
+  "url": "https://github.com/ostrich/neptune-win11",
+  "license": "NONE in repo (verified 2026-12-13) @ca0de6d9 - pattern only",
+  "status": "pattern_only",
+  "pieces": [
+   "rootless Podman KVM QEMU Win11 GPU without PCI passthrough",
+   "virtio-gpu virglrenderer Neptune protocol2 guest Mesa Venus/Zink DXVK/VKD3D directx-native",
+   "unattended Win11 install user ISO Wayland viewer"
+  ],
+  "jobs": [
+   "secondary heart GPU pattern",
+   "container packaging shape"
+  ],
+  "mapping": "pattern only; avgpu membrane canonical, Tiny10 Win10 heart, no KVM container",
+  "blocker": "no license, KVM required, Win11-only, NVIDIA-verified only upstream"
+ },
+ {
+  "name": "gilnett/wstrace",
+  "url": "https://github.com/gilnett/wstrace",
+  "license": "GPL-3.0-or-later @37b36798 (verified 2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "zero-driver userland ETW consumer + Win32 debug API probes",
+   "lock-free bus TUI/stream/JSON bounded buffer explicit export",
+   "standard user default admin accelerator system ETW"
+  ],
+  "jobs": [
+   "heart ETW trace ingest pattern for Norn learning"
+  ],
+  "mapping": "pattern only GPL derivative-separate; no code copied/run",
+  "blocker": "GPL-3.0, Windows-only tracer"
+ },
+ {
+  "name": "microsoft/WSL 3.1 relay",
+  "url": "https://github.com/microsoft/WSL/pull/42444",
+  "license": "relay unverified - secondary reporting only",
+  "status": "pattern_only",
+  "pieces": [
+   "Keep VM alive setting",
+   "experimental.memoryPageSize small/medium 2MiB/large reserved",
+   "HCS backend VM management refactor"
+  ],
+  "jobs": [
+   "heart keep-alive setting shape",
+   "VM backend interface"
+  ],
+  "mapping": "pattern only, verify primary release before use",
+  "blocker": "relay unverified"
+ },
+ {
+  "name": "MobtgZhang/nt61-core",
+  "url": "https://github.com/MobtgZhang/nt61-core",
+  "license": "MIT @bf7fdeab (verified 2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "Rust NT6.1 kernel registry shell taskbar",
+   "checked-memory PE interpreter",
+   "generated REGF hives"
+  ],
+  "jobs": [
+   "NT subsystem shape pattern"
+  ],
+  "mapping": "pattern only; genuine heart truth, membrane canonical",
+  "blocker": "Win7 target, Win32 incomplete upstream"
+ },
+ {
+  "name": "tieline (crates.io)",
+  "url": "https://crates.io/crates/tieline",
+  "license": "MIT OR Apache-2.0 0.2.2 (verified 2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "capability-scoped NDJSON IPC GrantTable TTL peercred PID binding",
+   "cursor deltas max_bytes push events cancel",
+   "discovery XDG_RUNTIME_DIR Hub pooled sessions"
+  ],
+  "jobs": [
+   "membraned/Norn knock IPC pattern"
+  ],
+  "mapping": "pattern only; existing AF_UNIX membraned stays",
+  "blocker": "new crate, claims unverified by running"
+ },
+ {
+  "name": "aurora-silicon aurora-proton 11.9-2",
+  "url": "https://github.com/aurora-silicon/alarm-aurora/pull/691",
+  "license": "repo MIT; Wine LGPL GE-Proton FEX MIT components (2026-12-13)",
+  "status": "pattern_only",
+  "pieces": [
+   "matched FEX Wine DLL+Unix pair source build",
+   "ABI verify exports/imports/NEEDED/RPATH",
+   "manifest SHA256 revision rollback source tar"
+  ],
+  "jobs": [
+   "matched pair packaging pattern"
+  ],
+  "mapping": "pattern only; ARM64 not x86-64 path",
+  "blocker": "PR open unmerged at read"
+ }
+]

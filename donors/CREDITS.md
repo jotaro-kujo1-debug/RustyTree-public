@@ -1,0 +1,44 @@
+# Donor credits — all 36 adapted into RustyTree (open, GPL)
+
+Original Rust adaptation; pattern-only where license requires.
+GPL donors credited; RustyTree licensed GPL-3.0 (see ../LICENSE).
+Licenses open per Mikal 2026-12-19.
+
+| Donor | License | Adapted into |
+|---|---|---|
+| 2 Ship 2 Harkinian | CC0-1.0 repo; game assets proprietary, user-provided only; submodules own licenses | donor_compat BYOB |
+| acceleration3 LSW | Apache-2.0 | donor_shell |
+| aurora-silicon aurora-proton 11.9-2 | repo MIT; Wine LGPL GE-Proton FEX MIT components (2026-12-13) | donor_compat |
+| Aya (aya-rs/aya) | MIT OR Apache-2.0 (verified README/Cargo.toml via search 2026-12-13); eBPF-side template code GPL-2.0-or-MIT | donor_kernel |
+| Barrer LSW | BFSL-1.2 custom free-only, attribution, no commercialization | donor_compat |
+| Creatures BRN/SVRules | proprietary game/format; public docs only | brain |
+| CRIU | GPL-2.0-only project; lib/ LGPL-2.1; images/ MIT Expat | donor_checkpoint |
+| DMTCP | LGPL-3.0-or-later (some Apache-2.0 parts) | donor_checkpoint |
+| dockur/windows | MIT | donor_shell |
+| Drawbridge | research papers; no public code license | donor_checkpoint |
+| DXVK | zlib | donor_compat |
+| gilnett/wstrace | GPL-3.0-or-later @37b36798 (verified 2026-12-13) | donor_ipc_trace + live IOCTL |
+| jgarzik/nk | MIT (verified repo LICENSE/GitHub 2026-12-13) @72723f8f | nk-om object |
+| microsoft/WSL 3.1 relay | relay unverified - secondary reporting only | donor_shell |
+| MobtgZhang/nt61-core | MIT @bf7fdeab (verified 2026-12-13) | donor_kernel |
+| NekoNT | GPL-3.0; LiberNT parts keep own headers | donor_kernel, donor_neko_qpc (qpc_math.h port, live IOCTL 0x222070) |
+| ntlinux | GPL-3.0 | donor_compat |
+| ntsync | GPL-2.0 kernel driver; uAPI documented | ntsync leg |
+| openc2e (Creatures engine reimplementation) | LGPL-2.1 COPYING; per-file headers LGPL-2-or-later (verified clone dfcd46f2d6748f6fedc8ba61c3269bdf02956786) | brain |
+| OpenTelemetry | Apache-2.0 spec/SDKs/collector (verified via search 2026-12-13) | donor_ipc_trace |
+| ostrich/neptune-win11 | NONE in repo (verified 2026-12-13) @ca0de6d9 - pattern only | donor_shell |
+| Perfetto (google/perfetto) | Apache-2.0 (verified README/LICENSE via search 2026-12-13) | donor_ipc_trace |
+| Pratech1015 LSW | GPL-3.0 | donor_kernel |
+| Proton | BSD-3-Clause top-level; components vary | donor_compat |
+| QEMU | GPL-2.0 emulator whole; per-file LGPL-2.1/BSD/MIT parts, TCG mostly BSD/MIT | fork/oracle legs |
+| Raven (mirkobrombin) | GPL-3.0-or-later Linux runtime; own Windows libraries MIT; upstream parts own licenses | donor_kernel |
+| Raven (Project-Colony) | GPL-3.0 | donor_kernel |
+| ReaFuse | MIT | donor_checkpoint |
+| Shipwright (Ship of Harkinian) | no root code license (source-available, not open source); original contributor assets CC BY-NC 4.0 + Ship-project extra permission; game assets remain Nintendo's | donor_compat BYOB |
+| SQLite | public domain (verified via search 2026-12-13) | donor_checkpoint |
+| tieline (crates.io) | MIT OR Apache-2.0 0.2.2 (verified 2026-12-13) | donor_ipc_trace + live IOCTL |
+| vkd3d-proton | LGPL-2.1-or-later | donor_compat |
+| WinBoat | MIT | donor_shell |
+| Wine | LGPL-2.1-or-later | Wine 12 fork patch + translator |
+| WSLg | MIT (microsoft/wslg) | donor_shell |
+| Xen (Xen3 guest ABI / Xen Project hypervisor) | GPL-2.0-only whole (only v2, not or-later, unless file states otherwise); xen/include/public interface headers dual GPL + BSD/MIT-style relaxed; some tools/libraries LGPL-2.1; XEN NOTICE: guest OS using normal hypercalls is normal use, not a derived work | donor_kernel |

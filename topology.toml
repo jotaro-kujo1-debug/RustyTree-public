@@ -1,0 +1,80 @@
+# RustyTree locked topology: Linux = block server + Wine runtime,
+# NK/Win10 guest = exclusive NTFS/identity authority, SMB = file bridge.
+# Host must never rw-mount the guest-owned NTFS volume. See SCOPE.md.
+[topology]
+host_volume_policy = "block_server_only"
+guest_kernel = "nk_dropin_win10"
+ntfs_authority = "guest_exclusive_writer"
+dirty_policy = "fail_closed"
+
+[lun]
+backing_disk = "/var/lib/rustytree/win10-root.raw"
+target_iqn = "iqn.2026-12.local.rustytree:win10-root"
+loopback = true
+# Host-side bind for the target. Loopback only: 0.0.0.0 would expose
+# the LUN on LAN (same rule as no LAN RDP). QEMU user-net (SLIRP)
+# reaches host loopback services from the guest via 10.0.2.2, so the
+# guest-visible portal differs from the host bind. Host-side QEMU
+# iSCSI initiator (iscsi-legs.sh) uses host_bind directly; guest
+# chain-boot msiscsi uses guest_portal. Never 127.0.0.1 in the guest.
+host_bind = "127.0.0.1:3260"
+guest_portal = "10.0.2.2:3260"
+portal = "127.0.0.1:3260" # legacy alias of host_bind
+
+[host]
+# Ivy Bridge i7-3770K 4C/8T 16GB + discrete GTX 1060 (Vulkan, host-side
+# DXVK; HD 4000 iGPU has no Vulkan). VT-x/EPT/UG yes; SMAP/AVX2/VT-d
+# absent and allowed. No VFIO/passthrough: guest headless, GPU stays
+# on host. Guest budget 2-4 vCPU / 4-6GB, host keeps the rest.
+cpu_model = "Ivy Bridge i7-3770K"
+cores = 4
+threads = 8
+ram_mb = 16384
+gpu_model = "GTX 1060"
+discrete_gpu_vulkan = true
+iommu_vtd = false
+forbid_vfio_passthrough = true
+
+[guest]
+qemu_bin = "qemu-system-x86_64"
+memory_mb = 4096 # 4096-6144 Ivy budget
+cpus = 2 # 2-4 Ivy budget
+vga = "std" # headless GOP framebuffer for dwm/LogonUI, no passthrough
+display = "none"
+nic_model = "e1000e"
+boot_mode = "boot_disk_chain"
+serial_log = "/var/log/rustytree/guest-serial.log"
+qmp_socket = "/run/rustytree/qemu.qmp"
+ready_marker = "rustytree-ready.json" # in share root, guest-written post-logon
+
+[guest.net]
+mode = "user" # or "tap" (static private host IP; guest_portal must match)
+guest_ip = "10.0.2.15/24"
+gateway = "10.0.2.2"
+
+[share]
+protocol = "smb"
+export_root = "Users"
+host_mount = "/mnt/rustytree-win"
+host_endpoint = "127.0.0.1" # via QEMU hostfwd 1445->445, loopback only
+host_port = 1445
+sid_acl_parity = true
+authoritative_deny = true
+# Restricted identity for mount + deny probe. Administrator bypasses/
+# owns ACLs, so an admin mount makes deny-write meaningless.
+mount_user = "nkprobe"
+token_profile = "nkprobe" # RustyTree token classes reflect this SID/groups
+credentials_file = "/run/rustytree/smb.cred" # runtime only, never in repo
+
+[registry]
+# Guest owns real NTUSER.DAT loaded rw in its session; Wine cannot
+# open it concurrently. Wine keeps prefix user.reg and syncs selected
+# game keys via RustyTree/SMB at session boundaries.
+hive_policy = "wine_prefix_sync" # | "guest_offline_hive" | "rusty_tree_overlay"
+ntuser_dat_guest_owner = true
+
+[host_wine]
+wineserver_local_handles = true
+ntsync_enabled = true
+rusty_tree_backend = true
+prefix = "~/.wine-rustytree"

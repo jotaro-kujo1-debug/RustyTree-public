@@ -1,0 +1,10 @@
+[package]
+name = "nornnt"
+version = "0.1.0"
+edition = "2021"
+description = "NornNT core: artificial-life Norns wrapped around Windows subsystem code. Pure library, zero dependencies, no runtime."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "nornnt"
+path = "src/lib.rs"

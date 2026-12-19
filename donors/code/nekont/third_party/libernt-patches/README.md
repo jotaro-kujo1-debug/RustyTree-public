@@ -1,0 +1,35 @@
+# LiberNT patches
+
+Small fixes NekoNT needs on top of upstream LiberNT (https://github.com/LiberNT/LiberNT), kept as patches instead of a fork.
+Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and before building it (idempotent).
+
+- 0001-wininet-connect-nonblocking: wininet's connect() used FIONBIO inverted (from the Wine sync), so the connect timeout was never applied and
+  quitting WoW with an unreachable host waited ~127 s. Drop this patch if upstream takes the fix.
+- 0002-msafd-stringtoaddress-byteorder: WSPStringToAddress returned IPv4 address and port in host byte order (127.0.0.1 -> 1.0.0.127), so
+  Battle.net's WebServer (boost.asio) could not bind its loopback listener. Drop this patch if upstream takes the fix.
+- 0003-iphlpapi-tcptable-overflow: getTcpTable sized its buffer from a first count query and then copied every row of a second query without
+  a bound (the ARP/UDP twins clamp), so a TCP table that grew in between overran the heap block. Battle.net's Agent.exe polls
+  GetExtendedTcpTable and corrupted its process heap (endless "NewHintEntry->Size > FreeEntry->Size" assertions). Drop if upstream fixes it.
+- 0004-comdlg32-pickfolders-real-pidl: IFileDialog's on_default_action built the result pidl with SHSimpleIDListFromPath, whose last element
+  is always a plain file, so picking an existing folder with FOS_PICKFOLDERS failed with "The selection contains a non-folder object"
+  (Battle.net's Select Folder on E:\Games\World of Warcraft). Existing paths are now parsed with ILCreateFromPathW. Drop if upstream fixes it.
+- 0005-kernel32-exitthread-trap: ExitThread ended in `while (TRUE);`, which clang emits as a self-jump (`eb fe`). WoW's wow_loader walks
+  kernel32's code from the on-disk image, follows that jump forever and overflows its stack. The unreachable tail is now `__builtin_trap()`
+  (ud2), as on Windows. Replaces ntlayer's old in-memory kernel32 patch (patch_kernel32), which could not cover the file read from disk.
+  Drop if upstream fixes it.
+- 0006-ntdll-amd64-user-qpc: x64 ntdll had no user-mode performance counter (rtl/noperfctr.c), so QueryPerformanceCounter was a system call
+  every time. The new rtl/amd64/perfctr.c computes it from the CPU clock with the block NekoNT publishes in KUSER_SHARED_DATA (qpc_math.h);
+  without that block it reports "not available" as before. Build for tests with tools/wowbench/build-ntdll.sh, which does not touch the
+  LiberNT tree. Drop if upstream gains an amd64 user-mode counter NekoNT can feed.
+- 0007-cfgmgr32-registry-without-pnp-service: CM_Locate_DevNode and the device property read asked the Plug and Play service (umpnpmgr) over
+  RPC, which NekoNT does not run, so SetupAPI listed no devices at all; WoW then cannot learn the graphics driver version. When the RPC call
+  raises, both now answer from the registry's Enum key (where CM_Get_Device_ID_List and SetupAPI read anyway). Unchanged where the service
+  runs. Build for tests with tools/wowbench/build-cfgmgr32.sh, which does not touch the LiberNT tree.
+- 0008-dnsapi-lookup-without-the-dns-client-service: DnsQuery_W only asked the DNS Client service over RPC, which NekoNT does
+  not run, so no name resolved, localhost included. When the RPC reports the service unavailable, localhost is now answered
+  directly and other addresses are looked up with the file's own Query_Main (it sends DNS queries to the configured server; it
+  does not read the hosts file). Modeled on the fallback in LiberNT's newer dnsapi; drop when the pinned release has it.
+- 0009-kernel32-package-queries: kernel32 lacked six app-package functions that WebView2 imports (its updater would not load:
+  PackageIdFromFullName). Names are parsed; no package is installed here, so the current-process queries report no package,
+  OpenPackageInfoByFullName reports not found and GetPackageApplicationIds rejects every reference. Newer LiberNT exports all
+  six; drop when the pinned release has them. Test: tests/pkgname_run.sh. Not yet in the published patched DLL archive.

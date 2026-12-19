@@ -1,0 +1,7 @@
+# rust-analyzer project config.
+# The #[cfg(test)] modules throughout this tree (gdi, cr8, nornnt, nornnt-mem,
+# nornnt-sync) are real tests. They are inactive in a normal (non-test) build,
+# which is expected — rust-analyzer flags that as `inactive-code`. That is
+# noise, not a defect, so the diagnostic is disabled project-wide.
+[diagnostics]
+disabled = ["inactive-code"]

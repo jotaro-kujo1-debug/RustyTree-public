@@ -1,0 +1,14 @@
+[package]
+name = "nk-object"
+description = "The object manager's tables: names, handle slots, security descriptors"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+
+[dependencies]
+nk-rtl = { path = "../nk-rtl" }

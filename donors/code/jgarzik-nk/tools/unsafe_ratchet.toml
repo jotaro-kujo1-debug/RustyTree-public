@@ -1,0 +1,58 @@
+# Monotonic zero-stale boundary allowlists for `tools/unsafe_audit_gate.py` (doc/BOUNDARIES.md).
+# Zero-locked structural invariants are enforced unconditionally in the gate script.
+# Regenerate only to shrink allowlists (`python3 tools/unsafe_audit_gate.py --write-ratchet`).
+
+s1_allowlist = [
+]
+
+transmute_allowlist = [
+    "kernel/kcore/interrupt.rs::dispatch",
+    "kernel/kcore/ipi.rs::interrupt",
+    "kernel/syscall/shadow.rs::call_win32_service",
+]
+
+io_raw_deref_allowlist = [
+]
+
+ddi_capture_allowlist = [
+    "kernel/pnp/devapi.rs",
+    "kernel/pnp/devquery.rs",
+    "kernel/security/mod.rs",
+]
+
+memory_user_allowlist = [
+    "kernel/arch/aarch64/trap.rs",
+    "kernel/arch/aarch64/user.rs",
+    "kernel/arch/x86_64/trap.rs",
+    "kernel/arch/x86_64/user.rs",
+    "kernel/cache/copy.rs",
+    "kernel/io/irp.rs",
+    "kernel/io/mdl.rs",
+    "kernel/kcore/seh.rs",
+    "kernel/memory/cache.rs",
+]
+
+user_half_allowlist = [
+    "kernel/debug/calltrace.rs",
+    "kernel/fsrtl/mod.rs",
+    "kernel/process/info.rs",
+    "kernel/process/mod.rs",
+    "kernel/process/sysdll.rs",
+    "kernel/process/user.rs",
+]
+
+requestor_fabrication_allowlist = [
+    "kernel/io/file/mod.rs",
+    "kernel/registry/mod.rs",
+    "kernel/registry/table.rs",
+]
+
+volatile_allowlist = [
+    "kernel/arch/aarch64/smp.rs",
+    "kernel/debug/mod.rs",
+    "kernel/executive/entropy.rs",
+    "kernel/kcore/bugcheck.rs",
+    "kernel/kcore/thread.rs",
+    "kernel/kcore/unwind.rs",
+    "kernel/memory/mod.rs",
+]

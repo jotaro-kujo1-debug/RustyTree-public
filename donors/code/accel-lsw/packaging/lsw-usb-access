@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: lsw-usb-access VENDOR PRODUCT" >&2
+    exit 2
+fi
+vendor=$1
+product=$2
+
+valid() {
+    case "$1" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if ! valid "$vendor" || ! valid "$product"; then
+    echo "lsw-usb-access: vendor and product must be four lowercase hex digits" >&2
+    exit 2
+fi
+
+rules_dir=/etc/udev/rules.d
+rule="$rules_dir/70-lsw-usb-$vendor-$product.rules"
+mkdir -p "$rules_dir"
+
+tmp=$(mktemp "$rules_dir/.lsw-usb-XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+printf 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="%s", ATTR{idProduct}=="%s", TAG+="uaccess"\n' \
+    "$vendor" "$product" > "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$rule"
+trap - EXIT
+
+udevadm control --reload-rules
+udevadm trigger --action=change --subsystem-match=usb \
+    --attr-match=idVendor="$vendor" --attr-match=idProduct="$product"
+udevadm settle

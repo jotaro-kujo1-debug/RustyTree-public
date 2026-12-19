@@ -1,0 +1,9 @@
+[Unit]
+Description=RustyTree loopback iSCSI target (host_bind 127.0.0.1:3260)
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/rustytree/scripts/iscsi-target.sh /var/lib/rustytree/win10-root.raw iqn.2026-12.local.rustytree:win10-root 127.0.0.1:3260
+[Install]
+WantedBy=multi-user.target

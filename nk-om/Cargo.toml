@@ -1,0 +1,21 @@
+[package]
+name = "rustytree-nk-om"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace adapter over vendored nk-object (lib/object): Mutex + std allocator, Wine unixlib table, NtQueryObject basic/name allowlist"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = ["unixlib-table"]
+unixlib-table = []
+
+[dependencies]
+nk-object = { path = "../third_party/nk-object" }
+rustytree-nk-slice = { path = "../nk-slice" }
+rustytree-authority = { path = "../authority" }
+
+[profile.release]
+panic = "abort"

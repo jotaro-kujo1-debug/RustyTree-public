@@ -1,0 +1,18 @@
+[package]
+name = "nk-midway"
+description = "NK-side arm kind 5 midway handler: RTM5 request decode, query-system-info policy, access check and token identity against the real NK token, matching the RustyTree booter midway_codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-security = { path = "../security" }
+nk-snapshot = { path = "../snapshot" }
+
+[lints]
+workspace = true

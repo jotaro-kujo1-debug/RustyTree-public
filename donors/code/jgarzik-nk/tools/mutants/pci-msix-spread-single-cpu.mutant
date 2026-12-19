@@ -1,0 +1,7 @@
+# If Raw::MessagesSpread routes every MSI-X vector to the same CPU instead of
+# spreading across online CPUs, pci.bridge_msix must fail.
+scenario: x86_64-pci-bridge-msix
+fails: pci.bridge_msix
+file: kernel/hal/interrupt.rs
+replace:                         target_in_set(&allowed, base_seed.wrapping_add(i)).unwrap_or(fallback);
+with:                         target_in_set(&allowed, base_seed).unwrap_or(fallback);

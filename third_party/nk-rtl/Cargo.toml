@@ -1,0 +1,15 @@
+[package]
+name = "nk-rtl"
+description = "Pure runtime-library logic: counted strings and object names"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-ntabi = { path = "../nk-ntabi" }
+nk-pod = { path = "../nk-pod" }
+

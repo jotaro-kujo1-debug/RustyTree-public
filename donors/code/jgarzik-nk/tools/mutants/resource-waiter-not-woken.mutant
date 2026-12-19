@@ -1,0 +1,6 @@
+# A release that lets waiters in to a resource records them as owners
+# and never wakes them: they own it in their sleep.
+scenario: x86_64
+fails: ex.resource.hand-over
+file: kernel/executive/resource.rs
+remove:         unsafe { wait::set_event_raw(event, 0) };

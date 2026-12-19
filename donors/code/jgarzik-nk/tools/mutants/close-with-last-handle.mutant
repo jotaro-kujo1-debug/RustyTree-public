@@ -1,0 +1,8 @@
+# IRP_MJ_CLOSE is sent when the last handle closes instead of when the
+# last reference goes: a driver frees what it keeps for a file object
+# that a request or another driver still refers to.
+scenario: x86_64
+fails: io.close.cleanup-then-close
+file: kernel/io/file/parse.rs
+replace:         unsafe { cleanup(object.cast()) };
+with:         unsafe { cleanup(object.cast()) }; let _ = unsafe { request(object.cast(), IRP_MJ_CLOSE, [0; 4]) }.and_then(|irp| unsafe { submit(object.cast(), irp) });

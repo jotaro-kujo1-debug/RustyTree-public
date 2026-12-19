@@ -1,0 +1,28 @@
+name: rustytree-topology
+on: [push, workflow_dispatch]
+jobs:
+  validate-router:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/validate-topology.py topology.toml router-allowlist.toml
+      - run: sh -n scripts/bootctl.sh scripts/teardown.sh scripts/iscsi-target.sh scripts/qemu-launch.sh scripts/smb-guard.sh scripts/probe-suite.sh
+  ntfs-leg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: capability fail-fast
+        run: |
+          grep -qw ntfs3 /proc/filesystems && echo "ntfs3 present" || echo "BLOCKED ntfs3 absent"
+          ls -l /dev/loop-control || echo "BLOCKED loop absent"
+  ntsync-leg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: ntsync capability, explicit blocked
+        run: |
+          uname -r; ls -l /dev/kvm || echo "BLOCKED /dev/kvm absent"
+          sudo modprobe ntsync 2>/dev/null && ls -l /dev/ntsync || echo "BLOCKED ntsync unavailable"

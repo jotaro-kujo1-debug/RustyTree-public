@@ -1,0 +1,12 @@
+[package]
+name = "rustytree-nk-slice"
+version = "0.1.0"
+edition = "2021"
+description = "Unicorn micro-slice backend contract: offline PE/section extraction, stub table back to NK router, deterministic slice execution"
+license = "MIT"
+
+[dependencies]
+unicorn-engine = { version = "2", default-features = false, features = ["arch_x86"] }
+
+[profile.release]
+panic = "abort"

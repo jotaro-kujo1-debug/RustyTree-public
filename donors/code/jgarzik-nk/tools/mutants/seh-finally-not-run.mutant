@@ -1,0 +1,6 @@
+# Unwinding runs no `__finally` block: a driver's cleanup is skipped
+# whenever an exception passes it.
+scenario: x86_64
+fails: seh.finally
+file: kernel/kcore/seh.rs
+remove:                 unsafe { finally(1, block_frame) };

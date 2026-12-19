@@ -1,0 +1,11 @@
+[package]
+name = "nk-ntabi"
+description = "Driver-visible NT structure layouts and constants"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+

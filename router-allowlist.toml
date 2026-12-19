@@ -1,0 +1,49 @@
+# Narrow allowlist router: unknown service/class falls back to wineserver
+# explicitly (logged), never generic STATUS_NOT_IMPLEMENTED routing.
+[router]
+abi_version = 1
+fallback = "wineserver"
+
+[[route]]
+service = "NtQueryObject"
+object_type = "object_manager"
+info_class = ["ObjectBasicInformation", "ObjectNameInformation"]
+backend = "nk_object"
+
+[[route]]
+service = "NtQueryInformationToken"
+object_type = "token"
+info_class = ["TokenSessionId", "TokenIntegrityLevel", "TokenUser",
+              "TokenGroups", "TokenPrivileges", "TokenOwner",
+              "TokenDefaultDacl", "TokenLogonSid"]
+backend = "nk_token"
+
+[[route]]
+service = "NtSetInformationToken"
+object_type = "token"
+info_class = ["TokenSessionId", "TokenIntegrityLevel"]
+backend = "nk_token"
+
+[[route]]
+service = "NtOpenDirectoryObject"
+object_type = "session_namespace"
+info_class = ["SessionsBaseNamedObjects"]
+backend = "nk_object"
+
+[[route]]
+service = "NtCreateKey"
+object_type = "registry"
+info_class = ["NKTestSubtree"]
+backend = "nk_registry"
+
+[[route]]
+service = "NtCreateFile"
+object_type = "file"
+info_class = ["access_check_policy"]
+backend = "nk_access_check"
+
+[[route]]
+service = "NtDeviceIoControlFile"
+object_type = "driver_slice"
+info_class = ["ioctl_0x00222000", "ioctl_0x00222008"]
+backend = "unicorn_slice"

@@ -1,0 +1,19 @@
+[package]
+name = "nk-ntabi"
+description = "Driver-visible NT structure layouts and constants"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dev-dependencies]
+nk-executive = { path = "../executive" }
+nk-pdb = { path = "../pdb" }
+nk-security = { path = "../security" }
+
+[lints]
+workspace = true

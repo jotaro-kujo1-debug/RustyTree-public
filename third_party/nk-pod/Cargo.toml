@@ -1,0 +1,14 @@
+[package]
+name = "nk-pod"
+description = "Plain-old-data (FromBytes / IntoBytes / Pod) marker traits and ABI proofs"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-ntabi = { path = "../nk-ntabi" }
+

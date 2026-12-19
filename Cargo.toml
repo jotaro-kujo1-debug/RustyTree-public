@@ -1,0 +1,116 @@
+[package]
+name = "orakernel"
+version = "0.1.0"
+edition = "2021"
+description = "orakernel — userspace NT kernel (nanokrnl) for RustyTree: SUD arming + NT syscall dispatcher"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+members = [
+    "dxgkrnl-elf",
+    "dxgkrnl-stub",
+    "nornnt",
+    "nornnt-llm",
+    "nornnt-mem",
+    "nornnt-sync",
+    "ourdlls/common",
+    "ourdlls/kernel32",
+    "ourdlls/kernelbase",
+    "ourdlls/ntdll",
+    "authority",
+    "nk-om",
+    "nk-slice",
+]
+exclude = ["third_party/nk-object", "third_party/nk-rtl", "third_party/nk-ntabi", "third_party/nk-pod"]
+default-members = ["."]
+resolver = "2"
+
+[dependencies]
+dxgkrnl-elf = { path = "dxgkrnl-elf" }
+nornnt = { path = "nornnt" }
+nornnt-sync = { path = "nornnt-sync" }
+nornnt-mem = { path = "nornnt-mem" }
+
+[profile.release]
+debug = true
+
+[profile.release.package."ourdlls-common"]
+opt-level = 2
+
+[profile.release.package."ourdlls-kernel32"]
+opt-level = 2
+
+[profile.release.package."ourdlls-kernelbase"]
+opt-level = 2
+
+[profile.release.package."ourdlls-ntdll"]
+opt-level = 2
+
+[[bin]]
+name = "nk-puppeteer"
+path = "src/bin/nk-puppeteer.rs"
+
+[[bin]]
+name = "sud-test"
+path = "src/bin/sud-test.rs"
+
+[[bin]]
+name = "nanokrnl"
+path = "src/bin/nanokrnl.rs"
+
+# CI workflow builds --bin nanokrnl-nt; alias same source
+[[bin]]
+name = "nanokrnl-nt"
+path = "src/bin/nanokrnl.rs"
+
+[[bin]]
+name = "ob-test"
+path = "src/bin/ob-test.rs"
+
+[[bin]]
+name = "reg-test"
+path = "src/bin/reg-test.rs"
+
+[[bin]]
+name = "irp-test"
+path = "src/bin/irp-test.rs"
+
+[[bin]]
+name = "dpc-test"
+path = "src/bin/dpc-test.rs"
+
+[[bin]]
+name = "win32k-test"
+path = "src/bin/win32k-test.rs"
+
+[[bin]]
+name = "wayland-test"
+path = "src/bin/wayland-test.rs"
+
+[[bin]]
+name = "ksecdd-test"
+path = "src/bin/ksecdd-test.rs"
+
+[[bin]]
+name = "dxgkrnl-test"
+path = "src/bin/dxgkrnl-test.rs"
+
+[[bin]]
+name = "own-wddm-test"
+path = "src/bin/own-wddm-test.rs"
+
+[[bin]]
+name = "dxgi-present-test"
+path = "src/bin/dxgi-present-test.rs"
+
+[[bin]]
+name = "norn-integration-test"
+path = "src/bin/norn-integration-test.rs"
+
+[[bin]]
+name = "oracle-test"
+path = "src/bin/oracle-test.rs"
+
+[[bin]]
+name = "rt-supervisor"
+path = "src/bin/rt-supervisor.rs"

@@ -1,0 +1,10 @@
+[package]
+name = "dxgkrnl-stub"
+version = "0.1.0"
+edition = "2021"
+description = "dxgkrnl.sys stub (the body) for RustyTree: PCI ID, DriverEntry, DDI shells that forward to the norn (.brn). No GPU work here."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "dxgkrnl_stub"
+path = "src/lib.rs"

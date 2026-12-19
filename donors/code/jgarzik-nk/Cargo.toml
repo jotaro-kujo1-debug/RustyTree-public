@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "user/nkt", "user/nkwin", "user/nkws", "user/nkgui", "user/nkcon", "lib/cache", "lib/snapshot", "lib/midway"]
+# Bare `cargo test` / `cargo clippy` cover the host-testable crates. The
+# loader and kernel only build for the UEFI targets: use the Makefile.
+default-members = ["lib/pe", "lib/pdb", "lib/unwind", "lib/oracle", "lib/kcore", "lib/selftest", "lib/bootinfo", "lib/acpi", "lib/hal", "lib/memory", "lib/ntabi", "lib/pod", "lib/rtl", "lib/security", "lib/registry", "lib/object", "lib/executive", "lib/tracing", "lib/process", "lib/hwerror", "lib/pnp", "lib/power", "lib/disk", "lib/fsrtl", "lib/io", "lib/nls", "lib/apiset", "lib/alpc", "lib/transaction", "lib/wim", "lib/export", "tools/peinfo", "tools/pdbinfo", "tools/bootset", "boot", "kernel", "lib/cache", "lib/snapshot", "lib/midway"]
+
+[workspace.package]
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/jgarzik/nk"
+# NK is released as a source tree and boot images, not as crates.
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+static_mut_refs = "deny"
+unused_unsafe = "deny"
+unreachable_pub = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+new_without_default = "allow"
+# `x % ALIGN != 0` is the idiom for alignment checks throughout.
+manual_is_multiple_of = "allow"
+if_then_some_else_none = "warn"
+manual_let_else = "warn"
+missing_safety_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+undocumented_unsafe_blocks = "deny"
+unnecessary_safety_comment = "deny"
+unnecessary_safety_doc = "deny"
+mut_mut = "warn"
+cast_lossless = "warn"
+as_underscore = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+as_ptr_cast_mut = "warn"
+ref_as_ptr = "warn"
+borrow_as_ptr = "warn"
+ignored_unit_patterns = "warn"
+needless_bitwise_bool = "warn"
+no_mangle_with_rust_abi = "warn"
+float_arithmetic = "warn"
+fn_to_numeric_cast_any = "warn"
+transmute_ptr_to_ptr = "warn"
+transmute_undefined_repr = "warn"
+mem_forget = "warn"
+let_underscore_must_use = "deny"
+
+# The kernel favours correctness and observability over speed: release
+# builds keep overflow checks and debug assertions.
+[profile.release]
+panic = "abort"
+overflow-checks = true
+debug-assertions = true
+opt-level = 2
+# The kernel is one image: whole-program optimisation lets the small
+# functions of `lib/` crates inline into their kernel callers.
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

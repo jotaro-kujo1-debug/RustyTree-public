@@ -1,0 +1,46 @@
+name: fork-proof
+
+# CI fork/launcher-jail MECHANICS only: tiny Linux guest, no Windows image.
+# Truth leg (NK/Win10 + SMB SID/DACL) is BLOCKED in CI by design and is
+# reported blocked in the summary artifact, never passed.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/issue14]
+    paths:
+      - scripts/fork-proof.sh
+      - .github/workflows/fork-proof.yml
+
+concurrency:
+  group: fork-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fork-mechanics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils busybox-static cpio
+      - name: Preflight KVM
+        run: |
+          ls -l /dev/kvm || { echo "BLOCKED no /dev/kvm"; exit 21; }
+          sudo chmod 666 /dev/kvm || true
+      - name: Fork mechanics legs A-D (E truth blocked)
+        run: |
+          chmod +x scripts/fork-proof.sh
+          ./scripts/fork-proof.sh --out=fork-proof-out --cycles=5
+      - name: Summary
+        if: always()
+        run: cat fork-proof-out/summary.json || echo "no summary (blocked preflight)"
+      - name: Upload fork proof artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-proof
+          path: fork-proof-out/
+          if-no-files-found: warn
