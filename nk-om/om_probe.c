@@ -173,7 +173,7 @@ int main(void){
         if(pOD(&d2,DIRECTORY_QUERY,&oa)||!d2){dfails++;break;}
         CloseHandle(d2);
       }
-      printf("dir cycles=5 dir_cycle_fails=%d\n",dfails);
+      printf("checkpoint fails=%d\n",fails); printf("checkpoint dir fails=%d\n",fails); printf("dir cycles=5 dir_cycle_fails=%d\n",dfails);
       fails+=dfails;
       /* NtQueryDirectoryObject enumeration: wineserver owns entries,
          Rust translator packs DIRECTORY_BASIC_INFORMATION. 5 cycles:
@@ -217,7 +217,7 @@ int main(void){
           if(st!=(NTSTATUS)0xC0000008) qfails++;
           if(cyc==0) printf("dirquery bogus status=0x%08lx\n",(unsigned long)st);
         }
-        printf("dirquery cycles=5 dirquery_fails=%d\n",qfails);
+        printf("checkpoint dirquery fails=%d\n",fails); printf("dirquery cycles=5 dirquery_fails=%d\n",qfails);
         fails+=qfails;
       }
       CloseHandle(dir);
@@ -281,7 +281,7 @@ int main(void){
         if(pQ(k2,ObjectBasicInformation,&bi2,sizeof(bi2),&bl)||bi2.HandleCount!=1) rfails++;
         CloseHandle(k2);
       }
-      printf("reg cycles=5 reg_cycle_fails=%d\n",rfails);
+      printf("checkpoint reg fails=%d\n",fails); printf("reg cycles=5 reg_cycle_fails=%d\n",rfails);
       fails+=rfails;
     }
     /* outside allowlist: untouched Wine path still opens parent */
@@ -596,7 +596,7 @@ int main(void){
       else if(((SID*)((TOKEN_MANDATORY_LABEL*)tbuf)->Label.Sid)->SubAuthority[0]!=8192) ifails++;
       CloseHandle(d);
     }
-    printf("integrity cycles=5 integrity_cycle_fails=%d\n",ifails);
+    printf("checkpoint integrity fails=%d\n",fails); printf("integrity cycles=5 integrity_cycle_fails=%d\n",ifails);
     fails+=ifails;
   }
 
@@ -680,7 +680,7 @@ int main(void){
         if(pSSD(h,DACL_SECURITY_INFORMATION,buf)) ffails++;
         CloseHandle(h);
       }
-      printf("file cycles=5 file_cycle_fails=%d\n",ffails);
+      printf("checkpoint file fails=%d\n",fails); printf("file cycles=5 file_cycle_fails=%d\n",ffails);
       fails+=ffails;
     }
     /* NTsync wiring check (probe leg): event/mutex sync works;
@@ -788,7 +788,7 @@ int main(void){
           ULONG l2=0; if(pQSD(h,DACL_SECURITY_INFORMATION,qb,sizeof(qb),&l2)) nfails++;
           CloseHandle(h);
         }
-        printf("ntfs cycles=5 ntfs_cycle_fails=%d\n",nfails);
+        printf("checkpoint ntfs fails=%d\n",fails); printf("ntfs cycles=5 ntfs_cycle_fails=%d\n",nfails);
         fails+=nfails;
         /* restore original SD, write allowed again */
         f=CreateFileA("C:\\NKTestFile.txt",READ_CONTROL|WRITE_DAC,
@@ -834,7 +834,7 @@ int main(void){
       printf("slice ioctl bogus-handle status=0x%08lx output=%I64u\n",(unsigned long)st,output);
       if(!st||output) sfails++;
     }
-    printf("slice cycles=5 slice_cycle_fails=%d\n",sfails);
+    printf("checkpoint slice fails=%d\n",fails); printf("slice cycles=5 slice_cycle_fails=%d\n",sfails);
     fails+=sfails;
   }
   /* Hardened slice contract + first stateful slice: IOCTL 0x222008
@@ -927,7 +927,7 @@ int main(void){
       if(st!=(NTSTATUS)0xC0000008||out) dfails++;
       CloseHandle(h);
     }
-    printf("donor cycles=5 donor_fails=%d\n",dfails);
+    printf("checkpoint donor fails=%d\n",fails); printf("donor cycles=5 donor_fails=%d\n",dfails);
     fails+=dfails;
   }
   /* donor_kernel SUD dispatch live: register/dispatch/duplicate/
@@ -957,7 +957,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("sud cycles=5 sud_fails=%d\n",ufails);
+    printf("checkpoint sud fails=%d\n",fails); printf("sud cycles=5 sud_fails=%d\n",ufails);
     fails+=ufails;
   }
   /* donor_shell gate live: loopback ok, LAN/default-cred refused. */
@@ -982,7 +982,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("shellgate cycles=5 shellgate_fails=%d\n",gfails);
+    printf("checkpoint shellgate fails=%d\n",fails); printf("shellgate cycles=5 shellgate_fails=%d\n",gfails);
     fails+=gfails;
   }
   /* donor_compat gate live: sync backends + dxvk/vkd3d packing. */
@@ -1004,7 +1004,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("compat cycles=5 compat_fails=%d\n",cf2);
+    printf("checkpoint compat fails=%d\n",fails); printf("compat cycles=5 compat_fails=%d\n",cf2);
     fails+=cf2;
   }
   /* donor_checkpoint live: freeze/dump/restore, gpu refused. */
@@ -1027,7 +1027,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("ckpt cycles=5 ckpt_fails=%d\n",kfails);
+    printf("checkpoint ckpt fails=%d\n",fails); printf("ckpt cycles=5 ckpt_fails=%d\n",kfails);
     fails+=kfails;
   }
   /* linux_boss gate live. */
@@ -1049,7 +1049,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("boss cycles=5 boss_fails=%d\n",bfails);
+    printf("checkpoint boss fails=%d\n",fails); printf("boss cycles=5 boss_fails=%d\n",bfails);
     fails+=bfails;
   }
   /* registry gate live: unbound profile refused. */
@@ -1074,7 +1074,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("reggate cycles=5 reggate_fails=%d\n",rfails);
+    printf("checkpoint reggate fails=%d\n",fails); printf("reggate cycles=5 reggate_fails=%d\n",rfails);
     fails+=rfails;
   }
   /* arm router gate live. */
@@ -1099,7 +1099,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("arm cycles=5 arm_fails=%d\n",afails);
+    printf("checkpoint arm fails=%d\n",fails); printf("arm cycles=5 arm_fails=%d\n",afails);
     fails+=afails;
   }
   /* token gate live. */
@@ -1122,7 +1122,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("tokengate cycles=5 tokengate_fails=%d\n",tfails);
+    printf("checkpoint tokengate fails=%d\n",fails); printf("tokengate cycles=5 tokengate_fails=%d\n",tfails);
     fails+=tfails;
   }
   /* sync gate live. */
@@ -1144,7 +1144,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("syncgate cycles=5 syncgate_fails=%d\n",yfails);
+    printf("checkpoint syncgate fails=%d\n",fails); printf("syncgate cycles=5 syncgate_fails=%d\n",yfails);
     fails+=yfails;
   }
   /* profile gate live. */
@@ -1166,7 +1166,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("profilegate cycles=5 profilegate_fails=%d\n",pfails);
+    printf("checkpoint profilegate fails=%d\n",fails); printf("profilegate cycles=5 profilegate_fails=%d\n",pfails);
     fails+=pfails;
   }
   /* NekoNT QPC gate live (GPL-3.0 qpc_math.h port): publish/value,
@@ -1193,7 +1193,7 @@ int main(void){
       }
       CloseHandle(h);
     }
-    printf("nekogate cycles=5 nekogate_fails=%d\n",nfails);
+    printf("checkpoint nekogate fails=%d\n",fails); printf("nekogate cycles=5 nekogate_fails=%d\n",nfails);
     fails+=nfails;
   }
   /* Combined end-to-end authority probe: session + TokenIntegrityLevel
@@ -1377,7 +1377,7 @@ int main(void){
       printf("combined cycle=%d session=%lu rid=%lu slice_out=%lu cfails=%d\n",
         i,got_sid,rids[i],1100UL+(ULONG)i,cfails);
     }
-    printf("combined cycles=5 combined_fails=%d\n",cfails);
+    printf("checkpoint combined fails=%d\n",fails); printf("combined cycles=5 combined_fails=%d\n",cfails);
     fails+=cfails;
   }
   printf("om_probe fails=%d\n",fails);

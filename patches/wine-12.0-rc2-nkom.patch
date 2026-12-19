@@ -12,7 +12,7 @@ index 74ccea8..b857bf0 100644
  EXTRADLLFLAGS = -nodefaultlibs
  
 diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
-index d99a9a1..b9e7393 100644
+index d99a9a1..a416bd7 100644
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
 @@ -25,6 +25,7 @@
@@ -824,7 +824,7 @@ index 269990c..ee2066c 100644
  }
  
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
-index 68a4049..b498d48 100644
+index 68a4049..200f7f7 100644
 --- a/include/wine/server_protocol.h
 +++ b/include/wine/server_protocol.h
 @@ -4989,8 +4989,8 @@ struct access_check_request
@@ -852,42 +852,18 @@ index 68a4049..b498d48 100644
  struct get_token_sid_request
  {
      struct request_header __header;
-@@ -5485,6 +5488,34 @@ struct grant_process_admin_token_reply
+@@ -5485,6 +5488,10 @@ struct grant_process_admin_token_reply
  
  
  
-+struct set_token_session_id_request
-+{
-+    struct request_header __header;
-+    obj_handle_t   handle;
-+    unsigned int   session_id;
-+    char __pad_20[4];
-+};
-+struct set_token_session_id_reply
-+{
-+    struct reply_header __header;
-+};
 +
-+
-+
-+struct set_token_integrity_request
-+{
-+    struct request_header __header;
-+    obj_handle_t   handle;
-+    unsigned int   integrity_rid;
-+    char __pad_20[4];
-+};
-+struct set_token_integrity_reply
-+{
-+    struct reply_header __header;
-+};
 +
 +
 +
  struct get_token_info_request
  {
      struct request_header __header;
-@@ -5502,7 +5533,7 @@ struct get_token_info_reply
+@@ -5502,7 +5509,7 @@ struct get_token_info_reply
      int            is_elevated;
      int            group_count;
      int            privilege_count;
@@ -896,7 +872,7 @@ index 68a4049..b498d48 100644
  };
  
  
-@@ -6268,6 +6299,23 @@ struct alpc_create_port_reply
+@@ -6268,6 +6275,49 @@ struct alpc_create_port_reply
      char __pad_12[4];
  };
  
@@ -917,61 +893,66 @@ index 68a4049..b498d48 100644
 +    /* VARARG(snapshot,bytes); */
 +};
 +
++
++struct set_token_session_id_request
++{
++    struct request_header __header;
++    obj_handle_t   handle;
++    unsigned int   session_id;
++    char __pad_20[4];
++};
++struct set_token_session_id_reply
++{
++    struct reply_header __header;
++};
++
++
++struct set_token_integrity_request
++{
++    struct request_header __header;
++    obj_handle_t   handle;
++    unsigned int   integrity_rid;
++    char __pad_20[4];
++};
++struct set_token_integrity_reply
++{
++    struct reply_header __header;
++};
++
  
  enum request
  {
-@@ -6532,6 +6580,8 @@ enum request
-     REQ_get_kernel_object_handle,
-     REQ_make_process_system,
-     REQ_grant_process_admin_token,
-+    REQ_set_token_session_id,
-+    REQ_set_token_integrity,
-     REQ_get_token_info,
-     REQ_create_linked_token,
-     REQ_create_completion,
-@@ -6578,6 +6628,7 @@ enum request
+@@ -6578,6 +6628,9 @@ enum request
      REQ_d3dkmt_sync_wait,
      REQ_d3dkmt_sync_signal,
      REQ_alpc_create_port,
 +    REQ_get_token_snapshot,
++    REQ_set_token_session_id,
++    REQ_set_token_integrity,
      REQ_NB_REQUESTS
  };
  
-@@ -6846,6 +6897,8 @@ union generic_request
-     struct get_kernel_object_handle_request get_kernel_object_handle_request;
-     struct make_process_system_request make_process_system_request;
-     struct grant_process_admin_token_request grant_process_admin_token_request;
-+    struct set_token_session_id_request set_token_session_id_request;
-+    struct set_token_integrity_request set_token_integrity_request;
-     struct get_token_info_request get_token_info_request;
-     struct create_linked_token_request create_linked_token_request;
-     struct create_completion_request create_completion_request;
-@@ -6892,6 +6945,7 @@ union generic_request
+@@ -6892,6 +6945,9 @@ union generic_request
      struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
      struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
      struct alpc_create_port_request alpc_create_port_request;
 +    struct get_token_snapshot_request get_token_snapshot_request;
++    struct set_token_session_id_request set_token_session_id_request;
++    struct set_token_integrity_request set_token_integrity_request;
  };
  union generic_reply
  {
-@@ -7158,6 +7212,8 @@ union generic_reply
-     struct get_kernel_object_handle_reply get_kernel_object_handle_reply;
-     struct make_process_system_reply make_process_system_reply;
-     struct grant_process_admin_token_reply grant_process_admin_token_reply;
-+    struct set_token_session_id_reply set_token_session_id_reply;
-+    struct set_token_integrity_reply set_token_integrity_reply;
-     struct get_token_info_reply get_token_info_reply;
-     struct create_linked_token_reply create_linked_token_reply;
-     struct create_completion_reply create_completion_reply;
-@@ -7204,8 +7260,9 @@ union generic_reply
+@@ -7204,8 +7260,11 @@ union generic_reply
      struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
      struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
      struct alpc_create_port_reply alpc_create_port_reply;
 +    struct get_token_snapshot_reply get_token_snapshot_reply;
++    struct set_token_session_id_reply set_token_session_id_reply;
++    struct set_token_integrity_reply set_token_integrity_reply;
  };
  
 -#define SERVER_PROTOCOL_VERSION 993
-+#define SERVER_PROTOCOL_VERSION 997
++#define SERVER_PROTOCOL_VERSION 998
  
  #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/server/Makefile.in b/server/Makefile.in
@@ -987,7 +968,7 @@ index 0dd5395..6889bb6 100644
  
  unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
 diff --git a/server/protocol.def b/server/protocol.def
-index 69e348b..858cf0f 100644
+index 69e348b..11880bf 100644
 --- a/server/protocol.def
 +++ b/server/protocol.def
 @@ -3594,14 +3594,18 @@ enum caret_state
@@ -1009,28 +990,18 @@ index 69e348b..858cf0f 100644
  @REQ(get_token_sid)
      obj_handle_t    handle;       /* handle to the token */
      unsigned int    which_sid;    /* which SID to retrieve from the token */
-@@ -3888,6 +3892,20 @@ struct handle_info
+@@ -3888,6 +3892,10 @@ struct handle_info
  @END
  
  
-+/* Set token session id (RustyTree TokenSessionId probe) */
-+@REQ(set_token_session_id)
-+    obj_handle_t   handle;
-+    unsigned int   session_id;
-+@END
 +
 +
-+/* Set token integrity level RID (RustyTree TokenIntegrityLevel) */
-+@REQ(set_token_integrity)
-+    obj_handle_t   handle;
-+    unsigned int   integrity_rid;
-+@END
 +
 +
  /* Get detailed fixed-size information about a token */
  @REQ(get_token_info)
      obj_handle_t   handle;        /* handle to the object */
-@@ -3901,6 +3919,7 @@ struct handle_info
+@@ -3901,6 +3909,7 @@ struct handle_info
      int            is_elevated;   /* is the token elevated as per GetTokenInformation(TokenElevation) */
      int            group_count;   /* the number of groups the token is a member of */
      int            privilege_count; /* the number of privileges the token has */
@@ -1038,7 +1009,7 @@ index 69e348b..858cf0f 100644
  @END
  
  
-@@ -4375,3 +4394,15 @@ struct fd_desc
+@@ -4375,3 +4384,27 @@ struct fd_desc
  @REPLY
      obj_handle_t        handle;         /* handle to the ALPC port */
  @END
@@ -1054,41 +1025,39 @@ index 69e348b..858cf0f 100644
 +    unsigned int    primary;
 +    VARARG(snapshot,bytes);       /* snapshot blob v1 */
 +@END
++
++/* Set token session id (RustyTree TokenSessionId probe) */
++@REQ(set_token_session_id)
++    obj_handle_t   handle;
++    unsigned int   session_id;
++@END
++
++/* Set token integrity level RID (RustyTree TokenIntegrityLevel) */
++@REQ(set_token_integrity)
++    obj_handle_t   handle;
++    unsigned int   integrity_rid;
++@END
 diff --git a/server/request_handlers.h b/server/request_handlers.h
-index 5b83f7d..929c94f 100644
+index 5b83f7d..0b095a1 100644
 --- a/server/request_handlers.h
 +++ b/server/request_handlers.h
-@@ -268,6 +268,8 @@ DECL_HANDLER(release_kernel_object);
- DECL_HANDLER(get_kernel_object_handle);
- DECL_HANDLER(make_process_system);
- DECL_HANDLER(grant_process_admin_token);
-+DECL_HANDLER(set_token_session_id);
-+DECL_HANDLER(set_token_integrity);
- DECL_HANDLER(get_token_info);
- DECL_HANDLER(create_linked_token);
- DECL_HANDLER(create_completion);
-@@ -314,6 +316,7 @@ DECL_HANDLER(d3dkmt_mutex_release);
+@@ -314,6 +314,9 @@ DECL_HANDLER(d3dkmt_mutex_release);
  DECL_HANDLER(d3dkmt_sync_wait);
  DECL_HANDLER(d3dkmt_sync_signal);
  DECL_HANDLER(alpc_create_port);
 +DECL_HANDLER(get_token_snapshot);
++DECL_HANDLER(set_token_session_id);
++DECL_HANDLER(set_token_integrity);
  
  typedef void (*req_handler)( const void *req, void *reply );
  static const req_handler req_handlers[REQ_NB_REQUESTS] =
-@@ -579,6 +582,8 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
-     (req_handler)req_get_kernel_object_handle,
-     (req_handler)req_make_process_system,
-     (req_handler)req_grant_process_admin_token,
-+    (req_handler)req_set_token_session_id,
-+    (req_handler)req_set_token_integrity,
-     (req_handler)req_get_token_info,
-     (req_handler)req_create_linked_token,
-     (req_handler)req_create_completion,
-@@ -625,6 +630,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -625,6 +628,9 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
      (req_handler)req_d3dkmt_sync_wait,
      (req_handler)req_d3dkmt_sync_signal,
      (req_handler)req_alpc_create_port,
 +    (req_handler)req_get_token_snapshot,
++    (req_handler)req_set_token_session_id,
++    (req_handler)req_set_token_integrity,
  };
  
  C_ASSERT( sizeof(abstime_t) == 8 );
@@ -1108,20 +1077,7 @@ index 5b83f7d..929c94f 100644
  C_ASSERT( offsetof(struct get_token_sid_request, handle) == 12 );
  C_ASSERT( offsetof(struct get_token_sid_request, which_sid) == 16 );
  C_ASSERT( sizeof(struct get_token_sid_request) == 24 );
-@@ -2136,6 +2145,12 @@ C_ASSERT( offsetof(struct make_process_system_reply, event) == 8 );
- C_ASSERT( sizeof(struct make_process_system_reply) == 16 );
- C_ASSERT( offsetof(struct grant_process_admin_token_request, handle) == 12 );
- C_ASSERT( sizeof(struct grant_process_admin_token_request) == 16 );
-+C_ASSERT( offsetof(struct set_token_session_id_request, handle) == 12 );
-+C_ASSERT( offsetof(struct set_token_session_id_request, session_id) == 16 );
-+C_ASSERT( sizeof(struct set_token_session_id_request) == 24 );
-+C_ASSERT( offsetof(struct set_token_integrity_request, handle) == 12 );
-+C_ASSERT( offsetof(struct set_token_integrity_request, integrity_rid) == 16 );
-+C_ASSERT( sizeof(struct set_token_integrity_request) == 24 );
- C_ASSERT( offsetof(struct get_token_info_request, handle) == 12 );
- C_ASSERT( sizeof(struct get_token_info_request) == 16 );
- C_ASSERT( offsetof(struct get_token_info_reply, token_id) == 8 );
-@@ -2147,6 +2162,7 @@ C_ASSERT( offsetof(struct get_token_info_reply, elevation_type) == 36 );
+@@ -2147,6 +2156,7 @@ C_ASSERT( offsetof(struct get_token_info_reply, elevation_type) == 36 );
  C_ASSERT( offsetof(struct get_token_info_reply, is_elevated) == 40 );
  C_ASSERT( offsetof(struct get_token_info_reply, group_count) == 44 );
  C_ASSERT( offsetof(struct get_token_info_reply, privilege_count) == 48 );
@@ -1129,7 +1085,7 @@ index 5b83f7d..929c94f 100644
  C_ASSERT( sizeof(struct get_token_info_reply) == 56 );
  C_ASSERT( offsetof(struct create_linked_token_request, handle) == 12 );
  C_ASSERT( sizeof(struct create_linked_token_request) == 16 );
-@@ -2386,3 +2402,10 @@ C_ASSERT( offsetof(struct alpc_create_port_request, max_msg_len) == 16 );
+@@ -2386,3 +2396,16 @@ C_ASSERT( offsetof(struct alpc_create_port_request, max_msg_len) == 16 );
  C_ASSERT( sizeof(struct alpc_create_port_request) == 24 );
  C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
  C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
@@ -1140,8 +1096,14 @@ index 5b83f7d..929c94f 100644
 +C_ASSERT( offsetof(struct get_token_snapshot_reply, integrity_rid) == 16 );
 +C_ASSERT( offsetof(struct get_token_snapshot_reply, primary) == 20 );
 +C_ASSERT( sizeof(struct get_token_snapshot_reply) == 24 );
++C_ASSERT( offsetof(struct set_token_session_id_request, handle) == 12 );
++C_ASSERT( offsetof(struct set_token_session_id_request, session_id) == 16 );
++C_ASSERT( sizeof(struct set_token_session_id_request) == 24 );
++C_ASSERT( offsetof(struct set_token_integrity_request, handle) == 12 );
++C_ASSERT( offsetof(struct set_token_integrity_request, integrity_rid) == 16 );
++C_ASSERT( sizeof(struct set_token_integrity_request) == 24 );
 diff --git a/server/request_trace.h b/server/request_trace.h
-index dfe8f3e..b546ba8 100644
+index dfe8f3e..4bd8647 100644
 --- a/server/request_trace.h
 +++ b/server/request_trace.h
 @@ -2703,6 +2703,7 @@ static void dump_access_check_request( const struct access_check_request *req )
@@ -1161,26 +1123,7 @@ index dfe8f3e..b546ba8 100644
      dump_varargs_luid_attr( ", privileges=", cur_size );
  }
  
-@@ -3040,6 +3043,18 @@ static void dump_grant_process_admin_token_request( const struct grant_process_a
-     fprintf( stderr, " handle=%04x", req->handle );
- }
- 
-+static void dump_set_token_session_id_request( const struct set_token_session_id_request *req )
-+{
-+    fprintf( stderr, " handle=%04x", req->handle );
-+    fprintf( stderr, ", session_id=%08x", req->session_id );
-+}
-+
-+static void dump_set_token_integrity_request( const struct set_token_integrity_request *req )
-+{
-+    fprintf( stderr, " handle=%04x", req->handle );
-+    fprintf( stderr, ", integrity_rid=%08x", req->integrity_rid );
-+}
-+
- static void dump_get_token_info_request( const struct get_token_info_request *req )
- {
-     fprintf( stderr, " handle=%04x", req->handle );
-@@ -3056,6 +3071,7 @@ static void dump_get_token_info_reply( const struct get_token_info_reply *req )
+@@ -3056,6 +3059,7 @@ static void dump_get_token_info_reply( const struct get_token_info_reply *req )
      fprintf( stderr, ", is_elevated=%d", req->is_elevated );
      fprintf( stderr, ", group_count=%d", req->group_count );
      fprintf( stderr, ", privilege_count=%d", req->privilege_count );
@@ -1188,7 +1131,7 @@ index dfe8f3e..b546ba8 100644
  }
  
  static void dump_create_linked_token_request( const struct create_linked_token_request *req )
-@@ -3530,6 +3546,20 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
+@@ -3530,6 +3534,32 @@ static void dump_alpc_create_port_reply( const struct alpc_create_port_reply *re
      fprintf( stderr, " handle=%04x", req->handle );
  }
  
@@ -1206,57 +1149,48 @@ index dfe8f3e..b546ba8 100644
 +    dump_varargs_bytes( ", snapshot=", cur_size );
 +}
 +
++static void dump_set_token_session_id_request( const struct set_token_session_id_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", session_id=%08x", req->session_id );
++}
++
++static void dump_set_token_integrity_request( const struct set_token_integrity_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", integrity_rid=%08x", req->integrity_rid );
++}
++
  typedef void (*dump_func)( const void *req );
  
  static const dump_func req_dumpers[REQ_NB_REQUESTS] =
-@@ -3795,6 +3825,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
-     (dump_func)dump_get_kernel_object_handle_request,
-     (dump_func)dump_make_process_system_request,
-     (dump_func)dump_grant_process_admin_token_request,
-+    (dump_func)dump_set_token_session_id_request,
-+    (dump_func)dump_set_token_integrity_request,
-     (dump_func)dump_get_token_info_request,
-     (dump_func)dump_create_linked_token_request,
-     (dump_func)dump_create_completion_request,
-@@ -3841,6 +3873,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3841,6 +3871,9 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
      (dump_func)dump_d3dkmt_sync_wait_request,
      (dump_func)dump_d3dkmt_sync_signal_request,
      (dump_func)dump_alpc_create_port_request,
 +    (dump_func)dump_get_token_snapshot_request,
++    (dump_func)dump_set_token_session_id_request,
++    (dump_func)dump_set_token_integrity_request,
  };
  
  static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
-@@ -4106,6 +4139,8 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
-     (dump_func)dump_get_kernel_object_handle_reply,
-     (dump_func)dump_make_process_system_reply,
-     NULL,
-+    NULL,
-+    NULL,
-     (dump_func)dump_get_token_info_reply,
-     (dump_func)dump_create_linked_token_reply,
-     (dump_func)dump_create_completion_reply,
-@@ -4152,6 +4187,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4152,6 +4185,9 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
      (dump_func)dump_d3dkmt_sync_wait_reply,
      NULL,
      (dump_func)dump_alpc_create_port_reply,
 +    (dump_func)dump_get_token_snapshot_reply,
++    NULL,
++    NULL,
  };
  
  static const char * const req_names[REQ_NB_REQUESTS] =
-@@ -4417,6 +4453,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
-     "get_kernel_object_handle",
-     "make_process_system",
-     "grant_process_admin_token",
-+    "set_token_session_id",
-+    "set_token_integrity",
-     "get_token_info",
-     "create_linked_token",
-     "create_completion",
-@@ -4463,6 +4501,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4463,6 +4499,9 @@ static const char * const req_names[REQ_NB_REQUESTS] =
      "d3dkmt_sync_wait",
      "d3dkmt_sync_signal",
      "alpc_create_port",
 +    "get_token_snapshot",
++    "set_token_session_id",
++    "set_token_integrity",
  };
  
  static const struct

@@ -449,9 +449,16 @@ pub unsafe extern "C" fn rustytree_nkom_validate_session_dir(
         return STATUS_NOT_SUPPORTED;
     };
     let Some((id, tail)) = rest.split_once('\\') else {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return STATUS_NOT_SUPPORTED;
     };
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || tail != "basenamedobjects" {
+    if tail != "basenamedobjects" {
+        // Not our allowlist shape (e.g. \Sessions\1\Windows\WindowStations,
+        // which win32u opens for every desktop): Wine proceeds untouched.
+        // Returning an error here breaks winstation/desktop creation and
+        // every window with it.
+        return STATUS_NOT_SUPPORTED;
+    }
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     // Ensure the namespace entry exists in tree.rs, then look it up.
@@ -591,8 +598,11 @@ mod c_abi_tests {
         assert_eq!(check("\\Sessions\\1\\BaseNamedObjects"), STATUS_SUCCESS);
         assert_eq!(check("\\sessions\\42\\basenamedobjects"), STATUS_SUCCESS);
         assert_eq!(check("\\Sessions\\abc\\BaseNamedObjects"), STATUS_OBJECT_NAME_NOT_FOUND);
-        assert_eq!(check("\\Sessions\\1\\Other"), STATUS_OBJECT_NAME_NOT_FOUND);
-        assert_eq!(check("\\Sessions\\1\\BaseNamedObjects\\Extra"), STATUS_OBJECT_NAME_NOT_FOUND);
+        // Non-allowlist session paths pass through to Wine untouched;
+        // WindowStations is opened by win32u for every desktop.
+        assert_eq!(check("\\Sessions\\1\\Other"), STATUS_NOT_SUPPORTED);
+        assert_eq!(check("\\Sessions\\1\\Windows\\WindowStations"), STATUS_NOT_SUPPORTED);
+        assert_eq!(check("\\Sessions\\1\\BaseNamedObjects\\Extra"), STATUS_NOT_SUPPORTED);
         // Outside allowlist prefix: Wine fallback untouched.
         assert_eq!(check("\\BaseNamedObjects"), STATUS_NOT_SUPPORTED);
         assert_eq!(check("\\GLOBAL??"), STATUS_NOT_SUPPORTED);

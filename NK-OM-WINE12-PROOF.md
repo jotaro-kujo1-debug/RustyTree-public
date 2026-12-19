@@ -534,3 +534,45 @@ single ctx=1 resume status=0 ctx2=2; short c0000023 rsz=114;
 bogus c0000008 wineserver-denied; dirquery cycles=5 dirquery_fails=0;
 full om_probe fails=0, combined_fails=0. nk-om tests 19 passed.
 Patch 1567 lines/11 files. Neko local, not NK heart-backed.
+
+## Notepad window + Help/About pixel proof (2026-12-19, Neko local)
+Three stacked bugs kept every window black (hwnd=0, explorer fork-loop):
+1. unixlib collision returned: nk-om default features included
+   unixlib-table, so a plain `cargo build --release` staticlib exported
+   __wine_unix_call_funcs (32B Rust table) and hijacked ntdll unix
+   dispatch (win32u font-init page fault 0x2AE/0x36E). Fix: feature is
+   opt-in only (`default = []`); plain build exports no such symbol.
+2. Session-dir validator hard-failed non-allowlist session paths:
+   rustytree_nkom_validate_session_dir returned OBJECT_NAME_NOT_FOUND
+   for \Sessions\1\Windows\WindowStations, so win32u got no winstation
+   dir, create_winstation failed OBJECT_PATH_SYNTAX_BAD, desktop
+   creation failed error 6, explorer respawned until fd exhaustion
+   (c000011f). Fix: non-BaseNamedObjects tails return
+   STATUS_NOT_SUPPORTED (Wine untouched); malformed BaseNamedObjects
+   id still OBJECT_NAME_NOT_FOUND. Test covers WindowStations.
+3. wineserver protocol requests set_token_session_id/set_token_integrity
+   were inserted mid-protocol.def, shifting every later request ID;
+   any stale client object garbled requests. Fix: both moved to end of
+   protocol.def (make_requests regen); all 307 upstream IDs verified
+   unshifted, ours appended (get_token_snapshot, set_token_session_id,
+   set_token_integrity). Patch regenerated (1501 lines/11 files).
+build-x also completed: nls (3->76 files; missing locale data crashed
+kernelbase init_locale +0x802d1), fonts, 18 missing dlls + 5 .so +
+loader/wine.inf, tools/winebuild. Stale winedbg/explorer pileup
+(400+ procs) killed; RAM 0.5G->5G avail.
+Live (Wine 12.0-rc2 build-x, Xvfb :99 1024x768, fresh prefix-np6):
+  cmd /c echo bx-cmd-ok exit 0; desktop_fails=0 page_faults=0
+  real notepad.exe (Wine's PE, not fake, not Microsoft's):
+    hwnd=0x10062 class=Notepad title="Untitled - Notepad" visible=1
+    frame docs/proof/notepad-wine12.png YAVG=117.8 YMAX=235
+    menus File/Edit/Format/View/Help, white edit, Ln 1 Col 1 painted
+  Help/About via WM_COMMAND CMD_HELP_ABOUT_NOTEPAD (0x134, the menu id):
+    hwnd=0x10080 class=#32770 title="About Notepad" visible=1
+    frame docs/proof/notepad-about-wine12.png
+    "Wine Notepad / Running on wine-12.0-rc2" + credits + OK painted
+Regression: nk-om cargo tests 31 passed; om_probe (fresh headless
+prefix, NKNTFSSD.bin fixture copied in) exit 0, om_probe fails=0,
+combined cycles=5 combined_fails=0, all gates 5 cycles fails=0.
+om_probe.c gained per-section checkpoint fails= prints.
+Honest label: Neko local, not NK heart-backed. Notepad is Wine's
+notepad.exe; no Microsoft binary, no fake window.

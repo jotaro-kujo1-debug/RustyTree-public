@@ -21,7 +21,10 @@ run. Neko local mode, not NK heart-backed, no guest/ISO.
 ## Numbers (seat RAM-tight, -j1)
 - cargo test -p rustytree-nk-om: 3 passed (handle insert/lookup/close,
   session namespace, query basic/name allowlist), 8.9s
-- cargo build --release: 7.5s, librustytree_nk_om.so 5.5M
+- cargo build --release --features unixlib-table: 7.5s,
+  librustytree_nk_om.so 5.5M (feature is opt-in only; default build
+  must not export __wine_unix_call_funcs — it collides with ntdll's
+  dispatch table when the staticlib links into ntdll.so)
 - C caller (nk-om/proof/caller.c, dlopen table):
   init 0x00000000; insert 0 handle=0; query basic 0 ret=56
   granted=0x1f0001; query name short 0xc0000004 ret=82;

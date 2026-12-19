@@ -9,7 +9,12 @@ license = "MIT"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-default = ["unixlib-table"]
+# unixlib-table must NOT be default: it exports __wine_unix_call_funcs,
+# which collides with ntdll's own dispatch table when the staticlib is
+# linked into ntdll.so (32-byte Rust table hijacks unix dispatch ->
+# win32u font-init page fault 0x2AE, explorer fork-loop). Opt in only
+# for the standalone cdylib proof: --features unixlib-table.
+default = []
 unixlib-table = []
 
 [dependencies]
