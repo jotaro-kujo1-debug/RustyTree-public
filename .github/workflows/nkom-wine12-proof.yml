@@ -285,6 +285,11 @@ jobs:
           ls wine-build/dlls/ntdll/ | tee -a proof-out/pe-check.txt
           timeout -k 10 150 ./wine-build/loader/wine wineboot --init > proof-out/wineboot.log 2>&1 || true
           timeout 40 ./wine-build/server/wineserver -w || true
+          # Fresh-prefix init can outlive its timeout (run 50487620034:
+          # explorer respawn loop, c000011f fd exhaustion, probe never
+          # started, om_probe.log empty). Kill that server so the probe
+          # is a clean second invocation on the created prefix.
+          ./wine-build/server/wineserver -k || true; sleep 2
           ls "$WINEPREFIX/drive_c" | head | tee proof-out/prefix-ls.txt
           cp sd.bin "$WINEPREFIX/drive_c/NKNTFSSD.bin"
           mkdir -p mnt-proof
@@ -304,9 +309,10 @@ jobs:
           ./wine-build/server/wineserver -k || true
           grep -c 'decision=1' proof-out/om_probe.log > proof-out/decision-allow.txt || true
           grep -c 'decision=0' proof-out/om_probe.log > proof-out/decision-deny.txt || true
-          grep -E 'combined cycles|om_probe fails' proof-out/om_probe.log | tee proof-out/counters.txt
+          grep -E 'nekogate cycles|combined cycles|om_probe fails' proof-out/om_probe.log | tee proof-out/counters.txt
           grep -q 'om_probe fails=0' proof-out/om_probe.log
           grep -q 'combined_fails=0' proof-out/om_probe.log
+          grep -q 'nekogate cycles=5 nekogate_fails=0' proof-out/om_probe.log
 
       - name: NTsync selection leg (device + header + lsof while probe runs)
         if: always()

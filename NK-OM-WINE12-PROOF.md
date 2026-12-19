@@ -576,3 +576,37 @@ combined cycles=5 combined_fails=0, all gates 5 cycles fails=0.
 om_probe.c gained per-section checkpoint fails= prints.
 Honest label: Neko local, not NK heart-backed. Notepad is Wine's
 notepad.exe; no Microsoft binary, no fake window.
+
+## NekoNT QPC gate live verification (2026-12-19, Neko local)
+Piece: authority donor_neko_qpc, port of NekoNT qpc_math.h
+(GPL-3.0, credited donors/CREDITS.md), live Wine IOCTL 0x222070
+in nk-om (318888b). Small piece only; no driver-install part.
+Actions run 50487620034 failure root cause, from artifact
+nkom-wine12-proof-50487620034: probe_exit=124, om_probe.log
+0 bytes, wineboot.log 624x c000011f fd exhaustion from the
+explorer respawn loop. The probe never started; nekogate was
+not exercised. That loop's validator cause was fixed in
+7bd3946 (WindowStations passthrough) after that run.
+Workflow clean-up: kill the wineboot wineserver before the
+probe (clean second invocation on the created prefix) and
+assert `nekogate cycles=5 nekogate_fails=0` explicitly in
+counters, so a silent/empty probe log cannot pass as a gate.
+Host tests: authority donor_neko_qpc 2 passed; nk-om
+neko_qpc_gate_5_cycles 1 passed (31 total in that crate run
+on Actions artifact cargo-test.txt).
+Live local (Wine 12.0-rc2 build-x, ntdll.so contains NEKO_QPC,
+fresh headless prefix-neko, wineboot timed out in setupapi
+rundll32 so probe ran as second invocation, fixtures
+NKNTFSSD.bin/NKTestFile.txt copied in): om_probe exit 0,
+  nekogate cycle=0 base=50000000 v=50000999 nfails=0
+  nekogate cycle=1 base=50009999 v=50011000 nfails=0
+  nekogate cycle=2 base=50020000 v=50021000 nfails=0
+  nekogate cycle=3 base=50030000 v=50031000 nfails=0
+  nekogate cycle=4 base=50040000 v=50041000 nfails=0
+  nekogate cycles=5 nekogate_fails=0
+  combined cycles=5 combined_fails=0
+  om_probe fails=0
+Counter never went backwards across republish cycles.
+Honest label: Neko local, not NK heart-backed. NTsync
+selection leg still FAILED in run 50487620034 (separate
+blocker, fallback not counted); this section does not claim it.
