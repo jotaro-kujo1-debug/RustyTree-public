@@ -30,7 +30,12 @@ use crate::pal::{DisplayMonitor, OpRoute, PalError, WeaverTable};
 /// Allowlisted win32k services for slice 1. (number, name, stack_args)
 pub const CROSSING_ALLOWLIST: &[(u32, &str, u32)] = &[
     (0x104a, "NtUserEnumDisplayMonitors", 0),
+    (0x1074, "NtUserCreateWindowEx", 0),
+    (0x109a, "NtUserDestroyWindow", 0),
 ];
+pub const SVC_ENUM_DISPLAY_MONITORS: u32 = 0x104a;
+pub const SVC_CREATE_WINDOW_EX: u32 = 0x1074;
+pub const SVC_DESTROY_WINDOW: u32 = 0x109a;
 
 pub fn crossing_allowed(service: u32) -> bool {
     CROSSING_ALLOWLIST.iter().any(|(n, _, _)| *n == service)
@@ -315,16 +320,22 @@ pub fn handle_bridge_request(
         .ok()
 }
 
+/// Opaque host HWND token: id + generation. Guest HWND raw
+/// value never becomes host identity; stale token (after drop,
+/// generation bumped) fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HwndToken { pub id: u64, pub generation: u64 }
+
 /// HWND identity across the membrane. Wine HWNDs and guest win32k
 /// HWNDs are different namespaces; neither side ever sees the
-/// other's raw value as its own. Slice 1 does not cross HWND
-/// services yet, but the map is the contract later slices use:
-/// allocate on CreateWindowEx answer, drop on DestroyWindow,
-/// unknown HWND fails closed.
+/// other's raw value as its own. Bind on CreateWindowEx answer,
+/// drop on DestroyWindow, unknown/stale fails closed.
 #[derive(Debug, Default)]
 pub struct HwndMap {
     wine_to_guest: HashMap<u64, u64>,
     guest_to_wine: HashMap<u64, u64>,
+    tokens: HashMap<u64, (u64, u64)>, // id -> (guest_hwnd, generation)
+    next_id: u64,
 }
 
 impl HwndMap {
@@ -343,11 +354,97 @@ impl HwndMap {
             self.guest_to_wine.remove(&g);
         }
     }
-    pub fn len(&self) -> usize {
-        self.wine_to_guest.len()
+    /// Bind a guest HWND from a CreateWindowEx answer, issuing
+    /// an opaque token. Zero HWND fails closed.
+    pub fn bind_guest(&mut self, guest_hwnd: u64) -> Result<HwndToken, CrossingError> {
+        if guest_hwnd == 0 { return Err(CrossingError::Malformed); }
+        self.next_id += 1;
+        let token = HwndToken { id: self.next_id, generation: 1 };
+        self.tokens.insert(token.id, (guest_hwnd, token.generation));
+        Ok(token)
+    }
+    pub fn resolve(&self, token: HwndToken) -> Option<u64> {
+        match self.tokens.get(&token.id) {
+            Some(&(g, gen)) if gen == token.generation => Some(g),
+            _ => None,
+        }
+    }
+    /// Drop on DestroyWindow: generation bump makes the old
+    /// token stale even if the id slot is inspected again.
+    pub fn drop_token(&mut self, token: HwndToken) -> bool {
+        match self.tokens.get_mut(&token.id) {
+            Some((g, gen)) if *gen == token.generation => {
+                *g = 0; *gen += 1; true
+            }
+            _ => false,
+        }
+    }
+    pub fn len(&self) -> usize { self.wine_to_guest.len() }
+    pub fn live_tokens(&self) -> usize {
+        self.tokens.values().filter(|(g, _)| *g != 0).count()
     }
     pub fn is_empty(&self) -> bool {
-        self.wine_to_guest.is_empty()
+        self.wine_to_guest.is_empty() && self.live_tokens() == 0
+    }
+}
+
+/// CreateWindowEx answer contract: values=[guest_hwnd,
+/// is_window, x, y, width, height]. Binds token in map.
+pub fn create_window_from_response(
+    resp: &Win32kResponse, map: &mut HwndMap,
+) -> Result<HwndToken, CrossingError> {
+    if resp.service != SVC_CREATE_WINDOW_EX || resp.values.len() != 6
+        || resp.values[1] == 0 {
+        return Err(CrossingError::Malformed);
+    }
+    map.bind_guest(resp.values[0])
+}
+
+/// DestroyWindow answer contract: values=[guest_hwnd,
+/// destroyed, is_window_after]. Must match token's guest HWND,
+/// destroyed!=0, is_window_after==0; then token dropped.
+pub fn destroy_window_from_response(
+    resp: &Win32kResponse, token: HwndToken, map: &mut HwndMap,
+) -> Result<(), CrossingError> {
+    if resp.service != SVC_DESTROY_WINDOW || resp.values.len() != 3
+        || resp.values[1] == 0 || resp.values[2] != 0 {
+        return Err(CrossingError::Malformed);
+    }
+    if map.resolve(token) != Some(resp.values[0]) {
+        return Err(CrossingError::Malformed);
+    }
+    if map.drop_token(token) { Ok(()) } else { Err(CrossingError::Malformed) }
+}
+
+/// Bridge endpoint for window services: create request binds
+/// token (returned to caller via map state + reply values
+/// [token_id, generation, guest_hwnd, is_window, x, y, w, h]);
+/// destroy request args=[token_id, generation] drops it and
+/// replies destroy frame. Invalid/session0/stale: no reply.
+pub fn handle_window_bridge_request(
+    bytes: &[u8], map: &mut HwndMap,
+    create: Option<&Win32kResponse>,
+    destroy: Option<&Win32kResponse>,
+) -> Option<Vec<u8>> {
+    let frame = ChannelFrame::decode(bytes).ok()?;
+    let req = Win32kRequest::decode_frame(&frame).ok()?;
+    match req.service {
+        SVC_CREATE_WINDOW_EX => {
+            let resp = create?;
+            let token = create_window_from_response(resp, map).ok()?;
+            let mut values = vec![token.id, token.generation];
+            values.extend_from_slice(&resp.values);
+            Win32kResponse { service: SVC_CREATE_WINDOW_EX, status: 1, values }
+                .encode_frame(frame.sequence).encode().ok()
+        }
+        SVC_DESTROY_WINDOW => {
+            if req.args.len() != 2 { return None; }
+            let token = HwndToken { id: req.args[0], generation: req.args[1] };
+            let resp = destroy?;
+            destroy_window_from_response(resp, token, map).ok()?;
+            resp.encode_frame(frame.sequence).encode().ok()
+        }
+        _ => None,
     }
 }
 
@@ -359,15 +456,20 @@ mod tests {
     #[test]
     fn allowlist_is_tiny_and_session_zero_fails_closed() {
         assert!(crossing_allowed(0x104a)); // NtUserEnumDisplayMonitors
-        assert!(!crossing_allowed(0x1074)); // CreateWindowEx: later slice
+        assert!(crossing_allowed(0x1074)); // NtUserCreateWindowEx
+        assert!(crossing_allowed(0x109a)); // NtUserDestroyWindow
         assert!(!crossing_allowed(0x1015)); // NtUserCallMsgFilter, not Create
         assert_eq!(
             Win32kRequest::new(0x104a, 0, vec![]),
             Err(CrossingError::SessionZero)
         );
         assert_eq!(
-            Win32kRequest::new(0x1074, 1, vec![]),
+            Win32kRequest::new(0x1015, 1, vec![]),
             Err(CrossingError::NotAllowlisted)
+        );
+        assert_eq!(
+            Win32kRequest::new(0x1074, 0, vec![]),
+            Err(CrossingError::SessionZero)
         );
     }
 
@@ -549,6 +651,49 @@ mod tests {
             Ok(clean_monitor(1920, 1080)),
         )
         .is_some());
+    }
+
+    #[test]
+    fn create_destroy_window_token_lifecycle() {
+        let create = Win32kResponse { service: 0x1074, status: 1,
+            values: vec![0x5041a, 1, 10, 10, 320, 200] };
+        let destroy = Win32kResponse { service: 0x109a, status: 1,
+            values: vec![0x5041a, 1, 0] };
+        let mut map = HwndMap::default();
+        // Bridge create: token issued, guest hwnd bound.
+        let req = Win32kRequest::new(0x1074, 1, vec![]).unwrap();
+        let reply = handle_window_bridge_request(
+            &req.encode_frame(3).encode().unwrap(), &mut map,
+            Some(&create), Some(&destroy)).expect("create reply");
+        let frame = ChannelFrame::decode(&reply).unwrap();
+        let resp = Win32kResponse::decode_frame(&frame).unwrap();
+        let token = HwndToken { id: resp.values[0], generation: resp.values[1] };
+        assert_eq!(resp.values[2], 0x5041a);
+        assert_eq!(map.resolve(token), Some(0x5041a));
+        assert_eq!(map.live_tokens(), 1);
+        // Wrong generation destroy: no reply, token still live.
+        let bad = Win32kRequest::new(0x109a, 1, vec![token.id, token.generation + 9]).unwrap();
+        assert!(handle_window_bridge_request(
+            &bad.encode_frame(4).encode().unwrap(), &mut map,
+            Some(&create), Some(&destroy)).is_none());
+        assert_eq!(map.resolve(token), Some(0x5041a));
+        // Real destroy: dropped, stale token fails closed.
+        let req = Win32kRequest::new(0x109a, 1, vec![token.id, token.generation]).unwrap();
+        let reply = handle_window_bridge_request(
+            &req.encode_frame(5).encode().unwrap(), &mut map,
+            Some(&create), Some(&destroy)).expect("destroy reply");
+        let resp = Win32kResponse::decode_frame(
+            &ChannelFrame::decode(&reply).unwrap()).unwrap();
+        assert_eq!(resp.values, vec![0x5041a, 1, 0]);
+        assert_eq!(map.resolve(token), None);
+        assert_eq!(map.live_tokens(), 0);
+        // Double destroy / zero hwnd fail closed.
+        assert!(handle_window_bridge_request(
+            &req.encode_frame(6).encode().unwrap(), &mut map,
+            Some(&create), Some(&destroy)).is_none());
+        let zero = Win32kResponse { service: 0x1074, status: 0,
+            values: vec![0, 0, 0, 0, 0, 0] };
+        assert!(create_window_from_response(&zero, &mut map).is_err());
     }
 
     #[test]

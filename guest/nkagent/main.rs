@@ -69,10 +69,17 @@ unsafe extern "system" {
                       env: *const c_void, cwd: *const u16,
                       startup: *mut u8, info: *mut u8) -> Bool;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn GetModuleHandleW(name: *const u16) -> Handle;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn CreateWindowExW(ex_style: u32, class: *const u16, name: *const u16,
+        style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle,
+        menu: Handle, instance: Handle, param: *mut c_void) -> Handle;
+    fn DestroyWindow(hwnd: Handle) -> Bool;
+    fn IsWindow(hwnd: Handle) -> Bool;
+    fn ShowWindow(hwnd: Handle, cmd: i32) -> Bool;
     fn EnumDisplayMonitors(
         hdc: Handle,
         clip: *const Rect,
@@ -169,6 +176,23 @@ fn put_u16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.t
 fn put_u32(b: &mut [u8], at: usize, v: u32) { b[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
 fn put_u64(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_le_bytes()); }
 
+fn write_response_frame(path: &[u16], service: u32, values: &[u64]) -> bool {
+    let mut frame = [0u8; 24 + 12 + 8 * 8];
+    frame[0..4].copy_from_slice(b"NKVC");
+    put_u16(&mut frame, 4, 1);
+    put_u16(&mut frame, 6, 5);
+    put_u16(&mut frame, 8, 0x101);
+    put_u64(&mut frame, 12, 1);
+    put_u32(&mut frame, 20, (12 + values.len() * 8) as u32);
+    put_u32(&mut frame, 24, service);
+    put_u32(&mut frame, 28, 1);
+    put_u32(&mut frame, 32, values.len() as u32);
+    for (i, v) in values.iter().enumerate() {
+        put_u64(&mut frame, 36 + i * 8, *v);
+    }
+    write_file(path, &frame[..24 + 12 + values.len() * 8])
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> ! {
     let mut session: u32 = 0;
@@ -233,8 +257,36 @@ pub extern "C" fn mainCRTStartup() -> ! {
         0x72, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x2e, 0x62, 0x69, 0x6e, 0,
     ];
     let wrote = write_file(RESP, &frame[..frame_len]);
+    // CreateWindowEx crossing: real window in genuine win32k
+    // (STATIC predefined class), then DestroyWindow. Both
+    // answers written as NKVC frames; host binds HWND token
+    // from create frame, drops it on destroy frame.
+    const STATIC_CLS: &[u16] = &[0x53,0x54,0x41,0x54,0x49,0x43,0];
+    const WIN_NAME: &[u16] = &[0x52,0x75,0x73,0x74,0x79,0x54,0x72,0x65,0x65,0];
+    let hwnd = unsafe { CreateWindowExW(0, STATIC_CLS.as_ptr(), WIN_NAME.as_ptr(),
+        0x00CF_0000, 10, 10, 320, 200, core::ptr::null_mut(),
+        core::ptr::null_mut(), GetModuleHandleW(core::ptr::null()),
+        core::ptr::null_mut()) };
+    let is_win = if hwnd.is_null() { 0 } else { unsafe { IsWindow(hwnd) } };
+    if !hwnd.is_null() { unsafe { ShowWindow(hwnd, 5) }; }
+    const CRESP: &[u16] = &[
+        0x5c,0x3f,0x3f,0x5c,0x43,0x3a,0x5c,0x6e,0x6b,0x5c,
+        0x63,0x72,0x6f,0x73,0x73,0x69,0x6e,0x67,0x2d,0x63,0x72,0x65,0x61,0x74,0x65,0x2d,
+        0x72,0x65,0x73,0x70,0x6f,0x6e,0x73,0x65,0x2e,0x62,0x69,0x6e,0,
+    ];
+    let wrote_create = write_response_frame(CRESP, 0x1074,
+        &[hwnd as u64, is_win as u64, 10, 10, 320, 200]);
+    let destroyed = if hwnd.is_null() { 0 } else { unsafe { DestroyWindow(hwnd) } };
+    let is_after = if hwnd.is_null() { 0 } else { unsafe { IsWindow(hwnd) } };
+    const DRESP: &[u16] = &[
+        0x5c,0x3f,0x3f,0x5c,0x43,0x3a,0x5c,0x6e,0x6b,0x5c,
+        0x63,0x72,0x6f,0x73,0x73,0x69,0x6e,0x67,0x2d,0x64,0x65,0x73,0x74,0x72,0x6f,0x79,0x2d,
+        0x72,0x65,0x73,0x70,0x6f,0x6e,0x73,0x65,0x2e,0x62,0x69,0x6e,0,
+    ];
+    let wrote_destroy = write_response_frame(DRESP, 0x109a,
+        &[hwnd as u64, destroyed as u64, is_after as u64]);
     // Handshake witness: session + service + count, plain text.
-    let mut hs = [0u8; 96];
+    let mut hs = [0u8; 192];
     let prefix = b"NKAGENT session=";
     hs[..prefix.len()].copy_from_slice(prefix);
     let mut at = prefix.len();
@@ -245,6 +297,22 @@ pub extern "C" fn mainCRTStartup() -> ! {
     at += mid.len();
     hs[at] = b'0' + (count % 10) as u8;
     at += 1;
+    let win = b" create=0x1074 hwnd=";
+    hs[at..at + win.len()].copy_from_slice(win); at += win.len();
+    // hwnd hex, no leading zeros beyond one digit
+    let mut v = hwnd as u64; let mut digits = [0u8; 16]; let mut nd = 0;
+    if v == 0 { digits[0] = b'0'; nd = 1; }
+    while v > 0 { let d = (v & 0xf) as u8;
+        digits[nd] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        nd += 1; v >>= 4; }
+    hs[at] = b'0'; hs[at + 1] = b'x'; at += 2;
+    for i in (0..nd).rev() { hs[at] = digits[i]; at += 1; }
+    let tail = b" destroy=0x109a destroyed=";
+    hs[at..at + tail.len()].copy_from_slice(tail); at += tail.len();
+    hs[at] = if destroyed != 0 { b'1' } else { b'0' }; at += 1;
+    let tail2 = b" is_after=";
+    hs[at..at + tail2.len()].copy_from_slice(tail2); at += tail2.len();
+    hs[at] = if is_after != 0 { b'1' } else { b'0' }; at += 1;
     hs[at] = b'\n';
     at += 1;
     const HS: &[u16] = &[
@@ -267,7 +335,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
         let proc = unsafe { *(info.as_ptr() as *const Handle) };
         unsafe { WaitForSingleObject(proc, 0xFFFF_FFFF) };
     }
-    let status = if wrote && wrote_hs { 0 } else { 0xC000_0001u32 as i32 };
+    let status = if wrote && wrote_hs && wrote_create && wrote_destroy && !hwnd.is_null() && destroyed != 0 && is_after == 0 { 0 } else { 0xC000_0001u32 as i32 };
     unsafe { NtTerminateProcess(-1isize as Handle, status) };
     loop {}
 }

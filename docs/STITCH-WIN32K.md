@@ -361,3 +361,26 @@ Tests: 4 new + 1 gate-off, full lib gate green.
 Not yet: hive file import (REGF) into NkState, token from
 real logon session, ALPC ports named in object namespace,
 wineserver/PAL callers consuming these answers.
+
+## CreateWindowEx crossing (2026-12-19)
+Allowlist now 0x104a EnumDisplayMonitors, 0x1074
+NtUserCreateWindowEx, 0x109a NtUserDestroyWindow; weaver
+defaults Dirty for all three. Guest nkagent in NK Session 1
+creates real STATIC window via user32 CreateWindowExW
+(genuine win32k), ShowWindow, IsWindow, DestroyWindow,
+IsWindow-after; writes crossing-create-response.bin
+values=[hwnd,is_window,x,y,w,h] and
+crossing-destroy-response.bin values=[hwnd,destroyed,
+is_after], handshake carries hwnd hex + destroyed/is_after.
+Host HwndToken{id,generation} opaque: bind_guest on create
+answer, resolve, drop_token bumps generation, stale fails
+closed. Bridge serves all three frames, destroy probe arg
+must match guest HWND; client asserts MONITOR + WINDOW +
+DESTROYED window_ok=1. Workflow extracts/asserts all frames.
+Membrane smoke locally with synthetic frames + 160 lib tests;
+heart-backed proof is the Actions guest run (ISO on runner
+only, no Microsoft binaries committed). Window created and
+destroyed in same guest run (file-witness transport), so
+host bind/drop is lifecycle proof, not a live host-owned
+window yet. Next: live channel / Wine probe consuming guest
+frame in one run, message queue ownership.

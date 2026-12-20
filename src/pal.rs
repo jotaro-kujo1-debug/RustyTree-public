@@ -1639,8 +1639,9 @@ mod tests {
         let mut weaver = WeaverTable::default();
         // NtUserEnumDisplayMonitors is allowlisted: starts Dirty.
         assert_eq!(weaver.route_for(0x104a), OpRoute::Dirty);
-        // CreateWindowEx not allowlisted yet: Clean local.
-        assert_eq!(weaver.route_for(0x1074), OpRoute::Clean);
+        // CreateWindowEx/DestroyWindow allowlisted: start Dirty.
+        assert_eq!(weaver.route_for(0x1074), OpRoute::Dirty);
+        assert_eq!(weaver.route_for(0x109a), OpRoute::Dirty);
         weaver.set_route(0x104a, OpRoute::DualRun);
         assert_eq!(weaver.route_for(0x104a), OpRoute::DualRun);
         assert_eq!(weaver.dual_run_check(&1920u64, &1920u64), Ok(()));

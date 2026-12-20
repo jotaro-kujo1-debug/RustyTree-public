@@ -38,6 +38,33 @@ def main() -> int:
         if right <= left or bottom <= top:
             return 1
     print(f"client: ok=1 count={count}")
+    # CreateWindowEx probe (optional frames): guest created a
+    # real window in NK Session 1 genuine win32k.
+    def request(service, args):
+        payload = struct.pack("<III", service, session, len(args)) + b"".join(
+            struct.pack("<Q", a) for a in args)
+        frame = b"NKVC" + struct.pack("<HHH", 1, 5, 0x100) + b"\0\0" \
+            + struct.pack("<QI", 2, len(payload)) + payload
+        s.sendto(frame, sock_path)
+        data, _ = s.recvfrom(4096)
+        svc, status, n = struct.unpack_from("<IiI", data, 24)
+        vals = struct.unpack_from(f"<{n}Q", data, 36)
+        return svc, status, vals
+    try:
+        svc, status, vals = request(0x1074, [])
+    except socket.timeout:
+        print("client: no create frame served (monitor-only bridge)")
+        return 0
+    hwnd, is_win, x, y, w, h = vals
+    print(f"WINDOW hwnd=0x{hwnd:x} is_window={is_win} rect={x},{y},{w}x{h}")
+    if svc != 0x1074 or hwnd == 0 or is_win == 0 or w == 0 or h == 0:
+        return 1
+    svc, status, vals = request(0x109a, [hwnd])
+    dhwnd, destroyed, is_after = vals
+    print(f"DESTROYED hwnd=0x{dhwnd:x} destroyed={destroyed} is_after={is_after}")
+    if svc != 0x109a or dhwnd != hwnd or destroyed == 0 or is_after != 0:
+        return 1
+    print("client: window_ok=1")
     return 0
 
 
