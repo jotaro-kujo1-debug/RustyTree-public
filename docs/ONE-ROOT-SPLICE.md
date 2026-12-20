@@ -62,3 +62,23 @@ PC proof owed; do not tell Mikal to test until fully wired.
 
 Credits: NekoNT GPL-3.0, LiberNT GPL-3.0/ReactOS headers,
 Open-Shell, NK (jgarzik) MIT. No Microsoft binaries committed.
+
+## Acceptance run (Mikal definition, 2026-12-20 12:37 PST)
+
+"Right means it has the Vulkan drivers and the LiberNT shit
+and it opens the fucking shell and stuff. Literally"
+
+`scripts/rustytree-one-root.sh acceptance` — one launcher,
+one root, all legs same run, container, membrane label:
+NK probe first, shell host alive, LiberNT System32 Notepad
+alive beside it, avgpu present_probe Vulkan leg while both
+still up, screenshot during the run
+(`docs/proof/one-root-acceptance.png`: Luna Olive "start"
+tray + black Progman + Notepad in one frame, 1280x720,
+mean 0.442, 1941 colors).
+
+Verdict 2026-12-20: Vulkan PASS (avgpu direct route, device
+ready, Lavapipe dummy — GTX 1060 PC later), LiberNT PASS,
+Shell PASS, StartMenu menu MISSING (session-sharing blocker).
+ACCEPTANCE: INCOMPLETE — not finished. Per Mikal's rule, do
+not tell him to test anything until fully wired proven here.

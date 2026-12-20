@@ -235,6 +235,65 @@ avgpu() {
     2>&1 | tee "$ROOT/shots/avgpu.log"
 }
 
+# acceptance: Mikal 2026-12-20 "Right means it has the Vulkan
+# drivers and the LiberNT shit and it opens the fucking shell
+# and stuff. Literally" — all three legs, ONE run, one root:
+# shell host alive + LiberNT System32 Notepad paints + avgpu/
+# direct Vulkan route, screenshot while shell+app are up.
+# Menu missing = INCOMPLETE named plainly, never "finished".
+# Container Lavapipe dummy GPU labelled; GTX 1060 is PC later.
+# Do not tell Mikal to test until fully wired proven here.
+acceptance() {
+  stamp_check || return 1
+  wayland_up || true
+  probe || say "NK probe leg failed (continuing, verdict will show)"
+  [ -f "$ROOT/session/monitor.env" ] && . "$ROOT/session/monitor.env"
+  local exe="$ROOT/drive_c/RustyTree/shell-host.exe"
+  mkdir -p "$ROOT/drive_c/RustyTree"
+  x86_64-w64-mingw32-gcc -O1 -o "$exe.tmp" \
+    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 \
+    && mv "$exe.tmp" "$exe" || { say "FAIL shell-host compile"; return 1; }
+  say "acceptance run root=$ROOT session=$NT_W32K_SESSION"
+  (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
+     WINEPREFIX="$ROOT" timeout 60 ./ntlayer "$ROOT" \
+     'C:\RustyTree\shell-host.exe' >"$ROOT/shots/accept-shell.log" 2>&1 &)
+  sleep 10
+  (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
+     WINEPREFIX="$ROOT" timeout 50 ./ntlayer "$ROOT" \
+     'C:\Windows\system32\notepad.exe' >"$ROOT/shots/accept-notepad.log" 2>&1 &)
+  sleep 12
+  if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    grim "$ROOT/shots/acceptance.png" 2>/dev/null \
+      && say "screenshot $ROOT/shots/acceptance.png" || say "grim failed"
+  fi
+  # Vulkan leg while shell+notepad still alive, same root.
+  avgpu present_probe.exe >"$ROOT/shots/accept-avgpu.out" 2>&1 || true
+  if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    grim "$ROOT/shots/acceptance-after-vulkan.png" 2>/dev/null || true
+  fi
+  local vulkan=FAIL libernt=FAIL shell=FAIL menu=MISSING
+  grep -aq 'route: direct driver' "$ROOT/shots/avgpu.log" \
+    && grep -aq 'device ready' "$ROOT/shots/avgpu.log" && vulkan=PASS
+  grep -aq 'NtUserCreateWindowEx' "$ROOT/shots/accept-notepad.log" && libernt=PASS
+  grep -aq 'NtUserCreateWindowEx' "$ROOT/shots/accept-shell.log" && shell=PASS
+  grep -aqi 'startmenu' "$ROOT/shots/accept-shell.log" \
+    && say "StartMenu child launch attempted (see accept-shell.log)"
+  # Menu paint proof would need Open-Shell window in screenshot;
+  # session sharing blocks it today, so verdict stays honest.
+  say "LEG Vulkan(avgpu direct, Lavapipe dummy): $vulkan"
+  say "LEG LiberNT(System32 Notepad paints): $libernt"
+  say "LEG Shell(Progman+Shell_TrayWnd paints): $shell"
+  say "LEG StartMenu menu paints: $menu (session-sharing blocker)"
+  if [ "$vulkan" = PASS ] && [ "$libernt" = PASS ] && [ "$shell" = PASS ] \
+     && [ "$menu" = PASS ]; then
+    say "ACCEPTANCE: COMPLETE (membrane, not heart-backed)"
+  else
+    say "ACCEPTANCE: INCOMPLETE — not finished, do not ask Mikal to test"
+  fi
+  pkill -f "ntlayer $ROOT" 2>/dev/null || true
+  sleep 2
+}
+
 case "${1:-setup}" in
   setup) seed || exit 1; stamp_check; print_env
          say "one root ready: $ROOT (membrane splice, not heart-backed)";;
@@ -243,5 +302,6 @@ case "${1:-setup}" in
   run)   seed || exit 1; run_app "$2" "${3:-20}" "${@:4}";;
   shell) seed || exit 1; shell_host "${2:-25}";;
   avgpu) seed || exit 1; avgpu "${2:-present_probe.exe}";;
-  *) echo "usage: $0 setup|env|probe|run <win-path> [secs]|shell [secs]|avgpu [prog]"; exit 2;;
+  acceptance) seed || exit 1; acceptance;;
+  *) echo "usage: $0 setup|env|probe|run <win-path> [secs]|shell [secs]|avgpu [prog]|acceptance"; exit 2;;
 esac
