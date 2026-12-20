@@ -122,6 +122,9 @@ seed() {
 }
 run_shell() {
   [ -x "$WINE" ] || install_all
+  # If Open-Shell was uninstalled inside the shell, put it back
+  # before running instead of silently falling back to Wine menu.
+  [ -f "$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenu.exe" ] || install_all
   local size=${RUSTYTREE_SIZE:-}
   if [ -z "$size" ] && command -v xrandr >/dev/null; then
     size=$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')
