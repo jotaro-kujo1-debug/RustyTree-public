@@ -176,3 +176,20 @@ not loaded, fixtures absent, pass=0 skip=0, NK_REQUIRE_WINVM
 verdict failed. Workflow was green only because tee swallowed
 exit; pipefail added. Blocker: Windows fixtures/image absent on
 runner; guest leg needs ISO/WIM download-on-runner wiring.
+
+## Norns weaver: dirty bootstrap, clean broker (2026-12-19)
+
+External writeup pasted by Mikal, graded as data, kept parts:
+Strangler Fig migration. Past thread dirty: Spectre control path,
+pointer-as-handle, queue peeking. Present thread: broker clean
+contract, per-operation dispatch dirty or clean, dual-run
+differential compare, fail closed on divergence. Future thread
+clean: paravirtual channel, broker handle tables, queue ownership
+protocol, KeUserModeCallback upcall registration, dmabuf surface
+broker, GDI translation table.
+
+Invariant: dirty trick never becomes the ABI. Opaque tokens not
+guest pointers, correlation ID + generation on async ops,
+per-operation kill switch back to dirty while clean matures.
+Spectre makes the arms reachable; Norns weaver teaches the hands
+to agree. Bootstrap, not architecture.
