@@ -68,3 +68,39 @@ Shell_TrayWnd host window in the arm), then retest `-nohook -open`.
 Container build notes: glibc 2.39 headers lack `TRAP_PERF`
 enum (value 6) — scratch sed only, donor code unchanged.
 `/tmp` too small for LiberNT image; harness work dir on disk.
+
+## App sweep 2026-12-20 (membrane, not heart-backed)
+
+Harness: `scripts/libernt-app-sweep.sh` (bounded 16s/app,
+screenshot at 8s, headless sway + grim). Inventory: LiberNT
+sysroot has no `resmon.exe` / `perfmon.exe` / `snippingtool.exe`
+/ `narrator.exe`. Contact sheets:
+`docs/proof/libernt-sweep-1.png`, `-2.png`, `-3.png`.
+
+Painted real windows through LiberNT win32k on Wayland:
+taskmgr (classic), taskmgr11 (Win11-style Processes, dark),
+calc, charmap, control (Control Panel), mspaint, wordpad,
+write, mmc (gray LiberNT Management Console), eventvwr
+(+ "RPC server is unavailable" dialog), devmgmt (Display
+adapters), dxdiag (ReactX Diagnostic Tool), magnify, osk,
+regedit, notepad (System32), explorer (window, then known
+assert). `docs/proof/libernt-taskmgr11.png`.
+
+No window: services.exe (alive, no paint), msinfo32 (fatal
+`NtRaiseException 0x6ba` RPC), cmd.exe (console, no paint),
+StartMenu `-nohook -open` (exits clean, no menu).
+
+## Shell host attempt 2026-12-20
+
+`scripts/libernt-shell-host.c`: minimal Progman (black) +
+Shell_TrayWnd (Luna Olive, "start" label, click/timer launches
+Open-Shell `-nohook -open`). Host paints both windows:
+`docs/proof/libernt-shell-host.png` (sway tiles them).
+StartMenu still does not paint: `NtUserFindWindowEx = 0`
+both as separate ntlayer process and as child process launched
+by the host — ntlayer child processes do not share the host's
+win32k desktop/session, so the shell windows are invisible to
+StartMenu. That session-sharing gap is now the single highest
+blocker for LiberNT-arm Start menu/taskbar. Wine shell fallback
+taskbar+Start reference frame (white desktop, Wine Run/Exit
+menu, not Open-Shell): `docs/proof/shell-taskbar-wine-fallback.png`.
