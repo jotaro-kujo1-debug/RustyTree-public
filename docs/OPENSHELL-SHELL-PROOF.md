@@ -68,3 +68,28 @@ Helper refined: StartMenuHelper64.dll present (446K), imports only
 system DLLs, loads native under regsvr32 but registration hangs
 (helper64_regsvr32_exit=124 timeout) — DllRegisterServer/hook path
 is the exact menu-paint blocker to fix next, no new seam.
+
+## Classic menu paint PROVEN (run 50560431404)
+
+Fixes: explorer Progman window (Open-Shell FindWindow("Progman")
+before hooking; Wine shell had none), StartMenu launched inside
+shell desktop (cross-desktop FindWindow silently never hooked),
+64-bit system32 regsvr32 only for StartMenuHelper64 (hang was
+32-bit regsvr32; helper64_regsvr32_exit=0, 32-bit bypassed),
+GetUserNameExW NameDisplay, shell32 CLSID_AllControlPanelItems
+{26EE0668-A00A-44D7-9371-BEB064C98683} factory, seeded
+WinVersion=167791205 + MenuStyle Win7 / EnableStartButton=0 /
+CustomTaskbar=0 / GlassOverride=0 / SkinW7 Immersive opaque
+(OPAQUE=1 DISABLE_MASK=1 USER_IMAGE=0 USER_NAME=0).
+
+Hooked phase: startup log "hooking Explorer", StartMenuDLL
+InitStartMenuDLL inside explorer, Settings dialog paints
+(`docs/proof/openshell-settings-wine12.png`), OK dismisses.
+Start click still Wine menu in hooked phase (button intercept
+not yet). HOOK_NONE phase `StartMenu.exe -nohook -open`
+(-toggle alone exits by design) paints classic Win7 menu:
+Documents/Pictures/Music/Recent/My Computer/Settings/
+Control Panel/Help and Support/Run/Shut down/Search programs
+and files (`docs/proof/openshell-classic-menu-wine12.png`,
+213 colors, menu over cmd banner/taskbar). Some <No Text>
+entries + empty left Programs column remain.
