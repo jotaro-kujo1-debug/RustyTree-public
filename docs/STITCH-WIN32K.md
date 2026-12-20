@@ -384,3 +384,11 @@ destroyed in same guest run (file-witness transport), so
 host bind/drop is lifecycle proof, not a live host-owned
 window yet. Next: live channel / Wine probe consuming guest
 frame in one run, message queue ownership.
+Heart-backed run 50587421064 (public Actions, 5m45s):
+boot PASSED pass=1 skip=0; NKAGENT session=1 monitors=1
+create=0x1074 hwnd=0x10016 destroy=0x109a destroyed=1
+is_after=0; bridge served 0x104a/0x1074/0x109a session=1;
+client MONITOR 0 0 1280 800, WINDOW hwnd=0x10016
+is_window=1 rect=10,10,320x200, DESTROYED destroyed=1
+is_after=0, window_ok=1. Real window created+destroyed by
+genuine win32k in NK Session 1.
