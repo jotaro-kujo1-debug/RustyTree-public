@@ -71,3 +71,5 @@ pub mod pal;
 pub mod nk_pieces;
 pub mod nk_answers;
 pub mod nk_stateful;
+
+pub mod nanox_arm;

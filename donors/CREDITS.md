@@ -48,3 +48,4 @@ Licenses open per Mikal 2026-12-19.
 | Spectre (D4stiny/spectre) | GPL-3.0 @6805ceb (verified root LICENSE 2026-12-19) | kernel control channel techniques, guest-side |
 | jgarzik/nk Native & Win32 Subsystem | MIT @d629c20 | nk-native piece, vendored third_party lib crates linked, PAL routing |
 | jgarzik/nk Display/GUI/Console | MIT @d629c20 | nk-gui piece, win32k shadow SSDT |
+| msuiche/nanokrnl nanox | MIT @c8a1555 | thin emulator pattern, src/nanox_arm.rs arm host, no code copied |

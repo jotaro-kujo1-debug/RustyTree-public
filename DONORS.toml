@@ -675,3 +675,17 @@ plugs_into = "PAL GUI downcalls + win32k_crossing -> nkgui/nkcon/nkwin/nkws over
 feature_gate = "nk-gui"
 status = "adopted_direction_2026-12-19"
 notes = "Session 1 only, session 0 fails closed; transport via stitch slice 3 / Spectre channel"
+status = "adopted_direction_2026-12-19"
+notes = "Session 1 only, session 0 fails closed; transport via stitch slice 3 / Spectre channel"
+
+[donors.nanox]
+name = "msuiche/nanokrnl nanox thin x86-64 emulator (pattern, no code copied)"
+repo = "https://github.com/msuiche/nanokrnl"
+commit = "c8a1555"
+licence = "MIT (root LICENSE read 2026-12-20)"
+group = "kernel"
+adapted_into = "src/nanox_arm.rs NanoxArmHost, docs/NANOX-NK-ARMS.md, donors/msuiche-nanox.md"
+plugs_into = "trimmed NK arms in-process: RAM + CPU slice stub + UART/APIC device state + byte-port arm channel -> linked nk-object/nk-registry/nk-security answers via nk_stateful"
+feature_gate = "nk-native"
+status = "adopted_glue_2026-12-20"
+notes = "Mikal 2026-12-20: stuff trimmed NK in nanox. Full NK/win32k/dwm stays QEMU guest stitch; nanox code/wasm not adopted"
