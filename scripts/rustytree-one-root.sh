@@ -49,6 +49,12 @@ else
   export NT_WLFULLSCREEN=0
 fi
 export NT_SESSION=${NT_SESSION:-1}
+# Guest env wire: ntlayer only passes NTENV_X=Y host vars into
+# Windows environment. RT_* knobs must ride NTENV_ or shell-host
+# never sees them (prior no-skin test was invalid, 2026-12-20).
+for v in RT_FORCE_SEED RT_NO_SKIN RT_MENU_STYLE RT_FULLSCREEN RT_NO_AUTO_MENU RT_MENU_DELAY_MS; do
+  [ -n "${!v:-}" ] && export "NTENV_$v=${!v}"
+done
 say "windowed NT_SCREEN=$NT_SCREEN NT_WLFULLSCREEN=$NT_WLFULLSCREEN NT_SESSION=$NT_SESSION"
 
 # --- splice: LiberNT sysroot c:\ == Wine drive_c, same files ---
@@ -116,9 +122,17 @@ seed() {
              "$ROOT/drive_c/users/$u/Documents"
   done
   mkdir -p "$ROOT/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs"
-  local sm="$ROOT/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs"
-  [ -f "$sm/Notepad.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/notepad.exe\r\n' > "$sm/Notepad.url"
-  [ -f "$sm/Task Manager.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/taskmgr.exe\r\n' > "$sm/Task Manager.url"
+  # Real items in every profile Open-Shell may enumerate
+  # (session user is Default today) + common ProgramData.
+  for sm in "$ROOT/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs" \
+            "$ROOT/drive_c/users/mikal/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
+            "$ROOT/drive_c/users/Default/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
+            "$ROOT/drive_c/users/Public/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"; do
+    mkdir -p "$sm"
+    [ -f "$sm/Notepad.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/notepad.exe\r\n' > "$sm/Notepad.url"
+    [ -f "$sm/Task Manager.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/taskmgr.exe\r\n' > "$sm/Task Manager.url"
+    [ -f "$sm/Calculator.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/calc.exe\r\n' > "$sm/Calculator.url"
+  done
 }
 
 # --- hash stamp: rebuild only when donor source changed ---
@@ -295,6 +309,14 @@ acceptance() {
   avgpu present_probe.exe >"$ROOT/shots/accept-avgpu.out" 2>&1 || true
   if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
     grim "$ROOT/shots/acceptance-after-vulkan.png" 2>/dev/null || true
+  fi
+  # Pixel differential: menu region (left 400px below header)
+  # distinct colors + non-black count, membrane evidence.
+  if [ -f "$ROOT/shots/acceptance.png" ] && command -v convert >/dev/null; then
+    convert "$ROOT/shots/acceptance.png" -crop 348x480+0+200 +repage \
+      "$ROOT/shots/menu-region.png" 2>/dev/null || true
+    say "menu-region colors: $(identify -format %k "$ROOT/shots/menu-region.png" 2>/dev/null || echo NA)"
+    say "menu-region mean: $(identify -format %[fx:mean] "$ROOT/shots/menu-region.png" 2>/dev/null || echo NA)"
   fi
   local vulkan=FAIL libernt=FAIL shell=FAIL menu=MISSING
   grep -aq 'route: direct driver' "$ROOT/shots/avgpu.log" \

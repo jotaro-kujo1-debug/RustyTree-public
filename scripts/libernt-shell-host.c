@@ -37,8 +37,36 @@ static void diag(const char *what, long long v)
     fflush(stderr);
 }
 
+static void diag_metrics(void)
+{
+    HDC dc = GetDC(NULL);
+    diag("LOGPIXELSX", GetDeviceCaps(dc, LOGPIXELSX));
+    diag("LOGPIXELSY", GetDeviceCaps(dc, LOGPIXELSY));
+    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
+    diag("text tmHeight", tm.tmHeight);
+    diag("text tmAveCharWidth", tm.tmAveCharWidth);
+    ReleaseDC(NULL, dc);
+    diag("SM_CYMENU", GetSystemMetrics(SM_CYMENU));
+    diag("SM_CYMENUCHECK", GetSystemMetrics(SM_CYMENUCHECK));
+    diag("SM_CXSMICON", GetSystemMetrics(SM_CXSMICON));
+    diag("SM_CYSMICON", GetSystemMetrics(SM_CYSMICON));
+    diag("SM_CXICON", GetSystemMetrics(SM_CXICON));
+    diag("SM_CYICON", GetSystemMetrics(SM_CYICON));
+    diag("SM_CXSCREEN", GetSystemMetrics(SM_CXSCREEN));
+    diag("SM_CYSCREEN", GetSystemMetrics(SM_CYSCREEN));
+    NONCLIENTMETRICSW ncm; ncm.cbSize = sizeof ncm;
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) {
+        diag("ncm menu font lfHeight", ncm.lfMenuFont.lfHeight);
+        diag("ncm caption font lfHeight", ncm.lfCaptionFont.lfHeight);
+        diag("ncm iMenuHeight", ncm.iMenuHeight);
+    } else diag("SPI_GETNONCLIENTMETRICS failed", 0);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    diag("workarea left", wa.left); diag("workarea top", wa.top);
+    diag("workarea right", wa.right); diag("workarea bottom", wa.bottom);
+}
 static void toggle_menu(void)
 {
+    diag_metrics();
     if (!g_toggle) { diag("toggle: StartMenuDLL not loaded", 0); return; }
     g_menu = g_toggle(-1, FALSE);
     diag("ToggleStartMenu(-1,FALSE) menu hwnd", (long long)(LONG_PTR)g_menu);
@@ -53,6 +81,18 @@ static void toggle_menu(void)
         diag("menu rect left", r.left); diag("menu rect top", r.top);
         diag("menu rect right", r.right); diag("menu rect bottom", r.bottom);
         diag("menu visible", IsWindowVisible(g_menu));
+        diag("menu exstyle", GetWindowLongW(g_menu, GWL_EXSTYLE));
+        diag("menu style", GetWindowLongW(g_menu, GWL_STYLE));
+        { int kids=0; HWND c=NULL;
+          while ((c=FindWindowExW(g_menu,c,NULL,NULL))!=NULL) {
+            wchar_t cls[64]={0}, txt[64]={0}; RECT cr;
+            GetClassNameW(c,cls,63); GetWindowTextW(c,txt,63);
+            GetWindowRect(c,&cr);
+            fprintf(stderr,"[shell-host] menu child %d hwnd=%p class=%ls text=%ls rect=%ld,%ld-%ld,%ld vis=%d\n",
+              kids,(void*)c,cls,txt,cr.left,cr.top,cr.right,cr.bottom,IsWindowVisible(c));
+            kids++; if(kids>40) break;
+          }
+          diag("menu child count", kids); fflush(stderr); }
         if (r.left < 0 || r.right <= 0) {
             /* Menu placed offscreen left (work-area math with
                windowed tray): splice it above the tray. */
@@ -143,7 +183,27 @@ static void seed_openshell(void)
         int force = GetEnvironmentVariableA("RT_FORCE_SEED", fb, sizeof fb)
                     && fb[0] == '1';
         if (r == ERROR_SUCCESS && !force) {
-            diag("OpenShell MenuStyle present", v); return;
+            /* MenuStyle present: keep user style/skin, but still
+               seed paint-critical values below (animation/glass/
+               DPI/min-height). Early return here left defaults
+               that collapse menu to 74px header (2026-12-20). */
+            diag("OpenShell MenuStyle present", v);
+            const wchar_t *s2 = L"Software\\OpenShell\\StartMenu\\Settings";
+            seed_dword(HKEY_CURRENT_USER, s2, L"MainMenuAnimation", 0);
+            seed_dword(HKEY_CURRENT_USER, s2, L"SubMenuAnimation", 0);
+            seed_dword(HKEY_CURRENT_USER, s2, L"MainMenuAnimate", 0);
+            seed_dword(HKEY_CURRENT_USER, s2, L"EnableGlass", 0);
+            seed_dword(HKEY_CURRENT_USER, s2, L"GlassOpacity", 100);
+            seed_dword(HKEY_CURRENT_USER, s2, L"MenuShadow", 0);
+            seed_dword(HKEY_CURRENT_USER, s2, L"MenuFadeSpeed", 0);
+            seed_dword(HKEY_CURRENT_USER, s2, L"OverrideDPI", 96);
+            seed_dword(HKEY_CURRENT_USER, s2, L"SmallIconSize", 16);
+            seed_dword(HKEY_CURRENT_USER, s2, L"LargeIconSize", 32);
+            seed_dword(HKEY_CURRENT_USER, s2, L"MinMainHeight", 480);
+            seed_dword(HKEY_CURRENT_USER, s2, L"MaxMainMenuWidth", 640);
+            seed_dword(HKEY_CURRENT_USER, s2, L"ReportSkinErrors", 1);
+            diag("OpenShell paint-critical seeded", 1);
+            return;
         }
     }
     const wchar_t *s = L"Software\\OpenShell\\StartMenu\\Settings";
@@ -154,6 +214,19 @@ static void seed_openshell(void)
     seed_dword(HKEY_CURRENT_USER, s, L"EnableStartButton", 0);
     seed_dword(HKEY_CURRENT_USER, s, L"CustomTaskbar", 0);
     seed_dword(HKEY_CURRENT_USER, s, L"GlassOverride", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"MainMenuAnimation", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"SubMenuAnimation", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"MainMenuAnimate", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"EnableGlass", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"GlassOpacity", 100);
+    seed_dword(HKEY_CURRENT_USER, s, L"MenuShadow", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"MenuFadeSpeed", 0);
+    seed_dword(HKEY_CURRENT_USER, s, L"OverrideDPI", 96);
+    seed_dword(HKEY_CURRENT_USER, s, L"SmallIconSize", 16);
+    seed_dword(HKEY_CURRENT_USER, s, L"LargeIconSize", 32);
+    seed_dword(HKEY_CURRENT_USER, s, L"MinMainHeight", 480);
+    seed_dword(HKEY_CURRENT_USER, s, L"MaxMainMenuWidth", 640);
+    seed_dword(HKEY_CURRENT_USER, s, L"ReportSkinErrors", 1);
     seed_dword(HKEY_CURRENT_USER, s, L"AlignToWorkArea", 1);
     seed_sz(HKEY_CURRENT_USER, s, L"Language", L"en-US");
     char sk[8] = {0};
@@ -184,6 +257,46 @@ static void seed_openshell(void)
                            (BYTE *)opts, sizeof opts);
             RegSetValueExW(k, L"SkinOptionsC2", 0, REG_MULTI_SZ,
                            (BYTE *)opts, sizeof opts);
+            RegCloseKey(k);
+        }
+    }
+    /* Explicit customize items: defaults enumerate empty under
+       LiberNT (74px header, all styles, 2026-12-20). */
+    {
+        static const wchar_t items[] =
+            L"Items=ProgramsMenu,SearchBoxItem,COLUMN_BREAK,FavoritesItem,ComputerItem,ControlPanelItem,NetworkItem,PrintersItem,SEPARATOR,RunItem,SEPARATOR,ShutdownBoxItem\0"
+            L"ProgramsMenu.Command=programs\0"
+            L"ProgramsMenu.Label=$Menu.Programs\0"
+            L"ProgramsMenu.Icon=shell32.dll,326\0"
+            L"SearchBoxItem.Command=search_box\0"
+            L"SearchBoxItem.Label=$Menu.SearchBox\0"
+            L"SearchBoxItem.Icon=none\0"
+            L"SearchBoxItem.Settings=OPEN_UP|TRACK_RECENT\0"
+            L"FavoritesItem.Command=favorites\0"
+            L"FavoritesItem.Label=$Menu.Favorites\0"
+            L"ComputerItem.Command=computer\0"
+            L"ComputerItem.Label=$Menu.Computer\0"
+            L"ControlPanelItem.Command=control_panel\0"
+            L"ControlPanelItem.Label=$Menu.ControlPanel\0"
+            L"NetworkItem.Command=network\0"
+            L"NetworkItem.Label=$Menu.Network\0"
+            L"PrintersItem.Command=printers\0"
+            L"PrintersItem.Label=$Menu.Printers\0"
+            L"RunItem.Command=run\0"
+            L"RunItem.Label=$Menu.Run\0"
+            L"ShutdownBoxItem.Command=shutdown_box\0"
+            L"ShutdownBoxItem.Label=$Menu.ShutdownBox\0"
+            L"ShutdownBoxItem.Icon=shell32.dll,329\0"
+            L"ShutdownBoxItem.Settings=SPLIT\0";
+        HKEY k;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, s, 0, NULL, 0,
+                KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(k, L"MenuItems1", 0, REG_MULTI_SZ,
+                           (BYTE *)items, sizeof items);
+            RegSetValueExW(k, L"MenuItems2", 0, REG_MULTI_SZ,
+                           (BYTE *)items, sizeof items);
+            RegSetValueExW(k, L"MenuItems7", 0, REG_MULTI_SZ,
+                           (BYTE *)items, sizeof items);
             RegCloseKey(k);
         }
     }
@@ -386,7 +499,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     char nm[8] = {0};
     if (!(GetEnvironmentVariableA("RT_NO_AUTO_MENU", nm, sizeof nm)
           && nm[0] == '1'))
-        SetTimer(g_tray, 1, 2000, NULL);
+        { char db[16]={0}; int delay=6000;
+          if (GetEnvironmentVariableA("RT_MENU_DELAY_MS",db,sizeof db)) delay=atoi(db);
+          diag("menu auto-open delay ms", delay);
+          SetTimer(g_tray, 1, delay, NULL); }
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

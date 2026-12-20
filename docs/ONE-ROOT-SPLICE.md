@@ -114,3 +114,37 @@ no-skin), but menu items/content do not paint in frame
 (docs/proof/one-root-acceptance.png, XP Luna skin black).
 ACCEPTANCE: INCOMPLETE. Do not tell Mikal to test.
 Next blocker: menu content paint (items/skin GDI alpha).
+
+## Menu content paint differentials (2026-12-20 evening)
+
+Membrane, windowed, NT_SESSION=1, one root. Menu window
+348x74 header only, 1 child (search Edit), exstyle 0x88
+(no WS_EX_LAYERED, layered/alpha ruled out), metrics
+healthy (96 DPI, tmHeight 16, SM_CYMENU 19, icon 16/32,
+workarea 1280x720 — DPI/font ruled out).
+
+Guest env wire found: ntlayer passes only NTENV_X=Y into
+Windows environment; RT_* knobs now ride NTENV_ (prior
+no-skin test never reached shell-host, invalid).
+
+Differentials, menu-region pixel counts:
+1. Paint-critical seeds (MainMenu/SubMenuAnimation=0,
+   EnableGlass=0, GlassOpacity=100, MenuShadow=0,
+   OverrideDPI=96, icon sizes, MinMainHeight=480):
+   still 74px, colors 2774.
+2. No-skin force seed: 64px, colors 718. Skin ruled out.
+3. MenuStyle 0 / 2: 74px / 64px. Style ruled out.
+4. Explicit MenuItems1/2/7 full classic list + real
+   .url items in mikal/Default/Public/ProgramData +
+   6s auto-open delay: still 74px, colors 2774.
+   Width moved 348->322 with short list, so items seed
+   is read; item rows still enumerate/paint empty.
+
+Acceptance rerun all legs same run: Vulkan PASS,
+LiberNT PASS, Shell PASS, menu HWND_ONLY,
+menu-region colors 186 mean 0.021.
+ACCEPTANCE: INCOMPLETE. Do not tell Mikal to test.
+Single highest blocker: Open-Shell item enumeration
+inside LiberNT returns empty rows (shell namespace /
+pinned-recent / programs tree), height collapses to
+header+search despite seeded items and MinMainHeight.
