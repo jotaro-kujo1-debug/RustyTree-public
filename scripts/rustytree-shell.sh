@@ -267,7 +267,12 @@ PYEOF
   if [ -n "$prog" ] || { [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; }; then
     {
       printf '@echo off\r\nset DOTNET_ROLL_FORWARD=LatestMajor\r\n'
-      if [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+      if [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/64-bit/RetroBar.exe" ]; then
+        # Root RetroBar.exe is a launcher that spawned the 32-bit
+        # build on Mikal PC; 32-bit hostfxr cannot find the x64
+        # .NET runtime (8007007e CLR crash). Start 64-bit direct.
+        printf 'start "" "C:\\RetroBar\\64-bit\\RetroBar.exe"\r\n'
+      elif [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
         printf 'start "" "C:\\RetroBar\\RetroBar.exe"\r\n'
       fi
       if [ -n "$prog" ]; then
