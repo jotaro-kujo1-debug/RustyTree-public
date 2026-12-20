@@ -12,6 +12,16 @@ export WINEDLLOVERRIDES="mscoree,mshtml="
 WINE="$WINE_BUILD/loader/wine"
 cmd=${1:-run}
 
+openshell_ok() {
+  # Uninstalling inside the shell leaves StartMenu.exe behind but
+  # removes the DLL/skins/L10N, so existence of the exe alone
+  # painted a bare white menu with raw $Menu.* labels (his PC
+  # photo 2026-12-19). Require the whole set.
+  local d="$WINEPREFIX/drive_c/Program Files/Open-Shell"
+  [ -f "$d/StartMenu.exe" ] && [ -f "$d/StartMenuDLL.dll" ] \
+    && [ -f "$d/StartMenuL10N.ini" ] \
+    && [ -f "$d/Skins/Windows XP Luna.skin" ]
+}
 fetch() { # url file sha256(optional)
   [ -f "$2" ] || curl -fL "$1" -o "$2"
   [ -z "${3:-}" ] || echo "$3  $2" | sha256sum -c -
@@ -59,7 +69,7 @@ install_all() {
   cp "$WINE_BUILD"/programs/*/i386-windows/*.exe "$WINEPREFIX/drive_c/windows/syswow64/" 2>/dev/null || true
   cp "$WINE_BUILD"/dlls/*/x86_64-windows/*.dll "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
   cp "$WINE_BUILD"/programs/*/x86_64-windows/*.exe "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
-  if [ ! -f "$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenu.exe" ]; then
+  if ! openshell_ok; then
     fetch https://github.com/Open-Shell/Open-Shell-Menu/releases/download/v4.4.198/OpenShellSetup_4_4_198.exe \
       "$STATE/downloads/OpenShellSetup_4_4_198.exe" \
       a4d2d4459de55b5e962ba2a14f7bb794170511649138173dfa72949837b48c3f
@@ -193,7 +203,7 @@ run_shell() {
   [ -x "$WINE" ] || install_all
   # If Open-Shell was uninstalled inside the shell, put it back
   # before running instead of silently falling back to Wine menu.
-  [ -f "$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenu.exe" ] || install_all
+  openshell_ok || install_all
   # Seed on every run, not install-only: MenuStyle 1 = Classic
   # two columns (XP), 2 = Windows 7 style. A stale registry or
   # first-run default left the Win7 panels he hates.
