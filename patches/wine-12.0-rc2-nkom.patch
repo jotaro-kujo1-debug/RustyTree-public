@@ -2123,7 +2123,7 @@ index e5795471c018ad4ea17cfe48411537cf83930201..313e4872f853ceac6b93643cca97b40b
          else if (strcmp(lpcmi->lpVerb,"copy")==0)
              do_copy(This, lpcmi->hwnd, DROPEFFECT_COPY | DROPEFFECT_LINK);
 diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
-index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..eed33858d3687689badcc6f2381b5b5e54942f19 100644
+index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..ea664fe60838fe176f46f2f3289d726b761cf85e 100644
 --- a/dlls/win32u/sysparams.c
 +++ b/dlls/win32u/sysparams.c
 @@ -26,6 +26,11 @@
@@ -2138,10 +2138,57 @@ index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..eed33858d3687689badcc6f2381b5b5e
  
  #include "ntstatus.h"
  #include "ntgdi_private.h"
-@@ -4703,11 +4708,88 @@ static BOOL should_enumerate_monitor( struct monitor *monitor, const POINT *orig
+@@ -4703,11 +4708,137 @@ static BOOL should_enumerate_monitor( struct monitor *monitor, const POINT *orig
      return intersect_rect( rect, rect, limit );
  }
  
++/* RustyTree stitch slice 6: clean route. If
++ * RUSTYTREE_WIN32K_CLEAN_MONITORS is set ("1920x1080+0+0,...",
++ * same geometry spec the Rust PAL DisplayMonitorsQuery parses),
++ * NtUserEnumDisplayMonitors answers locally from that clean
++ * PAL geometry, no guest, no socket. Malformed spec fails
++ * closed (FALSE), never silent Wine answer. Takes precedence
++ * over the crossing socket: clean route is the migration
++ * destination, dirty guest answer is bootstrap. */
++static BOOL clean_enum_display_monitors( MONITORENUMPROC proc, LPARAM lparam, BOOL *handled )
++{
++    const char *spec = getenv( "RUSTYTREE_WIN32K_CLEAN_MONITORS" );
++    const char *p;
++    int i = 0;
++    *handled = FALSE;
++    if (!spec || !*spec) return FALSE;
++    *handled = TRUE;
++    p = spec;
++    while (*p)
++    {
++        long w, h, x, y;
++        char *end;
++        struct enum_display_monitor_params params;
++        void *ret_ptr; ULONG ret_len; NTSTATUS status; BOOL ret;
++        w = strtol( p, &end, 10 ); if (end == p || *end != 'x') return FALSE;
++        h = strtol( end + 1, &end, 10 ); if (*end != '+') return FALSE;
++        x = strtol( end + 1, &end, 10 ); if (*end != '+') return FALSE;
++        y = strtol( end + 1, &end, 10 );
++        if (w <= 0 || h <= 0) return FALSE;
++        params.proc = proc;
++        params.monitor = (HMONITOR)(ULONG_PTR)(i + 1);
++        params.hdc = NULL;
++        params.rect.left = x; params.rect.top = y;
++        params.rect.right = x + w; params.rect.bottom = y + h;
++        params.lparam = lparam;
++        status = KeUserModeCallback( NtUserCallEnumDisplayMonitor, &params, sizeof(params),
++                                     &ret_ptr, &ret_len );
++        if (status || ret_len != sizeof(ret)) return FALSE;
++        ret = *(BOOL *)ret_ptr;
++        if (!ret) return FALSE;
++        i++;
++        if (*end == ',') { p = end + 1; if (!*p) return FALSE; }
++        else if (*end == '\0') break;
++        else return FALSE;
++    }
++    return i > 0;
++}
++
 +/* RustyTree stitch slice 2: optional redirect of
 + * NtUserEnumDisplayMonitors (win32k service 0x104a) across NKVC
 + * Graphics channel to agent in NK Session 1 answering from
@@ -2222,7 +2269,9 @@ index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..eed33858d3687689badcc6f2381b5b5e
  BOOL WINAPI NtUserEnumDisplayMonitors( HDC hdc, RECT *rect, MONITORENUMPROC proc, LPARAM lparam )
  {
 +    BOOL handled;
-+    BOOL crossed = crossing_enum_display_monitors( proc, lparam, &handled );
++    BOOL crossed = clean_enum_display_monitors( proc, lparam, &handled );
++    if (handled) return crossed;
++    crossed = crossing_enum_display_monitors( proc, lparam, &handled );
 +    if (handled) return crossed;
      struct monitor_enum_info enum_buf[8], *enum_info = enum_buf;
      struct enum_display_monitor_params params;

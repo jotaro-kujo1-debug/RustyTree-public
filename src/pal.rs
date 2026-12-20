@@ -24,10 +24,19 @@
 //!   Clean (local). Dual-run compares and fails closed on
 //!   divergence. Kill switch = route back to Dirty.
 //!
+//! Slice 6: full 45-downcall ABI named (DOWN_CALLS), plus 5
+//! RustyTree extensions (EXTENSION_DOWN_CALLS). Real Linux
+//! implementations for all but ThreadRaiseException (no safe
+//! host equivalent for raising SEH in another thread: honest
+//! NotImplemented) and ObjectReference on memory/thread tokens
+//! (no refcounted region/thread object yet).
+//!
 //! Real vs stubbed, honestly:
 //! - Real Linux: mmap/munmap/mprotect memory, std threads,
 //!   eventfd events, futex-backed (std Mutex/Condvar) semaphore,
-//!   file streams, clock_gettime.
+//!   file streams (attributes/enumerate/rename/delete/setlength/
+//!   flush/getevent/map), clock_gettime, /dev/urandom, child
+//!   processes (host process, NOT picoprocess isolation yet).
 //! - Real queues, no device yet: surface damage notify and
 //!   input event read are broker queues; Wayland surface export
 //!   and evdev/Wayland input feed are later slices. Nothing here
@@ -183,53 +192,121 @@ impl AsyncRegistry {
 
 /// Downcalls: library OS -> host. Drawbridge Dk* naming kept so
 /// the boundary stays recognisable; this is the RustyTree subset
-/// slice 4 implements, not all 45 yet.
+/// slice 6 completes the named 45.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Downcall {
     VirtualMemoryAlloc,
     VirtualMemoryFree,
     VirtualMemoryProtect,
     ThreadCreate,
-    ThreadExit,
-    ThreadYield,
     ThreadDelayExecution,
+    ThreadYieldExecution,
+    ThreadExit,
+    ThreadGetParameter,
+    ThreadRaiseException,
+    ThreadResume,
     NotificationEventCreate,
-    NotificationEventSet,
-    NotificationEventWait,
+    SynchronizationEventCreate,
     SemaphoreCreate,
     SemaphoreRelease,
-    SemaphoreWait,
+    SemaphorePeek,
+    EventSet,
+    EventClear,
+    EventPeek,
+    ObjectsWaitAny,
+    AbortEventRegister,
     StreamOpen,
     StreamRead,
     StreamWrite,
-    StreamClose,
+    StreamMap,
+    StreamMapPeBinary,
+    StreamUnmap,
+    StreamSetLength,
+    StreamFlush,
+    StreamDelete,
+    StreamGetEvent,
+    StreamRename,
+    StreamEnumerateChildren,
+    StreamAttributesQuery,
+    StreamAttributesQueryByHandle,
     SystemTimeQuery,
-    FrameBufferNotifyUpdate,
+    RandomBitsRead,
+    InstructionCacheFlush,
+    ObjectReference,
+    ObjectClose,
     InputEventRead,
+    FrameBufferNotifyUpdate,
+    ProcessCreate,
+    ProcessGetExitCode,
+    ProcessExit,
+    DebugStringPrint,
+    // RustyTree extensions beyond the Drawbridge 45.
+    NotificationEventSet,
+    NotificationEventWait,
+    SemaphoreWait,
+    StreamClose,
     DisplayMonitorsQuery,
 }
 
+/// The Drawbridge 45, named in full (slice 6). Sources: MSR
+/// Drawbridge page (45 downcalls) + VEE14 ABI slide categories
+/// (memory 3, threading, stream 14, other) + Graphene/Gramine
+/// PAL map for ThreadResume/ProcessExit spellings.
 pub const DOWN_CALLS: &[Downcall] = &[
     Downcall::VirtualMemoryAlloc,
     Downcall::VirtualMemoryFree,
     Downcall::VirtualMemoryProtect,
     Downcall::ThreadCreate,
-    Downcall::ThreadExit,
-    Downcall::ThreadYield,
     Downcall::ThreadDelayExecution,
+    Downcall::ThreadYieldExecution,
+    Downcall::ThreadExit,
+    Downcall::ThreadGetParameter,
+    Downcall::ThreadRaiseException,
+    Downcall::ThreadResume,
     Downcall::NotificationEventCreate,
-    Downcall::NotificationEventSet,
-    Downcall::NotificationEventWait,
+    Downcall::SynchronizationEventCreate,
     Downcall::SemaphoreCreate,
     Downcall::SemaphoreRelease,
-    Downcall::SemaphoreWait,
+    Downcall::SemaphorePeek,
+    Downcall::EventSet,
+    Downcall::EventClear,
+    Downcall::EventPeek,
+    Downcall::ObjectsWaitAny,
+    Downcall::AbortEventRegister,
     Downcall::StreamOpen,
     Downcall::StreamRead,
     Downcall::StreamWrite,
-    Downcall::StreamClose,
+    Downcall::StreamMap,
+    Downcall::StreamMapPeBinary,
+    Downcall::StreamUnmap,
+    Downcall::StreamSetLength,
+    Downcall::StreamFlush,
+    Downcall::StreamDelete,
+    Downcall::StreamGetEvent,
+    Downcall::StreamRename,
+    Downcall::StreamEnumerateChildren,
+    Downcall::StreamAttributesQuery,
+    Downcall::StreamAttributesQueryByHandle,
     Downcall::SystemTimeQuery,
-    Downcall::FrameBufferNotifyUpdate,
+    Downcall::RandomBitsRead,
+    Downcall::InstructionCacheFlush,
+    Downcall::ObjectReference,
+    Downcall::ObjectClose,
     Downcall::InputEventRead,
+    Downcall::FrameBufferNotifyUpdate,
+    Downcall::ProcessCreate,
+    Downcall::ProcessGetExitCode,
+    Downcall::ProcessExit,
+    Downcall::DebugStringPrint,
+];
+
+/// RustyTree extensions: convenience/answer-source calls that
+/// are not part of the Drawbridge 45 and never pretend to be.
+pub const EXTENSION_DOWN_CALLS: &[Downcall] = &[
+    Downcall::NotificationEventSet,
+    Downcall::NotificationEventWait,
+    Downcall::SemaphoreWait,
+    Downcall::StreamClose,
     Downcall::DisplayMonitorsQuery,
 ];
 
@@ -545,14 +622,57 @@ struct SurfaceObj {
     frames_notified: u64,
 }
 
+struct ThreadObj {
+    handle: Option<std::thread::JoinHandle<()>>,
+    parameter: u64,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct StreamObj {
+    file: File,
+    path: String,
+}
+
+/// Stream metadata (DkStreamAttributesQuery[ByHandle]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamAttributes {
+    pub len: u64,
+    pub is_dir: bool,
+    pub readonly: bool,
+}
+
+/// Object kinds for DkObjectClose / DkObjectReference. Token
+/// ids are per-table, so the kind is part of the address; a
+/// kind/token mismatch fails closed as StaleToken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Memory,
+    Thread,
+    Event,
+    Semaphore,
+    Stream,
+    Surface,
+    Process,
+}
+
+fn attrs_of(md: &std::fs::Metadata) -> StreamAttributes {
+    StreamAttributes {
+        len: md.len(),
+        is_dir: md.is_dir(),
+        readonly: md.permissions().readonly(),
+    }
+}
+
 /// Linux implementation of the PAL downcall surface. One broker
 /// per picoprocess; all object kinds share the token discipline.
 pub struct LinuxPal {
     memory: Mutex<TokenTable<MemRegion>>,
-    threads: Mutex<TokenTable<Option<std::thread::JoinHandle<()>>>>,
+    threads: Mutex<TokenTable<ThreadObj>>,
     events: Mutex<TokenTable<Arc<EventObj>>>,
     semaphores: Mutex<TokenTable<Arc<SemObj>>>,
-    streams: Mutex<TokenTable<File>>,
+    streams: Mutex<TokenTable<StreamObj>>,
+    processes: Mutex<TokenTable<std::process::Child>>,
+    abort_events: Mutex<Vec<Token>>,
     surfaces: Mutex<TokenTable<SurfaceObj>>,
     input: Mutex<std::collections::VecDeque<InputEvent>>,
     input_cond: Condvar,
@@ -576,6 +696,8 @@ impl LinuxPal {
             events: Mutex::new(TokenTable::default()),
             semaphores: Mutex::new(TokenTable::default()),
             streams: Mutex::new(TokenTable::default()),
+            processes: Mutex::new(TokenTable::default()),
+            abort_events: Mutex::new(Vec::new()),
             surfaces: Mutex::new(TokenTable::default()),
             input: Mutex::new(std::collections::VecDeque::new()),
             input_cond: Condvar::new(),
@@ -693,9 +815,70 @@ impl LinuxPal {
     where
         F: FnOnce() + Send + 'static,
     {
+        self.thread_create_inner(entry, 0, false)
+    }
+
+    /// Create with a LibOsThreadStart parameter, retrievable via
+    /// thread_get_parameter (DkThreadGetParameter).
+    pub fn thread_create_with_parameter<F>(&self, entry: F, parameter: u64) -> Result<Token, PalError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.thread_create_inner(entry, parameter, false)
+    }
+
+    /// Create suspended; entry runs only after thread_resume
+    /// (DkThreadResume). Real gate, not a flag nobody checks.
+    pub fn thread_create_suspended<F>(&self, entry: F, parameter: u64) -> Result<Token, PalError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.thread_create_inner(entry, parameter, true)
+    }
+
+    fn thread_create_inner<F>(&self, entry: F, parameter: u64, suspended: bool) -> Result<Token, PalError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
         self.count(Downcall::ThreadCreate);
-        let handle = std::thread::spawn(entry);
-        Ok(self.threads.lock().unwrap().issue(Some(handle)))
+        let gate = Arc::new((Mutex::new(!suspended), Condvar::new()));
+        let gate2 = gate.clone();
+        let handle = std::thread::spawn(move || {
+            let (lock, cond) = &*gate2;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cond.wait(open).unwrap();
+            }
+            drop(open);
+            entry();
+        });
+        Ok(self.threads.lock().unwrap().issue(ThreadObj {
+            handle: Some(handle),
+            parameter,
+            gate,
+        }))
+    }
+
+    pub fn thread_resume(&self, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::ThreadResume);
+        let table = self.threads.lock().unwrap();
+        let obj = table.get(token)?;
+        let (lock, cond) = &*obj.gate;
+        *lock.lock().unwrap() = true;
+        cond.notify_all();
+        Ok(())
+    }
+
+    pub fn thread_get_parameter(&self, token: Token) -> Result<u64, PalError> {
+        self.count(Downcall::ThreadGetParameter);
+        Ok(self.threads.lock().unwrap().get(token)?.parameter)
+    }
+
+    /// Honest NotImplemented: raising an SEH exception in
+    /// another thread has no safe Linux host equivalent.
+    pub fn thread_raise_exception(&self, _token: Token, _code: u32) -> Result<(), PalError> {
+        self.count(Downcall::ThreadRaiseException);
+        Err(PalError::NotImplemented("ThreadRaiseException"))
     }
 
     /// Join a created thread. ThreadExit is the entry returning;
@@ -703,14 +886,14 @@ impl LinuxPal {
     pub fn thread_wait(&self, token: Token) -> Result<(), PalError> {
         self.count(Downcall::ThreadExit);
         let mut table = self.threads.lock().unwrap();
-        let slot = table.get_mut(token)?;
-        let handle = slot.take().ok_or(PalError::StaleToken)?;
+        let obj = table.get_mut(token)?;
+        let handle = obj.handle.take().ok_or(PalError::StaleToken)?;
         drop(table);
         handle.join().map_err(|_| PalError::Io(3)) // ESRCH-ish: thread panicked
     }
 
     pub fn thread_yield(&self) {
-        self.count(Downcall::ThreadYield);
+        self.count(Downcall::ThreadYieldExecution);
         std::thread::yield_now();
     }
 
@@ -736,6 +919,7 @@ impl LinuxPal {
 
     pub fn notification_event_set(&self, token: Token) -> Result<(), PalError> {
         self.count(Downcall::NotificationEventSet);
+        self.count(Downcall::EventSet);
         let obj = self.events.lock().unwrap().get(token)?.clone();
         obj.signaled.store(true, Ordering::SeqCst);
         let one: u64 = 1;
@@ -846,26 +1030,29 @@ impl LinuxPal {
             File::open(path)
         }
         .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(2)))?;
-        Ok(self.streams.lock().unwrap().issue(file))
+        Ok(self.streams.lock().unwrap().issue(StreamObj {
+            file,
+            path: path.to_string(),
+        }))
     }
 
     pub fn stream_read(&self, token: Token, buf: &mut [u8]) -> Result<usize, PalError> {
         self.count(Downcall::StreamRead);
         let mut table = self.streams.lock().unwrap();
-        let file = table.get_mut(token)?;
+        let file = &mut table.get_mut(token)?.file;
         file.read(buf).map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))
     }
 
     pub fn stream_write(&self, token: Token, data: &[u8]) -> Result<usize, PalError> {
         self.count(Downcall::StreamWrite);
         let mut table = self.streams.lock().unwrap();
-        let file = table.get_mut(token)?;
+        let file = &mut table.get_mut(token)?.file;
         file.write(data).map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))
     }
 
     pub fn stream_seek(&self, token: Token, offset: u64) -> Result<u64, PalError> {
         let mut table = self.streams.lock().unwrap();
-        let file = table.get_mut(token)?;
+        let file = &mut table.get_mut(token)?.file;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))
     }
@@ -962,6 +1149,441 @@ impl LinuxPal {
             }
         }
     }
+
+    // ---- slice 6: remaining Drawbridge downcalls
+
+    /// DkSynchronizationEventCreate: auto-reset event.
+    pub fn synchronization_event_create(&self) -> Result<Token, PalError> {
+        self.count(Downcall::SynchronizationEventCreate);
+        let fd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(PalError::Io(24));
+        }
+        Ok(self.events.lock().unwrap().issue(Arc::new(EventObj {
+            fd,
+            manual_reset: false,
+            signaled: AtomicBool::new(false),
+        })))
+    }
+
+    /// DkEventClear.
+    pub fn event_clear(&self, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::EventClear);
+        let obj = self.events.lock().unwrap().get(token)?.clone();
+        obj.signaled.store(false, Ordering::SeqCst);
+        let mut buf = [0u8; 8];
+        unsafe {
+            read(obj.fd, buf.as_mut_ptr() as *mut c_void, 8);
+        }
+        Ok(())
+    }
+
+    /// DkEventPeek: signaled state without consuming.
+    pub fn event_peek(&self, token: Token) -> Result<bool, PalError> {
+        self.count(Downcall::EventPeek);
+        let obj = self.events.lock().unwrap().get(token)?.clone();
+        Ok(obj.signaled.load(Ordering::SeqCst))
+    }
+
+    /// DkSemaphorePeek: current count without consuming.
+    pub fn semaphore_peek(&self, token: Token) -> Result<i64, PalError> {
+        self.count(Downcall::SemaphorePeek);
+        let obj = self.semaphores.lock().unwrap().get(token)?.clone();
+        let count = *obj.state.lock().unwrap();
+        Ok(count)
+    }
+
+    /// DkObjectsWaitAny over event tokens. Returns index of the
+    /// signaled event; auto-reset winner is consumed.
+    pub fn objects_wait_any(
+        &self,
+        tokens: &[Token],
+        timeout: Option<Duration>,
+    ) -> Result<usize, PalError> {
+        self.count(Downcall::ObjectsWaitAny);
+        if tokens.is_empty() {
+            return Err(PalError::InvalidArgument);
+        }
+        let objs: Vec<Arc<EventObj>> = {
+            let table = self.events.lock().unwrap();
+            tokens.iter().map(|t| table.get(*t).cloned()).collect::<Result<_, _>>()?
+        };
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            for (i, obj) in objs.iter().enumerate() {
+                if obj.signaled.load(Ordering::SeqCst) {
+                    if !obj.manual_reset {
+                        obj.signaled.store(false, Ordering::SeqCst);
+                        let mut buf = [0u8; 8];
+                        unsafe {
+                            read(obj.fd, buf.as_mut_ptr() as *mut c_void, 8);
+                        }
+                    }
+                    return Ok(i);
+                }
+            }
+            let timeout_ms = match deadline {
+                None => -1,
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(PalError::Timeout);
+                    }
+                    (dl - now).as_millis() as i32
+                }
+            };
+            let mut pfds: Vec<PollFd> = objs
+                .iter()
+                .map(|o| PollFd { fd: o.fd, events: POLLIN, revents: 0 })
+                .collect();
+            let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as u64, timeout_ms) };
+            if rc == 0 {
+                return Err(PalError::Timeout);
+            }
+            if rc < 0 {
+                return Err(PalError::Io(4));
+            }
+            // A set() may have raced the signaled flag; loop and
+            // re-check flags. If poll woke but no flag is set
+            // (stale eventfd count), drain and keep waiting
+            // until deadline rather than spinning: poll again
+            // with the fd drained.
+            let mut any_flag = false;
+            for (obj, pfd) in objs.iter().zip(pfds.iter()) {
+                if pfd.revents & POLLIN != 0 {
+                    if obj.signaled.load(Ordering::SeqCst) {
+                        any_flag = true;
+                    } else {
+                        let mut buf = [0u8; 8];
+                        unsafe {
+                            read(obj.fd, buf.as_mut_ptr() as *mut c_void, 8);
+                        }
+                    }
+                }
+            }
+            if !any_flag && deadline.is_none() {
+                // No deadline and nothing signaled: block in poll
+                // again (fds drained above, so no busy spin).
+                continue;
+            }
+        }
+    }
+
+    /// DkAbortEventRegister: event fired when the host aborts
+    /// the picoprocess. Registry is real; abort_event_trigger
+    /// is the host side. No signal handler installed yet, so
+    /// SIGABRT does not fire these automatically (honest).
+    pub fn abort_event_register(&self, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::AbortEventRegister);
+        self.events.lock().unwrap().get(token)?;
+        self.abort_events.lock().unwrap().push(token);
+        Ok(())
+    }
+
+    pub fn abort_event_trigger(&self) -> usize {
+        let tokens = self.abort_events.lock().unwrap().clone();
+        let mut fired = 0;
+        for token in tokens {
+            if self.notification_event_set(token).is_ok() {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// DkStreamAttributesQuery by path.
+    pub fn stream_attributes_query(&self, path: &str) -> Result<StreamAttributes, PalError> {
+        self.count(Downcall::StreamAttributesQuery);
+        let md = std::fs::metadata(path)
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(2)))?;
+        Ok(attrs_of(&md))
+    }
+
+    /// DkStreamAttributesQueryByHandle.
+    pub fn stream_attributes_query_by_handle(
+        &self,
+        token: Token,
+    ) -> Result<StreamAttributes, PalError> {
+        self.count(Downcall::StreamAttributesQueryByHandle);
+        let table = self.streams.lock().unwrap();
+        let obj = table.get(token)?;
+        let md = obj
+            .file
+            .metadata()
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))?;
+        Ok(attrs_of(&md))
+    }
+
+    /// DkStreamEnumerateChildren: sorted child names of the
+    /// directory stream (or of a directory path stream token).
+    pub fn stream_enumerate_children(&self, token: Token) -> Result<Vec<String>, PalError> {
+        self.count(Downcall::StreamEnumerateChildren);
+        let path = self.streams.lock().unwrap().get(token)?.path.clone();
+        let mut names: Vec<String> = std::fs::read_dir(&path)
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(20)))?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// DkStreamRename.
+    pub fn stream_rename(&self, token: Token, new_path: &str) -> Result<(), PalError> {
+        self.count(Downcall::StreamRename);
+        let mut table = self.streams.lock().unwrap();
+        let obj = table.get_mut(token)?;
+        std::fs::rename(&obj.path, new_path)
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))?;
+        obj.path = new_path.to_string();
+        Ok(())
+    }
+
+    /// DkStreamDelete: close + unlink. Token goes stale.
+    pub fn stream_delete(&self, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::StreamDelete);
+        let obj = self.streams.lock().unwrap().free(token)?;
+        let path = obj.path.clone();
+        drop(obj);
+        std::fs::remove_file(&path)
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(2)))
+    }
+
+    /// DkStreamSetLength.
+    pub fn stream_set_length(&self, token: Token, len: u64) -> Result<(), PalError> {
+        self.count(Downcall::StreamSetLength);
+        let table = self.streams.lock().unwrap();
+        let obj = table.get(token)?;
+        obj.file
+            .set_len(len)
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))
+    }
+
+    /// DkStreamFlush: flush + fsync.
+    pub fn stream_flush(&self, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::StreamFlush);
+        let mut table = self.streams.lock().unwrap();
+        let obj = table.get_mut(token)?;
+        obj.file
+            .flush()
+            .and_then(|_| obj.file.sync_all())
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))
+    }
+
+    /// DkStreamGetEvent: event token signaled iff the stream
+    /// fd is readable right now (poll). Snapshot semantics,
+    /// documented: not a live readiness subscription yet.
+    pub fn stream_get_event(&self, token: Token) -> Result<Token, PalError> {
+        self.count(Downcall::StreamGetEvent);
+        use std::os::unix::io::AsRawFd;
+        let readable = {
+            let table = self.streams.lock().unwrap();
+            let obj = table.get(token)?;
+            let mut pfd = PollFd { fd: obj.file.as_raw_fd(), events: POLLIN, revents: 0 };
+            let rc = unsafe { poll(&mut pfd, 1, 0) };
+            rc > 0 && pfd.revents & POLLIN != 0
+        };
+        let ev = self.notification_event_create(true)?;
+        if readable {
+            self.notification_event_set(ev)?;
+        }
+        Ok(ev)
+    }
+
+    /// DkStreamMap: mmap the stream file MAP_SHARED, issued as
+    /// a memory token (checked memory_read/write apply).
+    pub fn stream_map(&self, token: Token, prot: MemProt) -> Result<Token, PalError> {
+        self.count(Downcall::StreamMap);
+        use std::os::unix::io::AsRawFd;
+        let (fd, len) = {
+            let table = self.streams.lock().unwrap();
+            let obj = table.get(token)?;
+            let len = obj.file.metadata().map(|m| m.len()).unwrap_or(0);
+            (obj.file.as_raw_fd(), len)
+        };
+        if len == 0 {
+            return Err(PalError::InvalidArgument);
+        }
+        const MAP_SHARED: i32 = 0x01;
+        let ptr = unsafe {
+            mmap(std::ptr::null_mut(), len as usize, prot.to_linux(), MAP_SHARED, fd, 0)
+        };
+        if ptr as isize == -1 || ptr.is_null() {
+            return Err(PalError::Io(12));
+        }
+        Ok(self.memory.lock().unwrap().issue(MemRegion {
+            ptr: ptr as usize,
+            len: len as usize,
+            prot,
+        }))
+    }
+
+    /// DkStreamMapPeBinary: map only if the stream really is a
+    /// PE (MZ + PE signature at e_lfanew); else fail closed.
+    pub fn stream_map_pe_binary(&self, token: Token) -> Result<Token, PalError> {
+        self.count(Downcall::StreamMapPeBinary);
+        let mut head = [0u8; 0x40];
+        let n = {
+            let mut table = self.streams.lock().unwrap();
+            let obj = table.get_mut(token)?;
+            obj.file.seek(SeekFrom::Start(0))
+                .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))?;
+            obj.file.read(&mut head)
+                .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))?
+        };
+        if n < 0x40 || &head[0..2] != b"MZ" {
+            return Err(PalError::InvalidArgument);
+        }
+        let pe_off = u32::from_le_bytes(head[0x3c..0x40].try_into().unwrap()) as u64;
+        let mut sig = [0u8; 4];
+        {
+            let mut table = self.streams.lock().unwrap();
+            let obj = table.get_mut(token)?;
+            obj.file.seek(SeekFrom::Start(pe_off))
+                .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))?;
+            obj.file.read_exact(&mut sig)
+                .map_err(|_| PalError::InvalidArgument)?;
+        }
+        if &sig != b"PE\0\0" {
+            return Err(PalError::InvalidArgument);
+        }
+        self.stream_map(token, MemProt::READ)
+    }
+
+    /// DkStreamUnmap: unmap a stream_map memory token.
+    pub fn stream_unmap(&self, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::StreamUnmap);
+        let region = self.memory.lock().unwrap().free(token)?;
+        let rc = unsafe { munmap(region.ptr as *mut c_void, region.len) };
+        if rc != 0 {
+            return Err(PalError::Io(22));
+        }
+        Ok(())
+    }
+
+    /// DkRandomBitsRead: /dev/urandom.
+    pub fn random_bits_read(&self, buf: &mut [u8]) -> Result<(), PalError> {
+        self.count(Downcall::RandomBitsRead);
+        let mut f = File::open("/dev/urandom").map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(2)))?;
+        f.read_exact(buf).map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(5)))
+    }
+
+    /// DkInstructionCacheFlush: x86-64 icache is coherent;
+    /// SeqCst fence is the real host operation needed.
+    pub fn instruction_cache_flush(&self) {
+        self.count(Downcall::InstructionCacheFlush);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// DkObjectReference: new token for the same object.
+    /// Real for event/semaphore (Arc) and stream (dup fd via
+    /// try_clone). Memory/thread/surface/process have no
+    /// refcounted host object yet: honest NotImplemented.
+    pub fn object_reference(&self, kind: ObjectKind, token: Token) -> Result<Token, PalError> {
+        self.count(Downcall::ObjectReference);
+        match kind {
+            ObjectKind::Event => {
+                let obj = self.events.lock().unwrap().get(token)?.clone();
+                Ok(self.events.lock().unwrap().issue(obj))
+            }
+            ObjectKind::Semaphore => {
+                let obj = self.semaphores.lock().unwrap().get(token)?.clone();
+                Ok(self.semaphores.lock().unwrap().issue(obj))
+            }
+            ObjectKind::Stream => {
+                let (file, path) = {
+                    let table = self.streams.lock().unwrap();
+                    let obj = table.get(token)?;
+                    (obj.file.try_clone().map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(24)))?,
+                     obj.path.clone())
+                };
+                Ok(self.streams.lock().unwrap().issue(StreamObj { file, path }))
+            }
+            _ => Err(PalError::NotImplemented("ObjectReference: kind not refcounted yet")),
+        }
+    }
+
+    /// DkObjectClose: kind-addressed close, stale fails closed.
+    pub fn object_close(&self, kind: ObjectKind, token: Token) -> Result<(), PalError> {
+        self.count(Downcall::ObjectClose);
+        match kind {
+            ObjectKind::Memory => self.virtual_memory_free(token),
+            ObjectKind::Thread => {
+                let obj = self.threads.lock().unwrap().free(token)?;
+                // Closing a thread token joins it if not waited.
+                if let Some(handle) = obj.handle {
+                    let (lock, cond) = &*obj.gate;
+                    *lock.lock().unwrap() = true;
+                    cond.notify_all();
+                    handle.join().map_err(|_| PalError::Io(3))?;
+                }
+                Ok(())
+            }
+            ObjectKind::Event => {
+                self.events.lock().unwrap().free(token)?;
+                Ok(())
+            }
+            ObjectKind::Semaphore => {
+                self.semaphores.lock().unwrap().free(token)?;
+                Ok(())
+            }
+            ObjectKind::Stream => self.stream_close(token),
+            ObjectKind::Surface => {
+                self.surfaces.lock().unwrap().free(token)?;
+                Ok(())
+            }
+            ObjectKind::Process => {
+                let mut child = self.processes.lock().unwrap().free(token)?;
+                let _ = child.kill();
+                let _ = child.wait();
+                Ok(())
+            }
+        }
+    }
+
+    /// DkProcessCreate: real host child process. Honest limit:
+    /// no picoprocess isolation (seccomp/namespace) yet.
+    pub fn process_create(&self, program: &str, args: &[&str]) -> Result<Token, PalError> {
+        self.count(Downcall::ProcessCreate);
+        let child = std::process::Command::new(program)
+            .args(args)
+            .spawn()
+            .map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(2)))?;
+        Ok(self.processes.lock().unwrap().issue(child))
+    }
+
+    /// DkProcessGetExitCode: None while running (unless wait).
+    pub fn process_get_exit_code(
+        &self,
+        token: Token,
+        wait: bool,
+    ) -> Result<Option<i32>, PalError> {
+        self.count(Downcall::ProcessGetExitCode);
+        let mut table = self.processes.lock().unwrap();
+        let child = table.get_mut(token)?;
+        if wait {
+            let status = child.wait().map_err(|e| PalError::Io(e.raw_os_error().unwrap_or(10)))?;
+            Ok(status.code())
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => Ok(status.code()),
+                Ok(None) => Ok(None),
+                Err(e) => Err(PalError::Io(e.raw_os_error().unwrap_or(10))),
+            }
+        }
+    }
+
+    /// DkProcessExit: real process exit. Never returns.
+    pub fn process_exit(&self, code: i32) -> ! {
+        self.count(Downcall::ProcessExit);
+        std::process::exit(code)
+    }
+
+    /// DkDebugStringPrint.
+    pub fn debug_string_print(&self, msg: &str) {
+        self.count(Downcall::DebugStringPrint);
+        eprintln!("[pal] {msg}");
+    }
 }
 
 impl Drop for EventObj {
@@ -982,7 +1604,8 @@ mod tests {
 
     #[test]
     fn abi_surface_counts() {
-        assert_eq!(DOWN_CALLS.len(), 21);
+        assert_eq!(DOWN_CALLS.len(), 45);
+        assert_eq!(EXTENSION_DOWN_CALLS.len(), 5);
         assert_eq!(UP_CALLS.len(), 3);
         assert_eq!(UP_CALLS[0], Upcall::LibOsInitialize);
     }
@@ -1157,6 +1780,129 @@ mod tests {
         let pal = LinuxPal::new();
         let _ = pal.display_monitors_query();
         assert_eq!(pal.downcall_count(Downcall::DisplayMonitorsQuery), 1);
+    }
+
+
+    #[test]
+    fn slice6_stream_downcalls_real() {
+        let pal = LinuxPal::new();
+        let dir = std::env::temp_dir().join(format!("rustytree-pal6-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let path_str = path.to_string_lossy().to_string();
+        let tok = pal.stream_open(&path_str, true).unwrap();
+        pal.stream_write(tok, b"hello-pal").unwrap();
+        pal.stream_flush(tok).unwrap();
+        let attrs = pal.stream_attributes_query(&path_str).unwrap();
+        assert_eq!(attrs.len, 9);
+        assert!(!attrs.is_dir);
+        assert_eq!(pal.stream_attributes_query_by_handle(tok).unwrap().len, 9);
+        pal.stream_set_length(tok, 5).unwrap();
+        assert_eq!(pal.stream_attributes_query_by_handle(tok).unwrap().len, 5);
+        // enumerate via directory stream token
+        std::fs::write(dir.join("b.txt"), b"x").unwrap();
+        let dtok = pal.stream_open(&dir.to_string_lossy(), false).unwrap();
+        assert_eq!(pal.stream_enumerate_children(dtok).unwrap(), vec!["a.txt", "b.txt"]);
+        // getevent: regular file readable
+        let ev = pal.stream_get_event(tok).unwrap();
+        assert!(pal.event_peek(ev).unwrap());
+        pal.event_clear(ev).unwrap();
+        assert!(!pal.event_peek(ev).unwrap());
+        // map + unmap
+        let mem = pal.stream_map(tok, MemProt::READ).unwrap();
+        let mut buf = [0u8; 5];
+        pal.memory_read(mem, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        pal.stream_unmap(mem).unwrap();
+        assert_eq!(pal.memory_read(mem, 0, &mut buf), Err(PalError::StaleToken));
+        // map_pe_binary rejects non-PE, accepts MZ+PE
+        assert_eq!(pal.stream_map_pe_binary(tok), Err(PalError::InvalidArgument));
+        let pe_path = dir.join("fake.exe");
+        let mut pe = vec![0u8; 0x100];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        std::fs::write(&pe_path, &pe).unwrap();
+        let ptok = pal.stream_open(&pe_path.to_string_lossy(), false).unwrap();
+        let pmem = pal.stream_map_pe_binary(ptok).unwrap();
+        pal.stream_unmap(pmem).unwrap();
+        // rename then delete
+        let renamed = dir.join("renamed.txt");
+        pal.stream_rename(tok, &renamed.to_string_lossy()).unwrap();
+        assert!(renamed.exists() && !path.exists());
+        pal.stream_delete(tok).unwrap();
+        assert!(!renamed.exists());
+        assert_eq!(pal.stream_flush(tok), Err(PalError::StaleToken));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice6_sync_object_process_downcalls_real() {
+        let pal = LinuxPal::new();
+        // synchronization (auto-reset) event + peek/clear
+        let ev = pal.synchronization_event_create().unwrap();
+        assert!(!pal.event_peek(ev).unwrap());
+        pal.notification_event_set(ev).unwrap();
+        assert!(pal.event_peek(ev).unwrap());
+        // wait_any consumes auto-reset winner
+        let ev2 = pal.notification_event_create(true).unwrap();
+        assert_eq!(pal.objects_wait_any(&[ev2, ev], Some(Duration::from_millis(100))).unwrap(), 1);
+        assert!(!pal.event_peek(ev).unwrap());
+        assert_eq!(
+            pal.objects_wait_any(&[ev, ev2], Some(Duration::from_millis(10))),
+            Err(PalError::Timeout)
+        );
+        // abort register/trigger
+        pal.abort_event_register(ev2).unwrap();
+        assert_eq!(pal.abort_event_trigger(), 1);
+        assert!(pal.event_peek(ev2).unwrap());
+        // semaphore peek
+        let sem = pal.semaphore_create(2, 3).unwrap();
+        assert_eq!(pal.semaphore_peek(sem).unwrap(), 2);
+        pal.semaphore_wait(sem, None).unwrap();
+        assert_eq!(pal.semaphore_peek(sem).unwrap(), 1);
+        // object reference + close (event shares state)
+        let ev_ref = pal.object_reference(ObjectKind::Event, ev2).unwrap();
+        assert!(pal.event_peek(ev_ref).unwrap());
+        pal.object_close(ObjectKind::Event, ev_ref).unwrap();
+        assert_eq!(pal.event_peek(ev_ref), Err(PalError::StaleToken));
+        assert!(pal.event_peek(ev2).unwrap());
+        // memory reference honest NI
+        let mem = pal.virtual_memory_alloc(4096, MemProt::RW).unwrap();
+        assert!(matches!(
+            pal.object_reference(ObjectKind::Memory, mem),
+            Err(PalError::NotImplemented(_))
+        ));
+        pal.object_close(ObjectKind::Memory, mem).unwrap();
+        // thread parameter + suspended/resume + raise honest NI
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag2 = flag.clone();
+        let th = pal.thread_create_suspended(move || {
+            flag2.store(true, Ordering::SeqCst);
+        }, 0xBEEF).unwrap();
+        assert_eq!(pal.thread_get_parameter(th).unwrap(), 0xBEEF);
+        pal.thread_delay(Duration::from_millis(20));
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(matches!(
+            pal.thread_raise_exception(th, 0xC0000005),
+            Err(PalError::NotImplemented(_))
+        ));
+        pal.thread_resume(th).unwrap();
+        pal.thread_wait(th).unwrap();
+        assert!(flag.load(Ordering::SeqCst));
+        // random + icache + debug print
+        let mut rnd = [0u8; 32];
+        pal.random_bits_read(&mut rnd).unwrap();
+        assert!(rnd.iter().any(|b| *b != 0));
+        pal.instruction_cache_flush();
+        pal.debug_string_print("slice6 test");
+        // process create + exit code (real host child)
+        let proc = pal.process_create("/bin/true", &[]).unwrap();
+        assert_eq!(pal.process_get_exit_code(proc, true).unwrap(), Some(0));
+        pal.object_close(ObjectKind::Process, proc).unwrap();
+        let proc2 = pal.process_create("/bin/false", &[]).unwrap();
+        assert_eq!(pal.process_get_exit_code(proc2, true).unwrap(), Some(1));
+        assert_eq!(pal.downcall_count(Downcall::ProcessCreate), 2);
     }
 
     #[test]

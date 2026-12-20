@@ -266,3 +266,42 @@ KeUserModeCallback, interactive cmd.exe over USB HID + live
 framebuffer verification (local proof, skipped CI), installed
 Win10 dwm.exe + LogonUI.exe + LSA Administrator logon.
 This is why NK genuine answers beat Rust win32 reimpl.
+
+## Slice 6: PAL 45/45 + clean route wiring (2026-12-19)
+
+PAL downcall ABI complete: DOWN_CALLS names all 45 Drawbridge
+downcalls, EXTENSION_DOWN_CALLS names 5 RustyTree extensions
+(NotificationEventSet/Wait, SemaphoreWait, StreamClose,
+DisplayMonitorsQuery) separately, never counted as Drawbridge.
+New real Linux: synchronization event, EventClear/Peek,
+SemaphorePeek, ObjectsWaitAny (poll, auto-reset winner
+consumed), AbortEventRegister/trigger registry, stream
+attributes query/by-handle, enumerate children, rename,
+delete, set-length, flush+fsync, get-event (poll snapshot),
+stream map/unmap (MAP_SHARED), map-pe-binary (MZ+PE verified,
+non-PE fails closed), RandomBitsRead (/dev/urandom),
+InstructionCacheFlush (x86 coherent + SeqCst fence),
+ObjectReference (event/semaphore Arc, stream dup fd),
+ObjectClose kind-addressed, ProcessCreate/GetExitCode (real
+host child, no picoprocess isolation yet), ProcessExit,
+DebugStringPrint, ThreadGetParameter, ThreadResume (real
+suspended gate). Honest NotImplemented: ThreadRaiseException
+(no safe host equivalent), ObjectReference on
+memory/thread/surface/process tokens. Abort registry has no
+signal handler yet; StreamGetEvent is snapshot, not live
+readiness subscription.
+
+Clean EnumDisplayMonitors route wired both ends:
+- Wine win32u: RUSTYTREE_WIN32K_CLEAN_MONITORS geometry spec
+  answers locally in NtUserEnumDisplayMonitors, precedence
+  over crossing socket, malformed fails closed. sysparams.o
+  compiled clean in build-x. Patch regenerated
+  --binary --full-index, reverse-apply check passes.
+- Rust bridge rt-clean-bridge: NKVC datagram endpoint serving
+  WeaverTable-routed answer (clean PAL / dual vs dirty frame
+  file / dirty), no reply on divergence/session0/headless.
+  Live smoke: request -> reply values (1,0,0,1920,1080,1),
+  served=1 clean=1.
+
+Label: membrane, not heart-backed. Clean geometry from shell
+config/DRM; dirty side still slice 3 guest leg.

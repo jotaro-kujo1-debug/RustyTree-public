@@ -264,6 +264,57 @@ pub fn enum_display_monitors_routed(
     }
 }
 
+
+/// Marshal monitors into a 0x104a response (inverse of
+/// monitors_from_response).
+pub fn monitors_to_response(monitors: &[MonitorRect]) -> Win32kResponse {
+    let mut values = vec![monitors.len() as u64];
+    for m in monitors {
+        values.extend_from_slice(&[
+            m.left as u64,
+            m.top as u64,
+            m.right as u64,
+            m.bottom as u64,
+            m.primary as u64,
+        ]);
+    }
+    Win32kResponse { service: 0x104a, status: 1, values }
+}
+
+/// Rust bridge endpoint (slice 6): serve EnumDisplayMonitors
+/// on the same NKVC wire the Wine win32u redirect speaks
+/// (RUSTYTREE_WIN32K_CROSSING_SOCK), with the answer routed
+/// through the WeaverTable. Clean route = local PAL answer,
+/// no guest needed. DualRun needs the dirty guest response
+/// supplied and fails closed on divergence. Anything invalid
+/// (bad frame, session 0, non-allowlisted, clean unavailable,
+/// divergence) returns None: no reply, caller fails closed.
+pub fn handle_bridge_request(
+    bytes: &[u8],
+    weaver: &mut WeaverTable,
+    dirty: Option<&Win32kResponse>,
+    clean: Result<Vec<DisplayMonitor>, PalError>,
+) -> Option<Vec<u8>> {
+    let frame = ChannelFrame::decode(bytes).ok()?;
+    let req = Win32kRequest::decode_frame(&frame).ok()?;
+    if req.service != 0x104a {
+        return None;
+    }
+    let (monitors, _source) = match weaver.route_for(0x104a) {
+        OpRoute::Dirty => enum_display_monitors_routed(weaver, dirty?, clean).ok()?,
+        OpRoute::Clean => {
+            // Dirty placeholder is ignored on the clean route.
+            let placeholder = Win32kResponse { service: 0x104a, status: 0, values: vec![0] };
+            enum_display_monitors_routed(weaver, &placeholder, clean).ok()?
+        }
+        OpRoute::DualRun => enum_display_monitors_routed(weaver, dirty?, clean).ok()?,
+    };
+    monitors_to_response(&monitors)
+        .encode_frame(frame.sequence)
+        .encode()
+        .ok()
+}
+
 /// HWND identity across the membrane. Wine HWNDs and guest win32k
 /// HWNDs are different namespaces; neither side ever sees the
 /// other's raw value as its own. Slice 1 does not cross HWND
@@ -452,6 +503,52 @@ mod tests {
             ),
             Err(CrossingError::CleanUnavailable)
         );
+    }
+
+
+    #[test]
+    fn clean_bridge_endpoint_serves_pal_answer() {
+        // Wine win32u redirect wire shape: NKVC request frame.
+        let req = Win32kRequest::new(0x104a, 1, vec![]).unwrap();
+        let bytes = req.encode_frame(42).encode().unwrap();
+        let mut weaver = WeaverTable::default();
+        weaver.set_route(0x104a, OpRoute::Clean);
+        let reply = handle_bridge_request(&bytes, &mut weaver, None, Ok(clean_monitor(1920, 1080)))
+            .expect("clean reply");
+        let frame = ChannelFrame::decode(&reply).unwrap();
+        assert_eq!(frame.sequence, 42);
+        let resp = Win32kResponse::decode_frame(&frame).unwrap();
+        let monitors = monitors_from_response(&resp).unwrap();
+        assert_eq!((monitors[0].right, monitors[0].bottom), (1920, 1080));
+        assert_eq!(weaver.clean_served(), 1);
+        // Clean unavailable: no reply, caller fails closed.
+        assert!(handle_bridge_request(
+            &bytes,
+            &mut weaver,
+            None,
+            Err(PalError::NotImplemented("headless")),
+        )
+        .is_none());
+        // Session 0 request: no reply.
+        let mut bad = req.encode_frame(1).encode().unwrap();
+        bad[28] = 0; // session_id low byte in payload
+        assert!(handle_bridge_request(&bad, &mut weaver, None, Ok(clean_monitor(1920, 1080))).is_none());
+        // DualRun through bridge: divergence no reply, match replies.
+        weaver.set_route(0x104a, OpRoute::DualRun);
+        assert!(handle_bridge_request(
+            &bytes,
+            &mut weaver,
+            Some(&dirty_resp(800, 600)),
+            Ok(clean_monitor(1920, 1080)),
+        )
+        .is_none());
+        assert!(handle_bridge_request(
+            &bytes,
+            &mut weaver,
+            Some(&dirty_resp(1920, 1080)),
+            Ok(clean_monitor(1920, 1080)),
+        )
+        .is_some());
     }
 
     #[test]
