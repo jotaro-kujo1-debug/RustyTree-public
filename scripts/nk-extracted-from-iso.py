@@ -84,8 +84,9 @@ def main() -> int:
     for rel, ntfs, pin in files:
         src = dest / ntfs
         if not src.exists():
-            hits = [h for h in dest.rglob(Path(ntfs).name)
-                    if str(h).endswith(ntfs.replace("/", os.sep))]
+            # wimlib extract flattens to basenames in dest-dir;
+            # SHA-256 pin below disambiguates identity.
+            hits = [h for h in dest.rglob(Path(ntfs).name)]
             src = hits[0] if hits else src
         if not src.exists():
             tree = sorted(str(h.relative_to(dest)) for h in dest.rglob("*"))[:40]
