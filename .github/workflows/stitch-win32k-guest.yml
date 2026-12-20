@@ -7,6 +7,11 @@ name: stitch-win32k-guest
 # counts, handshake, and MONITOR rect lines all appear.
 on:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'skip nkagent staging (unmodified NK gui baseline)'
+        type: boolean
+        default: false
 jobs:
   guest:
     runs-on: ubuntu-latest
@@ -40,6 +45,7 @@ jobs:
           python3 scripts/nk-extracted-from-iso.py /tmp/nk
           find ~/.cache/nk/extracted -type f | wc -l
       - name: Stage nkagent into gui image (patch NK fatdisk)
+        if: ${{ !inputs.baseline }}
         run: python3 scripts/stage-nkagent.py /tmp/nk/tools/fatdisk.py
       - name: Boot NK gui scenario (Session 1 winlogon/dwm + agent)
         env:
