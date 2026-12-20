@@ -148,3 +148,47 @@ Single highest blocker: Open-Shell item enumeration
 inside LiberNT returns empty rows (shell namespace /
 pinned-recent / programs tree), height collapses to
 header+search despite seeded items and MinMainHeight.
+
+## Menu enumeration splice (2026-12-20 evening)
+
+Trace first (glue-host probe, donor DLL unchanged):
+SHGetFolderPath CSIDL + SHGetKnownFolderPath/IDList/Item
+all return real one-root paths (session user Default);
+seeded .url items exist (FindFirstFile count 5/10).
+Empty leg is IShellItem::BindToHandler in LiberNT
+shell32: BHID_SFObject = E_NOINTERFACE (0x80004002),
+BHID_EnumItems = 0x800401e5, every folder. Open-Shell
+CShellItemEnumerator (ItemManager.cpp) therefore invalid,
+rows empty. Classic namespace works:
+SHGetDesktopFolder->BindToObject(Programs pidl)->
+EnumObjects returns Notepad/Task Manager/Calculator.
+
+Splices, glue host only:
+1. IShellItem vtable BindToHandler slot rewired:
+   SFObject -> SHGetIDListFromObject + desktop
+   BindToObject; EnumItems -> IEnumShellItems wrapper
+   over EnumObjects+ILCombine+SHCreateItemFromIDList.
+   Errors pass through, no fake success. After splice
+   Programs enum count=3 both paths; Programs tree
+   enumerates real .lnk items (Accessories/Games/Admin).
+2. CompatibilityFixes=3 seeded (enum shellitem+fix pidls).
+3. SHAppBarMessage import rewired: LiberNT
+   ABM_GETTASKBARPOS returned 0/empty rect, capping
+   classic menu height at 74px header via
+   CalculateWorkArea. Answer from real tray rect
+   (4,656-1280,696, ABE_BOTTOM); AlignToWorkArea=0.
+   Menu rect 4,347-352,656 (348x309).
+4. Show seeds Computer/Favorites/Documents/Shutdown=2,
+   LogOff=1; MinMainHeight 480->20 (item count, Win7).
+
+Acceptance rerun all legs same run, windowed,
+NT_SESSION=1, membrane/Neko local: Vulkan PASS,
+LiberNT PASS, Shell PASS, StartMenu PASS — menu items
+paint (Programs/Search/Favorites/Computer/Control
+Panel/Network/Printers/Run/Shut Down), menu-region
+4654 colors mean 0.804, docs/proof/
+one-root-acceptance-menu.png. Menu frame captured
+before Notepad steals focus (menu closes on deactivate).
+ACCEPTANCE: COMPLETE (membrane, not heart-backed,
+Lavapipe dummy GPU; GTX 1060 + PC proof still owed,
+do not tell Mikal to test until fully wired there).

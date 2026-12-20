@@ -257,7 +257,7 @@ shell_host() {
   mkdir -p "$ROOT/drive_c/RustyTree"
   # Glue host compiled from repo source into the one root itself.
   x86_64-w64-mingw32-gcc -O1 -o "$exe.tmp" \
-    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 -lole32 -ladvapi32 \
+    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 -lole32 -ladvapi32 -lshlwapi -luuid \
     && mv "$exe.tmp" "$exe" || { say "FAIL shell-host compile"; return 1; }
   say "shell-host.exe spliced into drive_c/RustyTree"
   run_app 'C:\RustyTree\shell-host.exe' "$secs"
@@ -290,13 +290,19 @@ acceptance() {
   local exe="$ROOT/drive_c/RustyTree/shell-host.exe"
   mkdir -p "$ROOT/drive_c/RustyTree"
   x86_64-w64-mingw32-gcc -O1 -o "$exe.tmp" \
-    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 -lole32 -ladvapi32 \
+    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 -lole32 -ladvapi32 -lshlwapi -luuid \
     && mv "$exe.tmp" "$exe" || { say "FAIL shell-host compile"; return 1; }
   say "acceptance run root=$ROOT session=$NT_W32K_SESSION"
   (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
      WINEPREFIX="$ROOT" timeout 60 ./ntlayer "$ROOT" \
      'C:\RustyTree\shell-host.exe' >"$ROOT/shots/accept-shell.log" 2>&1 &)
   sleep 10
+  # Menu auto-opens at 6s and closes on focus loss: capture
+  # menu frame BEFORE Notepad steals foreground.
+  if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    grim "$ROOT/shots/acceptance-menu.png" 2>/dev/null \
+      && say "screenshot $ROOT/shots/acceptance-menu.png" || say "grim menu failed"
+  fi
   (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
      WINEPREFIX="$ROOT" timeout 50 ./ntlayer "$ROOT" \
      'C:\Windows\system32\notepad.exe' >"$ROOT/shots/accept-notepad.log" 2>&1 &)
@@ -313,7 +319,7 @@ acceptance() {
   # Pixel differential: menu region (left 400px below header)
   # distinct colors + non-black count, membrane evidence.
   if [ -f "$ROOT/shots/acceptance.png" ] && command -v convert >/dev/null; then
-    convert "$ROOT/shots/acceptance.png" -crop 348x480+0+200 +repage \
+    convert "$ROOT/shots/acceptance-menu.png" -crop 352x320+0+340 +repage \
       "$ROOT/shots/menu-region.png" 2>/dev/null || true
     say "menu-region colors: $(identify -format %k "$ROOT/shots/menu-region.png" 2>/dev/null || echo NA)"
     say "menu-region mean: $(identify -format %[fx:mean] "$ROOT/shots/menu-region.png" 2>/dev/null || echo NA)"
@@ -327,9 +333,18 @@ acceptance() {
       "$ROOT/shots/accept-shell.log" \
     && grep -aq 'FindWindow OpenShell.CMenuContainer = [1-9]' \
       "$ROOT/shots/accept-shell.log" && menu=HWND_ONLY
-  # Pixel rule: hwnd + black/pale header is not menu content
-  # paint (screenshot 2026-12-20). Verdict stays INCOMPLETE
-  # until menu items paint in the acceptance frame.
+  # Pixel rule: menu PASS only when menu rect height >=200
+  # (items, not 74px header) in the acceptance run log.
+  local mtop mbot
+  mtop=$(grep -a 'menu rect top =' "$ROOT/shots/accept-shell.log" | head -1 | sed 's/.*= \(-\?[0-9]*\).*/\1/')
+  mbot=$(grep -a 'menu rect bottom =' "$ROOT/shots/accept-shell.log" | head -1 | sed 's/.*= \(-\?[0-9]*\).*/\1/')
+  local mcolors=0
+  [ -f "$ROOT/shots/menu-region.png" ] && mcolors=$(identify -format %k "$ROOT/shots/menu-region.png" 2>/dev/null || echo 0)
+  if [ -n "$mtop" ] && [ -n "$mbot" ] && [ $((mbot - mtop)) -ge 200 ] \
+     && [ "${mcolors:-0}" -gt 500 ]; then
+    menu=PASS
+    say "menu rect height: $((mbot - mtop))px"
+  fi
   grep -a '\[shell-host\]' "$ROOT/shots/accept-shell.log" | tail -12 || true
   say "LEG Vulkan(avgpu direct, Lavapipe dummy): $vulkan"
   say "LEG LiberNT(System32 Notepad paints): $libernt"
