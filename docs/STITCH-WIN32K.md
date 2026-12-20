@@ -337,3 +337,13 @@ run, HWND/CreateWindowEx crossing, RetroBar layout crossing.
 Next slice: HWND identity + CreateWindowEx 0x1074 allowlist
 with guest agent creating a real window, host map bind/drop
 evidence; then Wine probe in same workflow as guest frame.
+
+## NK linked answers cut to Clean (2026-12-19)
+src/nk_answers.rs: five PAL answers now served by linked NK
+crates per WeaverTable route, default Clean (not crossing
+allowlisted), DualRun compares dirty vs NK and fails closed,
+kill switch back to Dirty, counters on every route.
+Ops: apiset resolve (nk-apiset), registry partial query
+(nk-registry), SID validation (nk-security), object name
+equality (nk-rtl), executive UUID (nk-executive).
+Tests: 4 new, dual-run match all five, divergence closed.
