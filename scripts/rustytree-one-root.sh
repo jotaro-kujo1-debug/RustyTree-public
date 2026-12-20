@@ -221,8 +221,14 @@ wayland_up() {
     export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/xdg-rt-oneroot}
     mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
     if [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; then
+      # Desktop bigger than the 1280x720 RustyTree window so
+      # acceptance frames prove windowed (frame/titlebar/
+      # close box inside a larger desktop), not fullscreen.
+      printf 'output * resolution 1600x900 bg #202830 solid_color\nbar { mode hide }\n' \
+        > "$ROOT/shots/sway.conf"
       WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
-        sway --unsupported-gpu >"$ROOT/shots/sway.log" 2>&1 &
+        sway --unsupported-gpu -c "$ROOT/shots/sway.conf" \
+        >"$ROOT/shots/sway.log" 2>&1 &
       sleep 3
     fi
     export WAYLAND_DISPLAY=wayland-1; say "headless sway up"; return 0
@@ -324,6 +330,18 @@ acceptance() {
     say "menu-region colors: $(identify -format %k "$ROOT/shots/menu-region.png" 2>/dev/null || echo NA)"
     say "menu-region mean: $(identify -format %[fx:mean] "$ROOT/shots/menu-region.png" 2>/dev/null || echo NA)"
   fi
+  # devmgmt adapter identity (cheap, informational):
+  # Display adapters node vs avgpu adapter in same root.
+  (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
+     WINEPREFIX="$ROOT" timeout 25 ./ntlayer "$ROOT" \
+     'C:\Windows\system32\devmgmt.exe' >"$ROOT/shots/accept-devmgmt.log" 2>&1 &)
+  sleep 12
+  if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    grim "$ROOT/shots/acceptance-devmgmt.png" 2>/dev/null || true
+    say "screenshot $ROOT/shots/acceptance-devmgmt.png"
+  fi
+  grep -a 'EnumAdapters2\|QueryAdapterInfo type=15\|route: direct' \
+    "$ROOT/shots/avgpu.log" | head -3 || true
   local vulkan=FAIL libernt=FAIL shell=FAIL menu=MISSING
   grep -aq 'route: direct driver' "$ROOT/shots/avgpu.log" \
     && grep -aq 'device ready' "$ROOT/shots/avgpu.log" && vulkan=PASS

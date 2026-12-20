@@ -192,3 +192,22 @@ before Notepad steals focus (menu closes on deactivate).
 ACCEPTANCE: COMPLETE (membrane, not heart-backed,
 Lavapipe dummy GPU; GTX 1060 + PC proof still owed,
 do not tell Mikal to test until fully wired there).
+
+## Windowed evidence + start label (2026-12-20 13:05 PST)
+
+Mikal: frame looked fullscreen, bottom-left read
+"a tart". Cause: headless sway output was 1280x720,
+same as RustyTree window, so frame filled screenshot.
+Fix: sway output 1600x900 dark background, bar hidden;
+1280x720 RustyTree window (titlebar "RustyTree") sits
+inside larger desktop in acceptance frames. Start
+button inset x=6 w=96 (was x=0 w=90 at edge), double
+TextOut removed; "start" fully visible. Menu items are
+real Open-Shell paint, not placeholder drawing.
+Acceptance also captures devmgmt: LiberNT Device
+Manager, Display adapters node present (collapsed;
+adapter name not expanded). avgpu leg same run:
+route direct driver, EnumAdapters2/QueryAdapterInfo
+in avgpu.log; adapter identity software 1414:008c
+Lavapipe dummy, LUID low 0x4e544c59 (prior avgpu doc).
+All legs PASS again, ACCEPTANCE COMPLETE membrane.

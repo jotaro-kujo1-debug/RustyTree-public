@@ -147,7 +147,7 @@ static LRESULT WINAPI tray_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         DeleteObject(b);
         SetBkMode((HDC)w, TRANSPARENT);
         SetTextColor((HDC)w, RGB(255, 255, 255));
-        TextOutW((HDC)w, 18, 12, L"start", 5);
+        
         return 1;
     }
     if (m == WM_TIMER && w == 1) { KillTimer(h, 1); toggle_menu(); return 0; }
@@ -903,13 +903,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         WS_CHILD | WS_VISIBLE, 0, 0, g_win_w, g_win_h - 40,
         g_progman, NULL, inst, NULL);
     CreateWindowExW(0, L"Button", L"start",
-        WS_CHILD | WS_VISIBLE, 0, 0, 90, 40,
+        WS_CHILD | WS_VISIBLE, 6, 2, 96, 36,
         g_tray, NULL, inst, NULL);
     CreateWindowExW(0, L"ReBarWindow32", NULL,
-        WS_CHILD | WS_VISIBLE, 90, 0, g_win_w - 290, 40,
+        WS_CHILD | WS_VISIBLE, 108, 0, g_win_w - 308, 40,
         g_tray, NULL, inst, NULL);
     CreateWindowExW(0, L"MSTaskSwWClass", NULL,
-        WS_CHILD | WS_VISIBLE, 90, 0, g_win_w - 290, 40,
+        WS_CHILD | WS_VISIBLE, 108, 0, g_win_w - 308, 40,
         g_tray, NULL, inst, NULL);
     CreateWindowExW(0, L"TrayNotifyWnd", NULL,
         WS_CHILD | WS_VISIBLE, g_win_w - 200, 0, 200, 40,
