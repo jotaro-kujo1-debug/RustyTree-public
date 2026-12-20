@@ -97,7 +97,10 @@ for kv in \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|EnableStartButton|REG_DWORD|0" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|CustomTaskbar|REG_DWORD|0" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|GlassOverride|REG_DWORD|0" \
-  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinW7|REG_SZ|Windows Aero" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinW7|REG_SZ|Windows XP Luna" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinVariationC1|REG_SZ|Olive green" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinVariationC2|REG_SZ|Olive green" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinVariationW7|REG_SZ|Olive green" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinC1|REG_SZ|Windows XP Luna" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinC2|REG_SZ|Windows XP Luna" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|AlignToWorkArea|REG_DWORD|1" ; do
@@ -119,8 +122,12 @@ for kv in \
   say "reg_seed_folder_exit=$?"
 done
 # Opaque skin, no user image/name (avoid GetUserNameEx path in menu)
-WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >>"$OUT/reg-seed.log" 2>&1
-say "reg_seed_SkinOptionsW7_exit=$?"
+for v in SkinOptionsC1 SkinOptionsC2; do
+  WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v $v /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0\0SMALL_ICONS=0\0LARGE_FONT=0' /f >>"$OUT/reg-seed.log" 2>&1
+  say "reg_seed_${v}_exit=$?"
+done
+WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >>"$OUT/reg-seed.log" 2>&1
+say "reg_seed_SkinOptionsW7_exit=$?" 
 # Seed Programs shortcuts so menu Programs is not empty-folder noise
 mkdir -p "$WINEPREFIX/drive_c/users/Public/Start Menu/Programs" \
          "$WINEPREFIX/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs" 2>/dev/null || true
@@ -198,6 +205,7 @@ xdotool key Escape 2>/dev/null; sleep 1
 sleep 34
 sleep 12
 shot openshell-nohook-toggle.png
+shot openshell-xp-luna-olive.png
 shot openshell-xp-luna-retrobar.png
 # Button-by-button: click each classic-menu entry, screenshot result,
 # then reopen menu by typing StartMenu -nohook -open in shell cmd.
