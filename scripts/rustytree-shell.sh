@@ -56,7 +56,7 @@ install_all() {
   # build. GStreamer stays auto-detected: wmadmod.dll imports
   # winegstreamer, and --without-gstreamer left it unbuilt while
   # wine.inf still registered it ("wmadmod.dll not found" dialog).
-  local cfg_args='--enable-archs=i386,x86_64 --with-x --without-alsa --without-pulse --without-oss --without-cups --without-vulkan --without-opengl --without-wayland --without-sdl --without-udev --without-dbus --without-sane --without-v4l2 --without-pcap --without-krb5 --without-capi --without-gphoto'
+  local cfg_args='--enable-archs=i386,x86_64 --with-x --without-alsa --without-pulse --without-oss --without-cups --without-wayland --without-sdl --without-udev --without-dbus --without-sane --without-v4l2 --without-pcap --without-krb5 --without-capi --without-gphoto'
   if [ ! -f "$WINE_BUILD/Makefile" ] || [ ! -f "$STATE/.wine-configure-args" ] \
      || [ "$(cat "$STATE/.wine-configure-args")" != "$cfg_args" ]; then
     (cd "$WINE_BUILD" && "$WINE_SRC/configure" $cfg_args)
