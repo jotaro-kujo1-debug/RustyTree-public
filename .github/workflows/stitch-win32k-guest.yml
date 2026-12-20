@@ -104,6 +104,11 @@ jobs:
           grep -q "service=0x1074 session=1" /tmp/bridge.log
           grep -q "service=0x109a session=1" /tmp/bridge.log
 
+      - name: Build NK-OM static lib (Wine ntdll links it)
+        run: |
+          export PATH=$HOME/.cargo/bin:$PATH
+          cargo build --release -p rustytree-nk-om --no-default-features
+          ls -lh target/release/librustytree_nk_om.a
       - name: Fetch + patch Wine for live probe (same run)
         run: |
           curl -sL https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz -o /tmp/wine.tar.xz
