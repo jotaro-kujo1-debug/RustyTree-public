@@ -18,11 +18,16 @@ old = (
 new = (
     '            nkgui = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkgui.efi"\n'
     '            agent = Path(os.environ["NKAGENT_EFI"])\n'
-    '            copies.append((agent, "::Windows/System32/nkgui.exe"))\n'
-    '            copies.append((agent, "::Windows/System32/wininit.exe"))\n'
-    '            copies.append((nkgui, "::Windows/System32/nkgui-real.exe"))\n'
+    '            copies.append((nkgui, "::Windows/System32/nkgui.exe"))\n'
+    '            copies.append((nkgui, "::Windows/System32/wininit.exe"))\n'
+    '            copies.append((agent, "::Windows/System32/nkagent.exe"))\n'
     '            dirs.append("::nk")'
 )
 assert old in s, "fatdisk staging shape changed"
 p.write_text(s.replace(old, new))
-print("fatdisk patched: nkagent staged")
+reg = p.parent.parent / "fixtures/registry-win32-gui.txt"
+r = reg.read_text()
+old_r = 'value Userinit sz "C:\\\\Windows\\\\System32\\\\nkgui.exe --session1"'
+assert old_r in r, "Userinit shape changed"
+reg.write_text(r.replace(old_r, 'value Userinit sz "C:\\\\Windows\\\\System32\\\\nkagent.exe"'))
+print("fatdisk patched: nkagent staged via Userinit, nkgui genuine")

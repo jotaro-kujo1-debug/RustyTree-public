@@ -262,7 +262,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
         let proc = unsafe { *(info.as_ptr() as *const Handle) };
         unsafe { WaitForSingleObject(proc, 0xFFFF_FFFF) };
     }
-    let status = if wrote && wrote_hs && spawned != 0 { 0 } else { 0xC000_0001u32 as i32 };
+    let status = if wrote && wrote_hs { 0 } else { 0xC000_0001u32 as i32 };
     unsafe { NtTerminateProcess(-1isize as Handle, status) };
     loop {}
 }
