@@ -144,11 +144,20 @@ run_shell() {
   # the taskbar short of the fullscreen window width.
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops' /v shell /t REG_SZ /d "$size" /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops' /v Default /t REG_SZ /d "$size" /f >/dev/null || true
-  # Dark olive desktop on every run, not install-only: white hurts
-  # his eyes. Wine light theme overrides Background, so disable it.
-  "$WINE" reg add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '58 74 38' /f >/dev/null || true
+  # Target look (his FreeRDP photo 2026-12-19): black desktop,
+  # icons down the left, XP Luna Olive taskbar. White hurts his
+  # eyes. Wine light theme overrides Background, so disable it.
+  # ButtonFace olive tints the Wine taskbar until RetroBar paints.
+  "$WINE" reg add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '0 0 0' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Control Panel\Colors' /v ButtonFace /t REG_SZ /d '168 190 128' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Control Panel\Colors' /v ButtonHilight /t REG_SZ /d '205 220 175' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Control Panel\Colors' /v ActiveTitle /t REG_SZ /d '107 130 74' /f >/dev/null || true
   "$WINE" reg add 'HKCU\Control Panel\Desktop' /v Wallpaper /t REG_SZ /d '' /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\ThemeManager' /v ThemeActive /t REG_SZ /d '0' /f >/dev/null || true
+  for u in "$WINEPREFIX"/drive_c/users/*/; do
+    mkdir -p "${u}Desktop/Documents" "${u}Desktop/Pictures" \
+             "${u}Desktop/Music" "${u}Desktop/Downloads" "${u}Desktop/Home"
+  done
   # Optional WMA codec: if this build has no wmadmod.dll (no
   # GStreamer dev libs), disable it so no "not found" dialog pops.
   if [ ! -f "$WINEPREFIX/drive_c/windows/system32/wmadmod.dll" ]; then
