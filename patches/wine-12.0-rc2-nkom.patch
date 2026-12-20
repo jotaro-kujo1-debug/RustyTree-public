@@ -2384,10 +2384,18 @@ index 3ca8f7b6adc7f4635221623d3bdaec6f4f917298..7bf0419a3b0a0cecd67571457cd41e98
  HKCR,folder\shellnew,"Directory",,""
  HKCR,folder\shellnew,"ItemName",,"@%11%\shell32.dll,-142"
 diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
-index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c054c0544af 100644
+index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9ebd2bf4ebb 100644
 --- a/programs/explorer/desktop.c
 +++ b/programs/explorer/desktop.c
-@@ -205,7 +205,7 @@ static inline struct shellbrowserwindow *impl_from_IShellBrowser(IShellBrowser *
+@@ -179,6 +179,7 @@ struct shellbrowserwindow
+     IServiceProvider IServiceProvider_iface;
+     IShellBrowser IShellBrowser_iface;
+     IShellView *view;
++    HWND view_hwnd;
+ };
+ 
+ static struct shellwindows shellwindows;
+@@ -205,7 +206,7 @@ static inline struct shellbrowserwindow *impl_from_IShellBrowser(IShellBrowser *
  }
  
  static void shellwindows_init(void);
@@ -2396,7 +2404,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c05
  
  static RECT get_icon_rect( unsigned int index )
  {
-@@ -816,7 +816,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -816,7 +817,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
          return HTCLIENT;
  
      case WM_ERASEBKGND:
@@ -2414,7 +2422,25 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c05
          return TRUE;
  
      case WM_SETTINGCHANGE:
-@@ -842,7 +851,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -824,6 +834,17 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+             SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
+         return 0;
+ 
++    case WM_SIZE:
++        /* Desktop view must track fullscreen resizes, otherwise it
++         * keeps its creation size and the uncovered desktop paints
++         * separately (white flash / partial black, Mikal PC
++         * 2026-12-19). */
++        if (desktopshellbrowserwindow.view_hwnd)
++            MoveWindow( desktopshellbrowserwindow.view_hwnd, 0, 0,
++                        LOWORD(lp), HIWORD(lp), TRUE );
++        InvalidateRect( hwnd, NULL, TRUE );
++        return 0;
++
+     case WM_PARENTNOTIFY:
+         handle_parent_notify( (HWND)lp, wp );
+         return 0;
+@@ -842,7 +863,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
              BeginPaint( hwnd, &ps );
              if (!using_root)
              {
@@ -2423,7 +2449,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c05
                  draw_launchers( ps.hdc, ps.rcPaint );
              }
              EndPaint( hwnd, &ps );
-@@ -1316,7 +1325,7 @@ void manage_desktop( WCHAR *arg )
+@@ -1316,7 +1337,7 @@ void manage_desktop( WCHAR *arg )
          }
      }
  
@@ -2432,7 +2458,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c05
      shellwindows_init();
  
      /* Ideally we would set the window of an IShellView here, but we never
-@@ -2545,9 +2554,12 @@ static const IShellBrowserVtbl shellbrowservtbl = {
+@@ -2545,9 +2566,12 @@ static const IShellBrowserVtbl shellbrowservtbl = {
      shellbrowser_SetToolbarItems
  };
  
@@ -2446,7 +2472,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c05
  
      desktopshellbrowserwindow.IWebBrowser2_iface.lpVtbl = &webbrowser2vtbl;
      desktopshellbrowserwindow.IServiceProvider_iface.lpVtbl = &serviceprovidervtbl;
-@@ -2556,7 +2568,25 @@ static void desktopshellbrowserwindow_init(void)
+@@ -2556,7 +2580,27 @@ static void desktopshellbrowserwindow_init(void)
      if (FAILED(SHGetDesktopFolder(&folder)))
          return;
  
@@ -2467,8 +2493,10 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..fb5e2bddf3c40cbfa98ae30439587c05
 +                                               &desktopshellbrowserwindow.IShellBrowser_iface,
 +                                               &rect, &view_hwnd )))
 +    {
++        desktopshellbrowserwindow.view_hwnd = view_hwnd;
 +        IShellView_UIActivate( desktopshellbrowserwindow.view, SVUIA_ACTIVATE_NOFOCUS );
 +        ShowWindow( view_hwnd, SW_SHOW );
++        InvalidateRect( hwnd, NULL, TRUE );
 +    }
  }
  
