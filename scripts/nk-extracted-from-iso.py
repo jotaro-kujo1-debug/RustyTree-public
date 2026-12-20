@@ -84,6 +84,10 @@ def main() -> int:
     for rel, ntfs, pin in files:
         src = dest / ntfs
         if not src.exists():
+            hits = [h for h in dest.rglob(Path(ntfs).name)
+                    if str(h).endswith(ntfs.replace("/", os.sep))]
+            src = hits[0] if hits else src
+        if not src.exists():
             sys.exit(f"nk-extract: missing in WIM: {ntfs}")
         if pin and sha256(src) != pin:
             sys.exit(f"nk-extract: hash mismatch {rel}")
