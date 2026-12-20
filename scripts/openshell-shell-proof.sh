@@ -105,6 +105,19 @@ for kv in \
   WINEDEBUG=-all timeout 30 "$WINE" reg add "$k" /v "$v" /t "$t" /d "$d" /f >>"$OUT/reg-seed.log" 2>&1
   say "reg_seed_${v}_exit=$?"
 done
+# WPF RetroBar: GDI renderer; Folder open DDE topic/command for
+# existing prefixes (fresh prefix gets it from wine.inf).
+WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >>"$OUT/reg-seed.log" 2>&1
+say "reg_seed_gdi_exit=$?"
+for kv in \
+  "HKCR\\Folder\\shell\\open\\command||REG_SZ|\"C:\\windows\\explorer.exe\" \"%1\"" \
+  "HKCR\\Folder\\shell\\open\\ddeexec\\topic||REG_SZ|Shell" \
+  "HKCR\\Directory\\shell\\open\\command||REG_SZ|\"C:\\windows\\explorer.exe\" \"%1\"" \
+  "HKCR\\Directory\\shell\\open\\ddeexec\\topic||REG_SZ|Shell" ; do
+  IFS='|' read -r k v t d <<<"$kv"
+  WINEDEBUG=-all timeout 30 "$WINE" reg add "$k" /ve /t "$t" /d "$d" /f >>"$OUT/reg-seed.log" 2>&1
+  say "reg_seed_folder_exit=$?"
+done
 # Opaque skin, no user image/name (avoid GetUserNameEx path in menu)
 WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >>"$OUT/reg-seed.log" 2>&1
 say "reg_seed_SkinOptionsW7_exit=$?"
@@ -119,11 +132,20 @@ find "$WINEPREFIX/drive_c" -iname '*.lnk' 2>/dev/null | head -5 | tee "$OUT/lnk-
 # across desktops and silently never hooks (root cause of no menu
 # paint). Launch it from the shell desktop's own cmd via a batch.
 
-# RetroBar XP taskbar (WPF, needs .NET Desktop Runtime fetched on runner)
+# RetroBar XP taskbar (WPF): wine-mono first, then .NET 9 Desktop
+# Runtime (Wine bug 59041 breaks .NET 10 WPF casting). Clear the
+# mscoree override for both installs.
+if [ -n "${MONO_INSTALLER:-}" ] && [ -f "$MONO_INSTALLER" ]; then
+  WINEDLLOVERRIDES= WINEDEBUG=err+all timeout 300 "$WINE" msiexec /i "$MONO_INSTALLER" /qn >"$OUT/mono-install.log" 2>&1
+  say "mono_install_exit=$?"
+  tail -5 "$OUT/mono-install.log"
+  "${WINE%/*}/../server/wineserver" -k 2>/dev/null || true; sleep 2
+fi
 if [ -n "${DOTNET_INSTALLER:-}" ] && [ -f "$DOTNET_INSTALLER" ]; then
-  WINEDEBUG=err+all timeout 300 "$WINE" "$DOTNET_INSTALLER" /install /quiet /norestart >"$OUT/dotnet-install.log" 2>&1
+  WINEDLLOVERRIDES= WINEDEBUG=err+all timeout 300 "$WINE" "$DOTNET_INSTALLER" /install /quiet /norestart >"$OUT/dotnet-install.log" 2>&1
   say "dotnet_install_exit=$?"
   tail -5 "$OUT/dotnet-install.log"
+  "${WINE%/*}/../server/wineserver" -k 2>/dev/null || true; sleep 2
 fi
 RETROBAR_WIN=""
 if [ -n "${RETROBAR_DIR:-}" ] && [ -d "$RETROBAR_DIR" ]; then
@@ -136,11 +158,21 @@ if [ -n "${RETROBAR_DIR:-}" ] && [ -d "$RETROBAR_DIR" ]; then
   done
   RETROBAR_WIN='C:\RetroBar\64-bit\RetroBar.exe'
   say "retrobar_seeded=yes"
+  # Direct diagnostic run first: capture crash/exit reason + paint
+  # outside the shell desktop timing.
+  WINEDLLOVERRIDES= WINEDEBUG=err+all timeout 30 "$WINE" "$RETROBAR_WIN" >"$OUT/retrobar-direct.log" 2>&1 &
+  sleep 15
+  shot retrobar-direct.png
+  say "retrobar_direct_log_tail:"
+  tail -20 "$OUT/retrobar-direct.log" | tee -a "$OUT/counters.txt"
+  "${WINE%/*}/../server/wineserver" -k 2>/dev/null || true; sleep 2
 fi
 
 WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
-printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
-  "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$RETROBAR_WIN" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
+RETRO_CMD='rem no RetroBar'
+[ -n "$RETROBAR_WIN" ] && RETRO_CMD="start \"\" \"$RETROBAR_WIN\""
+printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\n%s\r\nping -n 11 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
+  "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$RETRO_CMD" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
 cat "$WINEPREFIX/drive_c/openshell-shell.bat"
 WINEDEBUG=err+all timeout 600 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
 sleep 8
@@ -198,6 +230,19 @@ xdotool mousemove 260 525 2>/dev/null; sleep 3
 shot openshell-controlpanel-submenu.png
 xdotool mousemove 430 515 click 1 2>/dev/null; sleep 6
 shot openshell-controlpanel-addremove.png
+# Shutdown/Sleep last: Wine InitiateShutdown ends the Wine session
+# only (host untouched), SetSuspendState is a stub. Capture the
+# Shut down submenu, click Sleep-area item, reopen, click Shut down.
+reopen_menu shutdown
+xdotool mousemove 308 695 2>/dev/null; sleep 3
+shot openshell-shutdown-submenu.png
+xdotool mousemove 400 600 2>/dev/null; sleep 2
+shot openshell-shutdown-hover.png
+xdotool click 1 2>/dev/null; sleep 6
+shot openshell-sleep-click.png
+say "sleep_click_done=yes"
+reopen_menu shutdown2
+click_button shutdown 260 695
 find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
 cat "$OUT/openshell-startuplog.txt" 2>/dev/null | tail -30
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true

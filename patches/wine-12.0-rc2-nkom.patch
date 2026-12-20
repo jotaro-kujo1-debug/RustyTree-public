@@ -1,11 +1,45 @@
-RustyTree modifications to Wine 12.0-rc2, made 2026-12-18/19.
-Wine is licensed LGPL-2.1-or-later; these modifications are licensed
-LGPL-2.1-or-later. Full text: ../LICENSES/LGPL-2.1.txt.
-Corresponding source: upstream Wine 12.0-rc2 plus this patch.
-See NOTICE-WINE.md in this directory.
-
-
-diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+diff --git a/dlls/advapi32/advapi.c b/dlls/advapi32/advapi.c
+index 4fff894..7a14fe2 100644
+--- a/dlls/advapi32/advapi.c
++++ b/dlls/advapi32/advapi.c
+@@ -30,6 +30,7 @@
+ #include "winternl.h"
+ #include "winerror.h"
+ #include "wincred.h"
++#include "winuser.h"
+ #include "wct.h"
+ #include "perflib.h"
+ #include "lmcons.h"
+@@ -273,8 +274,9 @@ BOOL WINAPI InitiateSystemShutdownW( LPWSTR lpMachineName, LPWSTR lpMessage, DWO
+  */
+ DWORD WINAPI InitiateShutdownA(char *name, char *message, DWORD seconds, DWORD flags, DWORD reason)
+ {
+-    FIXME("%s, %s, %ld, %ld, %ld stub\n", debugstr_a(name), debugstr_a(message), seconds, flags, reason);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    TRACE("%s, %s, %ld, %ld, %ld\n", debugstr_a(name), debugstr_a(message), seconds, flags, reason);
++    if (name && *name) return ERROR_CALL_NOT_IMPLEMENTED; /* remote shutdown */
++    return InitiateShutdownW(NULL, NULL, seconds, flags, reason);
+ }
+ 
+ /***********************************************************************
+@@ -282,8 +284,15 @@ DWORD WINAPI InitiateShutdownA(char *name, char *message, DWORD seconds, DWORD f
+  */
+ DWORD WINAPI InitiateShutdownW(WCHAR *name, WCHAR *message, DWORD seconds, DWORD flags, DWORD reason)
+ {
+-    FIXME("%s, %s, %ld, %ld, %ld stub\n", debugstr_w(name), debugstr_w(message), seconds, flags, reason);
+-    return ERROR_CALL_NOT_IMPLEMENTED;
++    /* Local shutdown ends the Wine session (wineboot --end-session
++     * via ExitWindowsEx); the host machine is never shut down. */
++    UINT ewx = EWX_LOGOFF;
++    TRACE("%s, %s, %ld, %ld, %ld\n", debugstr_w(name), debugstr_w(message), seconds, flags, reason);
++    if (name && *name) return ERROR_CALL_NOT_IMPLEMENTED; /* remote shutdown */
++    if (flags & 0x8) ewx = EWX_POWEROFF;       /* SHUTDOWN_POWEROFF */
++    else if (flags & 0x4) ewx = EWX_REBOOT;    /* SHUTDOWN_RESTART */
++    if (flags & 0x3) ewx |= EWX_FORCE;         /* SHUTDOWN_FORCE_OTHERS/SELF */
++    return ExitWindowsEx(ewx, reason) ? ERROR_SUCCESS : GetLastError();
+ }
+ 
+ BOOL WINAPI LogonUserA( LPCSTR lpszUsername, LPCSTR lpszDomain, LPCSTR lpszPassword,
 diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
 index e5c18c0..9db7b6d 100644
 --- a/dlls/combase/roapi.c
@@ -1371,6 +1405,79 @@ index bea6817..cf0da05 100644
          lstrcpyW( (WCHAR *)param2, media->SourcePath );
          return FILEOP_DOIT;
      }
+diff --git a/dlls/shell32/dde.c b/dlls/shell32/dde.c
+index eea8b8e..85d0d93 100644
+--- a/dlls/shell32/dde.c
++++ b/dlls/shell32/dde.c
+@@ -354,6 +354,29 @@ static DWORD PROGMAN_OnExecute(WCHAR *command, int argc, WCHAR **argv)
+     return DDE_FACK;
+ }
+ 
++static DWORD SHELL_OnExecute(WCHAR *command, int argc, WCHAR **argv)
++{
++    /* Folder open verb DDE: [ViewFolder("%l", %I, %S)] / ExploreFolder.
++     * Open a real explorer file window for the folder path (or
++     * ::{CLSID} shell namespace object) instead of dropping it. */
++    if (!wcsicmp(command, L"ViewFolder") || !wcsicmp(command, L"ExploreFolder"))
++    {
++        WCHAR *quoted;
++        HINSTANCE hinst;
++        if (argc < 1 || !argv[0][0]) return DDE_FNOTPROCESSED;
++        quoted = malloc((lstrlenW(argv[0]) + 3) * sizeof(WCHAR));
++        if (!quoted) return DDE_FNOTPROCESSED;
++        lstrcpyW(quoted, L"\"");
++        lstrcatW(quoted, argv[0]);
++        lstrcatW(quoted, L"\"");
++        hinst = ShellExecuteW(NULL, L"open", L"explorer.exe", quoted, NULL, SW_SHOWNORMAL);
++        free(quoted);
++        return (UINT_PTR)hinst > 32 ? DDE_FACK : DDE_FNOTPROCESSED;
++    }
++    FIXME("unhandled Shell command %s\n", debugstr_w(command));
++    return DDE_FNOTPROCESSED;
++}
++
+ static DWORD parse_dde_command(HSZ hszTopic, WCHAR *command)
+ {
+     WCHAR *original = command;
+@@ -418,6 +441,8 @@ static DWORD parse_dde_command(HSZ hszTopic, WCHAR *command)
+ 
+         if (hszTopic == hszProgmanTopic)
+             ret = PROGMAN_OnExecute(opcode, argc, argv);
++        else if (hszTopic == hszShell)
++            ret = SHELL_OnExecute(opcode, argc, argv);
+         else
+         {
+             FIXME("unhandled topic %s, command %s\n", debugstr_hsz(hszTopic), debugstr_w(opcode));
+diff --git a/dlls/shell32/dialogs.c b/dlls/shell32/dialogs.c
+index 665c709..8f84cc9 100644
+--- a/dlls/shell32/dialogs.c
++++ b/dlls/shell32/dialogs.c
+@@ -469,6 +469,13 @@ static void RunFileDlgA(
+  * Exported by ordinal. ANSI on Windows 9x and Unicode on Windows NT/2000/XP/etc
+  *
+  */
++/* rundll32 host for the Run dialog, so it outlives the caller
++ * (ShellExecute shell:::{2559a1f3-...} / IShellDispatch::FileRun). */
++void WINAPI RunDlg_RunDLLW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmd, DWORD show)
++{
++    RunFileDlgW(NULL, NULL, NULL, NULL, NULL, 0);
++}
++
+ void WINAPI RunFileDlgAW(
+ 	HWND hwndOwner,
+ 	HICON hIcon,
+diff --git a/dlls/shell32/shell32.spec b/dlls/shell32/shell32.spec
+index c1abfc3..1f050fc 100644
+--- a/dlls/shell32/shell32.spec
++++ b/dlls/shell32/shell32.spec
+@@ -280,6 +280,7 @@
+ @ stdcall Control_RunDLLA(ptr ptr str long)
+ @ stub Control_RunDLLAsUserW
+ @ stdcall Control_RunDLLW(ptr ptr wstr long)
++@ stdcall RunDlg_RunDLLW(ptr ptr wstr long)
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
+ @ stdcall -private DllGetVersion(ptr)
 diff --git a/dlls/shell32/shell32_main.c b/dlls/shell32/shell32_main.c
 index 3b34292..205d908 100644
 --- a/dlls/shell32/shell32_main.c
@@ -1557,6 +1664,83 @@ index 3b34292..205d908 100644
                  SetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT1), info->szApp );
                  SetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT2), info->szOtherStuff );
                  GetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT3),
+diff --git a/dlls/shell32/shelldispatch.c b/dlls/shell32/shelldispatch.c
+index 06b853c..5c74eed 100644
+--- a/dlls/shell32/shelldispatch.c
++++ b/dlls/shell32/shelldispatch.c
+@@ -2290,11 +2290,25 @@ static HRESULT WINAPI ShellDispatch_UndoMinimizeALL(IShellDispatch6 *iface)
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI ShellDispatch_FileRun(IShellDispatch6 *iface)
++void WINAPI RunFileDlgAW(HWND hwndOwner, HICON hIcon, LPCVOID lpstrDirectory,
++                         LPCVOID lpstrTitle, LPCVOID lpstrDescription, UINT uFlags);
++
++static DWORD WINAPI file_run_thread(void *param)
+ {
+-    FIXME("(%p)\n", iface);
++    RunFileDlgAW(NULL, NULL, NULL, NULL, NULL, 0);
++    return 0;
++}
+ 
+-    return E_NOTIMPL;
++static HRESULT WINAPI ShellDispatch_FileRun(IShellDispatch6 *iface)
++{
++    HINSTANCE hinst = ShellExecuteW(NULL, L"open", L"rundll32.exe",
++                                    L"shell32.dll,RunDlg_RunDLLW", NULL, SW_SHOWNORMAL);
++    HANDLE thread;
++    if ((UINT_PTR)hinst > 32) return S_OK;
++    thread = CreateThread(NULL, 0, file_run_thread, NULL, 0, NULL);
++    if (!thread) return E_FAIL;
++    CloseHandle(thread);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI ShellDispatch_CascadeWindows(IShellDispatch6 *iface)
+@@ -2320,9 +2334,9 @@ static HRESULT WINAPI ShellDispatch_TileHorizontally(IShellDispatch6 *iface)
+ 
+ static HRESULT WINAPI ShellDispatch_ShutdownWindows(IShellDispatch6 *iface)
+ {
+-    FIXME("(%p)\n", iface);
+-
+-    return E_NOTIMPL;
++    /* No shutdown dialog in Wine; end the Wine shell session
++     * (host untouched, returns to the Linux desktop). */
++    return ExitWindowsEx(EWX_LOGOFF, 0) ? S_OK : E_FAIL;
+ }
+ 
+ static HRESULT WINAPI ShellDispatch_Suspend(IShellDispatch6 *iface)
+@@ -2355,9 +2369,13 @@ static HRESULT WINAPI ShellDispatch_TrayProperties(IShellDispatch6 *iface)
+ 
+ static HRESULT WINAPI ShellDispatch_Help(IShellDispatch6 *iface)
+ {
+-    FIXME("(%p)\n", iface);
+-
+-    return E_NOTIMPL;
++    /* Windows Help: hh.exe is the HTML Help viewer; with no .chm it
++     * may exit, so fall back to the Help folder in explorer so the
++     * destination always paints a real window. */
++    HINSTANCE hinst = ShellExecuteW(NULL, L"open", L"hh.exe", NULL, NULL, SW_SHOWNORMAL);
++    if ((UINT_PTR)hinst > 32) return S_OK;
++    hinst = ShellExecuteW(NULL, L"open", L"explorer.exe", L"%WINDIR%\\Help", NULL, SW_SHOWNORMAL);
++    return (UINT_PTR)hinst > 32 ? S_OK : E_FAIL;
+ }
+ 
+ static HRESULT WINAPI ShellDispatch_FindFiles(IShellDispatch6 *iface)
+@@ -2384,9 +2402,10 @@ static HRESULT WINAPI ShellDispatch_RefreshMenu(IShellDispatch6 *iface)
+ static HRESULT WINAPI ShellDispatch_ControlPanelItem(IShellDispatch6 *iface,
+         BSTR szDir)
+ {
+-    FIXME("(%p,%s)\n", iface, debugstr_w(szDir));
+-
+-    return E_NOTIMPL;
++    HINSTANCE hinst = ShellExecuteW(NULL, L"cplopen", szDir, NULL, NULL, SW_SHOWNORMAL);
++    if ((UINT_PTR)hinst <= 32)
++        hinst = ShellExecuteW(NULL, L"open", L"control.exe", szDir, NULL, SW_SHOWNORMAL);
++    return (UINT_PTR)hinst > 32 ? S_OK : E_FAIL;
+ }
+ 
+ static HRESULT WINAPI ShellDispatch_IsRestricted(IShellDispatch6 *iface, BSTR group, BSTR restriction, LONG *value)
 diff --git a/dlls/shell32/shellole.c b/dlls/shell32/shellole.c
 index fc3f6b0..fd6bcac 100644
 --- a/dlls/shell32/shellole.c
@@ -1580,6 +1764,108 @@ index fc3f6b0..fd6bcac 100644
  	{&CLSID_DragDropHelper, IDropTargetHelper_Constructor},
  	{&CLSID_FolderShortcut, FolderShortcut_Constructor},
  	{&CLSID_MyComputer,	ISF_MyComputer_Constructor},
+diff --git a/dlls/shell32/shlexec.c b/dlls/shell32/shlexec.c
+index d2a6d57..44dd738 100644
+--- a/dlls/shell32/shlexec.c
++++ b/dlls/shell32/shlexec.c
+@@ -50,6 +50,87 @@ typedef UINT_PTR (*SHELL_ExecuteW32)(const WCHAR *lpCmd, WCHAR *env, BOOL shWait
+ 			    const SHELLEXECUTEINFOW *sei, LPSHELLEXECUTEINFOW sei_out);
+ extern BOOL WINAPI PathResolveW(void *path, const WCHAR **paths, DWORD flags);
+ 
++void WINAPI RunFileDlgAW(HWND hwndOwner, HICON hIcon, LPCVOID lpstrDirectory,
++                         LPCVOID lpstrTitle, LPCVOID lpstrDescription, UINT uFlags);
++
++static DWORD WINAPI run_dialog_thread(void *param)
++{
++    RunFileDlgAW(NULL, NULL, NULL, NULL, NULL, 0);
++    return 0;
++}
++
++static BOOL show_run_dialog(void)
++{
++    HINSTANCE hinst = ShellExecuteW(NULL, L"open", L"rundll32.exe",
++                                    L"shell32.dll,RunDlg_RunDLLW", NULL, SW_SHOWNORMAL);
++    HANDLE thread;
++    if ((UINT_PTR)hinst > 32) return TRUE;
++    thread = CreateThread(NULL, 0, run_dialog_thread, NULL, 0, NULL);
++    if (!thread) return FALSE;
++    CloseHandle(thread);
++    return TRUE;
++}
++
++/* shell:<name> / shell:::{CLSID} known-folder protocol.
++ * Returns >32 when handled, 0 when not a shell: target. */
++static UINT_PTR execute_shell_protocol(LPCWSTR file, LPCWSTR verb, LPCWSTR dir, int show)
++{
++    static const struct { const WCHAR *name; const WCHAR *target; } folders[] =
++    {
++        { L"Personal", L"%USERPROFILE%\\Documents" },
++        { L"Documents", L"%USERPROFILE%\\Documents" },
++        { L"My Pictures", L"%USERPROFILE%\\Pictures" },
++        { L"Pictures", L"%USERPROFILE%\\Pictures" },
++        { L"My Music", L"%USERPROFILE%\\Music" },
++        { L"Music", L"%USERPROFILE%\\Music" },
++        { L"My Video", L"%USERPROFILE%\\Videos" },
++        { L"Videos", L"%USERPROFILE%\\Videos" },
++        { L"Downloads", L"%USERPROFILE%\\Downloads" },
++        { L"Desktop", L"%USERPROFILE%\\Desktop" },
++        { L"Favorites", L"%USERPROFILE%\\Favorites" },
++        { L"Profile", L"%USERPROFILE%" },
++        { L"Recent", L"%APPDATA%\\Microsoft\\Windows\\Recent" },
++        { L"Startup", L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" },
++        { L"Programs", L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs" },
++        { L"Start Menu", L"%APPDATA%\\Microsoft\\Windows\\Start Menu" },
++        { L"AppData", L"%APPDATA%" },
++        { L"Local AppData", L"%LOCALAPPDATA%" },
++        { L"Fonts", L"%WINDIR%\\Fonts" },
++        { L"Windows", L"%WINDIR%" },
++        { L"System", L"%WINDIR%\\System32" },
++        { L"ProgramFiles", L"%ProgramFiles%" },
++        { L"MyComputerFolder", L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" },
++        { L"ControlPanelFolder", L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}" },
++        { L"PrintersFolder", L"::{2227A280-3AEA-1069-A2DE-08002B30309D}" },
++        { L"ConnectionsFolder", L"::{7007ACC7-3202-11D1-AAD2-00805FC1270E}" },
++        { L"RecycleBinFolder", L"::{645FF040-5081-101B-9F08-00AA002F954E}" },
++        { L"NetworkFolder", L"::{208D2C60-3AEA-1069-A2D7-08002B30309D}" },
++        { L"AppsFolder", L"::{4234D49B-0245-4DF3-B780-3893943456E1}" },
++    };
++    const WCHAR *rest;
++    WCHAR target[MAX_PATH];
++    unsigned int i;
++
++    if (wcsnicmp(file, L"shell:", 6)) return 0;
++    rest = file + 6;
++    /* Run dialog CLSID, used by Open-Shell on Windows 10+. */
++    if (!wcsicmp(rest, L"::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"))
++        return show_run_dialog() ? 33 : SE_ERR_NOASSOC;
++    if (rest[0] == ':' && rest[1] == ':')
++    {
++        lstrcpynW(target, rest, ARRAY_SIZE(target));
++    }
++    else
++    {
++        for (i = 0; i < ARRAY_SIZE(folders); i++)
++            if (!wcsicmp(rest, folders[i].name)) break;
++        if (i == ARRAY_SIZE(folders)) return 0;
++        if (!ExpandEnvironmentStringsW(folders[i].target, target, ARRAY_SIZE(target)))
++            return SE_ERR_NOASSOC;
++    }
++    return (UINT_PTR)ShellExecuteW(NULL, verb, L"explorer.exe", target, dir, show);
++}
++
+ static inline BOOL isSpace(WCHAR c)
+ {
+     return c == ' ' || c == '\f' || c == '\n' || c == '\r' || c == '\t' || c == '\v';
+@@ -1885,6 +1966,9 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
+         wcmdLen = len;
+     }
+ 
++    retval = execute_shell_protocol(lpFile, sei_tmp.lpVerb, sei_tmp.lpDirectory, sei_tmp.nShow);
++    if (retval) goto end;
++
+     /* try to find the executable */
+     wcmd[0] = '\0';
+     retval = SHELL_FindExecutable(sei_tmp.lpDirectory, lpFile, sei_tmp.lpVerb, wcmd, wcmdLen, wszKeyname, &env, sei_tmp.lpIDList, sei_tmp.lpParameters);
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
 index 68a4049..200f7f7 100644
 --- a/include/wine/server_protocol.h
@@ -1712,6 +1998,72 @@ index 68a4049..200f7f7 100644
 +#define SERVER_PROTOCOL_VERSION 998
  
  #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 3ca8f7b..f3d2ef6 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -256,9 +256,16 @@ HKCR,exefile,,2,"Application"
+ HKCR,exefile\DefaultIcon,,2,"%1"
+ HKCR,exefile\shell\open\command,,2,"""%1"" %*"
+ HKCR,exefile\shell\runas\command,,2,"""%1"" %*"
++HKCR,folder\shell\open\command,,2,"""%10%\explorer.exe"" ""%1"""
+ HKCR,folder\shell\open\ddeexec,,2,"[ViewFolder("%l", %I, %S)]"
+ HKCR,folder\shell\open\ddeexec,"NoActivateHandler",2,""
+ HKCR,folder\shell\open\ddeexec\application,,2,"Folders"
++HKCR,folder\shell\open\ddeexec\topic,,2,"Shell"
++HKCR,Directory\shell\open\command,,2,"""%10%\explorer.exe"" ""%1"""
++HKCR,Directory\shell\open\ddeexec,,2,"[ViewFolder("%l", %I, %S)]"
++HKCR,Directory\shell\open\ddeexec,"NoActivateHandler",2,""
++HKCR,Directory\shell\open\ddeexec\application,,2,"Folders"
++HKCR,Directory\shell\open\ddeexec\topic,,2,"Shell"
+ HKCR,folder\shellex\ContextMenuHandlers,,16
+ HKCR,folder\shellnew,"Directory",,""
+ HKCR,folder\shellnew,"ItemName",,"@%11%\shell32.dll,-142"
+diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
+index 1854144..93f34bf 100644
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -395,9 +395,18 @@ static void make_explorer_window(parameters_struct *params)
+ 
+     if (params->root[0])
+     {
+-        size = GetFullPathNameW(params->root, 0, NULL, NULL);
+-        path = malloc( size * sizeof(WCHAR) );
+-        GetFullPathNameW(params->root, size, path, NULL);
++        if (params->root[0] == ':' && params->root[1] == ':')
++        {
++            /* Shell namespace object ::{CLSID}: GetFullPathNameW would
++             * mangle it into a filesystem path and land on Desktop. */
++            path = wcsdup(params->root);
++        }
++        else
++        {
++            size = GetFullPathNameW(params->root, 0, NULL, NULL);
++            path = malloc( size * sizeof(WCHAR) );
++            GetFullPathNameW(params->root, size, path, NULL);
++        }
+     }
+ 
+     if (sw && path)
+@@ -930,7 +939,17 @@ int WINAPI wWinMain(HINSTANCE hinstance,
+         ERR( "Could not initialize COM\n" );
+         ExitProcess(EXIT_FAILURE);
+     }
+-    if(parameters.root[0] && !PathIsDirectoryW(parameters.root))
++    if(parameters.root[0] && !wcsnicmp(parameters.root, L"shell:::", 8))
++        memmove(parameters.root, parameters.root + 6,
++                (lstrlenW(parameters.root + 6) + 1) * sizeof(WCHAR));
++    else if(parameters.root[0] && !wcsnicmp(parameters.root, L"shell:", 6))
++    {
++        /* shell:<known folder name> resolves in shell32 ShellExecute. */
++        if(ShellExecuteW(NULL,NULL,parameters.root,NULL,NULL,SW_SHOWDEFAULT) > (HINSTANCE)32)
++            ExitProcess(EXIT_SUCCESS);
++    }
++    if(parameters.root[0] && !(parameters.root[0] == ':' && parameters.root[1] == ':')
++       && !PathIsDirectoryW(parameters.root))
+         if(ShellExecuteW(NULL,NULL,parameters.root,NULL,NULL,SW_SHOWDEFAULT) > (HINSTANCE)32)
+             ExitProcess(EXIT_SUCCESS);
+     init_info.dwSize = sizeof(INITCOMMONCONTROLSEX);
 diff --git a/programs/explorer/explorer.rc b/programs/explorer/explorer.rc
 index 5db3b52..a4a74ae 100644
 --- a/programs/explorer/explorer.rc

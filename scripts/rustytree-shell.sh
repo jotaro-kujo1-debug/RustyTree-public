@@ -57,9 +57,13 @@ install_all() {
     fetch https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip "$STATE/downloads/retrobar.zip"
     mkdir -p "$WINEPREFIX/drive_c/RetroBar"
     unzip -q -o "$STATE/downloads/retrobar.zip" -d "$WINEPREFIX/drive_c/RetroBar"
-    # .NET 9 not 10: Wine bug 59041 breaks .NET 10 WPF casting; 9 works.
+    # wine-mono first, then .NET 9 not 10: Wine bug 59041 breaks
+    # .NET 10 WPF casting; 9 works. Clear mscoree override to install.
+    fetch https://dl.winehq.org/wine/wine-mono/11.3.0/wine-mono-11.3.0-x86.msi "$STATE/downloads/wine-mono.msi"
+    WINEDLLOVERRIDES= "$WINE" msiexec /i "$STATE/downloads/wine-mono.msi" /qn || true
+    "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
     fetch https://aka.ms/dotnet/9.0/windowsdesktop-runtime-win-x64.exe "$STATE/downloads/dotnet-desktop.exe"
-    "$WINE" "$STATE/downloads/dotnet-desktop.exe" /install /quiet /norestart || true
+    WINEDLLOVERRIDES= "$WINE" "$STATE/downloads/dotnet-desktop.exe" /install /quiet /norestart || true
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true
   fi
   seed
@@ -79,6 +83,12 @@ seed() {
   "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >/dev/null
   # WPF (RetroBar) on Wine: GDI renderer, no DXVK/Vulkan path.
   "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
+  # Folder destinations for existing prefixes (fresh gets wine.inf):
+  # open command + DDE ViewFolder topic Shell.
+  "$WINE" reg add 'HKCR\Folder\shell\open\command' /ve /t REG_SZ /d '"C:\windows\explorer.exe" "%1"' /f >/dev/null || true
+  "$WINE" reg add 'HKCR\Folder\shell\open\ddeexec\topic' /ve /t REG_SZ /d Shell /f >/dev/null || true
+  "$WINE" reg add 'HKCR\Directory\shell\open\command' /ve /t REG_SZ /d '"C:\windows\explorer.exe" "%1"' /f >/dev/null || true
+  "$WINE" reg add 'HKCR\Directory\shell\open\ddeexec\topic' /ve /t REG_SZ /d Shell /f >/dev/null || true
   for u in "$WINEPREFIX"/drive_c/users/*/; do
     mkdir -p "${u}AppData/Local/RetroBar"
     printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"

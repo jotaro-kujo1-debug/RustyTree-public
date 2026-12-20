@@ -91,8 +91,9 @@ jobs:
         run: |
           curl -sL -o retrobar.zip https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip
           mkdir -p retrobar && unzip -q -o retrobar.zip -d retrobar && find retrobar -iname 'RetroBar.exe' | head
-          curl -sL -o dotnet-desktop.exe https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe
-          ls -lh retrobar.zip dotnet-desktop.exe
+          curl -sL -o dotnet-desktop.exe https://aka.ms/dotnet/9.0/windowsdesktop-runtime-win-x64.exe
+          curl -sL -o wine-mono.msi https://dl.winehq.org/wine/wine-mono/11.3.0/wine-mono-11.3.0-x86.msi
+          ls -lh retrobar.zip dotnet-desktop.exe wine-mono.msi
 
       - name: Install + run Open-Shell on translator shell
         timeout-minutes: 30
@@ -105,7 +106,7 @@ jobs:
           WINEPREFIX="$GITHUB_WORKSPACE/proof-out/prefix-openshell" \
           WOW64_BUILD="$GITHUB_WORKSPACE/wine-build" \
           OUT="$GITHUB_WORKSPACE/proof-out" FRESH=1 DISPLAY=:97 \
-          RETROBAR_DIR="$GITHUB_WORKSPACE/retrobar" DOTNET_INSTALLER="$GITHUB_WORKSPACE/dotnet-desktop.exe" \
+          RETROBAR_DIR="$GITHUB_WORKSPACE/retrobar" DOTNET_INSTALLER="$GITHUB_WORKSPACE/dotnet-desktop.exe" MONO_INSTALLER="$GITHUB_WORKSPACE/wine-mono.msi" \
             scripts/openshell-shell-proof.sh 2>&1 | tee proof-out/openshell.log
           echo "proof_exit=$?" | tee -a proof-out/counters.txt
           for f in proof-out/*.png; do echo "$f $(identify -format '%wx%h colors=%k' "$f" 2>/dev/null)"; done | tee proof-out/png-info.txt
