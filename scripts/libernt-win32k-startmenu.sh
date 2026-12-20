@@ -23,7 +23,17 @@ if [ ! -x "$WORK/nekont/ntlayer" ]; then
   # .cache (230MB LiberNT image), sysroot, openshell survive rebuilds.
   mkdir -p "$WORK/nekont"; cp -a --no-preserve=ownership "$ROOT/donors/code/nekont/." "$WORK/nekont/"
   (cd "$WORK/nekont" && sed -i 's/si_code != TRAP_PERF/si_code != 6/' ntlayer.c \
-    && { ./build.sh || true; } && NEKONT_ONLY=sysroot ./build.sh)
+    && ./third_party/libernt-cmlib/build.sh "$PWD/cmlib.o" \
+    && gcc -O1 -g -w -static -no-pie -Wl,-Ttext-segment=0x7b000000 -o ntlayer.tmp ntlayer.c cmlib.o \
+    && mv ntlayer.tmp ntlayer \
+    && P=$(pkg-config --variable=pkgdatadir wayland-protocols) \
+    && for spec in stable/xdg-shell/xdg-shell:xdg-shell stable/viewporter/viewporter:viewporter stable/presentation-time/presentation-time:presentation-time stable/linux-dmabuf/linux-dmabuf-v1:linux-dmabuf-v1 unstable/xdg-decoration/xdg-decoration-unstable-v1:xdg-decoration staging/xdg-activation/xdg-activation-v1:xdg-activation-v1 unstable/relative-pointer/relative-pointer-unstable-v1:relative-pointer unstable/pointer-constraints/pointer-constraints-unstable-v1:pointer-constraints; do \
+         xml="$P/${spec%%:*}.xml"; name=${spec##*:}; \
+         wayland-scanner client-header "$xml" "$name-client.h"; \
+         wayland-scanner private-code "$xml" "$name-code.c"; done \
+    && gcc -O2 -w -Wno-incompatible-pointer-types -o ntview-wl.tmp ntview-wl.c ./*-code.c -lwayland-client -lpthread \
+    && mv ntview-wl.tmp ntview-wl \
+    && NEKONT_ONLY=sysroot ./build.sh)
 fi
 cd "$WORK/nekont"
 
