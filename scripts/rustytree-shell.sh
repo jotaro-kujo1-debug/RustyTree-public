@@ -193,7 +193,7 @@ run_shell() {
   # Seed on every run, not install-only: MenuStyle 1 = Classic
   # two columns (XP), 2 = Windows 7 style. A stale registry or
   # first-run default left the Win7 panels he hates.
-  seed
+  seed || true
   local size=${RUSTYTREE_SIZE:-}
   if [ -z "$size" ] && command -v xrandr >/dev/null; then
     size=$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')
