@@ -169,3 +169,10 @@ service=0x104a session=1.
 Not proven: guest agent answering inside NK Session 1 from
 genuine win32k (needs Windows image in guest boot), shadow-table
 identity handshake beyond session/service/count witness.
+
+Guest run 50578169896 (public Actions): agent + NK build green,
+boot FAILED honestly: NK-TEST user.win32.gui:FAIL watchdog.sys
+not loaded, fixtures absent, pass=0 skip=0, NK_REQUIRE_WINVM
+verdict failed. Workflow was green only because tee swallowed
+exit; pipefail added. Blocker: Windows fixtures/image absent on
+runner; guest leg needs ISO/WIM download-on-runner wiring.

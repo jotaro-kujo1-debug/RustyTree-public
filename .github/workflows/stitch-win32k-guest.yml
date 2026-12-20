@@ -24,6 +24,7 @@ jobs:
           cd /tmp/nk && git rev-parse HEAD && make build
       - name: Boot NK gui scenario (Session 1 winlogon/dwm)
         run: |
+          set -o pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 ovmf mtools dosfstools > /dev/null
           cd /tmp/nk
