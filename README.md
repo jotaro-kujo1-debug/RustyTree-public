@@ -74,7 +74,8 @@ Not proven yet, plainly:
   Settings/Help/Run destinations did not paint windows in that run.
   Menu paints; destinations are next.
 - RetroBar XP taskbar + XP Luna menu: seeded in script, proof run
-  in progress, not claimed until a frame shows it.
+  50562028912 completed but frame shows ShellExecuteEx file-not-found
+  and Wine menu, not RetroBar/XP paint. Not claimed.
 - Start-button intercept (hooked phase still opens Wine menu;
   `-nohook -open` is the proven path), rich Programs shortcuts,
   guest SAM/LSA/profile truth (Unbound until bound; `user.reg` is a
