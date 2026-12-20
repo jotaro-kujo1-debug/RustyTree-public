@@ -107,7 +107,7 @@ sleep 6
 shot openshell-startmenu.png
 # First run paints Settings dialog; OK dismisses it (real input),
 # then Start click should paint the classic menu, not Wine menu.
-xdotool mousemove 705 605 click 1 2>/dev/null; sleep 4
+xdotool mousemove 825 605 click 1 2>/dev/null; sleep 4
 shot openshell-settings-ok.png
 xdotool mousemove 30 705 click 1 2>/dev/null; sleep 4
 shot openshell-startclick.png
