@@ -1875,10 +1875,10 @@ index fc3f6b0..db9a52b 100644
  	{NULL, NULL}
  };
 diff --git a/dlls/shell32/shlexec.c b/dlls/shell32/shlexec.c
-index d2a6d57..44dd738 100644
+index d2a6d57..cea7435 100644
 --- a/dlls/shell32/shlexec.c
 +++ b/dlls/shell32/shlexec.c
-@@ -50,6 +50,87 @@ typedef UINT_PTR (*SHELL_ExecuteW32)(const WCHAR *lpCmd, WCHAR *env, BOOL shWait
+@@ -50,6 +50,101 @@ typedef UINT_PTR (*SHELL_ExecuteW32)(const WCHAR *lpCmd, WCHAR *env, BOOL shWait
  			    const SHELLEXECUTEINFOW *sei, LPSHELLEXECUTEINFOW sei_out);
  extern BOOL WINAPI PathResolveW(void *path, const WCHAR **paths, DWORD flags);
  
@@ -1943,8 +1943,22 @@ index d2a6d57..44dd738 100644
 +    WCHAR target[MAX_PATH];
 +    unsigned int i;
 +
++    /* Settings app does not exist here; PC Settings / ms-settings
++     * lands on the real Control Panel instead of falling through
++     * to an explorer launch that tears down the shell desktop. */
++    if (!wcsnicmp(file, L"ms-settings:", 12))
++        return (UINT_PTR)ShellExecuteW(NULL, verb, L"explorer.exe",
++            L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}", dir, show);
 +    if (wcsnicmp(file, L"shell:", 6)) return 0;
 +    rest = file + 6;
++    if (!wcsnicmp(rest, L"AppsFolder\\", 11))
++    {
++        if (wcsstr(rest, L"immersivecontrolpanel"))
++            return (UINT_PTR)ShellExecuteW(NULL, verb, L"explorer.exe",
++                L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}", dir, show);
++        return (UINT_PTR)ShellExecuteW(NULL, verb, L"explorer.exe",
++            L"::{4234D49B-0245-4DF3-B780-3893943456E1}", dir, show);
++    }
 +    /* Run dialog CLSID, used by Open-Shell on Windows 10+. */
 +    if (!wcsicmp(rest, L"::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"))
 +        return show_run_dialog() ? 33 : SE_ERR_NOASSOC;
@@ -1966,7 +1980,7 @@ index d2a6d57..44dd738 100644
  static inline BOOL isSpace(WCHAR c)
  {
      return c == ' ' || c == '\f' || c == '\n' || c == '\r' || c == '\t' || c == '\v';
-@@ -1885,6 +1966,9 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
+@@ -1885,6 +1980,9 @@ static BOOL SHELL_execute( LPSHELLEXECUTEINFOW sei, SHELL_ExecuteW32 execfunc )
          wcmdLen = len;
      }
  
