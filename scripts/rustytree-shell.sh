@@ -74,9 +74,9 @@ install_all() {
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
     "$WINE" 'C:\windows\system32\regsvr32.exe' /s 'C:\windows\system32\StartMenuHelper64.dll' || true
   fi
-  # RetroBar XP taskbar is not proven (WPF SetLayoutSize FailFast);
-  # opt-in only so the shell opens clean by default.
-  if [ "${RETROBAR:-0}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+  # RetroBar XP Olive taskbar: on by default (RETROBAR=0 to skip).
+  # WPF paint still being proven; Wine taskbar remains under it.
+  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
     fetch https://github.com/dremin/RetroBar/releases/download/v1.21.32/RetroBar.Portable.64-bit.zip "$STATE/downloads/retrobar.zip"
     mkdir -p "$WINEPREFIX/drive_c/RetroBar"
     unzip -q -o "$STATE/downloads/retrobar.zip" -d "$WINEPREFIX/drive_c/RetroBar"
@@ -160,6 +160,11 @@ PYEOF
   "$WINE" reg add "$k" /v SkinOptionsC1 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
   "$WINE" reg add "$k" /v SkinOptionsC2 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
   "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
+  # WPF FailFast on Wine is often missing Arial/Verdana; map to
+  # metric-compatible Liberation fonts so RetroBar can paint.
+  "$WINE" reg add 'HKCU\Software\Wine\Fonts\Replacements' /v Arial /t REG_SZ /d 'Liberation Sans' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Wine\Fonts\Replacements' /v Verdana /t REG_SZ /d 'DejaVu Sans' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Wine\Fonts\Replacements' /v Tahoma /t REG_SZ /d 'Liberation Sans' /f >/dev/null || true
   # WPF (RetroBar) on Wine: GDI renderer, no DXVK/Vulkan path.
   "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1 /f >/dev/null || true
@@ -222,7 +227,7 @@ run_shell() {
   # No cmd keepalive and no auto-opened menu: the shell desktop
   # remains open with no programs running, Start click opens the
   # classic menu. Closing any app must not kill the shell.
-  if [ "${RETROBAR:-0}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+  if [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
     printf '@echo off\r\nset DOTNET_ROLL_FORWARD=LatestMajor\r\nstart "" "C:\\RetroBar\\RetroBar.exe"\r\n' \
       > "$WINEPREFIX/drive_c/rustytree-shell.bat"
     WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" cmd.exe /c C:\\rustytree-shell.bat &
