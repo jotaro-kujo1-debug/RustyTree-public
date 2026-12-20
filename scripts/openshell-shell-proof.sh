@@ -119,7 +119,7 @@ WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
 printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
   "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
 cat "$WINEPREFIX/drive_c/openshell-shell.bat"
-WINEDEBUG=err+all timeout 180 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
+WINEDEBUG=err+all timeout 600 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
 sleep 8
 shot shell-before-openshell.png
 sleep 12
@@ -139,6 +139,34 @@ xdotool key Escape 2>/dev/null; sleep 1
 # StartMenu.exe -nohook -open (ToggleStartMenu, no injection).
 sleep 34
 shot openshell-nohook-toggle.png
+# Button-by-button: click each classic-menu entry, screenshot result,
+# then reopen menu by typing StartMenu -nohook -open in shell cmd.
+reopen_menu() {
+  xdotool mousemove 300 200 click 1 2>/dev/null; sleep 1
+  xdotool type --delay 10 '"C:\Program Files\Open-Shell\StartMenu.exe" -nohook -open' 2>/dev/null
+  xdotool key Return 2>/dev/null; sleep 5
+  shot "openshell-menu-reopen-$1.png"
+}
+click_button() { # name x y
+  say "button_$1_click=$2,$3"
+  xdotool mousemove "$2" "$3" 2>/dev/null; sleep 2
+  shot "openshell-button-$1-hover.png"
+  xdotool click 1 2>/dev/null; sleep 6
+  shot "openshell-button-$1.png"
+  WINEDEBUG=-all timeout 20 "$WINE" tasklist >"$OUT/tasklist-$1.txt" 2>&1 || true
+  grep -i -E "explorer|control|notepad|cmd|startmenu|rundll|hh.exe|winhlp" "$OUT/tasklist-$1.txt" | tee -a "$OUT/counters.txt" || true
+  xdotool key Escape 2>/dev/null; sleep 1
+  reopen_menu "$1"
+}
+click_button documents 260 320
+click_button pictures 260 350
+click_button music 260 380
+click_button recent 260 420
+click_button computer 260 455
+click_button settings 260 490
+click_button controlpanel 260 525
+click_button help 260 615
+click_button run 260 645
 find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
 cat "$OUT/openshell-startuplog.txt" 2>/dev/null | tail -30
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true
