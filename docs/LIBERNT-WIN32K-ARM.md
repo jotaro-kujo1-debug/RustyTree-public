@@ -1,0 +1,64 @@
+# LiberNT win32k arm — StartMenu plug-in screenshot test
+
+2026-12-20. Minimal plug only, per Mikal: don't overdo it.
+Framing: Wine shell sucks, shell projects waiting on Wine don't
+get support, Wine lacks a Windows piece — this is a Rusty Wine
+fork tendril to LiberNT win32k answers, not a stock Wine shell
+replacement claim. Wine shell remains cleaner today fast.
+Genuine Microsoft win32k remains NK guest heart-backed.
+This arm is **membrane, not heart-backed**: LiberNT is
+ReactOS-derived, not genuine Windows.
+
+Credits: NekoNT GPL-3.0 (m0nnnna/NekoNT, vendored
+`donors/code/nekont`), LiberNT GPL-3.0 / ReactOS-inherited
+headers (pinned image nt10.0-043-2555, fetched at run time),
+Open-Shell 4.4.198 (Open-Shell/Open-Shell-Menu, fetched at run
+time). No Microsoft binaries in repo. Mesa/Vulkan: ntgpu path
+exists upstream; GPU bridge build skipped here (missing vulkan
+python `base_generator` in container), GDI present used.
+
+Harness: `scripts/libernt-win32k-startmenu.sh`
+(+ `scripts/libernt-advapi32-shim.c`). Builds NekoNT
+ntlayer/ntview-wl in scratch, makes LiberNT sysroot
+(`win32k.syms` present), extracts Open-Shell StartMenu.exe /
+StartMenuDLL.dll / StartMenuHelper64.dll / StartMenuL10N.ini /
+XP Luna skin into sysroot, screenshots under headless sway+grim.
+
+## Evidence (container, 2026-12-20)
+
+- LiberNT `cmd.exe /c ver` runs Linux userspace:
+  `Microsoft Windows [Version 10.0.19045.1]`, exit 0.
+- LiberNT `notepad.exe` paints a real window on Wayland via
+  LiberNT win32k + ntview-wl: `docs/proof/libernt-notepad-wayland.png`.
+- LiberNT shell itself, `explorer.exe`: window paints, then
+  ReactOS C++ assertion `::IsWindow(hWnd)`, `sdk\lib\atl\atlwin.h`
+  line 1210, Abort/Retry/Ignore:
+  `docs/proof/libernt-explorer-assert.png`.
+  `explorer11.exe`: no window painted (empty sway frame).
+- Open-Shell StartMenu first plug: import snap fails,
+  `Failed to snap ADVAPI32.dll!InitiateShutdownW for
+  StartMenuDLL.dll`, `NtRaiseHardError 0xc0000139`. Import audit:
+  that is the only missing named import across StartMenu.exe /
+  StartMenuDLL.dll / StartMenuHelper64.dll vs LiberNT DLLs
+  (rest are ordinal imports).
+- Shim landed: generated advapi32 forwarder (1,456 LiberNT
+  exports to `advapi32_real.dll`) + `InitiateShutdownW` stub
+  returning `ERROR_NOT_SUPPORTED`. Snap then passes, no fatal.
+- After shim, `StartMenu.exe -nohook -open` exits clean status 0
+  with no menu painted; `-settings` loops
+  `NtUserFindWindowEx(...) = 0` retrying — it is looking for the
+  Progman/Shell_TrayWnd shell window that LiberNT explorer never
+  creates because it asserts first.
+
+## Single highest blocker
+
+No Progman/Shell_TrayWnd: LiberNT explorer asserts
+`IsWindow(hWnd)` before creating the shell windows Open-Shell
+hooks/places against. StartMenu menu paint is **not proven**
+on this arm. Next step if pursued: fix/route around LiberNT
+explorer shell-window creation (or provide a minimal Progman/
+Shell_TrayWnd host window in the arm), then retest `-nohook -open`.
+
+Container build notes: glibc 2.39 headers lack `TRAP_PERF`
+enum (value 6) — scratch sed only, donor code unchanged.
+`/tmp` too small for LiberNT image; harness work dir on disk.
