@@ -131,6 +131,11 @@ run_shell() {
   # the taskbar short of the fullscreen window width.
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops' /v shell /t REG_SZ /d "$size" /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops' /v Default /t REG_SZ /d "$size" /f >/dev/null || true
+  # Dark olive desktop on every run, not install-only: white hurts
+  # his eyes. Wine light theme overrides Background, so disable it.
+  "$WINE" reg add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '58 74 38' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v Wallpaper /t REG_SZ /d '' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\ThemeManager' /v ThemeActive /t REG_SZ /d '0' /f >/dev/null || true
   "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 1
   echo "RustyTree shell $size fullscreen desktop; Start opens Open-Shell menu. Stop with: $0 stop"
   # No cmd keepalive and no auto-opened menu: the shell desktop
