@@ -80,6 +80,8 @@ unsafe extern "system" {
     fn DestroyWindow(hwnd: Handle) -> Bool;
     fn IsWindow(hwnd: Handle) -> Bool;
     fn ShowWindow(hwnd: Handle, cmd: i32) -> Bool;
+    fn PostMessageW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> Bool;
+    fn PeekMessageW(msg: *mut u8, hwnd: Handle, min: u32, max: u32, remove: u32) -> Bool;
     fn EnumDisplayMonitors(
         hdc: Handle,
         clip: *const Rect,
@@ -276,6 +278,26 @@ pub extern "C" fn mainCRTStartup() -> ! {
     ];
     let wrote_create = write_response_frame(CRESP, 0x1074,
         &[hwnd as u64, is_win as u64, 10, 10, 320, 200]);
+    // Message queue ownership start: post WM_USER+7 with
+    // correlation 7 in wparam to the real window, retrieve it
+    // from this thread's genuine win32k queue (PeekMessage
+    // PM_REMOVE). Guest thread owns queue; host token/correlation
+    // protocol is src/win32k_crossing.rs MessageQueueTable.
+    let posted = if hwnd.is_null() { 0 } else {
+        unsafe { PostMessageW(hwnd, 0x0407, 7, 0) } };
+    let mut msgbuf = [0u8; 48];
+    let got = if posted == 0 { 0 } else {
+        unsafe { PeekMessageW(msgbuf.as_mut_ptr(), hwnd, 0x0407, 0x0407, 1) } };
+    let q_msg = u32::from_le_bytes(msgbuf[8..12].try_into().unwrap()) as u64;
+    let q_w = u64::from_le_bytes(msgbuf[16..24].try_into().unwrap());
+    let q_l = u64::from_le_bytes(msgbuf[24..32].try_into().unwrap());
+    const QRESP: &[u16] = &[
+        0x5c,0x3f,0x3f,0x5c,0x43,0x3a,0x5c,0x6e,0x6b,0x5c,
+        0x63,0x72,0x6f,0x73,0x73,0x69,0x6e,0x67,0x2d,0x71,0x75,0x65,0x75,0x65,0x2d,
+        0x72,0x65,0x73,0x70,0x6f,0x6e,0x73,0x65,0x2e,0x62,0x69,0x6e,0,
+    ];
+    let wrote_queue = write_response_frame(QRESP, 0x1006,
+        &[hwnd as u64, posted as u64, got as u64, q_msg, q_w, q_l, q_w]);
     let destroyed = if hwnd.is_null() { 0 } else { unsafe { DestroyWindow(hwnd) } };
     let is_after = if hwnd.is_null() { 0 } else { unsafe { IsWindow(hwnd) } };
     const DRESP: &[u16] = &[
@@ -286,7 +308,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
     let wrote_destroy = write_response_frame(DRESP, 0x109a,
         &[hwnd as u64, destroyed as u64, is_after as u64]);
     // Handshake witness: session + service + count, plain text.
-    let mut hs = [0u8; 192];
+    let mut hs = [0u8; 256];
     let prefix = b"NKAGENT session=";
     hs[..prefix.len()].copy_from_slice(prefix);
     let mut at = prefix.len();
@@ -313,6 +335,14 @@ pub extern "C" fn mainCRTStartup() -> ! {
     let tail2 = b" is_after=";
     hs[at..at + tail2.len()].copy_from_slice(tail2); at += tail2.len();
     hs[at] = if is_after != 0 { b'1' } else { b'0' }; at += 1;
+    let qt = b" queue=0x1006 posted=";
+    hs[at..at + qt.len()].copy_from_slice(qt); at += qt.len();
+    hs[at] = if posted != 0 { b'1' } else { b'0' }; at += 1;
+    let qt2 = b" got=";
+    hs[at..at + qt2.len()].copy_from_slice(qt2); at += qt2.len();
+    hs[at] = if got != 0 { b'1' } else { b'0' }; at += 1;
+    let qt3 = b" msg=0x407 corr=7";
+    hs[at..at + qt3.len()].copy_from_slice(qt3); at += qt3.len();
     hs[at] = b'\n';
     at += 1;
     const HS: &[u16] = &[
@@ -335,7 +365,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
         let proc = unsafe { *(info.as_ptr() as *const Handle) };
         unsafe { WaitForSingleObject(proc, 0xFFFF_FFFF) };
     }
-    let status = if wrote && wrote_hs && wrote_create && wrote_destroy && !hwnd.is_null() && destroyed != 0 && is_after == 0 { 0 } else { 0xC000_0001u32 as i32 };
+    let status = if wrote && wrote_hs && wrote_create && wrote_destroy && wrote_queue && posted != 0 && got != 0 && q_msg == 0x407 && q_w == 7 && !hwnd.is_null() && destroyed != 0 && is_after == 0 { 0 } else { 0xC000_0001u32 as i32 };
     unsafe { NtTerminateProcess(-1isize as Handle, status) };
     loop {}
 }

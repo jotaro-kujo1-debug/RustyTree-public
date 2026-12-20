@@ -392,3 +392,31 @@ client MONITOR 0 0 1280 800, WINDOW hwnd=0x10016
 is_window=1 rect=10,10,320x200, DESTROYED destroyed=1
 is_after=0, window_ok=1. Real window created+destroyed by
 genuine win32k in NK Session 1.
+
+## Live channel + queue ownership (2026-12-19)
+Allowlist adds NtUserPostMessage 0x100f, NtUserGetMessage
+0x1006, NtUserPeekMessage 0x1001. MessageQueueTable:
+QueueToken{id,generation}, owner thread, broker-issued
+monotonic correlation, FIFO get, peek non-consuming, drop
+bumps generation, wrong owner/stale fails closed, counters.
+Guest nkagent posts WM_USER+7 corr=7 to real window, retrieves
+via PeekMessage PM_REMOVE from genuine win32k queue, writes
+crossing-queue-response.bin values=[hwnd,posted,got,msg,
+wparam,lparam,corr], handshake queue fields.
+Live transport host-side: scripts/win32k-live-bridge.py TCP
+length-prefixed NKVC, Wine win32u crossing client supports
+RUSTYTREE_WIN32K_CROSSING_TCP (monitors/create/destroy/post/
+get, env-gated CREATE=1, fail closed). Guest leg still
+file-witness: NK gui scenario has no virtio-serial/net device
+for guest user mode (COM1 kernel tracing only) — exact
+blocker, not hidden. TCP replaces unix-datagram serving so
+Wine probe consumes guest frames live in same workflow run.
+Wine probe scripts/win32k-wine-probe.c: EnumDisplayMonitors,
+CreateWindowEx STATIC 320x200, PostMessage, GetMessage,
+DestroyWindow, PROBE lines. Membrane local smoke (synthetic
+frames, Xvfb): MONITOR 0 0 1280 800, WINDOW hwnd=0x10016,
+QUEUE got=1 msg=0x407 corr=7, ok=1; bridge served
+0x104a/0x1074/0x100f/0x1006/0x109a session=1. Heart-backed
+proof is stitch workflow run with guest frames + probe same
+run. Note unix wchar_t is 4 bytes: class compare must be
+UTF-16 bytes, L"STATIC" never matches.

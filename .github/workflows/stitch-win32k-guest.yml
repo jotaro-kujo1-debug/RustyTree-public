@@ -1,5 +1,5 @@
 name: stitch-win32k-guest
-# Stitch guest leg: NK Session 1 agent answers 0x104a + 0x1074/0x109a
+# Stitch guest leg: NK Session 1 agent answers 0x104a + 0x1074/0x109a + queue 0x100f/0x1006
 # from genuine win32k, frame extracted from guest disk, served by
 # bridge, asserted by host client. Own code only; eval ISO/WIM
 # downloaded on runner (pinned in NK oracle.py), never committed.
@@ -41,7 +41,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 ovmf mtools \
-            dosfstools wimtools p7zip-full > /dev/null
+            dosfstools wimtools p7zip-full gcc-mingw-w64 flex bison \
+            libx11-dev libxext-dev libfreetype-dev xvfb > /dev/null
           python3 scripts/nk-extracted-from-iso.py /tmp/nk
           find ~/.cache/nk/extracted -type f | wc -l
       - name: Stage nkagent into gui image (patch NK fatdisk)
@@ -80,12 +81,13 @@ jobs:
           mcopy -i "$img@@$off" ::nk/crossing-handshake.txt /tmp/crossing-handshake.txt
           mcopy -i "$img@@$off" ::nk/crossing-create-response.bin /tmp/crossing-create-response.bin
           mcopy -i "$img@@$off" ::nk/crossing-destroy-response.bin /tmp/crossing-destroy-response.bin
+          mcopy -i "$img@@$off" ::nk/crossing-queue-response.bin /tmp/crossing-queue-response.bin
           cat /tmp/crossing-handshake.txt
           grep -q "session=1 service=0x104a" /tmp/crossing-handshake.txt
-          grep -Eq "create=0x1074 hwnd=0x[1-9a-f][0-9a-f]* destroy=0x109a destroyed=1 is_after=0" /tmp/crossing-handshake.txt
+          grep -Eq "create=0x1074 hwnd=0x[1-9a-f][0-9a-f]* destroy=0x109a destroyed=1 is_after=0 queue=0x1006 posted=1 got=1 msg=0x407 corr=7" /tmp/crossing-handshake.txt
           python3 scripts/win32k-crossing-bridge.py /tmp/crossing.sock \
             /tmp/crossing-response.bin /tmp/crossing-create-response.bin \
-            /tmp/crossing-destroy-response.bin > /tmp/bridge.log 2>&1 &
+            /tmp/crossing-queue-response.bin /tmp/crossing-destroy-response.bin > /tmp/bridge.log 2>&1 &
           sleep 1
           python3 scripts/win32k-crossing-client.py /tmp/crossing.sock 1 \
             | tee /tmp/client.log
@@ -94,10 +96,67 @@ jobs:
           grep -E "^WINDOW hwnd=0x[1-9a-f]" /tmp/client.log
           grep -E "^DESTROYED .*destroyed=1 is_after=0" /tmp/client.log
           grep -q "window_ok=1" /tmp/client.log
+          grep -E "^QUEUE .*posted=1 got=1 msg=0x407 corr=7" /tmp/client.log
+          grep -q "queue_ok=1" /tmp/client.log
+          grep -q "service=0x1006 session=1" /tmp/bridge.log
           cat /tmp/bridge.log
           grep -q "served=1 service=0x104a session=1" /tmp/bridge.log
           grep -q "service=0x1074 session=1" /tmp/bridge.log
           grep -q "service=0x109a session=1" /tmp/bridge.log
+
+      - name: Fetch + patch Wine for live probe (same run)
+        run: |
+          curl -sL https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz -o /tmp/wine.tar.xz
+          tar xf /tmp/wine.tar.xz -C /tmp
+          cd /tmp/wine-12.0-rc2
+          git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base
+          git apply "$GITHUB_WORKSPACE/patches/wine-12.0-rc2-nkom.patch"
+          grep -rl '/home/hatch/workspace/rustytree-gh' dlls server | xargs -r sed -i "s|/home/hatch/workspace/rustytree-gh|$GITHUB_WORKSPACE|g" || true
+      - uses: actions/cache/restore@v4
+        id: winecrosscache
+        with:
+          path: wine-cross-build
+          key: wine12rc2-crossing-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1-x11
+      - name: Build Wine crossing subset (X11 for probe)
+        if: steps.winecrosscache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p wine-cross-build && cd wine-cross-build
+          /tmp/wine-12.0-rc2/configure --enable-win64 --without-freetype \
+            --without-fontconfig --without-alsa --without-pulse --without-oss \
+            --without-cups --without-gstreamer --without-vulkan --without-opengl \
+            --without-wayland --without-sdl --without-udev --without-dbus \
+            --without-sane --without-v4l2 --without-pcap --without-krb5 \
+            --without-capi --without-gphoto > configure.log 2>&1 || { tail -50 configure.log; exit 1; }
+          make -j"$(nproc)" > build.log 2>&1 || { tail -50 build.log; exit 1; }
+      - name: Save Wine crossing cache
+        if: steps.winecrosscache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: wine-cross-build
+          key: wine12rc2-crossing-${{ hashFiles('patches/wine-12.0-rc2-nkom.patch') }}-v1-x11
+      - name: Live TCP bridge + Wine probe consuming guest frames (same run)
+        run: |
+          set -o pipefail
+          x86_64-w64-mingw32-gcc -O2 -o /tmp/win32k-wine-probe.exe scripts/win32k-wine-probe.c -luser32
+          python3 scripts/win32k-live-bridge.py 19876 /tmp/crossing-response.bin \
+            /tmp/crossing-create-response.bin /tmp/crossing-queue-response.bin \
+            /tmp/crossing-destroy-response.bin > /tmp/live-bridge.log 2>&1 &
+          sleep 1
+          export WINEPREFIX="$GITHUB_WORKSPACE/probe-prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="
+          timeout 120 xvfb-run -a ./wine-cross-build/loader/wine wineboot --init > /tmp/wineboot.log 2>&1 || true
+          ./wine-cross-build/server/wineserver -k || true; sleep 2
+          export RUSTYTREE_WIN32K_CROSSING_CREATE=1 RUSTYTREE_WIN32K_CROSSING_TCP=127.0.0.1:19876
+          timeout 60 xvfb-run -a ./wine-cross-build/loader/wine /tmp/win32k-wine-probe.exe 2>&1 | tee /tmp/probe.log
+          grep -E "^PROBE MONITOR " /tmp/probe.log
+          grep -E "^PROBE WINDOW hwnd=0x[1-9a-f]" /tmp/probe.log
+          grep -q "PROBE QUEUE got=1 msg=0x407 corr=7" /tmp/probe.log
+          grep -q "PROBE ok=1" /tmp/probe.log
+          cat /tmp/live-bridge.log
+          grep -q "service=0x104a session=1" /tmp/live-bridge.log
+          grep -q "service=0x1074 session=1" /tmp/live-bridge.log
+          grep -q "service=0x100f session=1" /tmp/live-bridge.log
+          grep -q "service=0x1006 session=1" /tmp/live-bridge.log
+          grep -q "service=0x109a session=1" /tmp/live-bridge.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -105,6 +164,8 @@ jobs:
           path: |
             /tmp/guest.log
             /tmp/bridge.log
+            /tmp/live-bridge.log
+            /tmp/probe.log
             /tmp/client.log
             /tmp/crossing-handshake.txt
             /tmp/nk/target/qemu/**/serial.log

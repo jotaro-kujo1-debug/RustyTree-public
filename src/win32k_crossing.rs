@@ -32,10 +32,16 @@ pub const CROSSING_ALLOWLIST: &[(u32, &str, u32)] = &[
     (0x104a, "NtUserEnumDisplayMonitors", 0),
     (0x1074, "NtUserCreateWindowEx", 0),
     (0x109a, "NtUserDestroyWindow", 0),
+    (0x100f, "NtUserPostMessage", 0),
+    (0x1006, "NtUserGetMessage", 0),
+    (0x1001, "NtUserPeekMessage", 0),
 ];
 pub const SVC_ENUM_DISPLAY_MONITORS: u32 = 0x104a;
 pub const SVC_CREATE_WINDOW_EX: u32 = 0x1074;
 pub const SVC_DESTROY_WINDOW: u32 = 0x109a;
+pub const SVC_POST_MESSAGE: u32 = 0x100f;
+pub const SVC_GET_MESSAGE: u32 = 0x1006;
+pub const SVC_PEEK_MESSAGE: u32 = 0x1001;
 
 pub fn crossing_allowed(service: u32) -> bool {
     CROSSING_ALLOWLIST.iter().any(|(n, _, _)| *n == service)
@@ -448,6 +454,120 @@ pub fn handle_window_bridge_request(
     }
 }
 
+/// Message queue ownership (stitch next slice): guest thread
+/// owns the queue, broker owns synchronization + identity.
+/// Host never sees guest queue pointer; QueueToken{id,
+/// generation} + owner thread id + correlation id per posted
+/// message. Stale generation / wrong owner / reused
+/// correlation fails closed. Destroying the window drops the
+/// queue and bumps generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueueToken { pub id: u64, pub generation: u64 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedMessage {
+    pub hwnd_token: HwndToken,
+    pub message: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub correlation: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct MessageQueueTable {
+    queues: HashMap<u64, (u64, u64, Vec<QueuedMessage>, u64)>,
+    // id -> (owner_thread, generation, fifo, next_correlation)
+    next_id: u64,
+    pub posted: u64,
+    pub delivered: u64,
+    pub rejected: u64,
+}
+
+impl MessageQueueTable {
+    pub fn bind_queue(&mut self, owner_thread: u64) -> Result<QueueToken, CrossingError> {
+        if owner_thread == 0 { self.rejected += 1; return Err(CrossingError::Malformed); }
+        self.next_id += 1;
+        let token = QueueToken { id: self.next_id, generation: 1 };
+        self.queues.insert(token.id, (owner_thread, 1, Vec::new(), 1));
+        Ok(token)
+    }
+    fn live(&mut self, token: QueueToken, owner_thread: u64)
+        -> Option<&mut (u64, u64, Vec<QueuedMessage>, u64)> {
+        match self.queues.get_mut(&token.id) {
+            Some(q) if q.1 == token.generation && q.0 == owner_thread => Some(q),
+            _ => None,
+        }
+    }
+    /// Post: correlation is broker-issued monotonic per queue,
+    /// never caller-chosen, so a replayed correlation cannot
+    /// alias a live message.
+    pub fn post(&mut self, token: QueueToken, owner_thread: u64,
+                hwnd_token: HwndToken, message: u32,
+                wparam: u64, lparam: u64) -> Result<u64, CrossingError> {
+        let q = match self.live(token, owner_thread) {
+            Some(q) => q,
+            None => { self.rejected += 1; return Err(CrossingError::Malformed); }
+        };
+        let correlation = q.3; q.3 += 1;
+        q.2.push(QueuedMessage { hwnd_token, message, wparam, lparam, correlation });
+        self.posted += 1;
+        Ok(correlation)
+    }
+    /// Get: FIFO pop, only by owning thread with live token.
+    pub fn get(&mut self, token: QueueToken, owner_thread: u64)
+        -> Result<Option<QueuedMessage>, CrossingError> {
+        let q = match self.live(token, owner_thread) {
+            Some(q) => q,
+            None => { self.rejected += 1; return Err(CrossingError::Malformed); }
+        };
+        if q.2.is_empty() { return Ok(None); }
+        let m = q.2.remove(0);
+        self.delivered += 1;
+        Ok(Some(m))
+    }
+    pub fn peek(&mut self, token: QueueToken, owner_thread: u64)
+        -> Result<Option<QueuedMessage>, CrossingError> {
+        let q = match self.live(token, owner_thread) {
+            Some(q) => q,
+            None => { self.rejected += 1; return Err(CrossingError::Malformed); }
+        };
+        Ok(q.2.first().copied())
+    }
+    pub fn drop_queue(&mut self, token: QueueToken, owner_thread: u64) -> bool {
+        match self.live(token, owner_thread) {
+            Some(q) => { q.1 += 1; q.2.clear(); true }
+            None => { self.rejected += 1; false }
+        }
+    }
+    pub fn depth(&self, token: QueueToken) -> Option<usize> {
+        self.queues.get(&token.id)
+            .filter(|q| q.1 == token.generation).map(|q| q.2.len())
+    }
+}
+
+/// Guest queue answer contract: values=[guest_hwnd, posted,
+/// got, message, wparam, lparam, correlation]. Posted and got
+/// must be nonzero and message/correlation must match what
+/// the host asked the guest to post (WM_USER+7, correlation
+/// carried in wparam by nkagent).
+pub fn queue_from_response(resp: &Win32kResponse, expect_hwnd: u64,
+                           expect_message: u64, expect_correlation: u64)
+    -> Result<QueuedMessage, CrossingError> {
+    if resp.service != SVC_GET_MESSAGE || resp.values.len() != 7
+        || resp.values[0] != expect_hwnd || resp.values[1] == 0
+        || resp.values[2] == 0 || resp.values[3] != expect_message
+        || resp.values[6] != expect_correlation {
+        return Err(CrossingError::Malformed);
+    }
+    Ok(QueuedMessage {
+        hwnd_token: HwndToken { id: 0, generation: 0 },
+        message: resp.values[3] as u32,
+        wparam: resp.values[4],
+        lparam: resp.values[5],
+        correlation: resp.values[6],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +578,9 @@ mod tests {
         assert!(crossing_allowed(0x104a)); // NtUserEnumDisplayMonitors
         assert!(crossing_allowed(0x1074)); // NtUserCreateWindowEx
         assert!(crossing_allowed(0x109a)); // NtUserDestroyWindow
+        assert!(crossing_allowed(0x100f)); // NtUserPostMessage
+        assert!(crossing_allowed(0x1006)); // NtUserGetMessage
+        assert!(crossing_allowed(0x1001)); // NtUserPeekMessage
         assert!(!crossing_allowed(0x1015)); // NtUserCallMsgFilter, not Create
         assert_eq!(
             Win32kRequest::new(0x104a, 0, vec![]),
@@ -705,5 +828,47 @@ mod tests {
         m.unbind_wine(0x10062);
         assert_eq!(m.guest(0x10062), None);
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn queue_ownership_token_correlation_lifecycle() {
+        let mut qt = MessageQueueTable::default();
+        let hw = HwndToken { id: 1, generation: 1 };
+        assert!(qt.bind_queue(0).is_err());
+        let tok = qt.bind_queue(4242).unwrap();
+        let c1 = qt.post(tok, 4242, hw, 0x407, 11, 22).unwrap();
+        let c2 = qt.post(tok, 4242, hw, 0x408, 33, 44).unwrap();
+        assert!(c2 > c1);
+        assert_eq!(qt.depth(tok), Some(2));
+        // Wrong owner cannot post or get.
+        assert!(qt.post(tok, 9999, hw, 0x407, 0, 0).is_err());
+        assert!(qt.get(tok, 9999).is_err());
+        // Peek does not consume; get is FIFO with correlation.
+        assert_eq!(qt.peek(tok, 4242).unwrap().unwrap().correlation, c1);
+        let m = qt.get(tok, 4242).unwrap().unwrap();
+        assert_eq!((m.message, m.wparam, m.lparam, m.correlation), (0x407, 11, 22, c1));
+        assert_eq!(qt.get(tok, 4242).unwrap().unwrap().correlation, c2);
+        assert_eq!(qt.get(tok, 4242).unwrap(), None);
+        assert_eq!((qt.posted, qt.delivered), (2, 2));
+        // Drop bumps generation: stale token fails closed.
+        assert!(qt.drop_queue(tok, 4242));
+        assert!(qt.post(tok, 4242, hw, 0x407, 0, 0).is_err());
+        assert!(qt.get(tok, 4242).is_err());
+        assert_eq!(qt.depth(tok), None);
+        assert!(qt.rejected >= 4);
+    }
+
+    #[test]
+    fn queue_guest_response_contract() {
+        let resp = Win32kResponse { service: 0x1006, status: 1,
+            values: vec![0x10016, 1, 1, 0x407, 7, 0, 7] };
+        let m = queue_from_response(&resp, 0x10016, 0x407, 7).unwrap();
+        assert_eq!((m.message, m.correlation), (0x407, 7));
+        // Wrong hwnd / correlation / not-got fail closed.
+        assert!(queue_from_response(&resp, 0x999, 0x407, 7).is_err());
+        assert!(queue_from_response(&resp, 0x10016, 0x407, 8).is_err());
+        let bad = Win32kResponse { service: 0x1006, status: 0,
+            values: vec![0x10016, 1, 0, 0x407, 7, 0, 7] };
+        assert!(queue_from_response(&bad, 0x10016, 0x407, 7).is_err());
     }
 }

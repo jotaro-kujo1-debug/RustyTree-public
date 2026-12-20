@@ -59,6 +59,15 @@ def main() -> int:
     print(f"WINDOW hwnd=0x{hwnd:x} is_window={is_win} rect={x},{y},{w}x{h}")
     if svc != 0x1074 or hwnd == 0 or is_win == 0 or w == 0 or h == 0:
         return 1
+    try:
+        svc, status, vals = request(0x1006, [hwnd])
+        qhwnd, posted, got, qmsg, qw, ql, corr = vals
+        print(f"QUEUE hwnd=0x{qhwnd:x} posted={posted} got={got} msg=0x{qmsg:x} corr={corr}")
+        if svc != 0x1006 or qhwnd != hwnd or not posted or not got or qmsg != 0x407 or corr != 7:
+            return 1
+        print("client: queue_ok=1")
+    except socket.timeout:
+        print("client: no queue frame served")
     svc, status, vals = request(0x109a, [hwnd])
     dhwnd, destroyed, is_after = vals
     print(f"DESTROYED hwnd=0x{dhwnd:x} destroyed={destroyed} is_after={is_after}")

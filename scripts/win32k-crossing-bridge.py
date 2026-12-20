@@ -22,6 +22,7 @@ def main() -> int:
     if 0x104a in frames:
         count = struct.unpack_from("<Q", frames[0x104a], 36)[0]
         print(f"bridge: guest frame monitors={count}", flush=True)
+    if 0x1006 in frames: frames[0x100f] = frames[0x1006]  # post alias
     destroy_hwnd = None
     if 0x109a in frames:
         destroy_hwnd = struct.unpack_from("<Q", frames[0x109a], 36)[0]
