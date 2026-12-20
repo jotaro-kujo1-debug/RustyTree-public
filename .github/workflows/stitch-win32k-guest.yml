@@ -75,6 +75,7 @@ jobs:
           )
           echo "fat offset=$off"
           mdir -i "$img@@$off" ::nk
+          mcopy -i "$img@@$off" ::nk/agent-stage.txt /tmp/agent-stage.txt 2>/dev/null && cat /tmp/agent-stage.txt || echo "no agent-stage witness"
           mcopy -i "$img@@$off" ::nk/crossing-response.bin /tmp/crossing-response.bin
           mcopy -i "$img@@$off" ::nk/crossing-handshake.txt /tmp/crossing-handshake.txt
           cat /tmp/crossing-handshake.txt

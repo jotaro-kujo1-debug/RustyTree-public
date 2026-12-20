@@ -193,6 +193,11 @@ pub extern "C" fn mainCRTStartup() -> ! {
         unsafe { NtTerminateProcess(-1isize as Handle, 0xC000_0022u32 as i32) };
         loop {}
     }
+    const STAGE: &[u16] = &[0x5c,0x3f,0x3f,0x5c,0x43,0x3a,0x5c,0x6e,0x6b,0x5c,0x61,0x67,0x65,0x6e,0x74,0x2d,0x73,0x74,0x61,0x67,0x65,0x2e,0x74,0x78,0x74,0];
+    let mut stage = [0u8; 32];
+    stage[..16].copy_from_slice(b"NKAGENT stage=s1");
+    stage[16] = b'0' + (session % 10) as u8; stage[17] = b'\n';
+    write_file(STAGE, &stage[..18]);
     let ok = unsafe { EnumDisplayMonitors(core::ptr::null_mut(), core::ptr::null(), enum_proc, 0) };
     let count = unsafe { COUNT };
     if ok == 0 || count == 0 {

@@ -21,16 +21,17 @@ new = (
     '            copies.append((nkgui, "::Windows/System32/nkgui.exe"))\n'
     '            copies.append((nkgui, "::Windows/System32/wininit.exe"))\n'
     '            copies.append((agent, "::Windows/System32/nkagent.exe"))\n'
+    '            copies.append((nkgui, "::Windows/System32/nkgui-real.exe"))\n'
     '            dirs.append("::nk")'
 )
 assert old in s, "fatdisk staging shape changed"
 p.write_text(s.replace(old, new))
 reg = p.parent.parent / "fixtures/registry-win32-gui.txt"
 r = reg.read_text()
-old_r = 'value Shell sz "cmd.exe"'
-assert old_r in r, "Shell shape changed"
-reg.write_text(r.replace(old_r, 'value Shell sz "C:\\\\Windows\\\\System32\\\\nkagent.exe"'))
-print("fatdisk patched: nkagent staged via Shell, nkgui genuine")
+old_r = 'value CmdLine sz "C:\\\\Windows\\\\System32\\\\nkgui.exe --session1"'
+assert old_r in r, "CmdLine shape changed"
+reg.write_text(r.replace(old_r, 'value CmdLine sz "C:\\\\Windows\\\\System32\\\\nkagent.exe"'))
+print("fatdisk patched: nkagent staged via CmdLine, nkgui genuine")
 
 bt = p.parent / "boot_test.py"
 b = bt.read_text()
