@@ -62,7 +62,15 @@ Proven, real frames, translator-on-Wine 12.0-rc2, Neko local:
 
 - Shell desktop + taskbar + Start (RustyTree logo) + cmd banner
   `Microsoft Windows 10.0.19045` + prompt, session-1 token, same run.
-- Open-Shell install + classic menu paint (above).
+- Open-Shell install + XP Luna classic menu paint (above).
+- Menu destinations paint, Actions runs 50568945797/50570006972,
+  screenshot each in docs/proof/: Pictures, My Computer (C:/Z:
+  drives), Control Panel (applets listed), Run dialog, Music
+  via Run shell:My Music, Help folder, Recent submenu,
+  Shut Down submenu; Shut Down ends the Wine session (host
+  untouched). Root fixes in Wine patch: Folder DDE ViewFolder,
+  explorer ::{CLSID} root, shell: protocol + Run dialog,
+  CMF_DEFAULTONLY default verb, IAppVisibility.
 - RSI Launcher 2.19.2 NSIS EXE installs and runs where stock Wine
   fails (differential PASS, `docs/INSTALLER-PROOF-EXE.md`); clean
   installer exit not claimed.
@@ -72,22 +80,15 @@ Proven, real frames, translator-on-Wine 12.0-rc2, Neko local:
 
 Not proven yet, plainly:
 
-- Menu buttons: click test run 50561181289 — Control Panel submenu
-  and Recent (empty) paint; Documents/Pictures/Music/Computer/
-  Settings/Help/Run destinations did not paint windows in that run.
-  Menu paints; destinations are next. Search finding (en/ja/de/fr/
-  es/zh/ko/ru): Wine `explorer.exe` folder view is `winefile`
-  (`explorer /root,object` calls it), so destinations should route
-  to winefile windows inside the shell desktop.
-- RetroBar XP taskbar + XP Luna menu: seeded in script, proof runs
-  50562028912/50562964114 completed, .NET 10 Desktop Runtime
-  installed and loaded, but RetroBar exited and no XP taskbar/menu
-  painted. Not claimed. Search findings: RetroBar is WPF/
-  ManagedShell (Apache-2.0); WPF on Wine often needs GDI renderer
-  (`HKCU\Software\Wine\Direct3D renderer=gdi`), wine-mono present
-  before .NET Desktop Runtime, and .NET 10 WPF has Wine casting
-  bugs (Wine bug 59041) that .NET 9 does not — try .NET 9/8 Desktop
-  Runtime + GDI renderer next.
+- Documents menu click and Settings submenu still do not paint
+  a window in Luna style (double-folder item / submenu does not
+  expand); shell:Personal destination itself works.
+- RetroBar XP taskbar: NOT proven. XP Luna menu paints.
+  RetroBar 1.22 needs .NET 10 (Wine bug 59041 breaks .NET 10
+  WPF); RetroBar 1.21.32 on .NET 6 + wine-mono + GDI gets past
+  IAppVisibility (implemented in shell32) then FailFasts in WPF
+  HwndSource.SetLayoutSize, runs 50567900604/50568945797/
+  50570006972. Wine explorer taskbar remains.
 - Start-button intercept (hooked phase still opens Wine menu;
   `-nohook -open` is the proven path), rich Programs shortcuts,
   guest SAM/LSA/profile truth (Unbound until bound; `user.reg` is a

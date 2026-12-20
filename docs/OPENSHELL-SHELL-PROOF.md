@@ -122,3 +122,112 @@ not captured (timing: Wine Start menu in frame). Screenshot
 docs/proof/openshell-xp-retrobar-attempt-wine12.png. NOT proven.
 Next: capture RetroBar crash reason (WPF/AppBar), fix script timing
 so nohook menu is in frame before clicks.
+
+## Destinations paint + XP Luna (2026-12-19 evening, runs 50565402602, 50566549956, 50567900604, 50568945797, 50570006972)
+
+Translator-on-Wine 12.0-rc2, Neko local, not heart-backed, no VM
+runtime, no membrane, no new seam. Public Actions, screenshot per
+destination, XP Luna classic menu (MenuStyle=1, SkinC1/C2 XP Luna).
+
+Root causes fixed in patches/wine-12.0-rc2-nkom.patch:
+1. Folder DDE: wine.inf Folder/Directory open had ddeexec
+   ViewFolder, application Folders, no command, no topic;
+   shlexec dde_connect defaulted topic System, shell32 DDE
+   requires topic Shell, Shell topic unhandled, and dde_connect
+   reported success anyway so explorer fallback never ran.
+   Fix: open command + ddeexec topic Shell in wine.inf,
+   SHELL_OnExecute ViewFolder/ExploreFolder in dlls/shell32/dde.c.
+2. Virtual CLSID explorer root: explorer.exe ::{CLSID} mangled by
+   GetFullPathNameW / ShellExecute fallback. Fix in
+   programs/explorer/explorer.c: ::{CLSID} and shell:::{CLSID}
+   roots open as-is, shell:<name> delegates to shell32.
+3. No shell: protocol in shell32. Fix execute_shell_protocol in
+   dlls/shell32/shlexec.c: shell:Personal/My Pictures/My Music/
+   Downloads/Desktop/Recent/Startup/Programs/AppData/Fonts/
+   Windows/System/ProgramFiles etc, shell:MyComputerFolder/
+   ControlPanelFolder/PrintersFolder/RecycleBinFolder via
+   ::{CLSID}, shell:::{2559a1f3-...} Run dialog hosted by
+   rundll32 shell32.dll,RunDlg_RunDLLW (new export, dialogs.c).
+4. IShellDispatch FileRun/Help/ControlPanelItem were E_NOTIMPL.
+   FileRun launches Run dialog, Help opens %WINDIR%\Help in
+   explorer (hh.exe alone launches and exits unpainted),
+   ControlPanelItem via cplopen/control.exe.
+5. ItemMenu_InvokeCommand string verb "open" unhandled
+   (shlview_cmenu.c); added open/explore -> execute_verb.
+6. ItemMenu_QueryContextMenu CMF_DEFAULTONLY inserted nothing,
+   so Open-Shell ACTIVATE_EXECUTE GetMenuDefaultItem found no
+   default verb and never invoked. Fix: default verb inserted
+   under CMF_DEFAULTONLY. CLSID filetype open -> explorer
+   ::{guid}; wine.inf shell\open\command for My Computer
+   {20D04FE0-...}, Control Panel {21EC2020-...}, All Control
+   Panel Items {26EE0668-...}.
+7. InitiateShutdown was ERROR_CALL_NOT_IMPLEMENTED stub;
+   local shutdown now ends the Wine session via ExitWindowsEx
+   (wineboot --end-session), host never shut down. Remote
+   shutdown still honest ERROR_CALL_NOT_IMPLEMENTED.
+   IShellDispatch ShutdownWindows likewise ends Wine session.
+   SetSuspendState remains Wine stub (Sleep no-op).
+
+Button truth, run 50568945797 + 50570006972 screenshots:
+- Documents: BROKEN. Click leaves Luna menu open, no window
+  (double-folder user+common item; submenu does not expand).
+  shell:Personal destination itself paints locally.
+- Pictures: WORKS. Pictures explorer window, Screenshots folder.
+  docs/proof/openshell-pictures-wine12.png
+- Music: no Music item in classic Luna menu; via Run dialog
+  shell:My Music WORKS, Music explorer window.
+  docs/proof/openshell-music-wine12.png
+- My Computer: WORKS. Control Panel, (C:) 144 GB, (Z:) drives.
+  docs/proof/openshell-mycomputer-wine12.png
+- Control Panel click: WORKS. Game Controllers, Internet
+  Settings, Display Settings, Add/Remove Programs applets.
+  docs/proof/openshell-controlpanel-wine12.png
+  Hover submenu does not expand in Luna style; Add/Remove
+  submenu click no window.
+- Settings: click no window, hover submenu does not expand
+  in Luna style. BROKEN as destination (Open-Shell settings
+  dialog itself painted in hooked phase, earlier proof).
+- Recent: hover submenu paints (Empty). Works as submenu.
+- Help and Support: WORKS run 50570006972, Help folder window.
+  docs/proof/openshell-help-wine12.png
+- Run...: WORKS. Run dialog, Open combo, OK/Cancel/Browse.
+  docs/proof/openshell-run-wine12.png
+- Shut Down submenu: paints Switch user/Log off/Lock/Sleep/
+  Hibernate/Restart/Shut down.
+  docs/proof/openshell-shutdown-submenu-wine12.png
+  Sleep click: session stays alive, no-op stub, honest.
+  Shut Down click: Wine shell session ends, black frame,
+  host untouched. WORKS as session end.
+- XP Luna menu: PAINTS, blue classic two-column.
+  docs/proof/openshell-xp-luna-wine12.png
+
+RetroBar: NOT proven, exact blocker chain:
+- v1.22.122 requires Microsoft.NETCore.App 10.0.0 (run
+  50565402602 direct log: only 9.0.23 found, download dialog).
+  Search: RetroBar 1.22 migrated .NET 6 -> .NET 10 on Win10+
+  (ntcompatible.com/story/retrobar-122-released-net-10-upgrade,
+  techspot.com/downloads/7933-retrobar.html). .NET 10 WPF has
+  Wine bug 59041 casting break, so 1.22 is wrong pin for Wine.
+- v1.21.32 portable 64-bit targets net6.0 (runtimeconfig in
+  single-file exe: Microsoft.WindowsDesktop.App 6.0.0).
+  wine-mono 11.3.0 (Wine 12 MONO_VERSION, dl.winehq.org/
+  wine/wine-mono/11.3.0/wine-mono-11.3.0-x86.msi) installed
+  first, then .NET 6 Desktop Runtime, GDI renderer seed,
+  Avalon DisableHWAcceleration=1, LogPixels=96.
+- Run 50566549956: RetroBar .NET 6 crashed in ManagedShell
+  AppVisibilityHelper, COM CLSID {7E5FE3D9-985F-4908-91F9-
+  EE19F9FD1514} REGDB_E_CLASSNOTREG. Search: that CLSID is
+  AppVisibility, IID IAppVisibility {2246EA2D-CAEA-4444-A3C4-
+  6DE827E44313}, GetAppVisibilityOnMonitor/IsLauncherVisible/
+  Advise/Unadvise (autoitscript.com/forum/topic/141876).
+  Fix: IAppVisibility implemented in shell32 (shellole.c,
+  shell32_classes.idl coclass), reports MAV_NO_APP_VISIBLE,
+  launcher hidden, events never fire in Wine shell.
+- Runs 50567900604/50568945797/50570006972: RetroBar gets past
+  AppVisibility into WPF Window.Show/openTaskbar, then
+  Environment.FailFast in HwndSource.SetLayoutSize
+  (MS.Internal.Invariant.FailFast), process terminates, no
+  XP taskbar paints. Software rendering + DPI seeds did not
+  change it. That is the current RetroBar blocker; 3 attempts
+  on this wall, stopped per rule. XP Luna menu paints without
+  RetroBar; Wine explorer taskbar remains the taskbar.
