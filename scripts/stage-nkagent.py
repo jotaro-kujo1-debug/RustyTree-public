@@ -27,10 +27,10 @@ assert old in s, "fatdisk staging shape changed"
 p.write_text(s.replace(old, new))
 reg = p.parent.parent / "fixtures/registry-win32-gui.txt"
 r = reg.read_text()
-old_r = 'value Userinit sz "C:\\\\Windows\\\\System32\\\\nkgui.exe --session1"'
-assert old_r in r, "Userinit shape changed"
-reg.write_text(r.replace(old_r, 'value Userinit sz "C:\\\\Windows\\\\System32\\\\nkagent.exe"'))
-print("fatdisk patched: nkagent staged via Userinit, nkgui genuine")
+old_r = 'value Shell sz "cmd.exe"'
+assert old_r in r, "Shell shape changed"
+reg.write_text(r.replace(old_r, 'value Shell sz "C:\\\\Windows\\\\System32\\\\nkagent.exe"'))
+print("fatdisk patched: nkagent staged via Shell, nkgui genuine")
 
 bt = p.parent / "boot_test.py"
 b = bt.read_text()
