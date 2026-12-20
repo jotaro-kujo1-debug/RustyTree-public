@@ -248,3 +248,21 @@ tests is a constructed crossing response, not a live NK
 Session 1 genuine-win32k answer (slice 3 guest leg).
 Clean side in container is headless-honest error path;
 DRM path unproven on real display hardware here.
+
+## Mikal direction 2026-12-19 ~21:34 PST
+If NK already satisfies Win32 calls as ntoskrnl would for
+Windows 10, Rust reimplementation of win32 is not needed.
+Use NK-hosted genuine win32k answers; Wine win32u is face,
+PAL/library-OS is local clean path, own-core win32k.rs is
+not the goal.
+
+## NK display/GUI/console stack (Mikal flagged important 2026-12-19 21:34 PST)
+watchdog.sys, dxgkrnl.sys, BasicDisplay.sys, BasicRender.sys,
+monitor.sys, win32k*.sys, condrv.sys, conhost.exe,
+fontdrvhost.exe, dwm.exe, LogonUI.exe,
+user32/gdi32/win32u/comctl32. UEFI GOP framebuffer handoff,
+per-session address space PML4[498], 1316-entry shadow SSDT,
+KeUserModeCallback, interactive cmd.exe over USB HID + live
+framebuffer verification (local proof, skipped CI), installed
+Win10 dwm.exe + LogonUI.exe + LSA Administrator logon.
+This is why NK genuine answers beat Rust win32 reimpl.
