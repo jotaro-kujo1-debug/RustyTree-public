@@ -92,6 +92,6 @@ shot() { # name timeout-secs windows-path [args...]
   sleep $((t-12+2))
 }
 shot explorer    25 'C:\windows\explorer.exe'
-shot notepad     20 'C:\windows\notepad.exe'
+shot notepad     20 'C:\Windows\System32\notepad.exe'
 shot startmenu   25 'C:\Program Files\Open-Shell\StartMenu.exe' -nohook -open
 echo "shots in $WORK/shots (membrane, not heart-backed)"

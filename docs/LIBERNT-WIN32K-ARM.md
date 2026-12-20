@@ -28,8 +28,14 @@ XP Luna skin into sysroot, screenshots under headless sway+grim.
 
 - LiberNT `cmd.exe /c ver` runs Linux userspace:
   `Microsoft Windows [Version 10.0.19045.1]`, exit 0.
-- LiberNT `notepad.exe` paints a real window on Wayland via
-  LiberNT win32k + ntview-wl: `docs/proof/libernt-notepad-wayland.png`.
+- LiberNT `C:\Windows\System32\notepad.exe` paints a real
+  window on Wayland via LiberNT win32k + ntview-wl:
+  `docs/proof/libernt-notepad-wayland.png`. Explicit System32
+  path retested 2026-12-20 03:19 PST; LiberNT Windows and
+  System32 copies are byte-identical (SHA-256
+  `5e505df9fe3c2348b66191bf24044df1c2aad127cbd4a31100a4aa96e06030a2`),
+  and differ from Wine prefix Notepad. The shell tripped
+  win32k up: Explorer asserts before Progman/Shell_TrayWnd.
 - LiberNT shell itself, `explorer.exe`: window paints, then
   ReactOS C++ assertion `::IsWindow(hWnd)`, `sdk\lib\atl\atlwin.h`
   line 1210, Abort/Retry/Ignore:
