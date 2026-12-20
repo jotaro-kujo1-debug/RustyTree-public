@@ -446,3 +446,13 @@ seen=1 msg=0x408 corr=8 result=0x52544342 alive=1,
 callback_ok=1, bridge served 0x1007 session=1. Heart label
 only from stitch workflow guest run. Host WndProc forward
 (not guest wndproc) and live guest channel remain next.
+Heart-backed run 50601913706 (public Actions, success,
+15m28s): NKAGENT session=1 monitors=1 hwnd=0x10016
+destroyed=1 queue posted=1 got=1 msg=0x407 corr=7
+callback=0x1007 seen=1 msg=0x408 corr=8 alive=1; client
+CALLBACK hwnd=0x10020 seen=1 result=0x52544342 alive=1,
+callback_ok=1; bridge served 0x104a/0x1074/0x1006/0x1007/
+0x109a session=1; Wine probe same run PROBE MONITOR
+1280x800, WINDOW hwnd=0x10016, QUEUE corr=7, ok=1.
+Guest wndproc callback proven; host WndProc forward and
+live guest channel still next, guest leg file-witness.
