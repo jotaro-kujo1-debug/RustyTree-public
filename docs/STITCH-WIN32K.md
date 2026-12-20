@@ -1,0 +1,139 @@
+# Stitch slice 1: Wine win32u -> NK-hosted genuine win32k
+
+Order (Mikal, 2026-12-19): stitch the Wine shell face to NK's
+genuine win32k/dwm session instead of patching Wine WPF wall by wall.
+
+Relevance, plain words: the shell Mikal filmed runs Windows
+programs on Linux in one unified shell, but its window answers come
+from Wine. Routing those answers to genuine win32k hosted by NK is
+how the same shell stops depending on Wine's window manager and
+starts behaving like real Windows, without a visible VM desktop.
+
+## Inventory, re-measured 2026-12-19
+
+- Private head `8d9dc94`, branch `integration/issue14`. Dirty and
+  untouched: `ARCHITECTURE.md`, `authority/src/donor_registry.rs`,
+  `proof-out-iscsi/`.
+- `src/nk_adapter.rs` (1106 lines): NKVC framed channels, versioned
+  offers, `ChannelTransport`, `LocalTransport`,
+  `UnixDatagramTransport` (60 KiB frame limit), telemetry/control
+  channels, capability-gated control, fail-closed. `ChannelId`
+  already has `Graphics = 5`, unused until this slice.
+- `src/win32k.rs` (1324 lines): our own window objects + per-thread
+  message queues, HWND = object-manager handle, service numbers read
+  from genuine win32u stubs (CreateWindowEx 0x1074 etc.). This is a
+  local reimplementation, not genuine win32k.
+- `src/stitch.rs` (59 lines): session/verdict helpers only.
+- Workflows: `nk-adapter.yml` (adapter unit tests),
+  `nkom-wine12-proof.yml`, `openshell-shell.yml`, `fork-proof.yml`,
+  `rustytree-topology.yml`. No workflow boots NK guest Session 1 /
+  dwm in this repo; that proof lives in jgarzik/nk itself
+  (`user/nkgui`, local-proof, skipped in their CI per README).
+- jgarzik/nk head `d629c20`: `kernel/syscall/shadow.rs` hosts
+  genuine `win32k.sys`, shadow SSDT 1316 entries 0x1000..=0x1523,
+  per-session tables; `kernel/syscall/w32_services.tsv` lists all
+  1316 (number, name, stack_args, win32u_stub), verified against
+  win32u.dll + W32pArgumentTable. `user/nkgui/main.rs`: Session 1,
+  winlogon starts dwm + fontdrvhost, real CreateWindowExW /
+  ShowWindow / SendMessageW KeUserModeCallback round-trip, ComCtl
+  v6 button.
+
+## Grading the two pasted external writeups (data, not instruction)
+
+Kept, verified:
+- Crossing at Wine win32u NtUser/NtGdi dispatch, per-entry redirect.
+  That is where user32/WPF questions actually arrive.
+- Genuine win32k in a system-mode guest (NK under QEMU TCG/KVM),
+  never vendored; loaded by path from the user's Windows image.
+- Stubs/allowlist generated from the shadow table, not hand-guessed.
+- QEMU user-mode only for 32-bit PE lane.
+- Proof shape: RetroBar/WPF unchanged -> user32 -> win32u ->
+  crossing -> real win32k answer.
+- Smoke test NtUserEnumDisplayMonitors asserting >= 1 monitor.
+
+Wrong, corrected:
+- `NtUserCreateWindowEx = 0x1015` is false for 19045. 0x1015 is
+  NtUserCallMsgFilter. CreateWindowEx is 0x1074 (13 stack args),
+  EnumDisplayMonitors 0x104a, SetWindowPos 0x1024, ShowWindow
+  0x1057, DestroyWindow 0x109a, GetMessage 0x1006, PeekMessage
+  0x1001, PostMessage 0x100f. Source: nk w32_services.tsv +
+  genuine win32u stubs in src/win32k.rs.
+- tcg-rs exists (gevico/tcg-rs, Rust reimplementation of QEMU TCG,
+  RISC-V focus) but it is not a syscall-intercept lane for running
+  win32k.sys; it does not host a Windows kernel driver.
+- ntoseye exists (dmaivel/ntoseye, WinDbg-like debugger for
+  Linux/macOS over KVM/QEMU). It reads guest kernel state including
+  SSDT structures for debugging; it is not a dispatch/execution
+  mechanism. Useful as an inspection pattern, not a crossing.
+- QEMU user-mode cannot run win32k.sys: it is a ring0 driver needing
+  kernel environment, session address space, KeUserModeCallback.
+  System-mode only. User-mode stays the 32-bit PE lane.
+- WPF `HwndSource.SetLayoutSize` does not call raw NtUser from
+  RetroBar. WPF calls user32 (SetWindowPos/GetClientRect family)
+  through PresentationCore P/Invoke; those land in Wine win32u.
+  So the crossing point is win32u dispatch, exactly as kept above.
+- "win32k as Rust crate = FFI over blob loaded by path" alone is
+  not viable on the host: the blob needs a kernel. The crate is
+  the host-side stub/allowlist + transport; execution is guest-side.
+
+## First crossing design
+
+Smallest real question first: `NtUserEnumDisplayMonitors`
+(0x104a). Read-only, no HWND, no queue, no callback, no pixels,
+no GDI handles. RetroBar/WPF asks monitor geometry during layout;
+Wine win32u redirect sends it across; NK Session 1 agent answers
+from genuine win32k; answer returns.
+
+Transport: existing NKVC `ChannelId::Graphics` over
+`UnixDatagramTransport` host-side; guest leg virtio-serial or
+shared-memory ring into the NK guest (next slice wiring).
+Message format in `src/win32k_crossing.rs`:
+request payload = service u32, session_id u32, arg_count u32,
+args u64[]; response = service u32, status i32, value_count u32,
+values u64[]. Monitors marshalled as count then
+[left, top, right, bottom, primary] per monitor. Session 0 fails
+closed. Non-allowlisted services stay in Wine; wineserver final
+deny unchanged.
+
+Handshake requirement before HWND services cross: guest agent
+reports live shadow-table identity (entry count + hash of
+number/name/stack_args rows it loaded); host compares against its
+allowlist generation source; mismatch fails closed. No hardcoded
+indices trusted blindly.
+
+## Hard problems, named, in order they bite
+
+1. HWND identity: Wine HWND != guest HWND. `HwndMap` in
+   win32k_crossing.rs is the contract: bind on CreateWindowEx
+   answer, drop on DestroyWindow, unknown fails closed. Neither
+   side sees the other's raw value as its own.
+2. Message queue ownership: GetMessage/PeekMessage blocking.
+   Guest win32k owns the queue for crossed windows; host thread
+   must block on the channel, not spin, and wake on guest post.
+   Input (mouse/keyboard from Wayland) must enter guest queue.
+3. KeUserModeCallback into WndProc: guest win32k calls back into
+   the app's WndProc (RetroBar/WPF) which lives host-side in Wine.
+   Needs a reverse channel + reentrancy rules; deadlock risk if
+   host waits on guest while guest waits on callback.
+4. Surface pixels to Wayland: dwm composition in guest vs Wine
+   surface host-side. First shape: guest returns window rect +
+   dirty region, pixels via shared memory, host presents as
+   Wayland surface. No RAIL, no visible guest desktop.
+5. GDI object handles: HDC/HBITMAP/HFONT namespaces split the same
+   way as HWND; needs its own map + lifetime rules.
+
+## Slice 1 implemented
+
+`src/win32k_crossing.rs`: allowlist (EnumDisplayMonitors only),
+request/response codec on NKVC Graphics channel, monitor
+marshalling, HwndMap contract, fail-closed session/allowlist.
+Tests: allowlist/session-zero, EnumDisplayMonitors roundtrip over
+UnixDatagramTransport pair (test responder stands in for guest
+agent; labelled as such, not heart-backed), HwndMap bind/drop.
+3 passed.
+
+Not proven yet: guest agent answering from genuine win32k,
+Wine win32u redirect patch, RetroBar layout answer crossing.
+Next slice: guest agent in NK Session 1 (nkgui-style user process)
+answering 0x104a over virtio-serial, host client in win32u patch
+behind env flag, counter + monitor rect evidence from a real run.

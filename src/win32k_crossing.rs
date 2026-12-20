@@ -1,0 +1,291 @@
+//! Win32k crossing, slice 1: Wine win32u -> NK-hosted genuine win32k.
+//!
+//! Shape (Mikal order 2026-12-19, stitch not Wine-WPF patching):
+//! RetroBar/WPF unchanged -> user32 -> Wine win32u NtUser/NtGdi
+//! dispatch -> per-entry redirect for an allowlist only -> NKVC
+//! Graphics channel -> agent inside NK Session 1 -> genuine
+//! win32k.sys shadow SSDT (1316 entries, hosted by NK
+//! kernel/syscall/shadow.rs) -> answer back. Everything not on the
+//! allowlist stays in Wine; wineserver keeps final deny.
+//!
+//! Service numbers are Windows 10 19045 x86-64, verified against
+//! jgarzik/nk kernel/syscall/w32_services.tsv (checked against
+//! win32u.dll + win32k.sys W32pArgumentTable by their svctable.py)
+//! and against genuine win32u stubs already recorded in
+//! src/win32k.rs. They are NOT hardcoded blindly forever: the guest
+//! agent must report its live shadow table identity at handshake
+//! (see docs/STITCH-WIN32K.md); mismatch fails closed.
+//!
+//! First crossing subset is deliberately tiny and read-only:
+//! NtUserEnumDisplayMonitors. It needs no HWND identity, no message
+//! queue, no KeUserModeCallback, no surface pixels, no GDI handles,
+//! so it proves transport + genuine-win32k answer before the hard
+//! problems (docs/STITCH-WIN32K.md) are taken on.
+
+use std::collections::HashMap;
+
+use crate::nk_adapter::{ChannelFrame, ChannelId};
+
+/// Allowlisted win32k services for slice 1. (number, name, stack_args)
+pub const CROSSING_ALLOWLIST: &[(u32, &str, u32)] = &[
+    (0x104a, "NtUserEnumDisplayMonitors", 0),
+];
+
+pub fn crossing_allowed(service: u32) -> bool {
+    CROSSING_ALLOWLIST.iter().any(|(n, _, _)| *n == service)
+}
+
+/// Payload kinds on ChannelId::Graphics.
+pub const MSG_WIN32K_REQUEST: u16 = 0x100;
+pub const MSG_WIN32K_RESPONSE: u16 = 0x101;
+
+/// Request payload: service u32, session_id u32, arg_count u32,
+/// then arg_count * u64 scalar args. Pointer args are never sent
+/// raw; each service defines its marshalled form. Slice 1 service
+/// takes no pointer args host->guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Win32kRequest {
+    pub service: u32,
+    pub session_id: u32,
+    pub args: Vec<u64>,
+}
+
+/// Response payload: service u32, status i32 (NTSTATUS or BOOL/HWND
+/// low bits per service contract), value_count u32, values u64[].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Win32kResponse {
+    pub service: u32,
+    pub status: i32,
+    pub values: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrossingError {
+    /// Service not on allowlist: caller must stay in Wine.
+    NotAllowlisted,
+    /// Session 0 never crosses; fail closed, no fallback.
+    SessionZero,
+    Malformed,
+}
+
+impl Win32kRequest {
+    pub fn new(service: u32, session_id: u32, args: Vec<u64>) -> Result<Self, CrossingError> {
+        if session_id == 0 {
+            return Err(CrossingError::SessionZero);
+        }
+        if !crossing_allowed(service) {
+            return Err(CrossingError::NotAllowlisted);
+        }
+        Ok(Self { service, session_id, args })
+    }
+
+    pub fn encode_frame(&self, sequence: u64) -> ChannelFrame {
+        let mut payload = Vec::with_capacity(12 + self.args.len() * 8);
+        payload.extend_from_slice(&self.service.to_le_bytes());
+        payload.extend_from_slice(&self.session_id.to_le_bytes());
+        payload.extend_from_slice(&(self.args.len() as u32).to_le_bytes());
+        for a in &self.args {
+            payload.extend_from_slice(&a.to_le_bytes());
+        }
+        ChannelFrame {
+            channel: ChannelId::Graphics,
+            message_type: MSG_WIN32K_REQUEST,
+            sequence,
+            payload,
+        }
+    }
+
+    pub fn decode_frame(frame: &ChannelFrame) -> Result<Self, CrossingError> {
+        if frame.channel != ChannelId::Graphics || frame.message_type != MSG_WIN32K_REQUEST {
+            return Err(CrossingError::Malformed);
+        }
+        let p = &frame.payload;
+        if p.len() < 12 {
+            return Err(CrossingError::Malformed);
+        }
+        let service = u32::from_le_bytes(p[0..4].try_into().unwrap());
+        let session_id = u32::from_le_bytes(p[4..8].try_into().unwrap());
+        let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        if p.len() != 12 + count * 8 {
+            return Err(CrossingError::Malformed);
+        }
+        let args = (0..count)
+            .map(|i| u64::from_le_bytes(p[12 + i * 8..20 + i * 8].try_into().unwrap()))
+            .collect();
+        Self::new(service, session_id, args)
+    }
+}
+
+impl Win32kResponse {
+    pub fn encode_frame(&self, sequence: u64) -> ChannelFrame {
+        let mut payload = Vec::with_capacity(12 + self.values.len() * 8);
+        payload.extend_from_slice(&self.service.to_le_bytes());
+        payload.extend_from_slice(&self.status.to_le_bytes());
+        payload.extend_from_slice(&(self.values.len() as u32).to_le_bytes());
+        for v in &self.values {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        ChannelFrame {
+            channel: ChannelId::Graphics,
+            message_type: MSG_WIN32K_RESPONSE,
+            sequence,
+            payload,
+        }
+    }
+
+    pub fn decode_frame(frame: &ChannelFrame) -> Result<Self, CrossingError> {
+        if frame.channel != ChannelId::Graphics || frame.message_type != MSG_WIN32K_RESPONSE {
+            return Err(CrossingError::Malformed);
+        }
+        let p = &frame.payload;
+        if p.len() < 12 {
+            return Err(CrossingError::Malformed);
+        }
+        let service = u32::from_le_bytes(p[0..4].try_into().unwrap());
+        let status = i32::from_le_bytes(p[4..8].try_into().unwrap());
+        let count = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        if p.len() != 12 + count * 8 {
+            return Err(CrossingError::Malformed);
+        }
+        let values = (0..count)
+            .map(|i| u64::from_le_bytes(p[12 + i * 8..20 + i * 8].try_into().unwrap()))
+            .collect();
+        Ok(Self { service, status, values })
+    }
+}
+
+/// One monitor as marshalled from NtUserEnumDisplayMonitors:
+/// values = [count, left, top, right, bottom, primary] per monitor
+/// after the count. Rect is signed; carried as i64 bit pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub left: i64,
+    pub top: i64,
+    pub right: i64,
+    pub bottom: i64,
+    pub primary: bool,
+}
+
+pub fn monitors_from_response(resp: &Win32kResponse) -> Result<Vec<MonitorRect>, CrossingError> {
+    if resp.service != 0x104a || resp.values.is_empty() {
+        return Err(CrossingError::Malformed);
+    }
+    let count = resp.values[0] as usize;
+    if resp.values.len() != 1 + count * 5 {
+        return Err(CrossingError::Malformed);
+    }
+    Ok((0..count)
+        .map(|i| {
+            let b = 1 + i * 5;
+            MonitorRect {
+                left: resp.values[b] as i64,
+                top: resp.values[b + 1] as i64,
+                right: resp.values[b + 2] as i64,
+                bottom: resp.values[b + 3] as i64,
+                primary: resp.values[b + 4] != 0,
+            }
+        })
+        .collect())
+}
+
+/// HWND identity across the membrane. Wine HWNDs and guest win32k
+/// HWNDs are different namespaces; neither side ever sees the
+/// other's raw value as its own. Slice 1 does not cross HWND
+/// services yet, but the map is the contract later slices use:
+/// allocate on CreateWindowEx answer, drop on DestroyWindow,
+/// unknown HWND fails closed.
+#[derive(Debug, Default)]
+pub struct HwndMap {
+    wine_to_guest: HashMap<u64, u64>,
+    guest_to_wine: HashMap<u64, u64>,
+}
+
+impl HwndMap {
+    pub fn bind(&mut self, wine_hwnd: u64, guest_hwnd: u64) {
+        self.wine_to_guest.insert(wine_hwnd, guest_hwnd);
+        self.guest_to_wine.insert(guest_hwnd, wine_hwnd);
+    }
+    pub fn guest(&self, wine_hwnd: u64) -> Option<u64> {
+        self.wine_to_guest.get(&wine_hwnd).copied()
+    }
+    pub fn wine(&self, guest_hwnd: u64) -> Option<u64> {
+        self.guest_to_wine.get(&guest_hwnd).copied()
+    }
+    pub fn unbind_wine(&mut self, wine_hwnd: u64) {
+        if let Some(g) = self.wine_to_guest.remove(&wine_hwnd) {
+            self.guest_to_wine.remove(&g);
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.wine_to_guest.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.wine_to_guest.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nk_adapter::{ChannelTransport, UnixDatagramTransport};
+
+    #[test]
+    fn allowlist_is_tiny_and_session_zero_fails_closed() {
+        assert!(crossing_allowed(0x104a)); // NtUserEnumDisplayMonitors
+        assert!(!crossing_allowed(0x1074)); // CreateWindowEx: later slice
+        assert!(!crossing_allowed(0x1015)); // NtUserCallMsgFilter, not Create
+        assert_eq!(
+            Win32kRequest::new(0x104a, 0, vec![]),
+            Err(CrossingError::SessionZero)
+        );
+        assert_eq!(
+            Win32kRequest::new(0x1074, 1, vec![]),
+            Err(CrossingError::NotAllowlisted)
+        );
+    }
+
+    #[test]
+    fn enum_monitors_roundtrip_over_unix_datagram() {
+        // Host side = Wine win32u redirect. Guest side here is a
+        // test responder standing in for the NK Session 1 agent;
+        // the real agent answers from genuine win32k (next slice).
+        let (host, guest) = UnixDatagramTransport::pair().unwrap();
+        let req = Win32kRequest::new(0x104a, 1, vec![]).unwrap();
+        host.send_frame(&req.encode_frame(7).encode().unwrap()).unwrap();
+
+        let bytes = guest.try_receive_frame().unwrap().expect("request frame");
+        let frame = ChannelFrame::decode(&bytes).unwrap();
+        let got = Win32kRequest::decode_frame(&frame).unwrap();
+        assert_eq!(got, req);
+
+        let resp = Win32kResponse {
+            service: 0x104a,
+            status: 1,
+            values: vec![1, 0, 0, 1920, 1080, 1],
+        };
+        guest
+            .send_frame(&resp.encode_frame(frame.sequence).encode().unwrap())
+            .unwrap();
+
+        let bytes = host.try_receive_frame().unwrap().expect("response frame");
+        let frame = ChannelFrame::decode(&bytes).unwrap();
+        assert_eq!(frame.sequence, 7);
+        let resp = Win32kResponse::decode_frame(&frame).unwrap();
+        let monitors = monitors_from_response(&resp).unwrap();
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].right, 1920);
+        assert_eq!(monitors[0].bottom, 1080);
+        assert!(monitors[0].primary);
+    }
+
+    #[test]
+    fn hwnd_map_binds_and_drops() {
+        let mut m = HwndMap::default();
+        m.bind(0x10062, 0x5041a);
+        assert_eq!(m.guest(0x10062), Some(0x5041a));
+        assert_eq!(m.wine(0x5041a), Some(0x10062));
+        m.unbind_wine(0x10062);
+        assert_eq!(m.guest(0x10062), None);
+        assert!(m.is_empty());
+    }
+}

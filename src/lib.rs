@@ -66,3 +66,4 @@ pub mod teb;
 pub mod wayland;
 pub mod x11;
 pub mod win32k;
+pub mod win32k_crossing;
