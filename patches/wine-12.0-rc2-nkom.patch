@@ -1478,6 +1478,24 @@ index c1abfc3..1f050fc 100644
  @ stdcall -private DllCanUnloadNow()
  @ stdcall -private DllGetClassObject(ptr ptr ptr)
  @ stdcall -private DllGetVersion(ptr)
+diff --git a/dlls/shell32/shell32_classes.idl b/dlls/shell32/shell32_classes.idl
+index 9e2df63..e10dfeb 100644
+--- a/dlls/shell32/shell32_classes.idl
++++ b/dlls/shell32/shell32_classes.idl
+@@ -20,6 +20,13 @@
+ 
+ #pragma makedep register
+ 
++[
++    helpstring("App Visibility"),
++    threading(apartment),
++    uuid(7e5fe3d9-985f-4908-91f9-ee19f9fd1514)
++]
++coclass AppVisibility { }
++
+ [
+     helpstring("Shell Automation Service"),
+     progid("Shell.Application.1"),
 diff --git a/dlls/shell32/shell32_main.c b/dlls/shell32/shell32_main.c
 index 3b34292..205d908 100644
 --- a/dlls/shell32/shell32_main.c
@@ -1742,10 +1760,10 @@ index 06b853c..5c74eed 100644
  
  static HRESULT WINAPI ShellDispatch_IsRestricted(IShellDispatch6 *iface, BSTR group, BSTR restriction, LONG *value)
 diff --git a/dlls/shell32/shellole.c b/dlls/shell32/shellole.c
-index fc3f6b0..fd6bcac 100644
+index fc3f6b0..db9a52b 100644
 --- a/dlls/shell32/shellole.c
 +++ b/dlls/shell32/shellole.c
-@@ -54,6 +54,10 @@ static HRESULT WINAPI ShellImageDataFactory_Constructor(IUnknown *outer, REFIID
+@@ -54,6 +54,91 @@ static HRESULT WINAPI ShellImageDataFactory_Constructor(IUnknown *outer, REFIID
  typedef HRESULT (CALLBACK *LPFNCREATEINSTANCE)(IUnknown* pUnkOuter, REFIID riid, LPVOID* ppvObject);
  static IClassFactory * IDefClF_fnConstructor(LPFNCREATEINSTANCE lpfnCI, PLONG pcRefDll, REFIID riidInst);
  
@@ -1753,10 +1771,91 @@ index fc3f6b0..fd6bcac 100644
 +static const GUID CLSID_AllControlPanelItems =
 +    {0x26EE0668,0xA00A,0x44D7,{0x93,0x71,0xBE,0xB0,0x64,0xC9,0x86,0x83}};
 +
++/* IAppVisibility: no Win8 launcher / Metro app visibility in the
++ * Wine shell; report no app visible and launcher hidden. Events
++ * never fire because that state never changes here. */
++static const GUID CLSID_AppVisibility =
++    {0x7E5FE3D9,0x985F,0x4908,{0x91,0xF9,0xEE,0x19,0xF9,0xFD,0x15,0x14}};
++static const GUID IID_IAppVisibility =
++    {0x2246EA2D,0xCAEA,0x4444,{0xA3,0xC4,0x6D,0xE8,0x27,0xE4,0x43,0x13}};
++
++typedef struct AppVisibility AppVisibility;
++typedef struct {
++    HRESULT (WINAPI *QueryInterface)(AppVisibility*, REFIID, void**);
++    ULONG (WINAPI *AddRef)(AppVisibility*);
++    ULONG (WINAPI *Release)(AppVisibility*);
++    HRESULT (WINAPI *GetAppVisibilityOnMonitor)(AppVisibility*, HMONITOR, int*);
++    HRESULT (WINAPI *IsLauncherVisible)(AppVisibility*, BOOL*);
++    HRESULT (WINAPI *Advise)(AppVisibility*, IUnknown*, DWORD*);
++    HRESULT (WINAPI *Unadvise)(AppVisibility*, DWORD);
++} IAppVisibilityVtbl;
++struct AppVisibility { const IAppVisibilityVtbl *vtbl; LONG ref; };
++
++static HRESULT WINAPI AppVisibility_QueryInterface(AppVisibility *This, REFIID riid, void **obj)
++{
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IAppVisibility))
++    {
++        *obj = This;
++        InterlockedIncrement(&This->ref);
++        return S_OK;
++    }
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI AppVisibility_AddRef(AppVisibility *This)
++{
++    return InterlockedIncrement(&This->ref);
++}
++static ULONG WINAPI AppVisibility_Release(AppVisibility *This)
++{
++    ULONG ref = InterlockedDecrement(&This->ref);
++    if (!ref) free(This);
++    return ref;
++}
++static HRESULT WINAPI AppVisibility_GetAppVisibilityOnMonitor(AppVisibility *This, HMONITOR monitor, int *mode)
++{
++    if (!mode) return E_POINTER;
++    *mode = 1; /* MAV_NO_APP_VISIBLE */
++    return S_OK;
++}
++static HRESULT WINAPI AppVisibility_IsLauncherVisible(AppVisibility *This, BOOL *visible)
++{
++    if (!visible) return E_POINTER;
++    *visible = FALSE;
++    return S_OK;
++}
++static HRESULT WINAPI AppVisibility_Advise(AppVisibility *This, IUnknown *events, DWORD *cookie)
++{
++    if (!cookie) return E_POINTER;
++    *cookie = 1;
++    return S_OK;
++}
++static HRESULT WINAPI AppVisibility_Unadvise(AppVisibility *This, DWORD cookie)
++{
++    return S_OK;
++}
++static const IAppVisibilityVtbl AppVisibilityVtbl = {
++    AppVisibility_QueryInterface, AppVisibility_AddRef, AppVisibility_Release,
++    AppVisibility_GetAppVisibilityOnMonitor, AppVisibility_IsLauncherVisible,
++    AppVisibility_Advise, AppVisibility_Unadvise
++};
++static HRESULT WINAPI AppVisibility_Constructor(IUnknown *outer, REFIID riid, void **obj)
++{
++    AppVisibility *This;
++    HRESULT hr;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(This = malloc(sizeof(*This)))) return E_OUTOFMEMORY;
++    This->vtbl = &AppVisibilityVtbl;
++    This->ref = 1;
++    hr = AppVisibility_QueryInterface(This, riid, obj);
++    AppVisibility_Release(This);
++    return hr;
++}
++
  /* this table contains all CLSIDs of shell32 objects */
  static const struct {
  	REFIID			clsid;
-@@ -65,6 +69,7 @@ static const struct {
+@@ -65,6 +150,7 @@ static const struct {
  	{&CLSID_ApplicationDocumentLists, ApplicationDocumentLists_Constructor},
  	{&CLSID_AutoComplete,   IAutoComplete_Constructor},
  	{&CLSID_ControlPanel,	IControlPanel_Constructor},
@@ -1764,6 +1863,14 @@ index fc3f6b0..fd6bcac 100644
  	{&CLSID_DragDropHelper, IDropTargetHelper_Constructor},
  	{&CLSID_FolderShortcut, FolderShortcut_Constructor},
  	{&CLSID_MyComputer,	ISF_MyComputer_Constructor},
+@@ -87,6 +173,7 @@ static const struct {
+ 	{&CLSID_ShellImageDataFactory, ShellImageDataFactory_Constructor},
+ 	{&CLSID_FileOperation, IFileOperation_Constructor},
+ 	{&CLSID_ActiveDesktop, ActiveDesktop_Constructor},
++	{&CLSID_AppVisibility, AppVisibility_Constructor},
+ 	{&CLSID_EnumerableObjectCollection, EnumerableObjectCollection_Constructor},
+ 	{NULL, NULL}
+ };
 diff --git a/dlls/shell32/shlexec.c b/dlls/shell32/shlexec.c
 index d2a6d57..44dd738 100644
 --- a/dlls/shell32/shlexec.c
@@ -1867,10 +1974,68 @@ index d2a6d57..44dd738 100644
      wcmd[0] = '\0';
      retval = SHELL_FindExecutable(sei_tmp.lpDirectory, lpFile, sei_tmp.lpVerb, wcmd, wcmdLen, wszKeyname, &env, sei_tmp.lpIDList, sei_tmp.lpParameters);
 diff --git a/dlls/shell32/shlview_cmenu.c b/dlls/shell32/shlview_cmenu.c
-index e579547..1ef1222 100644
+index e579547..ae1bc1f 100644
 --- a/dlls/shell32/shlview_cmenu.c
 +++ b/dlls/shell32/shlview_cmenu.c
-@@ -1047,7 +1047,9 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
+@@ -231,14 +231,19 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
+ 
+     TRACE("(%p)->(%p %d 0x%x 0x%x 0x%x )\n", This, hmenu, indexMenu, idCmdFirst, idCmdLast, uFlags);
+ 
+-    if(!(CMF_DEFAULTONLY & uFlags) && This->cidl > 0)
++    if(This->cidl > 0)
+     {
+-        HMENU hmenures = LoadMenuW(shell32_hInstance, MAKEINTRESOURCEW(MENU_SHV_FILE));
++        if(!(CMF_DEFAULTONLY & uFlags))
++        {
++            HMENU hmenures = LoadMenuW(shell32_hInstance, MAKEINTRESOURCEW(MENU_SHV_FILE));
+ 
+-        Shell_MergeMenus(hmenu, GetSubMenu(hmenures, 0), indexMenu, idCmdFirst - FCIDM_BASE, idCmdLast, MM_SUBMENUSHAVEIDS);
+-        uIDMax = max_menu_id(GetSubMenu(hmenures, 0), idCmdFirst - FCIDM_BASE, idCmdLast);
++            Shell_MergeMenus(hmenu, GetSubMenu(hmenures, 0), indexMenu, idCmdFirst - FCIDM_BASE, idCmdLast, MM_SUBMENUSHAVEIDS);
++            uIDMax = max_menu_id(GetSubMenu(hmenures, 0), idCmdFirst - FCIDM_BASE, idCmdLast);
+ 
+-        DestroyMenu(hmenures);
++            DestroyMenu(hmenures);
++        }
++        else
++            uIDMax = idCmdFirst;
+ 
+         for (size_t i = 0; i < This->verb_count; ++i)
+         {
+@@ -251,7 +256,7 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
+             InsertMenuItemW(hmenu, i, MF_BYPOSITION, &mi);
+             uIDMax = max(uIDMax, mi.wID + 1);
+         }
+-        if (This->verb_count)
++        if (This->verb_count && !(CMF_DEFAULTONLY & uFlags))
+         {
+             mi.cbSize = sizeof(mi);
+             mi.fMask = MIIM_FTYPE;
+@@ -260,6 +265,8 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
+         }
+ 
+         SetMenuDefaultItem(hmenu, 0, MF_BYPOSITION);
++        if (CMF_DEFAULTONLY & uFlags)
++            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, uIDMax-idCmdFirst);
+ 
+         if(uFlags & ~CMF_CANRENAME)
+             RemoveMenu(hmenu, FCIDM_SHVIEW_RENAME - FCIDM_BASE + idCmdFirst, MF_BYCOMMAND);
+@@ -318,6 +325,14 @@ static void execute_verb(ContextMenu *menu, HWND hwnd, const WCHAR *verb)
+         }
+     }
+ 
++    if (!wcsicmp(verb, L"open") && !wcsnicmp(menu->filetype, L"CLSID\\", 6))
++    {
++        WCHAR target[MAX_PATH];
++        swprintf(target, ARRAY_SIZE(target), L"::%s", menu->filetype + 6);
++        ShellExecuteW(hwnd, L"open", L"explorer.exe", target, NULL, SW_SHOWNORMAL);
++        return;
++    }
++
+     for (i = 0; i < menu->cidl; ++i)
+     {
+         LPITEMIDLIST abs_pidl = ILCombine(menu->pidl, menu->apidl[i]);
+@@ -1047,7 +1062,9 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
      else
      {
          TRACE("Verb is %s\n",debugstr_a(lpcmi->lpVerb));
@@ -2014,10 +2179,10 @@ index 68a4049..200f7f7 100644
  
  #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
 diff --git a/loader/wine.inf.in b/loader/wine.inf.in
-index 3ca8f7b..f3d2ef6 100644
+index 3ca8f7b..7bf0419 100644
 --- a/loader/wine.inf.in
 +++ b/loader/wine.inf.in
-@@ -256,9 +256,16 @@ HKCR,exefile,,2,"Application"
+@@ -256,9 +256,19 @@ HKCR,exefile,,2,"Application"
  HKCR,exefile\DefaultIcon,,2,"%1"
  HKCR,exefile\shell\open\command,,2,"""%1"" %*"
  HKCR,exefile\shell\runas\command,,2,"""%1"" %*"
@@ -2031,6 +2196,9 @@ index 3ca8f7b..f3d2ef6 100644
 +HKCR,Directory\shell\open\ddeexec,"NoActivateHandler",2,""
 +HKCR,Directory\shell\open\ddeexec\application,,2,"Folders"
 +HKCR,Directory\shell\open\ddeexec\topic,,2,"Shell"
++HKCR,CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell\open\command,,2,"""%10%\explorer.exe"" ""::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"""
++HKCR,CLSID\{21EC2020-3AEA-1069-A2DD-08002B30309D}\shell\open\command,,2,"""%10%\explorer.exe"" ""::{21EC2020-3AEA-1069-A2DD-08002B30309D}"""
++HKCR,CLSID\{26EE0668-A00A-44D7-9371-BEB064C98683}\shell\open\command,,2,"""%10%\explorer.exe"" ""::{26EE0668-A00A-44D7-9371-BEB064C98683}"""
  HKCR,folder\shellex\ContextMenuHandlers,,16
  HKCR,folder\shellnew,"Directory",,""
  HKCR,folder\shellnew,"ItemName",,"@%11%\shell32.dll,-142"
