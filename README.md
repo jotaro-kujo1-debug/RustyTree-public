@@ -6,7 +6,7 @@ That is the project: **one unified shell, not a unified kernel.**
 > **Wine is not an emulator.**
 > **But we can make it play nice with one.**
 
-![Open-Shell classic menu on RustyTree shell](docs/proof/openshell-classic-menu-wine12.png)
+![Open-Shell XP Luna classic menu on RustyTree shell](docs/proof/openshell-xp-luna-wine12.png)
 
 ## What it is now (2026-12-19)
 
