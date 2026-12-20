@@ -31,3 +31,10 @@ old_r = 'value Userinit sz "C:\\\\Windows\\\\System32\\\\nkgui.exe --session1"'
 assert old_r in r, "Userinit shape changed"
 reg.write_text(r.replace(old_r, 'value Userinit sz "C:\\\\Windows\\\\System32\\\\nkagent.exe"'))
 print("fatdisk patched: nkagent staged via Userinit, nkgui genuine")
+
+bt = p.parent / "boot_test.py"
+b = bt.read_text()
+assert "        if not disk_wrong:\n            data.unlink(missing_ok=True)" in b
+bt.write_text(b.replace("        if not disk_wrong:\n            data.unlink(missing_ok=True)",
+                        "        if not disk_wrong and not KEEP:\n            data.unlink(missing_ok=True)"))
+print("boot_test patched: KEEP keeps data.img evidence")
