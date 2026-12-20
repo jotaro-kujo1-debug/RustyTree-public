@@ -93,3 +93,32 @@ Control Panel/Help and Support/Run/Shut down/Search programs
 and files (`docs/proof/openshell-classic-menu-wine12.png`,
 213 colors, menu over cmd banner/taskbar). Some <No Text>
 entries + empty left Programs column remain.
+
+## Buttons / XP Luna / RetroBar (2026-12-19)
+
+Translator-on-Wine 12.0-rc2, Neko local, not heart-backed. Public Actions
+50561181289 (buttons), 50562028912 + 50562964114 (XP/RetroBar).
+
+Button clicks in classic menu, screenshot each:
+- Documents: menu stayed, no window — BROKEN/no-op.
+- Pictures, Music, My Computer, Settings, Help and Support, Run...:
+  menu closed, no window/dialog/process — BROKEN/no-op.
+- Recent: hover submenu paints "(Empty)" — works as submenu.
+- Control Panel: hover submenu paints Add/Remove Programs, Display
+  Settings, Game Controllers, Internet Settings — submenu works;
+  clicking Control Panel itself does not open a window. Screenshot
+  docs/proof/openshell-controlpanel-submenu-wine12.png.
+Root shape: menu items resolve shell folders/CLSID but Wine explorer
+has no file-browser window to open them into; Run/Help have no dialog
+host in shell desktop. Fix path: explorer file window + Run dialog.
+
+XP/RetroBar attempt: seeded MenuStyle=1 (Classic two columns),
+SkinC1/SkinC2=Windows XP Luna, SkinW7=Windows Aero, AlignToWorkArea=1.
+RetroBar v1.22.122 portable (64-bit) + .NET 10 Desktop Runtime
+installed in prefix on runner only (dotnet_install_exit=0, runtime
+loaded mscordaccore), settings.json Theme="Windows XP Blue" seeded.
+Result: RetroBar process exited, no XP taskbar painted; XP Luna menu
+not captured (timing: Wine Start menu in frame). Screenshot
+docs/proof/openshell-xp-retrobar-attempt-wine12.png. NOT proven.
+Next: capture RetroBar crash reason (WPF/AppBar), fix script timing
+so nohook menu is in frame before clicks.
