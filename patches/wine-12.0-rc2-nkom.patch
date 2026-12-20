@@ -1991,11 +1991,15 @@ index d2a6d5700d49b5656accecdffef1064ca25e4a18..cea743594502ea26d0b9dfe9bfe8f95d
      wcmd[0] = '\0';
      retval = SHELL_FindExecutable(sei_tmp.lpDirectory, lpFile, sei_tmp.lpVerb, wcmd, wcmdLen, wszKeyname, &env, sei_tmp.lpIDList, sei_tmp.lpParameters);
 diff --git a/dlls/shell32/shlview.c b/dlls/shell32/shlview.c
-index af0978715b74aa5f66892bf7c436e305abb28fcd..c51221166d0a8b79e0c285c2281f3e9e0c2cf39e 100644
+index af0978715b74aa5f66892bf7c436e305abb28fcd..8c0b21a8c240cebdcaf15683f50f67eb5a04aa60 100644
 --- a/dlls/shell32/shlview.c
 +++ b/dlls/shell32/shlview.c
-@@ -438,6 +438,10 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
-              SendMessageW(This->hWndList, LVM_SETTEXTBKCOLOR, 0, GetSysColor(COLOR_DESKTOP));
+@@ -435,9 +435,13 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
+            if (0)
+              SendMessageW(This->hWndList, LVM_SETTEXTBKCOLOR, 0, CLR_NONE);
+            else
+-             SendMessageW(This->hWndList, LVM_SETTEXTBKCOLOR, 0, GetSysColor(COLOR_DESKTOP));
++             SendMessageW(This->hWndList, LVM_SETTEXTBKCOLOR, 0, RGB(0,0,0));
  
             SendMessageW(This->hWndList, LVM_SETTEXTCOLOR, 0, RGB(255,255,255));
 +           /* Desktop listview must paint the desktop color, not
