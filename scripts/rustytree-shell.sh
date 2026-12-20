@@ -127,7 +127,11 @@ if missing and def_idx >= 0:
     open(p, 'w', encoding='utf-8-sig').write('\n'.join(lines) + '\n')
 PYEOF
   fi
-  "$WINE" reg add 'HKCU\Software\OpenShell\OpenShell' /v Language /t REG_SZ /d 'en-US' /f >/dev/null || true
+  # Language comes from HKLM DefaultLanguage (Open-Shell
+  # UpdateSettings), not HKCU. Raw $Menu.* labels on his PC
+  # 2026-12-19 = fallback missed; force en-US both places.
+  "$WINE" reg add 'HKLM\Software\OpenShell\OpenShell' /v DefaultLanguage /t REG_SZ /d 'en-US' /f >/dev/null || true
+  "$WINE" reg add "$k" /v Language /t REG_SZ /d 'en-US' /f >/dev/null || true
   # Force Wine explorer shell (taskbar/Start/systray) on for the
   # shell desktop; a stale EnableShell=0 hides the whole taskbar.
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops\shell' /v EnableShell /t REG_DWORD /d 1 /f >/dev/null || true
@@ -155,10 +159,10 @@ PYEOF
   # His settings photo 2026-12-19: XP Luna skin, Olive Green
   # variation, No icons in second column + Show user picture +
   # Show user name checked, Center user name unchecked.
-  "$WINE" reg add "$k" /v SkinVariationC1 /t REG_SZ /d 'Olive Green' /f >/dev/null
-  "$WINE" reg add "$k" /v SkinVariationC2 /t REG_SZ /d 'Olive Green' /f >/dev/null
-  "$WINE" reg add "$k" /v SkinOptionsC1 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
-  "$WINE" reg add "$k" /v SkinOptionsC2 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinVariationC1 /t REG_SZ /d 'Olive green' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinVariationC2 /t REG_SZ /d 'Olive green' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsC1 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0\0SMALL_ICONS=0\0LARGE_FONT=0' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsC2 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0\0SMALL_ICONS=0\0LARGE_FONT=0' /f >/dev/null
   "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
   # WPF FailFast on Wine is often missing Arial/Verdana; map to
   # metric-compatible Liberation fonts so RetroBar can paint.
