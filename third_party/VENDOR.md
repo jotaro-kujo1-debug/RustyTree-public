@@ -11,3 +11,12 @@ Verified 2026-12-18: diff vs donors/code/jgarzik-nk/lib/object and vs
 scratch clone at d629c20 shows only Cargo.toml differing.
 Local snapshot commit ab5c4a8 (TinyNK10 endpoint22 state) sits on top of
 d629c20; lib/object and lib/rtl are unchanged between the two.
+
+2026-12-19: vendored remaining native lib crates at same pin
+d629c20, unmodified except Cargo.toml concrete fields:
+nk-registry, nk-alpc, nk-executive, nk-process, nk-memory,
+nk-io, nk-security, nk-apiset, nk-fsrtl (nk-io dep).
+MIT license text: third_party/LICENSE-nk (Copyright Jeff Garzik).
+Linked into orakernel under nk-native feature gate; adapter
+src/nk_pieces.rs nk_native_linked_smoke() calls real functions
+from each crate, test nk_native_linked_real_calls.

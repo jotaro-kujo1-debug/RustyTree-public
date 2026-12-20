@@ -1,0 +1,13 @@
+[package]
+name = "nk-alpc"
+description = "Pure state machine for Windows 10 ALPC ports (vendored jgarzik/nk lib/alpc, MIT)"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-ntabi = { path = "../nk-ntabi" }

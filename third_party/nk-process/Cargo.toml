@@ -1,0 +1,10 @@
+[package]
+name = "nk-process"
+description = "Process-structure rules (vendored jgarzik/nk lib/process, MIT)"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"

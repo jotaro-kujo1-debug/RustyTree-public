@@ -138,7 +138,7 @@ repo = "https://github.com/jgarzik/nk"
 commit = "72723f8f"
 licence = "MIT (verified repo LICENSE/GitHub 2026-12-13) @72723f8f"
 group = "kernel"
-adapted_into = "nk-om object"
+adapted_into = "nk-om object; vendored third_party nk-object/registry/alpc/executive/process/memory/io/security/apiset/ntabi/rtl/fsrtl/pod linked under nk-native gate"
 status = "pattern_only"
 card = "donors/jgarzik-nk.md"
 

@@ -1,0 +1,10 @@
+[package]
+name = "nk-apiset"
+description = "API-Set Schema v6 (vendored jgarzik/nk lib/apiset, MIT)"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"

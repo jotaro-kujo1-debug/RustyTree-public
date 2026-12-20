@@ -1,0 +1,13 @@
+[package]
+name = "nk-executive"
+description = "Executive primitives as logic over memory words (vendored jgarzik/nk lib/executive, MIT)"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-ntabi = { path = "../nk-ntabi" }

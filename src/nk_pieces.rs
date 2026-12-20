@@ -24,10 +24,11 @@
 //! This module is the adapter surface: PAL downcalls (src/pal.rs)
 //! route to the NK piece that answers them. Routing is by downcall
 //! name so PAL enum renames do not break the table. Real: routing,
-//! session fail-closed, counters. Stubbed: the calls themselves —
-//! transport to a live NK guest is stitch slice 3 / Spectre channel;
-//! no NK code is linked into this crate yet (feature gates below
-//! mark the two pieces for when vendoring lands).
+//! session fail-closed, counters, and (nk-native gate) real linked
+//! NK lib crates vendored in third_party/ (MIT, jgarzik/nk @d629c20):
+//! nk-object/registry/alpc/executive/process/memory/io/security/
+//! apiset/ntabi/rtl. Stubbed: transport to a live NK guest is
+//! stitch slice 3 / Spectre channel.
 
 pub const NK_NATIVE_SSDT_ENTRIES: u32 = 471;
 pub const NK_GUI_SHADOW_SSDT_ENTRIES: u32 = 1316;
@@ -158,6 +159,58 @@ impl NkSubsystem for NkPiecesAdapter {
     }
 }
 
+/// Real linked NK crate calls, one per vendored native crate.
+/// Proves nk-native gate links NK code, not just routing.
+#[cfg(feature = "nk-native")]
+#[derive(Debug, PartialEq, Eq)]
+pub struct NkLinkedSmoke {
+    pub apiset_host: Option<&'static str>,
+    pub registry_fit_all: bool,
+    pub alpc_msg_type: u16,
+    pub executive_uuid: [u8; 16],
+    pub process_priority_ok: bool,
+    pub memory_page_size: u64,
+    pub io_mount_disk: bool,
+    pub security_sid_header_ok: bool,
+    pub object_max_link_depth: usize,
+    pub rtl_names_equal: bool,
+}
+
+#[cfg(feature = "nk-native")]
+pub fn nk_native_linked_smoke() -> NkLinkedSmoke {
+    let mut reg_out = [0u8; 64];
+    let (fit, _) = nk_registry::partial_information(1, b"hello", &mut reg_out);
+    NkLinkedSmoke {
+        apiset_host: match nk_apiset::resolve_default(
+            "ext-ms-win-core-win32k-dxgk-l1-1-0.dll",
+            Some("win32k.sys"),
+        ) {
+            nk_apiset::Resolution::Host(h) => Some(h),
+            _ => None,
+        },
+        registry_fit_all: matches!(fit, nk_registry::Fit::All),
+        alpc_msg_type: nk_alpc::user_message_type(1, true),
+        executive_uuid: nk_executive::uuid::version1(
+            nk_executive::uuid::timestamp(0),
+            1,
+            [0x02, 0, 0, 0, 0, 1],
+        ),
+        process_priority_ok: nk_process::info::priority_allowed(8)
+            && !nk_process::info::priority_allowed(0),
+        memory_page_size: nk_memory::PAGE_SIZE,
+        io_mount_disk: matches!(
+            nk_io::mount::mount_queue(7),
+            nk_io::mount::Queue::Disk
+        ),
+        security_sid_header_ok: nk_security::sid::valid_header(1, 5),
+        object_max_link_depth: nk_object::MAX_LINK_DEPTH,
+        rtl_names_equal: nk_rtl::names_equal(
+            &"\\Device".encode_utf16().collect::<Vec<_>>(),
+            &"\\device".encode_utf16().collect::<Vec<_>>(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +253,19 @@ mod tests {
         };
         assert_eq!(a.native_call("VirtualMemoryAlloc", 1), Err(expect));
         assert_eq!(a.native_call("DisplayMonitorsQuery", 1), Err(NkError::UnknownDowncall));
+    }
+
+    #[cfg(feature = "nk-native")]
+    #[test]
+    fn nk_native_linked_real_calls() {
+        let s = nk_native_linked_smoke();
+        assert_eq!(s.apiset_host, Some("dxgkrnl.sys"));
+        assert!(s.registry_fit_all);
+        assert!(s.process_priority_ok);
+        assert_eq!(s.memory_page_size, 4096);
+        assert!(s.security_sid_header_ok);
+        assert_eq!(s.object_max_link_depth, 63);
+        assert!(s.rtl_names_equal);
+        assert_ne!(s.executive_uuid, [0u8; 16]);
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "nk-security"
+description = "Security identifiers, access lists, descriptors (vendored jgarzik/nk lib/security, MIT)"
+version = "0.11.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nk-pod = { path = "../nk-pod" }

@@ -21,16 +21,27 @@ members = [
     "nk-om",
     "nk-slice",
 ]
-exclude = ["third_party/nk-object", "third_party/nk-rtl", "third_party/nk-ntabi", "third_party/nk-pod"]
+exclude = ["third_party/nk-object", "third_party/nk-registry", "third_party/nk-alpc", "third_party/nk-executive", "third_party/nk-process", "third_party/nk-memory", "third_party/nk-io", "third_party/nk-security", "third_party/nk-apiset", "third_party/nk-ntabi", "third_party/nk-rtl", "third_party/nk-pod", "third_party/nk-fsrtl"]
 default-members = ["."]
 resolver = "2"
 
 [features]
 default = ["nk-native", "nk-gui"]
-nk-native = []
+nk-native = ["dep:nk-object", "dep:nk-registry", "dep:nk-alpc", "dep:nk-executive", "dep:nk-process", "dep:nk-memory", "dep:nk-io", "dep:nk-security", "dep:nk-apiset", "dep:nk-ntabi", "dep:nk-rtl"]
 nk-gui = []
 
 [dependencies]
+nk-object = { path = "third_party/nk-object", optional = true }
+nk-registry = { path = "third_party/nk-registry", optional = true }
+nk-alpc = { path = "third_party/nk-alpc", optional = true }
+nk-executive = { path = "third_party/nk-executive", optional = true }
+nk-process = { path = "third_party/nk-process", optional = true }
+nk-memory = { path = "third_party/nk-memory", optional = true }
+nk-io = { path = "third_party/nk-io", optional = true }
+nk-security = { path = "third_party/nk-security", optional = true }
+nk-apiset = { path = "third_party/nk-apiset", optional = true }
+nk-ntabi = { path = "third_party/nk-ntabi", optional = true }
+nk-rtl = { path = "third_party/nk-rtl", optional = true }
 dxgkrnl-elf = { path = "dxgkrnl-elf" }
 nornnt = { path = "nornnt" }
 nornnt-sync = { path = "nornnt-sync" }
