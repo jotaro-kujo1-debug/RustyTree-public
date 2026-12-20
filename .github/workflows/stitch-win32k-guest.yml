@@ -40,23 +40,7 @@ jobs:
           python3 scripts/nk-extracted-from-iso.py /tmp/nk
           find ~/.cache/nk/extracted -type f | wc -l
       - name: Stage nkagent into gui image (patch NK fatdisk)
-        run: |
-          python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path('/tmp/nk/tools/fatdisk.py'); s = p.read_text()
-          old = '''            nkgui = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkgui.efi"
-              copies.append((nkgui, "::Windows/System32/nkgui.exe"))
-              copies.append((nkgui, "::Windows/System32/wininit.exe"))'''
-          new = '''            nkgui = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkgui.efi"
-              agent = Path(os.environ["NKAGENT_EFI"])
-              copies.append((agent, "::Windows/System32/nkgui.exe"))
-              copies.append((agent, "::Windows/System32/wininit.exe"))
-              copies.append((nkgui, "::Windows/System32/nkgui-real.exe"))
-              dirs.append("::nk")'''
-          assert old in s, "fatdisk staging shape changed"
-          p.write_text(s.replace(old, new))
-          print('fatdisk patched')
-          PY
+        run: python3 scripts/stage-nkagent.py /tmp/nk/tools/fatdisk.py
       - name: Boot NK gui scenario (Session 1 winlogon/dwm + agent)
         env:
           NKAGENT_EFI: ${{ github.workspace }}/guest/nkagent/target/x86_64-unknown-uefi/release/nkagent.efi
