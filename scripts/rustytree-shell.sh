@@ -25,9 +25,20 @@ install_all() {
   if [ ! -d "$WINE_SRC" ]; then
     fetch https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz "$STATE/downloads/wine.tar.xz"
     tar -C "$STATE" -xf "$STATE/downloads/wine.tar.xz"
-    (cd "$WINE_SRC" && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base \
+    (cd "$WINE_SRC" && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base)
+  fi
+  # Update path: pulling a newer patch must actually reach the Wine
+  # source. Reset to the pristine base commit, reapply, rebuild only
+  # changed files. Prefix and downloads are preserved.
+  local patch_sha
+  patch_sha=$(sha256sum "$ROOT/patches/wine-12.0-rc2-nkom.patch" | awk '{print $1}')
+  if [ ! -f "$STATE/.wine-patch-sha" ] || [ "$(cat "$STATE/.wine-patch-sha")" != "$patch_sha" ]; then
+    (cd "$WINE_SRC" && git reset --hard -q "$(git rev-list --max-parents=0 HEAD)" \
+      && git clean -fdq \
       && git apply "$ROOT/patches/wine-12.0-rc2-nkom.patch" \
-      && grep -rl '/home/hatch/workspace/rustytree-gh' dlls server | xargs sed -i "s|/home/hatch/workspace/rustytree-gh|$ROOT|g")
+      && { grep -rl '/home/hatch/workspace/rustytree-gh' dlls server || true; } \
+         | xargs -r sed -i "s|/home/hatch/workspace/rustytree-gh|$ROOT|g")
+    printf '%s\n' "$patch_sha" > "$STATE/.wine-patch-sha"
   fi
   mkdir -p "$WINE_BUILD"
   if [ ! -f "$WINE_BUILD/Makefile" ]; then
@@ -53,7 +64,9 @@ install_all() {
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
     "$WINE" 'C:\windows\system32\regsvr32.exe' /s 'C:\windows\system32\StartMenuHelper64.dll' || true
   fi
-  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+  # RetroBar XP taskbar is not proven (WPF SetLayoutSize FailFast);
+  # opt-in only so the shell opens clean by default.
+  if [ "${RETROBAR:-0}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
     fetch https://github.com/dremin/RetroBar/releases/download/v1.21.32/RetroBar.Portable.64-bit.zip "$STATE/downloads/retrobar.zip"
     mkdir -p "$WINEPREFIX/drive_c/RetroBar"
     unzip -q -o "$STATE/downloads/retrobar.zip" -d "$WINEPREFIX/drive_c/RetroBar"
@@ -86,6 +99,10 @@ seed() {
   "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1 /f >/dev/null || true
   "$WINE" reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d 96 /f >/dev/null || true
+  # Dark olive desktop, no white background (eye pain). Luna Olive
+  # direction; wallpaper empty so the solid color shows.
+  "$WINE" reg add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '58 74 38' /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v Wallpaper /t REG_SZ /d '' /f >/dev/null || true
   # Folder destinations for existing prefixes (fresh gets wine.inf):
   # open command + DDE ViewFolder topic Shell.
   "$WINE" reg add 'HKCR\Folder\shell\open\command' /ve /t REG_SZ /d '"C:\windows\explorer.exe" "%1"' /f >/dev/null || true
@@ -106,7 +123,7 @@ run_shell() {
   fi
   size=${size:-1280x720}
   local retro='rem no RetroBar'
-  [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ] && retro='set DOTNET_ROLL_FORWARD=LatestMajor && start "" "C:\RetroBar\RetroBar.exe"'
+  [ "${RETROBAR:-0}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ] && retro='set DOTNET_ROLL_FORWARD=LatestMajor && start "" "C:\RetroBar\RetroBar.exe"'
   printf '@echo off\r\n%s\r\nstart "" "C:\\Program Files\\Open-Shell\\StartMenu.exe" -nohook -open\r\ncmd.exe\r\n' "$retro" \
     > "$WINEPREFIX/drive_c/rustytree-shell.bat"
   echo "RustyTree shell $size fullscreen desktop; close cmd / Exit desktop returns to KDE."

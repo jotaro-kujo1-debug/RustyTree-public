@@ -33,7 +33,10 @@ your machine; no prebuilt Wine/Microsoft binaries are shipped. Then:
 ```sh
 tar xzf rustytree-shell-*.tar.gz
 cd rustytree-shell-*/
-./scripts/rustytree-shell.sh install   # builds patched Wine, installs Open-Shell (+RetroBar)
+./scripts/rustytree-shell.sh install   # builds patched Wine, installs Open-Shell
+# Update later: git pull, then install again. A changed Wine patch is
+# reapplied to the pristine source and rebuilt incrementally; the
+# prefix in ~/.local/share/rustytree-shell/ is preserved.
 ./scripts/rustytree-shell.sh run       # fullscreen shell over KDE
 ./scripts/rustytree-shell.sh stop
 ```
@@ -42,9 +45,10 @@ cd rustytree-shell-*/
 window manager for fullscreen (`wmctrl` if present; on KDE Wayland
 this is an XWayland window). Close the cmd window / Exit desktop and
 you are back on KDE. Nothing in KDE is replaced or modified. First install builds Wine from
-source and downloads Open-Shell/RetroBar/.NET from their official
-releases (Open-Shell sha256 pinned); expect a long first build.
-State lives in `~/.local/share/rustytree-shell/`.
+source and downloads Open-Shell from its official release
+(sha256 pinned); expect a long first build. Desktop background is
+dark olive, not white. State lives in
+`~/.local/share/rustytree-shell/`.
 
 Dependencies (Fedora/KDE): `gcc gcc-c++ make flex bison gettext
 curl tar git unzip rust cargo mingw64-gcc mingw32-gcc
@@ -53,8 +57,9 @@ freetype-devel libX11-devel libXext-devel`. Debian/Ubuntu:
 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 libfreetype-dev libx11-dev
 libxext-dev`.
 
-Env knobs: `RUSTYTREE_SIZE=1920x1080`, `RETROBAR=0` (skip RetroBar),
-`RUSTYTREE_HOME=...`, `WINEPREFIX=...`.
+Env knobs: `RUSTYTREE_SIZE=1920x1080`, `RETROBAR=1` (opt-in;
+RetroBar XP taskbar not proven yet), `RUSTYTREE_HOME=...`,
+`WINEPREFIX=...`.
 
 ## Proven / not proven
 
