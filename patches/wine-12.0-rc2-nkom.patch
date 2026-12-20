@@ -1683,7 +1683,7 @@ index 3b34292..205d908 100644
                  SetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT2), info->szOtherStuff );
                  GetWindowTextW( GetDlgItem(hWnd, IDC_ABOUT_STATIC_TEXT3),
 diff --git a/dlls/shell32/shelldispatch.c b/dlls/shell32/shelldispatch.c
-index 06b853c..5c74eed 100644
+index 06b853c..0c1edb7 100644
 --- a/dlls/shell32/shelldispatch.c
 +++ b/dlls/shell32/shelldispatch.c
 @@ -2290,11 +2290,25 @@ static HRESULT WINAPI ShellDispatch_UndoMinimizeALL(IShellDispatch6 *iface)
@@ -1728,24 +1728,27 @@ index 06b853c..5c74eed 100644
  }
  
  static HRESULT WINAPI ShellDispatch_Suspend(IShellDispatch6 *iface)
-@@ -2355,9 +2369,13 @@ static HRESULT WINAPI ShellDispatch_TrayProperties(IShellDispatch6 *iface)
+@@ -2355,9 +2369,16 @@ static HRESULT WINAPI ShellDispatch_TrayProperties(IShellDispatch6 *iface)
  
  static HRESULT WINAPI ShellDispatch_Help(IShellDispatch6 *iface)
  {
 -    FIXME("(%p)\n", iface);
 -
 -    return E_NOTIMPL;
-+    /* Windows Help: hh.exe is the HTML Help viewer; with no .chm it
-+     * may exit, so fall back to the Help folder in explorer so the
-+     * destination always paints a real window. */
-+    HINSTANCE hinst = ShellExecuteW(NULL, L"open", L"hh.exe", NULL, NULL, SW_SHOWNORMAL);
++    /* Windows Help: hh.exe with no .chm launches and exits without
++     * painting, so open the Help folder in explorer first; the
++     * destination paints a real window. hh.exe is the fallback. */
++    WCHAR helpdir[MAX_PATH];
++    HINSTANCE hinst;
++    ExpandEnvironmentStringsW(L"%WINDIR%\\Help", helpdir, ARRAY_SIZE(helpdir));
++    hinst = ShellExecuteW(NULL, L"open", L"explorer.exe", helpdir, NULL, SW_SHOWNORMAL);
 +    if ((UINT_PTR)hinst > 32) return S_OK;
-+    hinst = ShellExecuteW(NULL, L"open", L"explorer.exe", L"%WINDIR%\\Help", NULL, SW_SHOWNORMAL);
++    hinst = ShellExecuteW(NULL, L"open", L"hh.exe", NULL, NULL, SW_SHOWNORMAL);
 +    return (UINT_PTR)hinst > 32 ? S_OK : E_FAIL;
  }
  
  static HRESULT WINAPI ShellDispatch_FindFiles(IShellDispatch6 *iface)
-@@ -2384,9 +2402,10 @@ static HRESULT WINAPI ShellDispatch_RefreshMenu(IShellDispatch6 *iface)
+@@ -2384,9 +2405,10 @@ static HRESULT WINAPI ShellDispatch_RefreshMenu(IShellDispatch6 *iface)
  static HRESULT WINAPI ShellDispatch_ControlPanelItem(IShellDispatch6 *iface,
          BSTR szDir)
  {

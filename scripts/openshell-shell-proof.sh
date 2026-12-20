@@ -213,7 +213,7 @@ reopen_menu() {
 }
 click_button() { # name x y
   say "button_$1_click=$2,$3"
-  xdotool mousemove "$2" "$3" 2>/dev/null; sleep 2
+  xdotool mousemove "$2" "$3" 2>/dev/null; sleep 4
   shot "openshell-button-$1-hover.png"
   xdotool click 1 2>/dev/null; sleep 6
   shot "openshell-button-$1.png"
@@ -226,7 +226,7 @@ click_button() { # name x y
 # Documents 338 Pictures 370 MyComputer 402 Recent 432 Settings 472
 # ControlPanel 502 Help 627 Run 657 ShutDown 690. No Music item in
 # classic style; Music destination via Run dialog shell:My Music.
-click_button documents 260 338
+mkdir -p "$WINEPREFIX/drive_c/users/Public/Documents" "$WINEPREFIX/drive_c/users/Public/Pictures"
 click_button documents 260 338
 click_button pictures 260 370
 click_button computer 260 402
