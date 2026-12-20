@@ -420,3 +420,10 @@ QUEUE got=1 msg=0x407 corr=7, ok=1; bridge served
 proof is stitch workflow run with guest frames + probe same
 run. Note unix wchar_t is 4 bytes: class compare must be
 UTF-16 bytes, L"STATIC" never matches.
+Heart-backed run 50591514347 (public Actions, success):
+NKAGENT session=1 monitors=1 create hwnd=0x10016 destroyed=1
+queue posted=1 got=1 msg=0x407 corr=7; Wine probe same run
+PROBE MONITOR 0 0 1280 800, WINDOW hwnd=0x10016, QUEUE got=1
+corr=7, ok=1; live bridge served 0x104a/0x1074/0x100f/
+0x1006/0x109a session=1. First run 50588462454 failed only
+missing librustytree_nk_om.a in Wine build; fixed b6cc9d7.
