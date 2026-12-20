@@ -45,3 +45,4 @@ Licenses open per Mikal 2026-12-19.
 | WSLg | MIT (microsoft/wslg) | donor_shell |
 | Xen (Xen3 guest ABI / Xen Project hypervisor) | GPL-2.0-only whole (only v2, not or-later, unless file states otherwise); xen/include/public interface headers dual GPL + BSD/MIT-style relaxed; some tools/libraries LGPL-2.1; XEN NOTICE: guest OS using normal hypercalls is normal use, not a derived work | donor_kernel |
 | GameNative | GPL-3.0 @23668e6 (verified root LICENSE 2026-12-19) | pattern only, parked: donors/gamenative.md |
+| Spectre (D4stiny/spectre) | GPL-3.0 @6805ceb (verified root LICENSE 2026-12-19) | kernel control channel techniques, guest-side |

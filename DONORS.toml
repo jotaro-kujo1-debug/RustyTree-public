@@ -639,3 +639,15 @@ plugs_into = "later: arch-arm64 bionic container variant (direct exec, no PRoot 
 feature_gate = "arch-arm64"
 status = "parked_note_for_later"
 notes = "not current work (installer EXE first); Android sandbox: app UID, W^X exec only from nativeLibraryDir, phantom-process limit 32 with dev options off; storefront/input-overlay/upscaling NOT adopted; no new seam"
+
+[donors.spectre]
+name = "Spectre (D4stiny/spectre) kernel control channel techniques"
+repo = "https://github.com/D4stiny/spectre"
+commit = "6805ceb"
+licence = "GPL-3.0; combined work GPL-3.0"
+group = "kernel"
+adapted_into = "planned: guest/nkagent + NK guest kernel control channel"
+plugs_into = "IOCTL communication via FILE_OBJECT hooking (AfdHook/FileObjHook, fake DRIVER_OBJECT IRP_MJ_DEVICE_CONTROL), NtFunctionResolver unexported Zw lookup; openly inside user-owned NK guest, RustyTree only"
+feature_gate = "win32k-crossing"
+status = "adopted_direction_2026-12-19"
+notes = "Mikal four-piece shape: Wine + QEMU + NK arms + Spectre. Control kit for end user, full control openly, not C2/victim tooling"
