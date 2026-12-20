@@ -2501,7 +2501,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/programs/explorer/systray.c b/programs/explorer/systray.c
-index d662f21..a0af83a 100644
+index d662f21..f1c975e 100644
 --- a/programs/explorer/systray.c
 +++ b/programs/explorer/systray.c
 @@ -149,6 +149,25 @@ static WNDCLASSEXW shell_traywnd_class =
@@ -2530,7 +2530,7 @@ index d662f21..a0af83a 100644
  static WNDCLASSEXW tray_icon_class =
  {
      .cbSize = sizeof(WNDCLASSEXW),
-@@ -1002,8 +1021,16 @@ static void paint_taskbar_button( const DRAWITEMSTRUCT *dis )
+@@ -1002,8 +1021,27 @@ static void paint_taskbar_button( const DRAWITEMSTRUCT *dis )
          flags |= win->active ? DC_ACTIVE : DC_INBUTTON;
          DrawCaptionTempW( win->hwnd, dis->hDC, &rect, 0, 0, NULL, flags );
      }
@@ -2546,10 +2546,30 @@ index d662f21..a0af83a 100644
 +        text.left += icon_cx + 4;
 +        DrawCaptionTempW( 0, dis->hDC, &text, 0, 0, start_label, flags | DC_INBUTTON );
 +    }
++}
++
++static BOOL open_openshell_menu(void)
++{
++    static const WCHAR path[] = L"C:\\Program Files\\Open-Shell\\StartMenu.exe";
++    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return FALSE;
++    /* HOOK_NONE is the proven paint path; the hooked Start-button
++     * intercept does not fire under Wine, so the taskbar Start
++     * button opens the classic menu directly. */
++    return ShellExecuteW( NULL, L"open", path, L"-nohook -open", NULL,
++                          SW_SHOWDEFAULT ) > (HINSTANCE)32;
  }
  
  static void click_taskbar_button( HWND button )
-@@ -1270,6 +1297,24 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
+@@ -1013,7 +1051,7 @@ static void click_taskbar_button( HWND button )
+ 
+     if (!hwnd)  /* start button */
+     {
+-        do_startmenu( tray_window );
++        if (!open_openshell_menu()) do_startmenu( tray_window );
+         return;
+     }
+ 
+@@ -1270,6 +1308,24 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
          return;
      }
  

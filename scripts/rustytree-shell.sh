@@ -85,6 +85,11 @@ install_all() {
 }
 seed() {
   local k='HKCU\Software\OpenShell\StartMenu\Settings'
+  # Force Wine explorer shell (taskbar/Start/systray) on for the
+  # shell desktop; a stale EnableShell=0 hides the whole taskbar.
+  "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops\shell' /v EnableShell /t REG_DWORD /d 1 /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops\Default' /v EnableShell /t REG_DWORD /d 1 /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Wine\Explorer' /v ShowSystray /t REG_DWORD /d 1 /f >/dev/null || true
   "$WINE" reg add 'HKLM\Software\OpenShell\OpenShell' /v WinVersion /t REG_DWORD /d 167791205 /f >/dev/null
   "$WINE" reg add "$k" /v MenuStyle /t REG_DWORD /d 1 /f >/dev/null
   "$WINE" reg add "$k" /v EnableStartButton /t REG_DWORD /d 0 /f >/dev/null
