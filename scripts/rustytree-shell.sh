@@ -95,6 +95,39 @@ install_all() {
 }
 seed() {
   local k='HKCU\Software\OpenShell\StartMenu\Settings'
+  # $Menu.PCSettings raw labels = StartMenuL10N.ini language
+  # fallback missed. Merge [en-US] into [default] so every
+  # $Menu.* key resolves to English text.
+  local ini="$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenuL10N.ini"
+  if [ -f "$ini" ] && command -v python3 >/dev/null; then
+    python3 - "$ini" <<'PYEOF' || true
+import sys
+p = sys.argv[1]
+raw = open(p, 'rb').read()
+for enc in ('utf-8-sig', 'utf-16', 'cp1252'):
+    try:
+        text = raw.decode(enc); break
+    except Exception:
+        text = raw.decode('cp1252', 'replace')
+lines = text.splitlines()
+sec, en, default_keys, def_idx = '', {}, set(), -1
+for i, ln in enumerate(lines):
+    s = ln.strip()
+    if s.startswith('[') and s.endswith(']'):
+        sec = s[1:-1]
+        if sec == 'default': def_idx = i
+        continue
+    if '=' in s and not s.startswith(';'):
+        key, val = s.split('=', 1)
+        if sec == 'en-US': en[key.strip()] = val.strip()
+        if sec == 'default': default_keys.add(key.strip())
+missing = [f"{k}={v}" for k, v in en.items() if k not in default_keys]
+if missing and def_idx >= 0:
+    lines[def_idx+1:def_idx+1] = missing
+    open(p, 'w', encoding='utf-8-sig').write('\n'.join(lines) + '\n')
+PYEOF
+  fi
+  "$WINE" reg add 'HKCU\Software\OpenShell\OpenShell' /v Language /t REG_SZ /d 'en-US' /f >/dev/null || true
   # Force Wine explorer shell (taskbar/Start/systray) on for the
   # shell desktop; a stale EnableShell=0 hides the whole taskbar.
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops\shell' /v EnableShell /t REG_DWORD /d 1 /f >/dev/null || true
@@ -106,10 +139,19 @@ seed() {
   "$WINE" reg add "$k" /v CustomTaskbar /t REG_DWORD /d 0 /f >/dev/null
   "$WINE" reg add "$k" /v GlassOverride /t REG_DWORD /d 0 /f >/dev/null
   "$WINE" reg add "$k" /v AlignToWorkArea /t REG_DWORD /d 1 /f >/dev/null
-  "$WINE" reg add "$k" /v SkinW7 /t REG_SZ /d 'Windows Aero' /f >/dev/null
+  # He hates the Windows 7 style (2026-12-19). Classic two
+  # columns + XP Luna everywhere, no Aero fallback look.
+  "$WINE" reg add "$k" /v SkinW7 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC1 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC2 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
-  "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >/dev/null
+  # His settings photo 2026-12-19: XP Luna skin, Olive Green
+  # variation, No icons in second column + Show user picture +
+  # Show user name checked, Center user name unchecked.
+  "$WINE" reg add "$k" /v SkinVariationC1 /t REG_SZ /d 'Olive Green' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinVariationC2 /t REG_SZ /d 'Olive Green' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsC1 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsC2 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
   # WPF (RetroBar) on Wine: GDI renderer, no DXVK/Vulkan path.
   "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1 /f >/dev/null || true
