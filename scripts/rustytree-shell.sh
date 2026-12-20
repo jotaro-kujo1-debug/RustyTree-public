@@ -106,7 +106,9 @@ seed() {
   "$WINE" reg add "$k" /v CustomTaskbar /t REG_DWORD /d 0 /f >/dev/null
   "$WINE" reg add "$k" /v GlassOverride /t REG_DWORD /d 0 /f >/dev/null
   "$WINE" reg add "$k" /v AlignToWorkArea /t REG_DWORD /d 1 /f >/dev/null
-  "$WINE" reg add "$k" /v SkinW7 /t REG_SZ /d 'Windows Aero' /f >/dev/null
+  # He hates the Windows 7 style (2026-12-19). Classic two
+  # columns + XP Luna everywhere, no Aero fallback look.
+  "$WINE" reg add "$k" /v SkinW7 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC1 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC2 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   # His settings photo 2026-12-19: XP Luna skin, Olive Green
