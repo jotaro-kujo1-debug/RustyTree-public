@@ -51,7 +51,7 @@ pub enum AnswerSource {
 /// Route one answer. Dirty answer is caller-supplied (guest
 /// crossing / oracle / legacy); clean is computed lazily so the
 /// Dirty route never pays for or depends on the NK call.
-fn routed<T: PartialEq>(
+pub(crate) fn routed<T: PartialEq>(
     weaver: &mut WeaverTable,
     op: u32,
     dirty: Option<T>,

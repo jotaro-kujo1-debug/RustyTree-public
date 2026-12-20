@@ -347,3 +347,17 @@ Ops: apiset resolve (nk-apiset), registry partial query
 (nk-registry), SID validation (nk-security), object name
 equality (nk-rtl), executive UUID (nk-executive).
 Tests: 4 new, dual-run match all five, divergence closed.
+
+## NK stateful answers cut to Clean (2026-12-19)
+src/nk_stateful.rs: live-state answers from linked NK crates
+per WeaverTable route, default Clean, DualRun divergence
+fails closed, kill switch to Dirty, counters every route,
+gate-off honest NotImplemented. NkState owned by caller:
+nk-registry Hive (seed/open/query, mutation visible),
+nk-security Token::system + Sid::new, nk-alpc Engine
+(connect/accept/request/reply, sequence persists),
+nk-object Tree (directory/object/link lookup + remainder).
+Tests: 4 new + 1 gate-off, full lib gate green.
+Not yet: hive file import (REGF) into NkState, token from
+real logon session, ALPC ports named in object namespace,
+wineserver/PAL callers consuming these answers.
