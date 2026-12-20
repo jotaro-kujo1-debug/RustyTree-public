@@ -88,6 +88,20 @@ shot() {
 # Open-Shell startup log on, for hook diagnostics.
 WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v LogStartup /t REG_DWORD /d 1 /f >"$OUT/reg-logstartup.log" 2>&1
 say "reg_logstartup_exit=$?"
+# Seed version/settings before launch (helper is optional COM pin
+# only; core is StartMenu.exe Progman->Shell_TrayWnd hook).
+# WinVersion = 16777216*10+19045 (Win10 19045), HKLM OpenShell key.
+for kv in \
+  "HKLM\\Software\\OpenShell\\OpenShell|WinVersion|REG_DWORD|167791205" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|MenuStyle|REG_DWORD|2" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|EnableStartButton|REG_DWORD|0" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|CustomTaskbar|REG_DWORD|0" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|GlassOverride|REG_DWORD|0" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|Skin|REG_SZ|Immersive" ; do
+  IFS='|' read -r k v t d <<<"$kv"
+  WINEDEBUG=-all timeout 30 "$WINE" reg add "$k" /v "$v" /t "$t" /d "$d" /f >>"$OUT/reg-seed.log" 2>&1
+  say "reg_seed_${v}_exit=$?"
+done
 
 # Unified shell: explorer desktop=shell (Start/taskbar/Progman) + cmd.
 # StartMenu.exe MUST run inside the shell desktop: launched from the
@@ -95,8 +109,8 @@ say "reg_logstartup_exit=$?"
 # across desktops and silently never hooks (root cause of no menu
 # paint). Launch it from the shell desktop's own cmd via a batch.
 WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
-printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\ncmd.exe\r\n' \
-  "$WIN_STARTMENU" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
+printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s" -nohook -toggle\r\ncmd.exe\r\n' \
+  "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
 cat "$WINEPREFIX/drive_c/openshell-shell.bat"
 WINEDEBUG=err+all timeout 180 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
 sleep 8
@@ -114,6 +128,10 @@ shot openshell-startclick.png
 xdotool mousemove 60 618 2>/dev/null; sleep 4
 shot openshell-programs.png
 xdotool key Escape 2>/dev/null; sleep 1
+# HOOK_NONE separate-exe phase: bat exits hooked instance, then
+# StartMenu.exe -nohook -toggle (ToggleStartMenu, no injection).
+sleep 34
+shot openshell-nohook-toggle.png
 find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
 cat "$OUT/openshell-startuplog.txt" 2>/dev/null | tail -30
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true
