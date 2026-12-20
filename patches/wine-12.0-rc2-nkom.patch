@@ -2384,7 +2384,7 @@ index 3ca8f7b6adc7f4635221623d3bdaec6f4f917298..7bf0419a3b0a0cecd67571457cd41e98
  HKCR,folder\shellnew,"Directory",,""
  HKCR,folder\shellnew,"ItemName",,"@%11%\shell32.dll,-142"
 diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
-index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9ebd2bf4ebb 100644
+index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa447bad4e 100644
 --- a/programs/explorer/desktop.c
 +++ b/programs/explorer/desktop.c
 @@ -179,6 +179,7 @@ struct shellbrowserwindow
@@ -2404,7 +2404,24 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9eb
  
  static RECT get_icon_rect( unsigned int index )
  {
-@@ -816,7 +817,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -800,13 +801,14 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+         switch(wp & 0xfff0)
+         {
+         case SC_CLOSE:
+-            ExitWindows( 0, 0 );
++            /* RustyTree shell: one click must not close the whole
++             * virtual display (Mikal PC 2026-12-19). Stop is the
++             * script's wineserver kill, not a window button. */
+             return 0;
+         }
+         break;
+ 
+     case WM_CLOSE:
+-        PostQuitMessage(0);
+         return 0;
+ 
+     case WM_SETCURSOR:
+@@ -816,7 +818,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
          return HTCLIENT;
  
      case WM_ERASEBKGND:
@@ -2422,7 +2439,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9eb
          return TRUE;
  
      case WM_SETTINGCHANGE:
-@@ -824,6 +834,17 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -824,6 +835,17 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
              SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
          return 0;
  
@@ -2440,7 +2457,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9eb
      case WM_PARENTNOTIFY:
          handle_parent_notify( (HWND)lp, wp );
          return 0;
-@@ -842,7 +863,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -842,7 +864,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
              BeginPaint( hwnd, &ps );
              if (!using_root)
              {
@@ -2449,7 +2466,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9eb
                  draw_launchers( ps.hdc, ps.rcPaint );
              }
              EndPaint( hwnd, &ps );
-@@ -1316,7 +1337,7 @@ void manage_desktop( WCHAR *arg )
+@@ -1316,7 +1338,7 @@ void manage_desktop( WCHAR *arg )
          }
      }
  
@@ -2458,7 +2475,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9eb
      shellwindows_init();
  
      /* Ideally we would set the window of an IShellView here, but we never
-@@ -2545,9 +2566,12 @@ static const IShellBrowserVtbl shellbrowservtbl = {
+@@ -2545,9 +2567,12 @@ static const IShellBrowserVtbl shellbrowservtbl = {
      shellbrowser_SetToolbarItems
  };
  
@@ -2472,7 +2489,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..1c0e95b6f1b4c3312febd2c96691a9eb
  
      desktopshellbrowserwindow.IWebBrowser2_iface.lpVtbl = &webbrowser2vtbl;
      desktopshellbrowserwindow.IServiceProvider_iface.lpVtbl = &serviceprovidervtbl;
-@@ -2556,7 +2580,27 @@ static void desktopshellbrowserwindow_init(void)
+@@ -2556,7 +2581,27 @@ static void desktopshellbrowserwindow_init(void)
      if (FAILED(SHGetDesktopFolder(&folder)))
          return;
  
