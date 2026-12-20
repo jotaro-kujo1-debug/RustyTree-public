@@ -25,6 +25,11 @@ exclude = ["third_party/nk-object", "third_party/nk-rtl", "third_party/nk-ntabi"
 default-members = ["."]
 resolver = "2"
 
+[features]
+default = ["nk-native", "nk-gui"]
+nk-native = []
+nk-gui = []
+
 [dependencies]
 dxgkrnl-elf = { path = "dxgkrnl-elf" }
 nornnt = { path = "nornnt" }

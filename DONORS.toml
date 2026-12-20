@@ -651,3 +651,27 @@ plugs_into = "IOCTL communication via FILE_OBJECT hooking (AfdHook/FileObjHook, 
 feature_gate = "win32k-crossing"
 status = "adopted_direction_2026-12-19"
 notes = "Mikal four-piece shape: Wine + QEMU + NK arms + Spectre. Control kit for end user, full control openly, not C2/victim tooling"
+
+[donors.nk_native]
+name = "jgarzik/nk Native & Win32 Subsystem"
+repo = "https://github.com/jgarzik/nk"
+commit = "d629c20"
+licence = "MIT (verified repo LICENSE 2026-12-13)"
+group = "kernel"
+adapted_into = "src/nk_pieces.rs adapter, PAL downcall routing"
+plugs_into = "PAL native downcalls -> nkkrnl/nkkernel + nk-object/nk-registry/nk-alpc/nk-executive/nk-process/nk-memory/nk-io/nk-security/nk-apiset; 471-entry SSDT, REGF hives, ALPC, Session 0/1"
+feature_gate = "nk-native"
+status = "adopted_direction_2026-12-19"
+notes = "Mikal 2026-12-19 21:35 PST: both NK pieces work, no regular Windows needed, put those two crates in"
+
+[donors.nk_gui]
+name = "jgarzik/nk Display, GUI & Console"
+repo = "https://github.com/jgarzik/nk"
+commit = "d629c20"
+licence = "MIT (verified repo LICENSE 2026-12-13)"
+group = "kernel"
+adapted_into = "src/nk_pieces.rs adapter, win32k crossing GUI route"
+plugs_into = "PAL GUI downcalls + win32k_crossing -> nkgui/nkcon/nkwin/nkws over 1316-entry shadow SSDT, genuine win32k/dwm/LogonUI/LSA session"
+feature_gate = "nk-gui"
+status = "adopted_direction_2026-12-19"
+notes = "Session 1 only, session 0 fails closed; transport via stitch slice 3 / Spectre channel"
