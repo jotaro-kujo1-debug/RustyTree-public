@@ -109,7 +109,14 @@ seed() {
   "$WINE" reg add "$k" /v SkinW7 /t REG_SZ /d 'Windows Aero' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC1 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC2 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
-  "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >/dev/null
+  # His settings photo 2026-12-19: XP Luna skin, Olive Green
+  # variation, No icons in second column + Show user picture +
+  # Show user name checked, Center user name unchecked.
+  "$WINE" reg add "$k" /v SkinVariationC1 /t REG_SZ /d 'Olive Green' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinVariationC2 /t REG_SZ /d 'Olive Green' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsC1 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsC2 /t REG_MULTI_SZ /d 'NO_ICONS=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=1\0USER_NAME=1\0CENTER_NAME=0' /f >/dev/null
   # WPF (RetroBar) on Wine: GDI renderer, no DXVK/Vulkan path.
   "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1 /f >/dev/null || true
