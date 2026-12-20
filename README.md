@@ -6,7 +6,7 @@ That is the project: **one unified shell, not a unified kernel.**
 > **Wine is not an emulator.**
 > **But we can make it play nice with one.**
 
-![Open-Shell XP Luna classic menu on RustyTree shell](docs/proof/openshell-xp-luna-wine12.png)
+![Open-Shell XP Luna Olive Green classic menu on RustyTree shell](docs/proof/openshell-xp-luna-olive-wine12.png)
 
 ## What it is now (2026-12-19)
 
@@ -70,7 +70,7 @@ Proven, real frames, translator-on-Wine 12.0-rc2, Neko local:
 
 - Shell desktop + taskbar + Start (RustyTree logo) + cmd banner
   `Microsoft Windows 10.0.19045` + prompt, session-1 token, same run.
-- Open-Shell install + XP Luna classic menu paint (above).
+- Open-Shell install + XP Luna Olive Green classic menu paint (above).
 - Menu destinations paint, Actions runs 50568945797/50570006972,
   screenshot each in docs/proof/: Pictures, My Computer (C:/Z:
   drives), Control Panel (applets listed), Run dialog, Music
