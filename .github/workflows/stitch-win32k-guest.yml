@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 ovmf mtools \
-            dosfstools wimlib p7zip-full > /dev/null
+            dosfstools wimtools p7zip-full > /dev/null
           python3 scripts/nk-extracted-from-iso.py /tmp/nk
           find ~/.cache/nk/extracted -type f | wc -l
       - name: Stage nkagent into gui image (patch NK fatdisk)
