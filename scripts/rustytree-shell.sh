@@ -135,6 +135,14 @@ PYEOF
   "$WINE" reg add 'HKCU\Software\Wine\Explorer' /v ShowSystray /t REG_DWORD /d 1 /f >/dev/null || true
   "$WINE" reg add 'HKLM\Software\OpenShell\OpenShell' /v WinVersion /t REG_DWORD /d 167791205 /f >/dev/null
   "$WINE" reg add "$k" /v MenuStyle /t REG_DWORD /d 1 /f >/dev/null
+  # His freedom: Classic Start Menu Settings must open from the
+  # UI. Enable it and put a launcher on the desktop.
+  "$WINE" reg add "$k" /v EnableSettings /t REG_DWORD /d 1 /f >/dev/null || true
+  for u in "$WINEPREFIX"/drive_c/users/*/; do
+    mkdir -p "${u}Desktop"
+    printf '@echo off\r\nstart "" "C:\\Program Files\\Open-Shell\\StartMenu.exe" -settings\r\n' \
+      > "${u}Desktop/Classic Start Menu Settings.bat"
+  done
   "$WINE" reg add "$k" /v EnableStartButton /t REG_DWORD /d 0 /f >/dev/null
   "$WINE" reg add "$k" /v CustomTaskbar /t REG_DWORD /d 0 /f >/dev/null
   "$WINE" reg add "$k" /v GlassOverride /t REG_DWORD /d 0 /f >/dev/null
