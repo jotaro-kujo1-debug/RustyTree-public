@@ -19,7 +19,9 @@ mkdir -p "$WORK/shots"
 # sed only. GPU bridge gen needs vulkan python module; skip GPU,
 # sysroot only after core/viewer compile.
 if [ ! -x "$WORK/nekont/ntlayer" ]; then
-  rm -rf "$WORK/nekont"; cp -a "$ROOT/donors/code/nekont" "$WORK/nekont"
+  # Overlay donor sources onto work copy; never delete it, so
+  # .cache (230MB LiberNT image), sysroot, openshell survive rebuilds.
+  mkdir -p "$WORK/nekont"; cp -a "$ROOT/donors/code/nekont/." "$WORK/nekont/"
   (cd "$WORK/nekont" && sed -i 's/si_code != TRAP_PERF/si_code != 6/' ntlayer.c \
     && { ./build.sh || true; } && NEKONT_ONLY=sysroot ./build.sh)
 fi
@@ -78,20 +80,33 @@ if [ ! -f sysroot/c/Windows/system32/advapi32_real.dll ]; then
   cp shim/advapi32.dll sysroot/c/Windows/system32/advapi32.dll
 fi
 
-# 4. Screenshot test under headless sway + grim.
-export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/xdg-rt}
-mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
-if [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; then
-  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
-    sway --unsupported-gpu >/tmp/sway-rt.log 2>&1 &
-  sleep 3
+# 4. Screenshot test: use existing Wayland session (KDE) if present,
+# else headless sway if available. Screenshot optional: grim missing
+# (Fedora KDE) must not kill run after app paints; log still proves run.
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/$WAYLAND_DISPLAY" ]; then
+  echo "using existing Wayland session $WAYLAND_DISPLAY"
+elif command -v sway >/dev/null; then
+  export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/xdg-rt}
+  mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+  if [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; then
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
+      sway --unsupported-gpu >/tmp/sway-rt.log 2>&1 &
+    sleep 3
+  fi
+  export WAYLAND_DISPLAY=wayland-1
+else
+  echo "no Wayland session and no sway: running log-only, no screenshot"
 fi
-export WAYLAND_DISPLAY=wayland-1
 shot() { # name timeout-secs windows-path [args...]
   local name=$1 t=$2; shift 2
   (NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 timeout "$t" \
      ./ntlayer "$PWD/sysroot" "$@" >"$WORK/shots/$name.log" 2>&1 &)
-  sleep 12; grim "$WORK/shots/$name.png"; ls -lh "$WORK/shots/$name.png"
+  sleep 12
+  if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    grim "$WORK/shots/$name.png" && ls -lh "$WORK/shots/$name.png" || echo "grim failed, continuing"
+  else
+    echo "screenshot skipped (no grim/display); see $WORK/shots/$name.log"
+  fi
   grep -E 'fatal|Failed to snap' "$WORK/shots/$name.log" | head -3 || true
   sleep $((t-12+2))
 }
