@@ -1991,7 +1991,7 @@ index d2a6d5700d49b5656accecdffef1064ca25e4a18..cea743594502ea26d0b9dfe9bfe8f95d
      wcmd[0] = '\0';
      retval = SHELL_FindExecutable(sei_tmp.lpDirectory, lpFile, sei_tmp.lpVerb, wcmd, wcmdLen, wszKeyname, &env, sei_tmp.lpIDList, sei_tmp.lpParameters);
 diff --git a/dlls/shell32/shlview.c b/dlls/shell32/shlview.c
-index af0978715b74aa5f66892bf7c436e305abb28fcd..782d3268008151b00664846e9ac82439ec8020fd 100644
+index af0978715b74aa5f66892bf7c436e305abb28fcd..c51221166d0a8b79e0c285c2281f3e9e0c2cf39e 100644
 --- a/dlls/shell32/shlview.c
 +++ b/dlls/shell32/shlview.c
 @@ -438,6 +438,10 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
@@ -2001,7 +2001,7 @@ index af0978715b74aa5f66892bf7c436e305abb28fcd..782d3268008151b00664846e9ac82439
 +           /* Desktop listview must paint the desktop color, not
 +            * the default COLOR_WINDOW white covering the whole
 +            * shell desktop (RustyTree shell, Mikal PC 2026-12-19). */
-+           SendMessageW(This->hWndList, LVM_SETBKCOLOR, 0, GetSysColor(COLOR_DESKTOP));
++           SendMessageW(This->hWndList, LVM_SETBKCOLOR, 0, RGB(0,0,0));
          }
  
          /*  UpdateShellSettings(); */
