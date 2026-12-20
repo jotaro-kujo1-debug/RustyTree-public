@@ -2118,6 +2118,111 @@ index e579547..313e487 100644
              DoDelete(This);
          else if (strcmp(lpcmi->lpVerb,"copy")==0)
              do_copy(This, lpcmi->hwnd, DROPEFFECT_COPY | DROPEFFECT_LINK);
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index a79d7ad..eed3385 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -26,6 +26,11 @@
+ 
+ #include <pthread.h>
+ #include <assert.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
+ 
+ #include "ntstatus.h"
+ #include "ntgdi_private.h"
+@@ -4703,11 +4708,88 @@ static BOOL should_enumerate_monitor( struct monitor *monitor, const POINT *orig
+     return intersect_rect( rect, rect, limit );
+ }
+ 
++/* RustyTree stitch slice 2: optional redirect of
++ * NtUserEnumDisplayMonitors (win32k service 0x104a) across NKVC
++ * Graphics channel to agent in NK Session 1 answering from
++ * genuine win32k. Off unless RUSTYTREE_WIN32K_CROSSING_SOCK set;
++ * when set, errors fail closed (FALSE), never silent Wine answer. */
++static BOOL crossing_enum_display_monitors( MONITORENUMPROC proc, LPARAM lparam, BOOL *handled )
++{
++    const char *path = getenv( "RUSTYTREE_WIN32K_CROSSING_SOCK" );
++    unsigned char frame[24 + 12], resp[4096];
++    struct sockaddr_un addr;
++    int fd, n, i, count;
++    *handled = FALSE;
++    if (!path || !*path) return FALSE;
++    *handled = TRUE;
++    memset( frame, 0, sizeof(frame) );
++    memcpy( frame, "NKVC", 4 );
++    frame[4] = 1;              /* wire version */
++    frame[6] = 5;              /* ChannelId::Graphics */
++    frame[8] = 0x00; frame[9] = 0x01;   /* MSG_WIN32K_REQUEST 0x100 */
++    frame[12] = 1;             /* sequence */
++    frame[20] = 12;            /* payload len */
++    frame[24] = 0x4a; frame[25] = 0x10; /* service 0x104a */
++    frame[28] = 1;             /* session_id 1, never 0 */
++    fd = socket( AF_UNIX, SOCK_DGRAM, 0 );
++    if (fd < 0) return FALSE;
++    {
++        struct sockaddr_un self;
++        struct timeval tv;
++        memset( &self, 0, sizeof(self) );
++        self.sun_family = AF_UNIX;
++        snprintf( self.sun_path, sizeof(self.sun_path), "/tmp/rt-cross-%d.sock", (int)getpid() );
++        unlink( self.sun_path );
++        if (bind( fd, (struct sockaddr *)&self, sizeof(self) ) < 0) { close( fd ); return FALSE; }
++        tv.tv_sec = 5; tv.tv_usec = 0;
++        setsockopt( fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv) );
++    }
++    memset( &addr, 0, sizeof(addr) );
++    addr.sun_family = AF_UNIX;
++    if (strlen( path ) >= sizeof(addr.sun_path)) { close( fd ); return FALSE; }
++    strcpy( addr.sun_path, path );
++    if (sendto( fd, frame, sizeof(frame), 0, (struct sockaddr *)&addr, sizeof(addr) ) < 0)
++    { close( fd ); return FALSE; }
++    n = recv( fd, resp, sizeof(resp), 0 );
++    close( fd );
++    if (n < 24 + 12 || memcmp( resp, "NKVC", 4 )) return FALSE;
++    if (resp[6] != 5 || resp[8] != 0x01 || resp[9] != 0x01) return FALSE;
++    /* payload: service u32, status i32, value_count u32, values u64[] */
++    if (resp[24] != 0x4a || resp[25] != 0x10) return FALSE;
++    count = (int)(*(unsigned long long *)(resp + 24 + 12));
++    if (count < 1 || n < 24 + 12 + (1 + count * 5) * 8) return FALSE;
++    for (i = 0; i < count; i++)
++    {
++        unsigned long long *v = (unsigned long long *)(resp + 24 + 12 + (1 + i * 5) * 8);
++        RECT r;
++        r.left = (LONG)(long long)v[0]; r.top = (LONG)(long long)v[1];
++        r.right = (LONG)(long long)v[2]; r.bottom = (LONG)(long long)v[3];
++        {
++            struct enum_display_monitor_params params;
++            void *ret_ptr; ULONG ret_len; NTSTATUS status; BOOL ret;
++            params.proc = proc;
++            params.monitor = (HMONITOR)(ULONG_PTR)(i + 1);
++            params.hdc = NULL;
++            params.rect = r;
++            params.lparam = lparam;
++            status = KeUserModeCallback( NtUserCallEnumDisplayMonitor, &params, sizeof(params),
++                                         &ret_ptr, &ret_len );
++            if (status || ret_len != sizeof(ret)) return FALSE;
++            ret = *(BOOL *)ret_ptr;
++            if (!ret) return FALSE;
++        }
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
+  *	     NtUserEnumDisplayMonitors    (win32u.@)
+  */
+ BOOL WINAPI NtUserEnumDisplayMonitors( HDC hdc, RECT *rect, MONITORENUMPROC proc, LPARAM lparam )
+ {
++    BOOL handled;
++    BOOL crossed = crossing_enum_display_monitors( proc, lparam, &handled );
++    if (handled) return crossed;
+     struct monitor_enum_info enum_buf[8], *enum_info = enum_buf;
+     struct enum_display_monitor_params params;
+     struct monitor *monitor;
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
 index 68a4049..200f7f7 100644
 --- a/include/wine/server_protocol.h

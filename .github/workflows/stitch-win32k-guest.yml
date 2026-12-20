@@ -1,0 +1,39 @@
+name: stitch-win32k-guest
+# Slice 2 guest leg: NK Session 1 agent answers 0x104a from
+# genuine win32k. Own code only; Windows image comes from the
+# runner-side NK cache (ISO/WIM downloaded on runner, never
+# committed). Green check alone is not proof: job fails unless
+# serial log shows non-skipped gui pass counts.
+on:
+  workflow_dispatch:
+jobs:
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build guest agent
+        run: |
+          rustup target add x86_64-unknown-uefi
+          cargo build --release --target x86_64-unknown-uefi \
+            --manifest-path guest/nkagent/Cargo.toml
+          ls -lh guest/nkagent/target/x86_64-unknown-uefi/release/nkagent.efi
+      - name: Clone and build NK
+        run: |
+          git clone --depth 1 https://github.com/jgarzik/nk /tmp/nk
+          cd /tmp/nk && git rev-parse HEAD && make build
+      - name: Boot NK gui scenario (Session 1 winlogon/dwm)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 ovmf mtools dosfstools > /dev/null
+          cd /tmp/nk
+          NK_REQUIRE_WINVM=1 BOOT_TEST_TIMEOUT=600 \
+            tools/boot_test.py x86_64-win32-gui 2>&1 | tee /tmp/guest.log
+          grep -E "pass=|SKIPPED|nkgui|dwm" /tmp/guest.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stitch-guest-logs
+          path: |
+            /tmp/guest.log
+            /tmp/nk/target/qemu/

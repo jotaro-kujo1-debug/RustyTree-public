@@ -1,0 +1,12 @@
+[package]
+name = "nkagent"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[[bin]]
+name = "nkagent"
+path = "main.rs"
+test = false
+bench = false
+
+[workspace]

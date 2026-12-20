@@ -137,3 +137,35 @@ Wine win32u redirect patch, RetroBar layout answer crossing.
 Next slice: guest agent in NK Session 1 (nkgui-style user process)
 answering 0x104a over virtio-serial, host client in win32u patch
 behind env flag, counter + monitor rect evidence from a real run.
+
+## Slice 2 guest leg, 2026-12-19
+
+Transport truth verified in NK source: no virtio-serial device,
+no user-mode serial channel; COM1 is kernel tracing. Guest agent
+therefore writes NKVC response frame + handshake witness to
+C:\nk\crossing-response.bin / crossing-handshake.txt until a
+guest channel device exists. Host bridge serves that frame on
+unix datagram socket.
+
+Implemented:
+- guest/nkagent/main.rs: nkgui-style Session 1 agent, session 0
+  fail-closed, EnumDisplayMonitors via genuine win32k, NKVC
+  Graphics response frame. Builds PE32+ GUI x86-64, 5.0K.
+- Wine win32u redirect behind RUSTYTREE_WIN32K_CROSSING_SOCK,
+  default off; when set, errors fail closed, callback via
+  KeUserModeCallback NtUserCallEnumDisplayMonitor. win32u
+  compiles; patch regenerated, 34 files.
+- scripts/win32k-crossing-bridge.py: validates request
+  magic/channel/service/session, serves guest frame, counters.
+- .github/workflows/stitch-win32k-guest.yml: builds agent + NK,
+  boots x86_64-win32-gui scenario NK_REQUIRE_WINVM=1, uploads
+  logs. Windows image runner-side cache only.
+
+Host-leg run evidence (membrane, test frame stands in for guest
+frame, NOT heart-backed): probe.exe under patched Wine,
+MONITOR 0 0 1920 1080, ok=1 count=1 exit 0; bridge served=1
+service=0x104a session=1.
+
+Not proven: guest agent answering inside NK Session 1 from
+genuine win32k (needs Windows image in guest boot), shadow-table
+identity handshake beyond session/service/count witness.

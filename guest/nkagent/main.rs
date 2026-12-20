@@ -1,0 +1,237 @@
+//! RustyTree stitch slice 2 guest agent.
+//!
+//! Runs inside NK Session 1 (nkgui-style, staged as Setup CmdLine
+//! or launched by winlogon session), answers ONE allowlisted
+//! win32k service: NtUserEnumDisplayMonitors (0x104a), by calling
+//! user32 EnumDisplayMonitors, which lands in genuine win32k.sys
+//! hosted by NK's shadow SSDT. Session 0 fails closed: writes
+//! nothing, exits nonzero.
+//!
+//! Transport truth, verified in jgarzik/nk source 2026-12-19:
+//! NK guest has no virtio-serial device and no user-mode serial
+//! channel; COM1 is kernel tracing console. Until a guest channel
+//! device exists, the agent writes the NKVC Graphics response
+//! frame to \??\C:\nk\crossing-response.bin plus a handshake
+//! witness \??\C:\nk\crossing-handshake.txt (session, service,
+//! monitor count, rects). Host bridge (scripts/win32k-crossing-
+//! bridge.py) serves that frame on the unix datagram socket the
+//! Wine win32u redirect talks to. Frame format identical to
+//! src/win32k_crossing.rs Win32kResponse on ChannelId::Graphics.
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_void;
+use core::panic::PanicInfo;
+
+type Handle = *mut c_void;
+type Bool = i32;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: Handle,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *const c_void,
+    security_quality_of_service: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoStatusBlock {
+    status: i32,
+    information: usize,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetCurrentProcessId() -> u32;
+    fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
+}
+
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn EnumDisplayMonitors(
+        hdc: Handle,
+        clip: *const Rect,
+        proc: extern "system" fn(Handle, Handle, *mut Rect, isize) -> Bool,
+        data: isize,
+    ) -> Bool;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        handle: *mut Handle,
+        access: u32,
+        attrs: *const ObjectAttributes,
+        io: *mut IoStatusBlock,
+        alloc: *const i64,
+        file_attrs: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: *const c_void,
+        ea_len: u32,
+    ) -> i32;
+    fn NtWriteFile(
+        handle: Handle,
+        event: Handle,
+        apc: *const c_void,
+        ctx: *mut c_void,
+        io: *mut IoStatusBlock,
+        buf: *const u8,
+        len: u32,
+        offset: *const i64,
+        key: *const u32,
+    ) -> i32;
+    fn NtClose(handle: Handle) -> i32;
+    fn NtTerminateProcess(process: Handle, status: i32) -> i32;
+}
+
+static mut MONITORS: [Rect; 8] = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 8];
+static mut COUNT: usize = 0;
+
+extern "system" fn enum_proc(_mon: Handle, _dc: Handle, rect: *mut Rect, _data: isize) -> Bool {
+    unsafe {
+        if COUNT < 8 && !rect.is_null() {
+            MONITORS[COUNT] = *rect;
+            COUNT += 1;
+        }
+    }
+    1
+}
+
+fn write_file(path: &[u16], bytes: &[u8]) -> bool {
+    let name = UnicodeString {
+        length: ((path.len() - 1) * 2) as u16,
+        maximum_length: (path.len() * 2) as u16,
+        buffer: path.as_ptr(),
+    };
+    let attrs = ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: core::ptr::null_mut(),
+        object_name: &name,
+        attributes: 0x40, // OBJ_CASE_INSENSITIVE
+        security_descriptor: core::ptr::null(),
+        security_quality_of_service: core::ptr::null(),
+    };
+    let mut handle: Handle = core::ptr::null_mut();
+    let mut io = IoStatusBlock::default();
+    // FILE_GENERIC_WRITE, share all, FILE_OVERWRITE_IF, synchronous
+    let st = unsafe {
+        NtCreateFile(
+            &mut handle, 0x4000_0000, &attrs, &mut io,
+            core::ptr::null(), 0x80, 0x7, 5, 0x20,
+            core::ptr::null(), 0,
+        )
+    };
+    if st < 0 || handle.is_null() {
+        return false;
+    }
+    let mut io2 = IoStatusBlock::default();
+    let st = unsafe {
+        NtWriteFile(
+            handle, core::ptr::null_mut(), core::ptr::null(),
+            core::ptr::null_mut(), &mut io2, bytes.as_ptr(),
+            bytes.len() as u32, core::ptr::null(), core::ptr::null(),
+        )
+    };
+    unsafe { NtClose(handle) };
+    st >= 0
+}
+
+fn put_u16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.to_le_bytes()); }
+fn put_u32(b: &mut [u8], at: usize, v: u32) { b[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
+fn put_u64(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_le_bytes()); }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mainCRTStartup() -> ! {
+    let mut session: u32 = 0;
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    if ok == 0 || session == 0 {
+        // Fail closed: no frame, nonzero exit. Session 0 never answers.
+        unsafe { NtTerminateProcess(-1isize as Handle, 0xC000_0022u32 as i32) };
+        loop {}
+    }
+    let ok = unsafe { EnumDisplayMonitors(core::ptr::null_mut(), core::ptr::null(), enum_proc, 0) };
+    let count = unsafe { COUNT };
+    if ok == 0 || count == 0 {
+        unsafe { NtTerminateProcess(-1isize as Handle, 0xC000_0001u32 as i32) };
+        loop {}
+    }
+    // NKVC frame: header 24, payload service/status/value_count/values
+    let values = 1 + count * 5;
+    let mut frame = [0u8; 24 + 12 + (1 + 8 * 5) * 8];
+    frame[0..4].copy_from_slice(b"NKVC");
+    put_u16(&mut frame, 4, 1); // version
+    put_u16(&mut frame, 6, 5); // ChannelId::Graphics
+    put_u16(&mut frame, 8, 0x101); // MSG_WIN32K_RESPONSE
+    put_u64(&mut frame, 12, 1); // sequence
+    put_u32(&mut frame, 20, (12 + values * 8) as u32);
+    put_u32(&mut frame, 24, 0x104a); // NtUserEnumDisplayMonitors
+    put_u32(&mut frame, 28, 1); // status TRUE
+    put_u32(&mut frame, 32, values as u32);
+    put_u64(&mut frame, 36, count as u64);
+    for i in 0..count {
+        let r = unsafe { MONITORS[i] };
+        let base = 36 + (1 + i * 5) * 8;
+        put_u64(&mut frame, base, r.left as i64 as u64);
+        put_u64(&mut frame, base + 8, r.top as i64 as u64);
+        put_u64(&mut frame, base + 16, r.right as i64 as u64);
+        put_u64(&mut frame, base + 24, r.bottom as i64 as u64);
+        put_u64(&mut frame, base + 32, if i == 0 { 1 } else { 0 });
+    }
+    let frame_len = 24 + 12 + values * 8;
+    const RESP: &[u16] = &[
+        0x5c, 0x3f, 0x3f, 0x5c, 0x43, 0x3a, 0x5c, 0x6e, 0x6b, 0x5c, // \??\C:\nk\
+        0x63, 0x72, 0x6f, 0x73, 0x73, 0x69, 0x6e, 0x67, 0x2d, // crossing-
+        0x72, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x2e, 0x62, 0x69, 0x6e, 0,
+    ];
+    let wrote = write_file(RESP, &frame[..frame_len]);
+    // Handshake witness: session + service + count, plain text.
+    let mut hs = [0u8; 96];
+    let prefix = b"NKAGENT session=";
+    hs[..prefix.len()].copy_from_slice(prefix);
+    let mut at = prefix.len();
+    hs[at] = b'0' + (session % 10) as u8;
+    at += 1;
+    let mid = b" service=0x104a monitors=";
+    hs[at..at + mid.len()].copy_from_slice(mid);
+    at += mid.len();
+    hs[at] = b'0' + (count % 10) as u8;
+    at += 1;
+    hs[at] = b'\n';
+    at += 1;
+    const HS: &[u16] = &[
+        0x5c, 0x3f, 0x3f, 0x5c, 0x43, 0x3a, 0x5c, 0x6e, 0x6b, 0x5c,
+        0x63, 0x72, 0x6f, 0x73, 0x73, 0x69, 0x6e, 0x67, 0x2d,
+        0x68, 0x61, 0x6e, 0x64, 0x73, 0x68, 0x61, 0x6b, 0x65, 0x2e, 0x74, 0x78, 0x74, 0,
+    ];
+    let wrote_hs = write_file(HS, &hs[..at]);
+    let status = if wrote && wrote_hs { 0 } else { 0xC000_0001u32 as i32 };
+    unsafe { NtTerminateProcess(-1isize as Handle, status) };
+    loop {}
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
