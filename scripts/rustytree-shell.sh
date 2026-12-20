@@ -41,14 +41,24 @@ install_all() {
     printf '%s\n' "$patch_sha" > "$STATE/.wine-patch-sha"
   fi
   mkdir -p "$WINE_BUILD"
-  if [ ! -f "$WINE_BUILD/Makefile" ]; then
-    (cd "$WINE_BUILD" && "$WINE_SRC/configure" --enable-archs=i386,x86_64 --with-x \
-      --without-alsa --without-pulse --without-oss --without-cups --without-gstreamer \
-      --without-vulkan --without-opengl --without-wayland --without-sdl --without-udev \
-      --without-dbus --without-sane --without-v4l2 --without-pcap --without-krb5 \
-      --without-capi --without-gphoto)
+  # Configure-args stamp: changing flags must reconfigure an existing
+  # build. GStreamer stays auto-detected: wmadmod.dll imports
+  # winegstreamer, and --without-gstreamer left it unbuilt while
+  # wine.inf still registered it ("wmadmod.dll not found" dialog).
+  local cfg_args='--enable-archs=i386,x86_64 --with-x --without-alsa --without-pulse --without-oss --without-cups --without-vulkan --without-opengl --without-wayland --without-sdl --without-udev --without-dbus --without-sane --without-v4l2 --without-pcap --without-krb5 --without-capi --without-gphoto'
+  if [ ! -f "$WINE_BUILD/Makefile" ] || [ ! -f "$STATE/.wine-configure-args" ] \
+     || [ "$(cat "$STATE/.wine-configure-args")" != "$cfg_args" ]; then
+    (cd "$WINE_BUILD" && "$WINE_SRC/configure" $cfg_args)
+    printf '%s\n' "$cfg_args" > "$STATE/.wine-configure-args"
   fi
   make -C "$WINE_BUILD" -j"$(nproc)"
+  # Refresh prefix DLLs on every install: patch rebuilds must reach
+  # the prefix even when Open-Shell is already installed.
+  mkdir -p "$WINEPREFIX/drive_c/windows/syswow64" "$WINEPREFIX/drive_c/windows/system32"
+  cp "$WINE_BUILD"/dlls/*/i386-windows/*.dll "$WINEPREFIX/drive_c/windows/syswow64/" 2>/dev/null || true
+  cp "$WINE_BUILD"/programs/*/i386-windows/*.exe "$WINEPREFIX/drive_c/windows/syswow64/" 2>/dev/null || true
+  cp "$WINE_BUILD"/dlls/*/x86_64-windows/*.dll "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
+  cp "$WINE_BUILD"/programs/*/x86_64-windows/*.exe "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
   if [ ! -f "$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenu.exe" ]; then
     fetch https://github.com/Open-Shell/Open-Shell-Menu/releases/download/v4.4.198/OpenShellSetup_4_4_198.exe \
       "$STATE/downloads/OpenShellSetup_4_4_198.exe" \
@@ -139,6 +149,11 @@ run_shell() {
   "$WINE" reg add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '58 74 38' /f >/dev/null || true
   "$WINE" reg add 'HKCU\Control Panel\Desktop' /v Wallpaper /t REG_SZ /d '' /f >/dev/null || true
   "$WINE" reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\ThemeManager' /v ThemeActive /t REG_SZ /d '0' /f >/dev/null || true
+  # Optional WMA codec: if this build has no wmadmod.dll (no
+  # GStreamer dev libs), disable it so no "not found" dialog pops.
+  if [ ! -f "$WINEPREFIX/drive_c/windows/system32/wmadmod.dll" ]; then
+    "$WINE" reg add 'HKCU\Software\Wine\DllOverrides' /v wmadmod /t REG_SZ /d '' /f >/dev/null || true
+  fi
   "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 1
   echo "RustyTree shell $size fullscreen desktop; Start opens Open-Shell menu. Stop with: $0 stop"
   # No cmd keepalive and no auto-opened menu: the shell desktop
