@@ -1,0 +1,247 @@
+#!/bin/bash
+# RustyTree ONE ROOT splice: prefix rule them all.
+# Mikal 2026-12-20: "The prefix rule them all" / "Splice them
+# together like wire." Keep every piece; splice wires between
+# them under ONE prefix/root instead of separate worlds:
+#   Wine        WINEPREFIX=$RUSTYTREE_ROOT
+#   LiberNT     sysroot=$RUSTYTREE_ROOT, c -> drive_c symlink
+#   NK arms     crossing socket+frames under $ROOT/session
+#   avgpu       SYSROOT=$RUSTYTREE_ROOT (same drive_c)
+# One C:\Windows, one drive_c/users/mikal profile, one registry
+# (Wine *.reg at prefix root, linked from registry/), one
+# session identity (session/session.env, NT_W32K_SESSION=1).
+# Glue only. Donor/copied code unchanged. Nothing deleted:
+# seeding is hardlink-copy of missing files only (cp -aln),
+# idempotent, no rm -rf of user data.
+# Credits: NekoNT GPL-3.0, LiberNT GPL-3.0/ReactOS headers,
+# Open-Shell, NK (jgarzik) MIT crates via rt-clean-bridge.
+# No Microsoft binaries committed; LiberNT sysroot is seeded
+# from a local scratch sysroot at run time.
+#
+# Usage:
+#   rustytree-one-root.sh setup          # layout+seed+stamp
+#   rustytree-one-root.sh env            # print splice exports
+#   rustytree-one-root.sh probe          # NK clean bridge wire
+#   rustytree-one-root.sh run 'C:\Windows\system32\notepad.exe' [secs]
+#   rustytree-one-root.sh shell [secs]   # shell host + StartMenu
+#   rustytree-one-root.sh avgpu [prog]   # avgpu chain, same root
+# Env: RUSTYTREE_ROOT (default ~/.local/share/rustytree/root),
+#   LIBERNT_SYSROOT (seed source, default scratch sysroot),
+#   NEKONT_BIN (dir with ntlayer/ntview-wl/ntlayer-direct),
+#   RT_NO_BUILD=1 (fail instead of rebuilding stale ntlayer)
+set -uo pipefail
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=${RUSTYTREE_ROOT:-$HOME/.local/share/rustytree/root}
+NEKONT_BIN=${NEKONT_BIN:-$HOME/workspace/.nekont-build}
+SEED=${LIBERNT_SYSROOT:-$HOME/workspace/.nekont-build/sysroot}
+mkdir -p "$ROOT/drive_c/Windows" "$ROOT/drive_c/users/mikal" \
+         "$ROOT/drive_c/Program Files" "$ROOT/registry" \
+         "$ROOT/session/frames" "$ROOT/.stamps" "$ROOT/shots"
+say() { echo "[one-root] $*"; }
+
+# --- splice: LiberNT sysroot c:\ == Wine drive_c, same files ---
+if [ ! -e "$ROOT/c" ]; then ln -s drive_c "$ROOT/c"; fi
+[ "$(readlink "$ROOT/c")" = drive_c ] || { say "FAIL $ROOT/c is not drive_c symlink"; exit 1; }
+
+# --- one session identity, generated once, never rotated ---
+if [ ! -f "$ROOT/session/session.env" ]; then
+  { echo "RUSTYTREE_SESSION_ID=$(cat /proc/sys/kernel/random/uuid)"
+    echo "NT_W32K_SESSION=1"; } > "$ROOT/session/session.env"
+fi
+# shellcheck disable=SC1091
+. "$ROOT/session/session.env"
+
+seed() {
+  if [ -d "$SEED/c" ]; then
+    # Hardlinks: same inode, zero extra disk, missing files only.
+    # Cross-device hardlinks fail and a blind copy fallback filled
+    # a 512M /tmp in testing (2026-12-20): refuse, do not fill disk.
+    if [ "$(stat -c %d "$SEED/c")" != "$(stat -c %d "$ROOT/drive_c")" ] \
+       && [ "${RT_ALLOW_COPY:-0}" != 1 ]; then
+      say "FAIL seed and root on different filesystems: hardlink splice"
+      say "needs same fs, or RT_ALLOW_COPY=1 for a real ~615M copy"
+      return 1
+    fi
+    if [ "${RT_ALLOW_COPY:-0}" = 1 ]; then
+      cp -an "$SEED/c/." "$ROOT/drive_c/" || { say "FAIL seed copy"; return 1; }
+    else
+      cp -aln "$SEED/c/." "$ROOT/drive_c/" || { say "FAIL seed hardlinks"; return 1; }
+    fi
+    say "seeded drive_c from $SEED/c (missing files only)"
+    # Sysroot-level wires beside c/: win32k.syms (read-only,
+    # hardlink) + hives/registry state (copied missing-only so
+    # one-root writes never mutate the seed scratch). Without
+    # these ntlayer dies 0xd0000144 before any window (proven
+    # 2026-12-20: control sysroot painted, bare root crashed).
+    [ -f "$SEED/win32k.syms" ] && [ ! -e "$ROOT/win32k.syms" ] \
+      && ln "$SEED/win32k.syms" "$ROOT/win32k.syms" 2>/dev/null \
+      || cp -an "$SEED/win32k.syms" "$ROOT/" 2>/dev/null || true
+    for d in hives registry.d dosdevices; do
+      [ -d "$SEED/$d" ] && { mkdir -p "$ROOT/$d"; cp -an "$SEED/$d/." "$ROOT/$d/" 2>/dev/null || true; }
+    done
+    for f in registry.db .nekont-image; do
+      [ -f "$SEED/$f" ] && cp -an "$SEED/$f" "$ROOT/" 2>/dev/null || true
+    done
+  else
+    say "no seed sysroot at $SEED (layout only, apps absent)"
+  fi
+  # One registry: Wine writes *.reg at prefix root; registry/
+  # links to those same files, LiberNT config hive dir linked too.
+  for r in system.reg user.reg userdef.reg; do
+    [ -f "$ROOT/$r" ] && [ ! -e "$ROOT/registry/$r" ] \
+      && ln -s "../$r" "$ROOT/registry/$r"
+  done
+  if [ -d "$ROOT/drive_c/Windows/system32/config" ] && [ ! -e "$ROOT/registry/config" ]; then
+    ln -s ../drive_c/Windows/system32/config "$ROOT/registry/config"
+  fi
+  mkdir -p "$ROOT/drive_c/users/mikal"
+}
+
+# --- hash stamp: rebuild only when donor source changed ---
+# Stale-binary trap (code review 2026-12-20): building only when
+# binary missing tests old code and lies. Stamp = source hash.
+src_hash() {
+  cat "$REPO/donors/code/nekont/ntlayer.c" \
+      "$REPO/donors/code/nekont/ntview-wl.c" \
+      "$REPO/donors/code/nekont/dxgkrnl.inc" \
+      "$REPO/donors/code/nekont/gpu/vkb_wire.h" 2>/dev/null \
+    | sha256sum | cut -d' ' -f1
+}
+stamp_check() {
+  local h; h=$(src_hash); local stamp="$ROOT/.stamps/ntlayer.sha"
+  if [ -x "$NEKONT_BIN/ntlayer" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$h" ]; then
+    say "ntlayer stamp match ${h:0:12}: rebuild skipped"; return 0
+  fi
+  if [ -x "$NEKONT_BIN/ntlayer" ] && [ ! -f "$stamp" ] \
+     && [ "$NEKONT_BIN/ntlayer" -nt "$REPO/donors/code/nekont/ntlayer.c" ]; then
+    echo "$h" > "$stamp"
+    say "adopted prebuilt ntlayer (newer than donor source), stamp ${h:0:12}"; return 0
+  fi
+  if [ "${RT_NO_BUILD:-0}" = 1 ]; then
+    say "FAIL ntlayer stale/missing and RT_NO_BUILD=1 (hash $h)"; return 1
+  fi
+  say "ntlayer source changed: rebuilding into $ROOT/bin"
+  mkdir -p "$ROOT/bin"; cp -a --no-preserve=ownership \
+    "$REPO/donors/code/nekont/." "$ROOT/bin/"
+  (cd "$ROOT/bin" && sed -i 's/si_code != TRAP_PERF/si_code != 6/' ntlayer.c \
+    && ./third_party/libernt-cmlib/build.sh "$PWD/cmlib.o" \
+    && gcc -O1 -g -w -static -no-pie -Wl,-Ttext-segment=0x7b000000 \
+         -o ntlayer.tmp ntlayer.c cmlib.o && mv ntlayer.tmp ntlayer) \
+    || { say "FAIL ntlayer rebuild"; return 1; }
+  NEKONT_BIN="$ROOT/bin"; echo "$h" > "$stamp"
+  say "ntlayer rebuilt, stamp ${h:0:12}"
+}
+
+print_env() {
+  cat <<EOF
+export RUSTYTREE_ROOT="$ROOT"
+export WINEPREFIX="$ROOT"
+export LIBERNT_SYSROOT="$ROOT"
+export SYSROOT="$ROOT"
+export NT_W32K_SESSION=1
+export RUSTYTREE_SESSION_ID="$RUSTYTREE_SESSION_ID"
+export RUSTYTREE_CROSSING_SOCK="$ROOT/session/clean.sock"
+export RUSTYTREE_GUEST_FRAMES="$ROOT/session/frames"
+export NT_AVGPU=1 NT_GPU=1 NT_WIN32K=1 NT_PRESENT=1
+EOF
+  [ -f "$ROOT/session/monitor.env" ] && cat "$ROOT/session/monitor.env"
+}
+
+# --- actual wire: NK authority (clean bridge) answer consumed ---
+# Bridge socket lives in session/; monitor answer is parsed and
+# spliced into session/monitor.env, which env/run/shell export
+# to Wine (RUSTYTREE_WIN32K_CLEAN_MONITORS) and LiberNT side.
+probe() {
+  local bin="$REPO/target/debug/rt-clean-bridge"
+  [ -x "$bin" ] || (cd "$REPO" && cargo build --bin rt-clean-bridge) \
+    || { say "FAIL rt-clean-bridge build"; return 1; }
+  local sock="$ROOT/session/clean.sock"
+  rm -f "$sock" "$sock.client"
+  RUSTYTREE_WIN32K_ROUTE=clean \
+  RUSTYTREE_DISPLAY_MONITORS="${RT_GEOMETRY:-1280x800}+0+0" \
+    "$bin" "$sock" >"$ROOT/session/clean-bridge.log" 2>&1 &
+  local pid=$!; sleep 1
+  local out
+  out=$(python3 "$REPO/scripts/win32k-crossing-client.py" "$sock" 1 2>&1) \
+    || { echo "$out"; kill $pid 2>/dev/null; say "FAIL NK probe"; return 1; }
+  echo "$out" | tee "$ROOT/session/probe.log"
+  local mon; mon=$(echo "$out" | awk '/^MONITOR/{print $4-$2"x"$5-$3; exit}')
+  { echo "export RUSTYTREE_WIN32K_CLEAN_MONITORS=\"${mon}+0+0\""
+    echo "export RUSTYTREE_DISPLAY_MONITORS=\"${mon}+0+0\""; } \
+    > "$ROOT/session/monitor.env"
+  say "NK monitor answer spliced: $mon -> session/monitor.env"
+  grep -E 'served=' "$ROOT/session/clean-bridge.log" | tail -1 || true
+  kill $pid 2>/dev/null || true
+}
+
+wayland_up() {
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/$WAYLAND_DISPLAY" ]; then
+    say "using existing Wayland $WAYLAND_DISPLAY"; return 0
+  fi
+  if command -v sway >/dev/null; then
+    export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/xdg-rt-oneroot}
+    mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+    if [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; then
+      WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
+        sway --unsupported-gpu >"$ROOT/shots/sway.log" 2>&1 &
+      sleep 3
+    fi
+    export WAYLAND_DISPLAY=wayland-1; say "headless sway up"; return 0
+  fi
+  say "no Wayland/sway: log-only run"; return 1
+}
+
+# run <win-path> [secs] [extra args...]: LiberNT app from one root
+run_app() {
+  local prog=$1 secs=${2:-20}; shift 2 2>/dev/null || shift $#
+  stamp_check || return 1
+  wayland_up || true
+  [ -f "$ROOT/session/monitor.env" ] && . "$ROOT/session/monitor.env"
+  local name; name=$(echo "$prog" | tr '\\' '/' | xargs basename | sed 's/\.exe$//' | tr 'A-Z' 'a-z')
+  say "run $prog from root=$ROOT session=$NT_W32K_SESSION"
+  (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
+     WINEPREFIX="$ROOT" timeout "$secs" ./ntlayer "$ROOT" "$prog" "$@" \
+     >"$ROOT/shots/$name.log" 2>&1 &)
+  sleep 12
+  if command -v grim >/dev/null && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    grim "$ROOT/shots/$name.png" 2>/dev/null \
+      && say "screenshot $ROOT/shots/$name.png" || say "grim failed, log only"
+  fi
+  grep -Ei 'fatal|failed to snap' "$ROOT/shots/$name.log" | head -3 || true
+  sleep $((secs > 12 ? secs - 12 + 2 : 2))
+  say "log tail:"; tail -5 "$ROOT/shots/$name.log" || true
+}
+
+shell_host() {
+  local secs=${1:-25}
+  local exe="$ROOT/drive_c/RustyTree/shell-host.exe"
+  mkdir -p "$ROOT/drive_c/RustyTree"
+  # Glue host compiled from repo source into the one root itself.
+  x86_64-w64-mingw32-gcc -O1 -o "$exe.tmp" \
+    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 \
+    && mv "$exe.tmp" "$exe" || { say "FAIL shell-host compile"; return 1; }
+  say "shell-host.exe spliced into drive_c/RustyTree"
+  run_app 'C:\RustyTree\shell-host.exe' "$secs"
+}
+
+avgpu() {
+  local prog=${1:-present_probe.exe}
+  stamp_check || return 1
+  wayland_up || true
+  local icd=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
+  say "avgpu $prog SYSROOT=$ROOT icd=$icd"
+  (cd "$NEKONT_BIN" && SYSROOT="$ROOT" VK_ICD_FILENAMES="$icd" \
+     "$REPO/scripts/avgpu-direct-dxg.sh" "$prog") \
+    2>&1 | tee "$ROOT/shots/avgpu.log"
+}
+
+case "${1:-setup}" in
+  setup) seed || exit 1; stamp_check; print_env
+         say "one root ready: $ROOT (membrane splice, not heart-backed)";;
+  env)   print_env;;
+  probe) seed || exit 1; probe;;
+  run)   seed || exit 1; run_app "$2" "${3:-20}" "${@:4}";;
+  shell) seed || exit 1; shell_host "${2:-25}";;
+  avgpu) seed || exit 1; avgpu "${2:-present_probe.exe}";;
+  *) echo "usage: $0 setup|env|probe|run <win-path> [secs]|shell [secs]|avgpu [prog]"; exit 2;;
+esac
