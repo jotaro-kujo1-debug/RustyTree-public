@@ -305,3 +305,35 @@ Clean EnumDisplayMonitors route wired both ends:
 
 Label: membrane, not heart-backed. Clean geometry from shell
 config/DRM; dirty side still slice 3 guest leg.
+
+## Slice 3 guest leg end-to-end, 2026-12-19/20
+
+ISO/WIM wiring: scripts/nk-extracted-from-iso.py downloads the
+eval ISO pinned in NK tools/oracle.py on the runner, extracts
+install.wim, pulls the 39 pinned data files (same SHA-256 list
+as extract_winvm_data.py) into ~/.cache/nk/extracted. Verified
+extracted=39/39. No Microsoft binaries committed.
+
+Agent staging that worked: Setup CmdLine = nkagent.exe in
+Session 1; agent writes stage witness, answers 0x104a via
+genuine win32k, writes crossing frame+handshake to C:\nk\,
+chains nkgui-real.exe --session1 so NK gui verdict stays
+genuine. Userinit and Shell staging did not launch the agent
+in this scenario (boot pass=1, no frame). Replacing
+nkgui/wininit with agent broke gui proof (wait=0x102).
+Baseline unmodified NK gui on runner: PASSED pass=1 skip=0
+(run 50583169060), isolating agent staging as the variable.
+
+End-to-end run 50586053905 (public Actions), heart-backed:
+boot x86_64-win32-gui PASSED pass=1 skip=0;
+NKAGENT session=1 service=0x104a monitors=1;
+frame extracted from guest data.img; bridge served=1
+service=0x104a session=1; client MONITOR 0 0 1280 800
+primary=1, ok=1 count=1. Guest frame came from NK Session 1
+genuine win32k; Wine win32u redirect leg was proven slice 2
+with the same frame shape (membrane test frame then).
+Not yet: Wine probe consuming this exact guest frame in one
+run, HWND/CreateWindowEx crossing, RetroBar layout crossing.
+Next slice: HWND identity + CreateWindowEx 0x1074 allowlist
+with guest agent creating a real window, host map bind/drop
+evidence; then Wine probe in same workflow as guest frame.
