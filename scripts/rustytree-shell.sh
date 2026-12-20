@@ -237,6 +237,28 @@ run_shell() {
     "$WINE" reg add 'HKCU\Software\Wine\DllOverrides' /v wmadmod /t REG_SZ /d '' /f >/dev/null || true
   fi
   "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 1
+  # reg add + wineserver -k loses the color seed (registry saves
+  # on clean exit, kill discards). Write user.reg directly while
+  # the server is down: black desktop, olive taskbar face.
+  python3 - "$WINEPREFIX/user.reg" <<'PYEOF' || true
+import re, sys
+path = sys.argv[1]
+try: text = open(path, encoding='utf-8', errors='replace').read()
+except OSError: sys.exit(0)
+def setval(sec, name, val):
+    global text
+    pat = re.compile(r'(\[' + re.escape(sec) + r'\][^\[]*?)"' + name + r'"="[^"]*"', re.S)
+    if pat.search(text):
+        text = pat.sub(lambda m: m.group(1) + f'"{name}"="{val}"', text, count=1)
+    elif f'[{sec}]' in text:
+        text = text.replace(f'[{sec}]', f'[{sec}]\n"{name}"="{val}"', 1)
+    else:
+        text += f'\n[{sec}]\n"{name}"="{val}"\n'
+setval(r'Control Panel\\Colors', 'Background', '0 0 0')
+setval(r'Control Panel\\Colors', 'ButtonFace', '168 190 128')
+setval(r'Control Panel\\Desktop', 'Wallpaper', '')
+open(path, 'w', encoding='utf-8').write(text)
+PYEOF
   echo "RustyTree shell $size fullscreen desktop; Start opens Open-Shell menu. Stop with: $0 stop"
   # No cmd keepalive and no auto-opened menu: the shell desktop
   # remains open with no programs running, Start click opens the
