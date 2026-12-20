@@ -95,6 +95,39 @@ install_all() {
 }
 seed() {
   local k='HKCU\Software\OpenShell\StartMenu\Settings'
+  # $Menu.PCSettings raw labels = StartMenuL10N.ini language
+  # fallback missed. Merge [en-US] into [default] so every
+  # $Menu.* key resolves to English text.
+  local ini="$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenuL10N.ini"
+  if [ -f "$ini" ] && command -v python3 >/dev/null; then
+    python3 - "$ini" <<'PYEOF' || true
+import sys
+p = sys.argv[1]
+raw = open(p, 'rb').read()
+for enc in ('utf-8-sig', 'utf-16', 'cp1252'):
+    try:
+        text = raw.decode(enc); break
+    except Exception:
+        text = raw.decode('cp1252', 'replace')
+lines = text.splitlines()
+sec, en, default_keys, def_idx = '', {}, set(), -1
+for i, ln in enumerate(lines):
+    s = ln.strip()
+    if s.startswith('[') and s.endswith(']'):
+        sec = s[1:-1]
+        if sec == 'default': def_idx = i
+        continue
+    if '=' in s and not s.startswith(';'):
+        key, val = s.split('=', 1)
+        if sec == 'en-US': en[key.strip()] = val.strip()
+        if sec == 'default': default_keys.add(key.strip())
+missing = [f"{k}={v}" for k, v in en.items() if k not in default_keys]
+if missing and def_idx >= 0:
+    lines[def_idx+1:def_idx+1] = missing
+    open(p, 'w', encoding='utf-8-sig').write('\n'.join(lines) + '\n')
+PYEOF
+  fi
+  "$WINE" reg add 'HKCU\Software\OpenShell\OpenShell' /v Language /t REG_SZ /d 'en-US' /f >/dev/null || true
   # Force Wine explorer shell (taskbar/Start/systray) on for the
   # shell desktop; a stale EnableShell=0 hides the whole taskbar.
   "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops\shell' /v EnableShell /t REG_DWORD /d 1 /f >/dev/null || true
