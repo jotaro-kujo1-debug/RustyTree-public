@@ -2379,6 +2379,37 @@ index 3ca8f7b6adc7f4635221623d3bdaec6f4f917298..7bf0419a3b0a0cecd67571457cd41e98
  HKCR,folder\shellex\ContextMenuHandlers,,16
  HKCR,folder\shellnew,"Directory",,""
  HKCR,folder\shellnew,"ItemName",,"@%11%\shell32.dll,-142"
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..c890091cbc30598a8ded44098423ef9ef96beef6 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -816,7 +816,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+         return HTCLIENT;
+ 
+     case WM_ERASEBKGND:
+-        if (!using_root) PaintDesktop( (HDC)wp );
++        if (!using_root)
++        {
++            /* RustyTree shell desktop is black, never white
++             * (white hurts Mikal's eyes, 2026-12-19). PaintDesktop
++             * pattern/syscolor path kept painting white on his PC
++             * despite Background=0 0 0, so fill solid black here. */
++            RECT rect;
++            GetClientRect( hwnd, &rect );
++            FillRect( (HDC)wp, &rect, GetStockObject( BLACK_BRUSH ) );
++        }
+         return TRUE;
+ 
+     case WM_SETTINGCHANGE:
+@@ -842,7 +851,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+             BeginPaint( hwnd, &ps );
+             if (!using_root)
+             {
+-                PaintDesktop( ps.hdc );
++                FillRect( ps.hdc, &ps.rcPaint, GetStockObject( BLACK_BRUSH ) );
+                 draw_launchers( ps.hdc, ps.rcPaint );
+             }
+             EndPaint( hwnd, &ps );
 diff --git a/programs/explorer/explorer.c b/programs/explorer/explorer.c
 index 185414417c90807d50ecdb0b7a545e866ae342d6..93f34bfc6ef7b886d64f1bb6b366d3a6ae59e4ae 100644
 --- a/programs/explorer/explorer.c
