@@ -427,3 +427,22 @@ PROBE MONITOR 0 0 1280 800, WINDOW hwnd=0x10016, QUEUE got=1
 corr=7, ok=1; live bridge served 0x104a/0x1074/0x100f/
 0x1006/0x109a session=1. First run 50588462454 failed only
 missing librustytree_nk_om.a in Wine build; fixed b6cc9d7.
+
+Persistent window + callback slice (2026-12-20): allowlist
+adds NtUserMessageCall 0x1007 (verified jgarzik/nk
+w32_services.tsv). PersistentHwndMap binds wine<->guest HWND
+under opaque token+generation, duplicate live/zero/stale
+fail closed. CallbackChannel issues broker monotonic
+correlation for a live token; completion requires token,
+message, wndproc magic 0x52544342; replay rejected.
+Guest nkagent registers custom RustyTreeCb class, window
+stays alive across SendMessageW WM_USER+8 corr=8, genuine
+win32k KeUserModeCallback into cb_wndproc records seen and
+returns magic, frame crossing-callback-response.bin
+values=[hwnd,seen,msg,corr,result,is_window_after=1],
+destroyed only after witness. Client asserts CALLBACK line
+same run. Membrane local smoke synthetic frames: CALLBACK
+seen=1 msg=0x408 corr=8 result=0x52544342 alive=1,
+callback_ok=1, bridge served 0x1007 session=1. Heart label
+only from stitch workflow guest run. Host WndProc forward
+(not guest wndproc) and live guest channel remain next.

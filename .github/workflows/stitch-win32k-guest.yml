@@ -1,5 +1,5 @@
 name: stitch-win32k-guest
-# Stitch guest leg: NK Session 1 agent answers 0x104a + 0x1074/0x109a + queue 0x100f/0x1006
+# Stitch guest leg: NK Session 1 agent answers 0x104a + 0x1074/0x109a + queue 0x100f/0x1006 + callback 0x1007
 # from genuine win32k, frame extracted from guest disk, served by
 # bridge, asserted by host client. Own code only; eval ISO/WIM
 # downloaded on runner (pinned in NK oracle.py), never committed.
@@ -82,12 +82,14 @@ jobs:
           mcopy -i "$img@@$off" ::nk/crossing-create-response.bin /tmp/crossing-create-response.bin
           mcopy -i "$img@@$off" ::nk/crossing-destroy-response.bin /tmp/crossing-destroy-response.bin
           mcopy -i "$img@@$off" ::nk/crossing-queue-response.bin /tmp/crossing-queue-response.bin
+          mcopy -i "$img@@$off" ::nk/crossing-callback-response.bin /tmp/crossing-callback-response.bin
           cat /tmp/crossing-handshake.txt
           grep -q "session=1 service=0x104a" /tmp/crossing-handshake.txt
-          grep -Eq "create=0x1074 hwnd=0x[1-9a-f][0-9a-f]* destroy=0x109a destroyed=1 is_after=0 queue=0x1006 posted=1 got=1 msg=0x407 corr=7" /tmp/crossing-handshake.txt
+          grep -Eq "create=0x1074 hwnd=0x[1-9a-f][0-9a-f]* destroy=0x109a destroyed=1 is_after=0 queue=0x1006 posted=1 got=1 msg=0x407 corr=7 callback=0x1007 seen=1 msg=0x408 corr=8 alive=1" /tmp/crossing-handshake.txt
           python3 scripts/win32k-crossing-bridge.py /tmp/crossing.sock \
             /tmp/crossing-response.bin /tmp/crossing-create-response.bin \
-            /tmp/crossing-queue-response.bin /tmp/crossing-destroy-response.bin > /tmp/bridge.log 2>&1 &
+            /tmp/crossing-queue-response.bin /tmp/crossing-callback-response.bin \
+            /tmp/crossing-destroy-response.bin > /tmp/bridge.log 2>&1 &
           sleep 1
           python3 scripts/win32k-crossing-client.py /tmp/crossing.sock 1 \
             | tee /tmp/client.log
@@ -98,6 +100,9 @@ jobs:
           grep -q "window_ok=1" /tmp/client.log
           grep -E "^QUEUE .*posted=1 got=1 msg=0x407 corr=7" /tmp/client.log
           grep -q "queue_ok=1" /tmp/client.log
+          grep -E "^CALLBACK hwnd=0x[1-9a-f].*seen=1 msg=0x408 corr=8 result=0x52544342 alive=1" /tmp/client.log
+          grep -q "callback_ok=1" /tmp/client.log
+          grep -q "service=0x1007 session=1" /tmp/bridge.log
           grep -q "service=0x1006 session=1" /tmp/bridge.log
           cat /tmp/bridge.log
           grep -q "served=1 service=0x104a session=1" /tmp/bridge.log
@@ -145,6 +150,7 @@ jobs:
           x86_64-w64-mingw32-gcc -O2 -o /tmp/win32k-wine-probe.exe scripts/win32k-wine-probe.c -luser32
           python3 scripts/win32k-live-bridge.py 19876 /tmp/crossing-response.bin \
             /tmp/crossing-create-response.bin /tmp/crossing-queue-response.bin \
+            /tmp/crossing-callback-response.bin \
             /tmp/crossing-destroy-response.bin > /tmp/live-bridge.log 2>&1 &
           sleep 1
           export WINEPREFIX="$GITHUB_WORKSPACE/probe-prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml="

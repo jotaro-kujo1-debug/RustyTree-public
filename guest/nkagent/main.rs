@@ -82,6 +82,9 @@ unsafe extern "system" {
     fn ShowWindow(hwnd: Handle, cmd: i32) -> Bool;
     fn PostMessageW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> Bool;
     fn PeekMessageW(msg: *mut u8, hwnd: Handle, min: u32, max: u32, remove: u32) -> Bool;
+    fn RegisterClassW(wc: *const WndClassW) -> u16;
+    fn DefWindowProcW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn SendMessageW(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn EnumDisplayMonitors(
         hdc: Handle,
         clip: *const Rect,
@@ -120,6 +123,37 @@ unsafe extern "system" {
     fn NtOpenEvent(handle: *mut Handle, access: u32, attrs: *const ObjectAttributes) -> i32;
     fn NtWaitForSingleObject(handle: Handle, alertable: u8, timeout: *const i64) -> i32;
     fn NtTerminateProcess(process: Handle, status: i32) -> i32;
+}
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    _pad: u32,
+    wndproc: extern "system" fn(Handle, u32, usize, isize) -> isize,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    brush: Handle,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+static mut CB_SEEN: u64 = 0;
+static mut CB_MSG: u64 = 0;
+static mut CB_W: u64 = 0;
+
+/// Wndproc reached only through genuine win32k
+/// KeUserModeCallback (create/send dispatch). Records the
+/// callback witness message WM_USER+8 + correlation wparam,
+/// returns magic 0x52544342 ("RTCB").
+extern "system" fn cb_wndproc(hwnd: Handle, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == 0x0408 {
+        unsafe { CB_SEEN = 1; CB_MSG = msg as u64; CB_W = wparam as u64; }
+        return 0x5254_4342;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 static mut MONITORS: [Rect; 8] = [Rect { left: 0, top: 0, right: 0, bottom: 0 }; 8];
@@ -298,6 +332,44 @@ pub extern "C" fn mainCRTStartup() -> ! {
     ];
     let wrote_queue = write_response_frame(QRESP, 0x1006,
         &[hwnd as u64, posted as u64, got as u64, q_msg, q_w, q_l, q_w]);
+    // Persistent window + KeUserModeCallback wndproc path:
+    // custom class window stays alive across SendMessage;
+    // genuine win32k calls back into cb_wndproc, which
+    // records WM_USER+8/corr=8 and returns magic. Frame
+    // values=[hwnd, seen, msg, corr, result, is_window_after]
+    // (service NtUserMessageCall 0x1007). Destroyed only
+    // after witness written.
+    const CB_CLS: &[u16] = &[0x52,0x75,0x73,0x74,0x79,0x54,0x72,0x65,0x65,0x43,0x62,0];
+    let wc = WndClassW {
+        style: 0, _pad: 0, wndproc: cb_wndproc,
+        cls_extra: 0, wnd_extra: 0,
+        instance: unsafe { GetModuleHandleW(core::ptr::null()) },
+        icon: core::ptr::null_mut(), cursor: core::ptr::null_mut(),
+        brush: core::ptr::null_mut(), menu_name: core::ptr::null(),
+        class_name: CB_CLS.as_ptr(),
+    };
+    let atom = unsafe { RegisterClassW(&wc) };
+    let cb_hwnd = if atom == 0 { core::ptr::null_mut() } else {
+        unsafe { CreateWindowExW(0, CB_CLS.as_ptr(), WIN_NAME.as_ptr(),
+            0x00CF_0000, 30, 30, 320, 200, core::ptr::null_mut(),
+            core::ptr::null_mut(), GetModuleHandleW(core::ptr::null()),
+            core::ptr::null_mut()) } };
+    if !cb_hwnd.is_null() { unsafe { ShowWindow(cb_hwnd, 5) }; }
+    let cb_result = if cb_hwnd.is_null() { 0 } else {
+        unsafe { SendMessageW(cb_hwnd, 0x0408, 8, 0) } };
+    let cb_seen = unsafe { CB_SEEN };
+    let cb_msg = unsafe { CB_MSG };
+    let cb_w = unsafe { CB_W };
+    let cb_alive = if cb_hwnd.is_null() { 0 } else { unsafe { IsWindow(cb_hwnd) } };
+    const CBRESP: &[u16] = &[
+        0x5c,0x3f,0x3f,0x5c,0x43,0x3a,0x5c,0x6e,0x6b,0x5c,
+        0x63,0x72,0x6f,0x73,0x73,0x69,0x6e,0x67,0x2d,0x63,0x61,0x6c,0x6c,0x62,0x61,0x63,0x6b,0x2d,
+        0x72,0x65,0x73,0x70,0x6f,0x6e,0x73,0x65,0x2e,0x62,0x69,0x6e,0,
+    ];
+    let wrote_callback = write_response_frame(CBRESP, 0x1007,
+        &[cb_hwnd as u64, cb_seen, cb_msg, cb_w,
+          cb_result as u64, cb_alive as u64]);
+    let cb_destroyed = if cb_hwnd.is_null() { 0 } else { unsafe { DestroyWindow(cb_hwnd) } };
     let destroyed = if hwnd.is_null() { 0 } else { unsafe { DestroyWindow(hwnd) } };
     let is_after = if hwnd.is_null() { 0 } else { unsafe { IsWindow(hwnd) } };
     const DRESP: &[u16] = &[
@@ -343,6 +415,12 @@ pub extern "C" fn mainCRTStartup() -> ! {
     hs[at] = if got != 0 { b'1' } else { b'0' }; at += 1;
     let qt3 = b" msg=0x407 corr=7";
     hs[at..at + qt3.len()].copy_from_slice(qt3); at += qt3.len();
+    let ct = b" callback=0x1007 seen=";
+    hs[at..at + ct.len()].copy_from_slice(ct); at += ct.len();
+    hs[at] = if cb_seen != 0 { b'1' } else { b'0' }; at += 1;
+    let ct2 = b" msg=0x408 corr=8 alive=";
+    hs[at..at + ct2.len()].copy_from_slice(ct2); at += ct2.len();
+    hs[at] = if cb_alive != 0 { b'1' } else { b'0' }; at += 1;
     hs[at] = b'\n';
     at += 1;
     const HS: &[u16] = &[
@@ -365,7 +443,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
         let proc = unsafe { *(info.as_ptr() as *const Handle) };
         unsafe { WaitForSingleObject(proc, 0xFFFF_FFFF) };
     }
-    let status = if wrote && wrote_hs && wrote_create && wrote_destroy && wrote_queue && posted != 0 && got != 0 && q_msg == 0x407 && q_w == 7 && !hwnd.is_null() && destroyed != 0 && is_after == 0 { 0 } else { 0xC000_0001u32 as i32 };
+    let status = if wrote && wrote_hs && wrote_create && wrote_destroy && wrote_queue && wrote_callback && posted != 0 && got != 0 && q_msg == 0x407 && q_w == 7 && !hwnd.is_null() && destroyed != 0 && is_after == 0 && !cb_hwnd.is_null() && cb_seen == 1 && cb_msg == 0x408 && cb_w == 8 && cb_result == 0x5254_4342 && cb_alive != 0 && cb_destroyed != 0 { 0 } else { 0xC000_0001u32 as i32 };
     unsafe { NtTerminateProcess(-1isize as Handle, status) };
     loop {}
 }

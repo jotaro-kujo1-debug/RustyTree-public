@@ -68,6 +68,15 @@ def main() -> int:
         print("client: queue_ok=1")
     except socket.timeout:
         print("client: no queue frame served")
+    try:
+        svc, status, vals = request(0x1007, [hwnd])
+        chwnd, seen, cmsg, corr, result, alive = vals
+        print(f"CALLBACK hwnd=0x{chwnd:x} seen={seen} msg=0x{cmsg:x} corr={corr} result=0x{result:x} alive={alive}")
+        if svc != 0x1007 or chwnd == 0 or not seen or cmsg != 0x408 or corr != 8 or result != 0x52544342 or not alive:
+            return 1
+        print("client: callback_ok=1")
+    except socket.timeout:
+        print("client: no callback frame served")
     svc, status, vals = request(0x109a, [hwnd])
     dhwnd, destroyed, is_after = vals
     print(f"DESTROYED hwnd=0x{dhwnd:x} destroyed={destroyed} is_after={is_after}")

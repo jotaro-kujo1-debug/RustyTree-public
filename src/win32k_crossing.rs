@@ -35,6 +35,7 @@ pub const CROSSING_ALLOWLIST: &[(u32, &str, u32)] = &[
     (0x100f, "NtUserPostMessage", 0),
     (0x1006, "NtUserGetMessage", 0),
     (0x1001, "NtUserPeekMessage", 0),
+    (0x1007, "NtUserMessageCall", 3),
 ];
 pub const SVC_ENUM_DISPLAY_MONITORS: u32 = 0x104a;
 pub const SVC_CREATE_WINDOW_EX: u32 = 0x1074;
@@ -42,6 +43,16 @@ pub const SVC_DESTROY_WINDOW: u32 = 0x109a;
 pub const SVC_POST_MESSAGE: u32 = 0x100f;
 pub const SVC_GET_MESSAGE: u32 = 0x1006;
 pub const SVC_PEEK_MESSAGE: u32 = 0x1001;
+/// SendMessage path. Verified 0x1007 in jgarzik/nk
+/// w32_services.tsv (NtUserMessageCall, 3 stack args).
+pub const SVC_MESSAGE_CALL: u32 = 0x1007;
+/// Callback witness message (WM_USER+8) and wndproc return
+/// magic ("RTCB"). Guest wndproc sees the message through
+/// genuine win32k KeUserModeCallback and returns the magic;
+/// anything else fails closed host-side.
+pub const CB_MESSAGE: u32 = 0x0408;
+pub const CB_CORRELATION: u64 = 8;
+pub const CB_RESULT_MAGIC: u64 = 0x5254_4342;
 
 pub fn crossing_allowed(service: u32) -> bool {
     CROSSING_ALLOWLIST.iter().any(|(n, _, _)| *n == service)
@@ -568,6 +579,131 @@ pub fn queue_from_response(resp: &Win32kResponse, expect_hwnd: u64,
     })
 }
 
+/// Persistent HWND identity host<->guest: a guest window that
+/// stays alive across crossing operations (create -> queue ->
+/// callback -> destroy), bound to a host (Wine) HWND under an
+/// opaque token. Neither raw HWND is identity on the other
+/// side. Drop bumps generation; stale token, duplicate live
+/// guest HWND, and zero HWNDs fail closed.
+#[derive(Debug, Default)]
+pub struct PersistentHwndMap {
+    entries: HashMap<u64, (u64, u64, u64, bool)>,
+    // token id -> (wine_hwnd, guest_hwnd, generation, alive)
+    next_id: u64,
+    pub bound: u64,
+    pub dropped: u64,
+    pub rejected: u64,
+}
+
+impl PersistentHwndMap {
+    pub fn bind_persistent(&mut self, wine_hwnd: u64, guest_hwnd: u64)
+        -> Result<HwndToken, CrossingError> {
+        if wine_hwnd == 0 || guest_hwnd == 0
+            || self.entries.values().any(|e| e.3 && (e.0 == wine_hwnd || e.1 == guest_hwnd)) {
+            self.rejected += 1;
+            return Err(CrossingError::Malformed);
+        }
+        self.next_id += 1;
+        let token = HwndToken { id: self.next_id, generation: 1 };
+        self.entries.insert(token.id, (wine_hwnd, guest_hwnd, 1, true));
+        self.bound += 1;
+        Ok(token)
+    }
+    fn live(&self, token: HwndToken) -> Option<&(u64, u64, u64, bool)> {
+        self.entries.get(&token.id)
+            .filter(|e| e.3 && e.2 == token.generation)
+    }
+    pub fn guest_of(&self, token: HwndToken) -> Option<u64> {
+        self.live(token).map(|e| e.1)
+    }
+    pub fn wine_of(&self, token: HwndToken) -> Option<u64> {
+        self.live(token).map(|e| e.0)
+    }
+    pub fn token_for_guest(&self, guest_hwnd: u64) -> Option<HwndToken> {
+        self.entries.iter()
+            .find(|(_, e)| e.3 && e.1 == guest_hwnd)
+            .map(|(id, e)| HwndToken { id: *id, generation: e.2 })
+    }
+    pub fn drop_persistent(&mut self, token: HwndToken) -> bool {
+        match self.entries.get_mut(&token.id) {
+            Some(e) if e.3 && e.2 == token.generation => {
+                e.3 = false; e.2 += 1; self.dropped += 1; true
+            }
+            _ => { self.rejected += 1; false }
+        }
+    }
+    pub fn live_count(&self) -> usize {
+        self.entries.values().filter(|e| e.3).count()
+    }
+}
+
+/// KeUserModeCallback reverse channel start: host issues a
+/// callback expectation for a persistent window token (guest
+/// win32k will call back into the guest wndproc; later slice
+/// forwards to host WndProc). Correlation is broker-issued
+/// monotonic, never caller-chosen. Completion must present
+/// the live token+generation, the issued correlation, and
+/// the wndproc result magic. Replay, wrong token, stale
+/// generation, wrong magic: rejected, counted, fail closed.
+#[derive(Debug, Default)]
+pub struct CallbackChannel {
+    pending: HashMap<u64, (HwndToken, u32)>, // correlation -> (token, message)
+    next_correlation: u64,
+    pub issued: u64,
+    pub completed: u64,
+    pub rejected: u64,
+}
+
+impl CallbackChannel {
+    pub fn issue(&mut self, map: &PersistentHwndMap, token: HwndToken,
+                 message: u32) -> Result<u64, CrossingError> {
+        if map.guest_of(token).is_none() || message == 0 {
+            self.rejected += 1;
+            return Err(CrossingError::Malformed);
+        }
+        self.next_correlation += 1;
+        let correlation = self.next_correlation;
+        self.pending.insert(correlation, (token, message));
+        self.issued += 1;
+        Ok(correlation)
+    }
+    pub fn complete(&mut self, map: &PersistentHwndMap, correlation: u64,
+                    token: HwndToken, message: u32, result: u64)
+        -> Result<(), CrossingError> {
+        let ok = map.guest_of(token).is_some()
+            && result == CB_RESULT_MAGIC
+            && matches!(self.pending.get(&correlation),
+                        Some(&(t, m)) if t == token && m == message);
+        if !ok {
+            self.rejected += 1;
+            return Err(CrossingError::Malformed);
+        }
+        self.pending.remove(&correlation);
+        self.completed += 1;
+        Ok(())
+    }
+    pub fn pending_count(&self) -> usize { self.pending.len() }
+}
+
+/// Guest callback answer contract (NtUserMessageCall 0x1007):
+/// values=[guest_hwnd, wndproc_seen, message, correlation,
+/// result, is_window_after]. Window must still be alive after
+/// the callback (persistent), wndproc must have seen exactly
+/// the issued message/correlation and returned the magic.
+pub fn callback_from_response(resp: &Win32kResponse, expect_hwnd: u64,
+                              expect_message: u64, expect_correlation: u64)
+    -> Result<u64, CrossingError> {
+    if resp.service != SVC_MESSAGE_CALL || resp.values.len() != 6
+        || resp.values[0] != expect_hwnd || resp.values[1] == 0
+        || resp.values[2] != expect_message
+        || resp.values[3] != expect_correlation
+        || resp.values[4] != CB_RESULT_MAGIC
+        || resp.values[5] == 0 {
+        return Err(CrossingError::Malformed);
+    }
+    Ok(resp.values[4])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,5 +1006,61 @@ mod tests {
         let bad = Win32kResponse { service: 0x1006, status: 0,
             values: vec![0x10016, 1, 0, 0x407, 7, 0, 7] };
         assert!(queue_from_response(&bad, 0x10016, 0x407, 7).is_err());
+    }
+
+    #[test]
+    fn persistent_hwnd_and_callback_channel_lifecycle() {
+        assert!(crossing_allowed(0x1007)); // NtUserMessageCall
+        let mut map = PersistentHwndMap::default();
+        assert!(map.bind_persistent(0, 0x10016).is_err());
+        let tok = map.bind_persistent(0x20062, 0x10016).unwrap();
+        // Duplicate live guest/wine HWND fails closed.
+        assert!(map.bind_persistent(0x20063, 0x10016).is_err());
+        assert!(map.bind_persistent(0x20062, 0x10017).is_err());
+        assert_eq!(map.guest_of(tok), Some(0x10016));
+        assert_eq!(map.wine_of(tok), Some(0x20062));
+        assert_eq!(map.token_for_guest(0x10016), Some(tok));
+        assert_eq!(map.live_count(), 1);
+
+        let mut cb = CallbackChannel::default();
+        let corr = cb.issue(&map, tok, CB_MESSAGE).unwrap();
+        assert_eq!(cb.pending_count(), 1);
+        // Wrong magic / wrong message / replay all fail closed.
+        assert!(cb.complete(&map, corr, tok, CB_MESSAGE, 0).is_err());
+        assert!(cb.complete(&map, corr, tok, 0x407, CB_RESULT_MAGIC).is_err());
+        assert_eq!(cb.pending_count(), 1);
+        cb.complete(&map, corr, tok, CB_MESSAGE, CB_RESULT_MAGIC).unwrap();
+        assert!(cb.complete(&map, corr, tok, CB_MESSAGE, CB_RESULT_MAGIC).is_err());
+        assert_eq!((cb.issued, cb.completed), (1, 1));
+        assert!(cb.rejected >= 3);
+
+        // Drop: stale token cannot resolve, issue, or complete.
+        let corr2 = cb.issue(&map, tok, CB_MESSAGE).unwrap();
+        assert!(map.drop_persistent(tok));
+        assert_eq!(map.guest_of(tok), None);
+        assert_eq!(map.live_count(), 0);
+        assert!(cb.issue(&map, tok, CB_MESSAGE).is_err());
+        assert!(cb.complete(&map, corr2, tok, CB_MESSAGE, CB_RESULT_MAGIC).is_err());
+        assert!(!map.drop_persistent(tok));
+        assert_eq!((map.bound, map.dropped), (1, 1));
+    }
+
+    #[test]
+    fn callback_guest_response_contract() {
+        let resp = Win32kResponse { service: 0x1007, status: 1,
+            values: vec![0x10016, 1, 0x408, 8, CB_RESULT_MAGIC, 1] };
+        assert_eq!(callback_from_response(&resp, 0x10016, 0x408, 8).unwrap(),
+                   CB_RESULT_MAGIC);
+        // Dead window after callback / unseen wndproc / wrong
+        // correlation fail closed: persistent means still alive.
+        for bad_vals in [
+            vec![0x10016, 1, 0x408, 8, CB_RESULT_MAGIC, 0],
+            vec![0x10016, 0, 0x408, 8, CB_RESULT_MAGIC, 1],
+            vec![0x10016, 1, 0x408, 9, CB_RESULT_MAGIC, 1],
+            vec![0x10016, 1, 0x408, 8, 0, 1],
+        ] {
+            let bad = Win32kResponse { service: 0x1007, status: 1, values: bad_vals };
+            assert!(callback_from_response(&bad, 0x10016, 0x408, 8).is_err());
+        }
     }
 }
