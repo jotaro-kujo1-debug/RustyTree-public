@@ -127,13 +127,22 @@ run_shell() {
     size=$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')
   fi
   size=${size:-1280x720}
-  local retro='rem no RetroBar'
-  [ "${RETROBAR:-0}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ] && retro='set DOTNET_ROLL_FORWARD=LatestMajor && start "" "C:\RetroBar\RetroBar.exe"'
-  printf '@echo off\r\n%s\r\nstart "" "C:\\Program Files\\Open-Shell\\StartMenu.exe" -nohook -open\r\ncmd.exe\r\n' "$retro" \
-    > "$WINEPREFIX/drive_c/rustytree-shell.bat"
-  echo "RustyTree shell $size fullscreen desktop; close cmd / Exit desktop returns to KDE."
-  # Desktop-sized Wine window = fullscreen shell over KDE. KDE untouched.
-  WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" cmd.exe /c C:\\rustytree-shell.bat &
+  # Pin desktop size in registry too: a stale smaller size leaves
+  # the taskbar short of the fullscreen window width.
+  "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops' /v shell /t REG_SZ /d "$size" /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Wine\Explorer\Desktops' /v Default /t REG_SZ /d "$size" /f >/dev/null || true
+  "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 1
+  echo "RustyTree shell $size fullscreen desktop; Start opens Open-Shell menu. Stop with: $0 stop"
+  # No cmd keepalive and no auto-opened menu: the shell desktop
+  # remains open with no programs running, Start click opens the
+  # classic menu. Closing any app must not kill the shell.
+  if [ "${RETROBAR:-0}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+    printf '@echo off\r\nset DOTNET_ROLL_FORWARD=LatestMajor\r\nstart "" "C:\\RetroBar\\RetroBar.exe"\r\n' \
+      > "$WINEPREFIX/drive_c/rustytree-shell.bat"
+    WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" cmd.exe /c C:\\rustytree-shell.bat &
+  else
+    WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" &
+  fi
   local pid=$!
   sleep 3
   command -v wmctrl >/dev/null && wmctrl -r 'shell' -b add,fullscreen 2>/dev/null || true
