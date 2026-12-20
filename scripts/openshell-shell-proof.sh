@@ -97,11 +97,18 @@ for kv in \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|EnableStartButton|REG_DWORD|0" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|CustomTaskbar|REG_DWORD|0" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|GlassOverride|REG_DWORD|0" \
-  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|Skin|REG_SZ|Immersive" ; do
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinW7|REG_SZ|Immersive" ; do
   IFS='|' read -r k v t d <<<"$kv"
   WINEDEBUG=-all timeout 30 "$WINE" reg add "$k" /v "$v" /t "$t" /d "$d" /f >>"$OUT/reg-seed.log" 2>&1
   say "reg_seed_${v}_exit=$?"
 done
+# Opaque skin, no user image/name (avoid GetUserNameEx path in menu)
+WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >>"$OUT/reg-seed.log" 2>&1
+say "reg_seed_SkinOptionsW7_exit=$?"
+# Seed Programs shortcuts so menu Programs is not empty-folder noise
+mkdir -p "$WINEPREFIX/drive_c/users/Public/Start Menu/Programs" \
+         "$WINEPREFIX/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs" 2>/dev/null || true
+find "$WINEPREFIX/drive_c" -iname '*.lnk' 2>/dev/null | head -5 | tee "$OUT/lnk-seed.txt"
 
 # Unified shell: explorer desktop=shell (Start/taskbar/Progman) + cmd.
 # StartMenu.exe MUST run inside the shell desktop: launched from the
@@ -109,7 +116,7 @@ done
 # across desktops and silently never hooks (root cause of no menu
 # paint). Launch it from the shell desktop's own cmd via a batch.
 WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
-printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s" -nohook -toggle\r\ncmd.exe\r\n' \
+printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
   "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
 cat "$WINEPREFIX/drive_c/openshell-shell.bat"
 WINEDEBUG=err+all timeout 180 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
@@ -129,7 +136,7 @@ xdotool mousemove 60 618 2>/dev/null; sleep 4
 shot openshell-programs.png
 xdotool key Escape 2>/dev/null; sleep 1
 # HOOK_NONE separate-exe phase: bat exits hooked instance, then
-# StartMenu.exe -nohook -toggle (ToggleStartMenu, no injection).
+# StartMenu.exe -nohook -open (ToggleStartMenu, no injection).
 sleep 34
 shot openshell-nohook-toggle.png
 find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
