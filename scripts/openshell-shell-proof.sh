@@ -93,11 +93,14 @@ say "reg_logstartup_exit=$?"
 # WinVersion = 16777216*10+19045 (Win10 19045), HKLM OpenShell key.
 for kv in \
   "HKLM\\Software\\OpenShell\\OpenShell|WinVersion|REG_DWORD|167791205" \
-  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|MenuStyle|REG_DWORD|2" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|MenuStyle|REG_DWORD|1" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|EnableStartButton|REG_DWORD|0" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|CustomTaskbar|REG_DWORD|0" \
   "HKCU\\Software\\OpenShell\\StartMenu\\Settings|GlassOverride|REG_DWORD|0" \
-  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinW7|REG_SZ|Immersive" ; do
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinW7|REG_SZ|Windows Aero" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinC1|REG_SZ|Windows XP Luna" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|SkinC2|REG_SZ|Windows XP Luna" \
+  "HKCU\\Software\\OpenShell\\StartMenu\\Settings|AlignToWorkArea|REG_DWORD|1" ; do
   IFS='|' read -r k v t d <<<"$kv"
   WINEDEBUG=-all timeout 30 "$WINE" reg add "$k" /v "$v" /t "$t" /d "$d" /f >>"$OUT/reg-seed.log" 2>&1
   say "reg_seed_${v}_exit=$?"
@@ -115,9 +118,29 @@ find "$WINEPREFIX/drive_c" -iname '*.lnk' 2>/dev/null | head -5 | tee "$OUT/lnk-
 # default desktop it cannot FindWindow("Progman"/"Shell_TrayWnd")
 # across desktops and silently never hooks (root cause of no menu
 # paint). Launch it from the shell desktop's own cmd via a batch.
+
+# RetroBar XP taskbar (WPF, needs .NET Desktop Runtime fetched on runner)
+if [ -n "${DOTNET_INSTALLER:-}" ] && [ -f "$DOTNET_INSTALLER" ]; then
+  WINEDEBUG=err+all timeout 300 "$WINE" "$DOTNET_INSTALLER" /install /quiet /norestart >"$OUT/dotnet-install.log" 2>&1
+  say "dotnet_install_exit=$?"
+  tail -5 "$OUT/dotnet-install.log"
+fi
+RETROBAR_WIN=""
+if [ -n "${RETROBAR_DIR:-}" ] && [ -d "$RETROBAR_DIR" ]; then
+  mkdir -p "$WINEPREFIX/drive_c/RetroBar"
+  cp -r "$RETROBAR_DIR"/. "$WINEPREFIX/drive_c/RetroBar/" 2>/dev/null || true
+  find "$WINEPREFIX/drive_c/RetroBar" -iname 'RetroBar.exe' | tee "$OUT/retrobar-files.txt"
+  for u in "$WINEPREFIX"/drive_c/users/*/; do
+    mkdir -p "${u}AppData/Local/RetroBar"
+    printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
+  done
+  RETROBAR_WIN='C:\RetroBar\RetroBar.exe'
+  say "retrobar_seeded=yes"
+fi
+
 WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
-printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
-  "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
+printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
+  "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$RETROBAR_WIN" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
 cat "$WINEPREFIX/drive_c/openshell-shell.bat"
 WINEDEBUG=err+all timeout 600 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
 sleep 8
@@ -139,9 +162,11 @@ xdotool key Escape 2>/dev/null; sleep 1
 # StartMenu.exe -nohook -open (ToggleStartMenu, no injection).
 sleep 34
 shot openshell-nohook-toggle.png
+shot openshell-xp-luna-retrobar.png
 # Button-by-button: click each classic-menu entry, screenshot result,
 # then reopen menu by typing StartMenu -nohook -open in shell cmd.
 reopen_menu() {
+  xdotool mousemove 700 200 click 1 2>/dev/null; sleep 1
   xdotool mousemove 300 200 click 1 2>/dev/null; sleep 1
   xdotool type --delay 10 '"C:\Program Files\Open-Shell\StartMenu.exe" -nohook -open' 2>/dev/null
   xdotool key Return 2>/dev/null; sleep 5
@@ -167,6 +192,11 @@ click_button settings 260 490
 click_button controlpanel 260 525
 click_button help 260 615
 click_button run 260 645
+# Control Panel submenu item (Add/Remove Programs) from hover submenu
+xdotool mousemove 260 525 2>/dev/null; sleep 3
+shot openshell-controlpanel-submenu.png
+xdotool mousemove 430 515 click 1 2>/dev/null; sleep 6
+shot openshell-controlpanel-addremove.png
 find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
 cat "$OUT/openshell-startuplog.txt" 2>/dev/null | tail -30
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true

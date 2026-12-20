@@ -87,6 +87,13 @@ jobs:
           ls -lh OpenShellSetup_4_4_198.exe
           echo "a4d2d4459de55b5e962ba2a14f7bb794170511649138173dfa72949837b48c3f  OpenShellSetup_4_4_198.exe" | sha256sum -c -
 
+      - name: Download RetroBar portable + .NET Desktop Runtime (runner only)
+        run: |
+          curl -sL -o retrobar.zip https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip
+          mkdir -p retrobar && unzip -q -o retrobar.zip -d retrobar && find retrobar -iname 'RetroBar.exe' | head
+          curl -sL -o dotnet-desktop.exe https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe
+          ls -lh retrobar.zip dotnet-desktop.exe
+
       - name: Install + run Open-Shell on translator shell
         timeout-minutes: 30
         run: |
@@ -98,6 +105,7 @@ jobs:
           WINEPREFIX="$GITHUB_WORKSPACE/proof-out/prefix-openshell" \
           WOW64_BUILD="$GITHUB_WORKSPACE/wine-build" \
           OUT="$GITHUB_WORKSPACE/proof-out" FRESH=1 DISPLAY=:97 \
+          RETROBAR_DIR="$GITHUB_WORKSPACE/retrobar" DOTNET_INSTALLER="$GITHUB_WORKSPACE/dotnet-desktop.exe" \
             scripts/openshell-shell-proof.sh 2>&1 | tee proof-out/openshell.log
           echo "proof_exit=$?" | tee -a proof-out/counters.txt
           for f in proof-out/*.png; do echo "$f $(identify -format '%wx%h colors=%k' "$f" 2>/dev/null)"; done | tee proof-out/png-info.txt
