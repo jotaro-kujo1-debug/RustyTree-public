@@ -21,7 +21,7 @@ mkdir -p "$WORK/shots"
 if [ ! -x "$WORK/nekont/ntlayer" ]; then
   # Overlay donor sources onto work copy; never delete it, so
   # .cache (230MB LiberNT image), sysroot, openshell survive rebuilds.
-  mkdir -p "$WORK/nekont"; cp -a "$ROOT/donors/code/nekont/." "$WORK/nekont/"
+  mkdir -p "$WORK/nekont"; cp -a --no-preserve=ownership "$ROOT/donors/code/nekont/." "$WORK/nekont/"
   (cd "$WORK/nekont" && sed -i 's/si_code != TRAP_PERF/si_code != 6/' ntlayer.c \
     && { ./build.sh || true; } && NEKONT_ONLY=sysroot ./build.sh)
 fi
