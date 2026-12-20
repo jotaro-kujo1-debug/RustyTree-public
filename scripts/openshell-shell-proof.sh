@@ -73,7 +73,10 @@ ls -lh "$WINEPREFIX/drive_c/windows/system32/StartMenuHelper64.dll" \
 cat "$OUT/helper-files.txt"
 objdump -p "$WINEPREFIX/drive_c/windows/system32/StartMenuHelper64.dll" 2>/dev/null | grep -E 'DLL Name' >"$OUT/helper-imports.txt" || true
 cat "$OUT/helper-imports.txt"
-WINEDEBUG=err+all,loaddll timeout 60 "$WINE" regsvr32 'C:\windows\system32\StartMenuHelper64.dll' >"$OUT/helper-regsvr32.log" 2>&1
+# 64-bit regsvr32 only, explicit system32 path: bare `wine regsvr32`
+# can pick the syswow64 32-bit regsvr32, which cannot load the 64-bit
+# helper. 32-bit helper registration is bypassed entirely.
+WINEDEBUG=err+all,loaddll timeout 60 "$WINE" 'C:\windows\system32\regsvr32.exe' /s 'C:\windows\system32\StartMenuHelper64.dll' >"$OUT/helper-regsvr32.log" 2>&1
 say "helper64_regsvr32_exit=$?"
 tail -20 "$OUT/helper-regsvr32.log"
 
@@ -82,30 +85,36 @@ shot() {
   say "shot_$1=$?"
 }
 
-# Unified shell: explorer desktop=shell (Start/taskbar) + cmd, then
-# Open-Shell StartMenu hooks the Start button; -open paints its menu.
-WINEDEBUG=err+all timeout 120 "$WINE" explorer /desktop=shell,1280x720 cmd.exe >"$OUT/shell-run.log" 2>&1 &
-sleep 14
+# Open-Shell startup log on, for hook diagnostics.
+WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\OpenShell\StartMenu\Settings' /v LogStartup /t REG_DWORD /d 1 /f >"$OUT/reg-logstartup.log" 2>&1
+say "reg_logstartup_exit=$?"
+
+# Unified shell: explorer desktop=shell (Start/taskbar/Progman) + cmd.
+# StartMenu.exe MUST run inside the shell desktop: launched from the
+# default desktop it cannot FindWindow("Progman"/"Shell_TrayWnd")
+# across desktops and silently never hooks (root cause of no menu
+# paint). Launch it from the shell desktop's own cmd via a batch.
+WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
+printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\ncmd.exe\r\n' \
+  "$WIN_STARTMENU" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
+cat "$WINEPREFIX/drive_c/openshell-shell.bat"
+WINEDEBUG=err+all timeout 180 "$WINE" explorer /desktop=shell,1280x720 cmd.exe /c C:\\openshell-shell.bat >"$OUT/shell-run.log" 2>&1 &
+sleep 8
 shot shell-before-openshell.png
-WINEDEBUG=err+all timeout 100 "$WINE" "$STARTMENU" >"$OUT/startmenu-run.log" 2>&1 &
-sleep 10
+sleep 12
 shot openshell-hooked.png
-WINEDEBUG=err+all timeout 30 "$WINE" "$STARTMENU" -open >"$OUT/startmenu-open.log" 2>&1
-say "startmenu_open_exit=$?"
-sleep 4
+sleep 6
 shot openshell-startmenu.png
 xdotool mousemove 30 705 click 1 2>/dev/null; sleep 4
 shot openshell-startclick.png
 xdotool mousemove 60 618 2>/dev/null; sleep 4
 shot openshell-programs.png
 xdotool key Escape 2>/dev/null; sleep 1
-WINEDEBUG=err+all timeout 60 "$WINE" "$STARTMENU" -settings >"$OUT/startmenu-settings.log" 2>&1 &
-sleep 8
-shot openshell-settings.png
-xdotool key Escape 2>/dev/null; sleep 1
+find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
+cat "$OUT/openshell-startuplog.txt" 2>/dev/null | tail -30
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true
 grep -i -E "startmenu|explorer|cmd" "$OUT/tasklist.txt" | tee -a "$OUT/counters.txt" || true
-tail -20 "$OUT/startmenu-run.log" "$OUT/shell-run.log" 2>/dev/null
+tail -20 "$OUT/shell-run.log" "$OUT/helper-regsvr32.log" 2>/dev/null
 "${WINE%/*}/../server/wineserver" -k 2>/dev/null || true
 sleep 2
 [ -n "$XVFB" ] && kill "$XVFB" 2>/dev/null || true
