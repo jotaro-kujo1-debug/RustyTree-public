@@ -193,3 +193,18 @@ guest pointers, correlation ID + generation on async ops,
 per-operation kill switch back to dirty while clean matures.
 Spectre makes the arms reachable; Norns weaver teaches the hands
 to agree. Bootstrap, not architecture.
+
+## Library-OS cut (DeepSeek paste via Mikal, 2026-12-19)
+
+Verified against Microsoft Research Drawbridge page: picoprocess
++ library OS, NTUM user-mode NT kernel, Win32 subsystem as
+user-mode library, closed ABI of 45 downcalls, 3 upcalls
+(LibOsInitialize, LibOsThreadStart, LibOsExceptionDispatch).
+SQL Server on Linux SQLPAL is the shipped descendant.
+
+Grade: this cut is RustyTree's Linux-boss shape already —
+translator NT semantics in userspace (NK modules) + win32u
+user-mode win32k same process, PAL to Linux/Wayland. Stitch to
+NK guest genuine win32k is bootstrap/oracle and driver host,
+not the final boundary. Spectre control channel serves the
+guest leg while library-OS pieces mature (Norns weaver).
