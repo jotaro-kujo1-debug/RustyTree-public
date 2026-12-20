@@ -1,3 +1,101 @@
+# RustyTree — unified shell
+
+Open Windows programs in one shell on Linux, without a VM.
+That is the project: **one unified shell, not a unified kernel.**
+
+![Open-Shell classic menu on RustyTree shell](docs/proof/openshell-classic-menu-wine12.png)
+
+## What it is now (2026-12-19)
+
+- **Linux is boss** of CPU, memory, paging, devices. KDE stays
+  underneath untouched.
+- **Wine 12.0-rc2 (patched, wow64)** carries the Windows program/DLL
+  surface and paints the shell: explorer desktop, taskbar, Start
+  button with RustyTree logo, Progman window.
+- **Rust translator** (NK-derived token/session/registry/object
+  modules, Neko local, not heart-backed) answers hard NT questions
+  Wine cannot answer right. Wineserver keeps handle/object/security
+  contract and final deny.
+- **Open-Shell 4.4.198** classic Start menu paints inside the shell
+  desktop (`StartMenu.exe -nohook -open`, HOOK_NONE): Documents,
+  Pictures, Music, Recent, My Computer, Settings, Control Panel,
+  Help and Support, Run, Shut down, Search. Proof run 50560431404.
+- No VM runtime, no Windows boot link, no RAIL. A pod/headless VM is
+  only a fallback/oracle if the translator is not perfect.
+
+## Download and run
+
+Download the release tarball (`rustytree-shell-*.tar.gz`) from
+GitHub Releases, or clone this repo. Then:
+
+```sh
+tar xzf rustytree-shell-*.tar.gz
+cd rustytree-shell-*/
+./scripts/rustytree-shell.sh install   # builds patched Wine, installs Open-Shell (+RetroBar)
+./scripts/rustytree-shell.sh run       # fullscreen shell over KDE
+./scripts/rustytree-shell.sh stop
+```
+
+`run` opens a desktop-sized (fullscreen) Wine shell window over KDE.
+Close the cmd window / Exit desktop and you are back on KDE. Nothing
+in KDE is replaced or modified. First install builds Wine from
+source and downloads Open-Shell/RetroBar/.NET from their official
+releases (Open-Shell sha256 pinned); expect a long first build.
+State lives in `~/.local/share/rustytree-shell/`.
+
+Dependencies (Fedora/KDE): `gcc gcc-c++ make flex bison gettext
+curl tar git unzip rust cargo mingw64-gcc mingw32-gcc
+freetype-devel libX11-devel libXext-devel`. Debian/Ubuntu:
+`gcc g++ make flex bison gettext curl tar git unzip cargo
+gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 libfreetype-dev libx11-dev
+libxext-dev`.
+
+Env knobs: `RUSTYTREE_SIZE=1920x1080`, `RETROBAR=0` (skip RetroBar),
+`RUSTYTREE_HOME=...`, `WINEPREFIX=...`.
+
+## Proven / not proven
+
+Proven, real frames, translator-on-Wine 12.0-rc2, Neko local:
+
+- Shell desktop + taskbar + Start (RustyTree logo) + cmd banner
+  `Microsoft Windows 10.0.19045` + prompt, session-1 token, same run.
+- Open-Shell install + classic menu paint (above).
+- RSI Launcher 2.19.2 NSIS EXE installs and runs where stock Wine
+  fails (differential PASS, `docs/INSTALLER-PROOF-EXE.md`); clean
+  installer exit not claimed.
+- Wine Notepad and genuine Tiny10 Notepad main + About paint.
+- NTsync selected and held in Actions; object/session/token/registry
+  probes 5 cycles, fails=0.
+
+Not proven yet, plainly:
+
+- Menu buttons: click test run 50561181289 — Control Panel submenu
+  and Recent (empty) paint; Documents/Pictures/Music/Computer/
+  Settings/Help/Run destinations did not paint windows in that run.
+  Menu paints; destinations are next.
+- RetroBar XP taskbar + XP Luna menu: seeded in script, proof run
+  in progress, not claimed until a frame shows it.
+- Start-button intercept (hooked phase still opens Wine menu;
+  `-nohook -open` is the proven path), rich Programs shortcuts,
+  guest SAM/LSA/profile truth (Unbound until bound; `user.reg` is a
+  test-prefix artifact, never truth), guest desktop/session_complete.
+
+## Credits and licences
+
+GPL-3.0 combined work. Wine LGPL-2.1-or-later, patch-set model:
+`patches/NOTICE-WINE.md`, `LICENSES/`. Open-Shell MIT, RetroBar
+GPL-3.0, fetched at install time, not vendored. All donor credits:
+`donors/CREDITS.md`. Shout-out to Microsoft Windows. No Microsoft
+binaries in this repo or release. Dedicated to Oliver Tree.
+
+Creator: Codertherapimuse Jotaro. Director: Mikal.
+
+---
+
+## Legacy runtime notes (older shape, kept for reference)
+
+The text below describes the earlier nanokrnl/Norn runtime shape.
+It is not the current unified-shell path above.
 # RustyTree
 
 RustyTree is an experimental Linux-hosted runtime for running selected

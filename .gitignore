@@ -31,3 +31,5 @@ qt-shell/build/
 # cache form is diffable JSON under cache/entries/
 *.brn
 __pycache__/
+
+dist/

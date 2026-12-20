@@ -1,0 +1,109 @@
+#!/bin/bash
+# RustyTree unified shell: fullscreen Wine explorer desktop + Open-Shell
+# classic menu (+ optional RetroBar XP taskbar), translator-on-Wine
+# 12.0-rc2, Neko local, not heart-backed, no VM runtime.
+# Linux/KDE stays underneath untouched; closing shell returns to KDE.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+STATE=${RUSTYTREE_HOME:-"$HOME/.local/share/rustytree-shell"}
+WINE_SRC="$STATE/wine-12.0-rc2"; WINE_BUILD="$STATE/wine-build"
+export WINEPREFIX=${WINEPREFIX:-"$STATE/prefix"}
+export WINEDLLOVERRIDES="mscoree,mshtml="
+WINE="$WINE_BUILD/loader/wine"
+cmd=${1:-run}
+
+fetch() { # url file sha256(optional)
+  [ -f "$2" ] || curl -fL "$1" -o "$2"
+  [ -z "${3:-}" ] || echo "$3  $2" | sha256sum -c -
+}
+install_all() {
+  mkdir -p "$STATE/downloads"
+  for c in curl tar cargo gcc make flex bison gettext; do
+    command -v "$c" >/dev/null || { echo "missing dependency: $c (see README)"; exit 1; }
+  done
+  (cd "$ROOT" && cargo build --release -p rustytree-nk-om --no-default-features)
+  if [ ! -d "$WINE_SRC" ]; then
+    fetch https://dl.winehq.org/wine/source/12.0/wine-12.0-rc2.tar.xz "$STATE/downloads/wine.tar.xz"
+    tar -C "$STATE" -xf "$STATE/downloads/wine.tar.xz"
+    (cd "$WINE_SRC" && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base \
+      && git apply "$ROOT/patches/wine-12.0-rc2-nkom.patch" \
+      && grep -rl '/home/hatch/workspace/rustytree-gh' dlls server | xargs sed -i "s|/home/hatch/workspace/rustytree-gh|$ROOT|g")
+  fi
+  mkdir -p "$WINE_BUILD"
+  if [ ! -f "$WINE_BUILD/Makefile" ]; then
+    (cd "$WINE_BUILD" && "$WINE_SRC/configure" --enable-archs=i386,x86_64 --with-x \
+      --without-alsa --without-pulse --without-oss --without-cups --without-gstreamer \
+      --without-vulkan --without-opengl --without-wayland --without-sdl --without-udev \
+      --without-dbus --without-sane --without-v4l2 --without-pcap --without-krb5 \
+      --without-capi --without-gphoto)
+  fi
+  make -C "$WINE_BUILD" -j"$(nproc)"
+  if [ ! -f "$WINEPREFIX/drive_c/Program Files/Open-Shell/StartMenu.exe" ]; then
+    fetch https://github.com/Open-Shell/Open-Shell-Menu/releases/download/v4.4.198/OpenShellSetup_4_4_198.exe \
+      "$STATE/downloads/OpenShellSetup_4_4_198.exe" \
+      a4d2d4459de55b5e962ba2a14f7bb794170511649138173dfa72949837b48c3f
+    WINEDEBUG=-all "$WINE" wineboot --init || true
+    "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
+    mkdir -p "$WINEPREFIX/drive_c/windows/syswow64" "$WINEPREFIX/drive_c/windows/system32"
+    cp "$WINE_BUILD"/dlls/*/i386-windows/*.dll "$WINEPREFIX/drive_c/windows/syswow64/" 2>/dev/null || true
+    cp "$WINE_BUILD"/programs/*/i386-windows/*.exe "$WINEPREFIX/drive_c/windows/syswow64/" 2>/dev/null || true
+    cp "$WINE_BUILD"/dlls/*/x86_64-windows/*.dll "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
+    cp "$WINE_BUILD"/programs/*/x86_64-windows/*.exe "$WINEPREFIX/drive_c/windows/system32/" 2>/dev/null || true
+    "$WINE" "$STATE/downloads/OpenShellSetup_4_4_198.exe" /qn
+    "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
+    "$WINE" 'C:\windows\system32\regsvr32.exe' /s 'C:\windows\system32\StartMenuHelper64.dll' || true
+  fi
+  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+    fetch https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip "$STATE/downloads/retrobar.zip"
+    mkdir -p "$WINEPREFIX/drive_c/RetroBar"
+    unzip -q -o "$STATE/downloads/retrobar.zip" -d "$WINEPREFIX/drive_c/RetroBar"
+    fetch https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe "$STATE/downloads/dotnet-desktop.exe"
+    "$WINE" "$STATE/downloads/dotnet-desktop.exe" /install /quiet /norestart || true
+    "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true
+  fi
+  seed
+  echo "Installed: $STATE"
+}
+seed() {
+  local k='HKCU\Software\OpenShell\StartMenu\Settings'
+  "$WINE" reg add 'HKLM\Software\OpenShell\OpenShell' /v WinVersion /t REG_DWORD /d 167791205 /f >/dev/null
+  "$WINE" reg add "$k" /v MenuStyle /t REG_DWORD /d 1 /f >/dev/null
+  "$WINE" reg add "$k" /v EnableStartButton /t REG_DWORD /d 0 /f >/dev/null
+  "$WINE" reg add "$k" /v CustomTaskbar /t REG_DWORD /d 0 /f >/dev/null
+  "$WINE" reg add "$k" /v GlassOverride /t REG_DWORD /d 0 /f >/dev/null
+  "$WINE" reg add "$k" /v AlignToWorkArea /t REG_DWORD /d 1 /f >/dev/null
+  "$WINE" reg add "$k" /v SkinW7 /t REG_SZ /d 'Windows Aero' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinC1 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinC2 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
+  "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >/dev/null
+  for u in "$WINEPREFIX"/drive_c/users/*/; do
+    mkdir -p "${u}AppData/Local/RetroBar"
+    printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
+  done
+  "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true
+}
+run_shell() {
+  [ -x "$WINE" ] || install_all
+  local size=${RUSTYTREE_SIZE:-}
+  if [ -z "$size" ] && command -v xrandr >/dev/null; then
+    size=$(xrandr --current 2>/dev/null | awk '/\*/{print $1; exit}')
+  fi
+  size=${size:-1280x720}
+  local retro='rem no RetroBar'
+  [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ] && retro='start "" "C:\RetroBar\RetroBar.exe"'
+  printf '@echo off\r\n%s\r\nstart "" "C:\\Program Files\\Open-Shell\\StartMenu.exe" -nohook -open\r\ncmd.exe\r\n' "$retro" \
+    > "$WINEPREFIX/drive_c/rustytree-shell.bat"
+  echo "RustyTree shell $size fullscreen desktop; close cmd / Exit desktop returns to KDE."
+  # Desktop-sized Wine window = fullscreen shell over KDE. KDE untouched.
+  WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" cmd.exe /c C:\\rustytree-shell.bat &
+  local pid=$!
+  sleep 3
+  command -v wmctrl >/dev/null && wmctrl -r 'shell' -b add,fullscreen 2>/dev/null || true
+  wait "$pid" || true
+}
+case "$cmd" in
+  install) install_all ;;
+  run) run_shell ;;
+  stop) "$WINE_BUILD/server/wineserver" -k ;;
+  *) echo "usage: $0 [install|run|stop]"; exit 2 ;;
+esac
