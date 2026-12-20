@@ -82,3 +82,35 @@ ready, Lavapipe dummy — GTX 1060 PC later), LiberNT PASS,
 Shell PASS, StartMenu menu MISSING (session-sharing blocker).
 ACCEPTANCE: INCOMPLETE — not finished. Per Mikal's rule, do
 not tell him to test anything until fully wired proven here.
+
+## Windowed + NT_SESSION update (2026-12-20 12:43-12:53 PST)
+
+Mikal: "Don't start in full screen. Start it in windowed
+mode." One-root defaults now `NT_SCREEN=1280x720`,
+`NT_WLFULLSCREEN=0` (fullscreen only `RT_FULLSCREEN=1`),
+shell host is a captioned 1280x720 window with close box.
+
+NekoNT upstream pulled incrementally (Mikal: "Then pull the
+newer code in", "update pull, not wasteful"): 57 diff
+entries vs vendored, 30 tracked files changed
+(+1964/-255), new tests/patches 0010-0016, cache/sysroot/
+Open-Shell preserved, no redownload, hash-stamp rebuild.
+Upstream 0.3.0 `NT_SESSION=1` shared win32k arena now in
+vendored `ntk.inc`; one-root exports `NT_SESSION=1` for
+shell host + Notepad + StartMenu same root.
+
+Session splice also in glue host: shell-host loads
+Open-Shell StartMenuDLL.dll in-process (same session),
+FindTaskBar(own pid) returns own Shell_TrayWnd,
+FindWindow Progman/Shell_TrayWnd succeed,
+ToggleStartMenu(-1) returns CMenuContainer hwnd.
+LiberNT shell32 ordinal 261 SHGetUserPicturePath raising
+stub spliced to honest E_NOTIMPL in glue host only.
+
+Acceptance rerun windowed: Vulkan PASS, LiberNT PASS,
+Shell PASS, menu HWND_ONLY — menu window created and
+header band paints (docs/proof/one-root-menu-header.png,
+no-skin), but menu items/content do not paint in frame
+(docs/proof/one-root-acceptance.png, XP Luna skin black).
+ACCEPTANCE: INCOMPLETE. Do not tell Mikal to test.
+Next blocker: menu content paint (items/skin GDI alpha).

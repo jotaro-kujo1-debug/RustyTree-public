@@ -38,6 +38,18 @@ mkdir -p "$ROOT/drive_c/Windows" "$ROOT/drive_c/users/mikal" \
          "$ROOT/drive_c/Program Files" "$ROOT/registry" \
          "$ROOT/session/frames" "$ROOT/.stamps" "$ROOT/shots"
 say() { echo "[one-root] $*"; }
+# Windowed default (Mikal 2026-12-20): 1280x720 virtual
+# screen, host viewer never fullscreen unless RT_FULLSCREEN=1
+# explicit. NT_SESSION=1 (NekoNT 0.3.0): shell host,
+# StartMenu and apps share ONE win32k session/arena.
+export NT_SCREEN=${NT_SCREEN:-1280x720}
+if [ "${RT_FULLSCREEN:-0}" = 1 ]; then
+  export NT_WLFULLSCREEN=${NT_WLFULLSCREEN:-1}
+else
+  export NT_WLFULLSCREEN=0
+fi
+export NT_SESSION=${NT_SESSION:-1}
+say "windowed NT_SCREEN=$NT_SCREEN NT_WLFULLSCREEN=$NT_WLFULLSCREEN NT_SESSION=$NT_SESSION"
 
 # --- splice: LiberNT sysroot c:\ == Wine drive_c, same files ---
 if [ ! -e "$ROOT/c" ]; then ln -s drive_c "$ROOT/c"; fi
@@ -95,6 +107,18 @@ seed() {
     ln -s ../drive_c/Windows/system32/config "$ROOT/registry/config"
   fi
   mkdir -p "$ROOT/drive_c/users/mikal"
+  # Start Menu profile folders (menu items source). LiberNT
+  # session user resolves to Default today; seed both, one
+  # profile shape, missing-only, nothing overwritten.
+  for u in mikal Default Public; do
+    mkdir -p "$ROOT/drive_c/users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
+             "$ROOT/drive_c/users/$u/Desktop" \
+             "$ROOT/drive_c/users/$u/Documents"
+  done
+  mkdir -p "$ROOT/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs"
+  local sm="$ROOT/drive_c/ProgramData/Microsoft/Windows/Start Menu/Programs"
+  [ -f "$sm/Notepad.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/notepad.exe\r\n' > "$sm/Notepad.url"
+  [ -f "$sm/Task Manager.url" ] || printf '[InternetShortcut]\r\nURL=file:///C:/Windows/system32/taskmgr.exe\r\n' > "$sm/Task Manager.url"
 }
 
 # --- hash stamp: rebuild only when donor source changed ---
@@ -112,8 +136,9 @@ stamp_check() {
   if [ -x "$NEKONT_BIN/ntlayer" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$h" ]; then
     say "ntlayer stamp match ${h:0:12}: rebuild skipped"; return 0
   fi
-  if [ -x "$NEKONT_BIN/ntlayer" ] && [ ! -f "$stamp" ] \
-     && [ "$NEKONT_BIN/ntlayer" -nt "$REPO/donors/code/nekont/ntlayer.c" ]; then
+  if [ -x "$NEKONT_BIN/ntlayer" ] \
+     && [ "$NEKONT_BIN/ntlayer" -nt "$REPO/donors/code/nekont/ntlayer.c" ] \
+     && [ "$NEKONT_BIN/ntlayer" -nt "$REPO/donors/code/nekont/ntk.inc" ]; then
     echo "$h" > "$stamp"
     say "adopted prebuilt ntlayer (newer than donor source), stamp ${h:0:12}"; return 0
   fi
@@ -142,7 +167,7 @@ export NT_W32K_SESSION=1
 export RUSTYTREE_SESSION_ID="$RUSTYTREE_SESSION_ID"
 export RUSTYTREE_CROSSING_SOCK="$ROOT/session/clean.sock"
 export RUSTYTREE_GUEST_FRAMES="$ROOT/session/frames"
-export NT_AVGPU=1 NT_GPU=1 NT_WIN32K=1 NT_PRESENT=1
+export NT_AVGPU=1 NT_GPU=1 NT_WIN32K=1 NT_PRESENT=1 NT_SESSION=1 NT_SCREEN=$NT_SCREEN NT_WLFULLSCREEN=$NT_WLFULLSCREEN
 EOF
   [ -f "$ROOT/session/monitor.env" ] && cat "$ROOT/session/monitor.env"
 }
@@ -218,7 +243,7 @@ shell_host() {
   mkdir -p "$ROOT/drive_c/RustyTree"
   # Glue host compiled from repo source into the one root itself.
   x86_64-w64-mingw32-gcc -O1 -o "$exe.tmp" \
-    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 \
+    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 -lole32 -ladvapi32 \
     && mv "$exe.tmp" "$exe" || { say "FAIL shell-host compile"; return 1; }
   say "shell-host.exe spliced into drive_c/RustyTree"
   run_app 'C:\RustyTree\shell-host.exe' "$secs"
@@ -251,7 +276,7 @@ acceptance() {
   local exe="$ROOT/drive_c/RustyTree/shell-host.exe"
   mkdir -p "$ROOT/drive_c/RustyTree"
   x86_64-w64-mingw32-gcc -O1 -o "$exe.tmp" \
-    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 \
+    "$REPO/scripts/libernt-shell-host.c" -lgdi32 -luser32 -lshell32 -lole32 -ladvapi32 \
     && mv "$exe.tmp" "$exe" || { say "FAIL shell-host compile"; return 1; }
   say "acceptance run root=$ROOT session=$NT_W32K_SESSION"
   (cd "$NEKONT_BIN" && NT_WIN32K=1 NT_W32K_SESSION=1 NT_PRESENT=1 \
@@ -276,14 +301,18 @@ acceptance() {
     && grep -aq 'device ready' "$ROOT/shots/avgpu.log" && vulkan=PASS
   grep -aq 'NtUserCreateWindowEx' "$ROOT/shots/accept-notepad.log" && libernt=PASS
   grep -aq 'NtUserCreateWindowEx' "$ROOT/shots/accept-shell.log" && shell=PASS
-  grep -aqi 'startmenu' "$ROOT/shots/accept-shell.log" \
-    && say "StartMenu child launch attempted (see accept-shell.log)"
-  # Menu paint proof would need Open-Shell window in screenshot;
-  # session sharing blocks it today, so verdict stays honest.
+  grep -aq 'ToggleStartMenu(-1,FALSE) menu hwnd = [1-9]' \
+      "$ROOT/shots/accept-shell.log" \
+    && grep -aq 'FindWindow OpenShell.CMenuContainer = [1-9]' \
+      "$ROOT/shots/accept-shell.log" && menu=HWND_ONLY
+  # Pixel rule: hwnd + black/pale header is not menu content
+  # paint (screenshot 2026-12-20). Verdict stays INCOMPLETE
+  # until menu items paint in the acceptance frame.
+  grep -a '\[shell-host\]' "$ROOT/shots/accept-shell.log" | tail -12 || true
   say "LEG Vulkan(avgpu direct, Lavapipe dummy): $vulkan"
   say "LEG LiberNT(System32 Notepad paints): $libernt"
   say "LEG Shell(Progman+Shell_TrayWnd paints): $shell"
-  say "LEG StartMenu menu paints: $menu (session-sharing blocker)"
+  say "LEG StartMenu menu paints: $menu (NT_SESSION=$NT_SESSION, in-process DLL splice)"
   if [ "$vulkan" = PASS ] && [ "$libernt" = PASS ] && [ "$shell" = PASS ] \
      && [ "$menu" = PASS ]; then
     say "ACCEPTANCE: COMPLETE (membrane, not heart-backed)"

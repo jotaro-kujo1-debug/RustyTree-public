@@ -32,4 +32,38 @@ Run `./apply.sh [path/to/LiberNT]` after checking out / updating LiberNT and bef
 - 0009-kernel32-package-queries: kernel32 lacked six app-package functions that WebView2 imports (its updater would not load:
   PackageIdFromFullName). Names are parsed; no package is installed here, so the current-process queries report no package,
   OpenPackageInfoByFullName reports not found and GetPackageApplicationIds rejects every reference. Newer LiberNT exports all
-  six; drop when the pinned release has them. Test: tests/pkgname_run.sh. Not yet in the published patched DLL archive.
+  six; drop when the pinned release has them. Test: tests/pkgname_run.sh. In the published patched DLL archive since revision 2.
+- 0010-mswsock-long-dns-hostname: gethostname (and the host-name lookup) read the DNS host name into a 16-character buffer, NetBIOS's
+  limit, so a host name of 16 or more characters made it fail with WSAEFAULT and a program asking for its own name got an empty one
+  (getaddrinfo 11001). The buffer now holds a DNS name. Test: tests/dns_run.sh with a long host name (it passes at 15 and fails
+  at 16 characters without this patch). In the published patched DLL archive since revision 2.
+- 0011-ntdll-keep-old-tls-vector: loading a DLL with implicit TLS reallocated the loading thread's TLS vector, freeing the old
+  one while compiled code still held it (MSVC thread-safe statics), so OpenTTD 15.3 crashed at startup. The old vector is now
+  left alive. Changes both ntdlls; before tools/wowbench/build-ntdll.sh, rebuild ldr/ldrinit.c.obj in the tree.
+- 0012-win32k-user32-hooks-across-processes: a global hook living in a DLL never ran in processes other than the one that set it.
+  Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys and both user32s; not yet in the published patched DLL
+  archive. Test: tests/xhook_run.sh.
+- 0013-rtl-workitem-no-wait-for-pool-thread: RtlpStartWorkerThread waited, holding ThreadPoolLock, for a new pool thread to signal it
+  was running; a new thread runs DLL_THREAD_ATTACH under the loader lock, so a caller deadlocked against any thread holding that lock
+  while waiting on it (WoW: msafd's non-blocking connect queues its worker). Pool threads are now created suspended, counted by the
+  creator, then resumed. Rebuild rtl/workitem.c in the tree before tools/wowbench/build-ntdll.sh (it links it through a private thin librtl.a).
+- 0014-win32k-nccalcsize-null-lppos: WM_NCCALCSIZE with wParam TRUE and a NULL lppos faulted when packed for another thread and when
+  unpacked. Needed once processes share one win32k (NT_SESSION=1). Changes win32k.sys.
+- 0015-rtl-lfh-per-thread-active-blocks: three gaps in the heap front end (sdk/lib/rtl/heaplfh.c) made small allocations from several threads queue
+  on the heap lock. (1) A bucket only turned on with more than 16 blocks of its size in use at once, so a size allocated and freed in step never
+  reached the front end; it now also turns on once its usage count passes 0xFF00 (about 2000 allocations), as on Windows. (2) User blocks were a
+  fixed 4 KB (16 slots of a few hundred bytes), so the active block ran out every few allocations and each refill took the heap lock; each new
+  block of a bucket is now twice the last, up to 64 KB. (3) One active block per bucket meant every thread compare-exchanged the same free-list
+  word; there are now 8, picked by thread id. A 7-thread HeapAlloc/HeapFree test went from 64 to 340 Mops/s (Proton: 200), one size from 12 to
+  377; one thread is unchanged; peak memory fell (57 -> 27 MB, threads no longer pile up). WoW's main thread waited about 2.6 ms a frame on the
+  heap lock. Build for tests with tools/wowbench/build-ntdll.sh, which does not touch the LiberNT tree. Drop if upstream does the same.
+- 0016-rtl-critical-section-dynamic-spin-recovers: a critical section initialized with spin count 0 gets a dynamic spin count (2000) that dropped by one
+  each time an acquirer had to sleep and never rose, so a busy lock reached 0 within a second and then slept on every contention for good. It now
+  also grows back by one each time the spin gets the lock, and never drops below 256. 7 threads on one lock: 2.1 M acquisitions/s once decayed (half
+  the runs), 4.2-4.75 in every run now (Proton 3.4). Only matters with more than one processor in the PEB (NekoNT reported 1 until 2026-12-19).
+  Build for tests with tools/wowbench/build-ntdll.sh. Drop if upstream does the same.
+
+`newer-base/` is not applied by apply.sh. `nekont-newer-liberNT-work.patch` is NekoNT's other LiberNT work (d2d1, combase/roapi, esent, kernelbase,
+shcore, shlwapi, wininet cookies, widl metadata, appxdeploymentclient, virtiogpu, ...) written against a newer LiberNT (main-nt10, upstream commit
+ec233ba2a70, which lays win32k out as subsystems/win/win32k); it applies there with `git apply` and is NOT rebased onto the pinned 8e478a2.
+Move a piece into a numbered patch (rebased on the pin, exact line numbers) when the pin moves.

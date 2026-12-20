@@ -33,6 +33,14 @@ IDDEF(id_brush,     0xab0d7608,0x30c0,0x40e9, 0xb5,0x68,0xb6,0x0a,0x6b,0xd1,0xfb
 IDDEF(id_colorbrush,0x2b264c5e,0xbf35,0x4831, 0x86,0x42,0xcf,0x70,0xc2,0x0f,0xff,0x2f);
 IDDEF(id_surfbrush, 0xad016d79,0x1e4c,0x4c0d, 0x9c,0x29,0x83,0x33,0x8c,0x87,0xc1,0x62);
 IDDEF(id_deskinterop,0x29e691fa,0x4567,0x4dca, 0xb3,0x19,0xd0,0xf2,0x07,0xeb,0x68,0x07);
+IDDEF(id_interop,   0x25297d5c,0x3ad4,0x4c9c, 0xb5,0xcf,0xe3,0x6a,0x38,0x51,0x23,0x30);
+IDDEF(id_gfxdevice, 0xfb22c6e1,0x80a2,0x4667, 0x99,0x36,0xdb,0xea,0xf6,0xee,0xfe,0x95);
+IDDEF(id_compositor2,0x735081dc,0x5e24,0x45da, 0xa3,0x8f,0xe3,0x2c,0xc3,0x49,0xa9,0xa0);
+IDDEF(id_drawsurface,0xa166c300,0xfad0,0x4d11, 0x9e,0x67,0xe4,0x33,0x16,0x2f,0xf4,0x9e);
+IDDEF(id_surface,   0x1527540d,0x42c7,0x47a6, 0xa4,0x08,0x66,0x8f,0x79,0xa9,0x0d,0xfb);
+IDDEF(id_surfinterop,0xfd04e6e3,0xfe0c,0x4c3c, 0xab,0x19,0xa0,0x76,0x01,0xa5,0x76,0xee);
+IDDEF(id_d2ddevice, 0x47dd575d,0xac05,0x4cdd, 0x80,0x49,0x9b,0x02,0xcd,0x16,0xf4,0x4c);
+IDDEF(id_d2dcontext,0xe8f7fe7a,0x191c,0x466d, 0xad,0x95,0x97,0x56,0x78,0xbd,0xa9,0x98);
 IDDEF(id_desktarget,0x6329d6ca,0x3366,0x490e, 0x9d,0xb3,0x25,0x31,0x29,0x29,0xac,0x51);
 
 struct obj;
@@ -40,10 +48,12 @@ struct itf { void **vtbl; struct obj *obj; const char *name; const ID_ *iid; };
 struct obj {
     LONG ref; const char *cls; int nif; struct itf itf[MAXIF];
     struct obj *compositor;
-    void *held;                      /* target root or sprite brush */
+    void *held;                      /* target root, sprite brush or rendering device */
+    void *dc;                        /* a drawing surface between BeginDraw and EndDraw */
     void **kids; int nkids, capkids; /* visual collection */
     struct obj *collection, *owner;
     uint32_t color; BOOL topmost; HWND window;
+    struct size_f { float w, h; } size;
 };
 
 static int same(const void *x, const ID_ *y)
@@ -89,6 +99,7 @@ static ULONG obj_Release(struct itf *i)
     struct obj *o = i->obj; ULONG r = InterlockedDecrement(&o->ref); int n;
     if (r) return r;
     release(o->held);
+    release(o->dc);
     for (n = 0; n < o->nkids; n++) release(o->kids[n]);
     if (o->kids) HeapFree(GetProcessHeap(), 0, o->kids);
     if (o->collection) obj_Release(&o->collection->itf[0]);
@@ -248,12 +259,123 @@ static HRESULT make_color_brush(struct obj *compositor, uint32_t color, void **o
     return S_OK;
 }
 
+static HRESULT ca_add_event(struct itf *i, void *handler, int64_t *token);
+static HRESULT ca_remove_event(struct itf *i, int64_t token);
+/* ICompositionGraphicsDevice::CreateDrawingSurface: a surface that knows its size and format.  Nothing can be drawn into it yet: a QI for
+   the drawing interop is logged as missing. */
+typedef struct size_f size_f;
+static HRESULT ds_get_AlphaMode(struct itf *i, int *v) { *v = (int)i->obj->topmost; return S_OK; }
+static HRESULT ds_get_PixelFormat(struct itf *i, int *v) { *v = (int)i->obj->color; return S_OK; }
+static HRESULT ds_get_Size(struct itf *i, size_f *v) { *v = i->obj->size; return S_OK; }
+/* ICompositionDrawingSurfaceInterop.  BeginDraw hands out a real Direct2D device context from the app's device, with no target bound: its
+   drawing calls are harmless and nothing reaches a surface.  Only ID2D1DeviceContext is offered. */
+static HRESULT si_BeginDraw(struct itf *i, const RECT *r, const ID_ *iid, void **update, POINT *offset)
+{
+    struct obj *o = i->obj; void *dev = NULL, *dc = NULL; HRESULT hr;
+    if (!update || !offset) return E_POINTER;
+    *update = NULL; offset->x = offset->y = 0;
+    if (!same(iid, &id_d2dcontext) || !o->held || o->dc) {
+        LOG("BeginDraw refused: {%08x-%04x-%04x} device %p already drawing %d\n", iid->a, iid->b, iid->c, o->held, o->dc != NULL);
+        return E_NOTIMPL;
+    }
+    hr = ((HRESULT (*)(void *, const ID_ *, void **))((unk *)o->held)->vtbl[0])(o->held, &id_d2ddevice, &dev);
+    if (FAILED(hr)) { LOG("the rendering device is not an ID2D1Device (%08lx)\n", hr); return hr; }
+    hr = ((HRESULT (*)(void *, int, void **))((unk *)dev)->vtbl[4])(dev, 0, &dc);     /* ID2D1Device::CreateDeviceContext */
+    release(dev);
+    if (FAILED(hr)) { LOG("CreateDeviceContext failed %08lx\n", hr); return hr; }
+    ((void (*)(void *))((unk *)dc)->vtbl[48])(dc);                                    /* ID2D1RenderTarget::BeginDraw */
+    addref(dc); o->dc = dc; *update = dc;
+    return S_OK;
+}
+static HRESULT si_EndDraw(struct itf *i)
+{
+    struct obj *o = i->obj;
+    if (!o->dc) return E_UNEXPECTED;
+    ((HRESULT (*)(void *, void *, void *))((unk *)o->dc)->vtbl[49])(o->dc, NULL, NULL);   /* fails for want of a target: expected */
+    release(o->dc); o->dc = NULL;
+    return S_OK;
+}
+static HRESULT si_Resize(struct itf *i, SIZE size) { i->obj->size.w = size.cx; i->obj->size.h = size.cy; return S_OK; }
+static HRESULT gd_CreateDrawingSurface(struct itf *i, size_f size, int format, int alpha, void **out)
+{
+    struct obj *o; void **v;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(o = new_obj("Windows.UI.Composition.CompositionDrawingSurface", i->obj->compositor))) return E_OUTOFMEMORY;
+    o->size = size; o->color = format; o->topmost = alpha;
+    v = add_itf(o, &id_drawsurface, "ICompositionDrawingSurface", TRUE);
+    v[6] = (void *)ds_get_AlphaMode; v[7] = (void *)ds_get_PixelFormat; v[8] = (void *)ds_get_Size;
+    add_itf(o, &id_surface, "ICompositionSurface", TRUE);
+    { void **si = add_itf(o, &id_surfinterop, "ICompositionDrawingSurfaceInterop", FALSE);
+      si[3] = (void *)si_BeginDraw; si[4] = (void *)si_EndDraw; si[5] = (void *)si_Resize; }
+    addref(i->obj->held); o->held = i->obj->held;
+    add_composition_object(o);
+    LOG("drawing surface %dx%d format %d (nothing drawn)\n", (int)size.w, (int)size.h, format);
+    *out = &o->itf[0];
+    return S_OK;
+}
+
+/* ICompositorInterop::CreateGraphicsDevice: an ICompositionGraphicsDevice that accepts nothing yet (its methods log E_NOTIMPL) */
+static HRESULT ci_CreateGraphicsDevice(struct itf *i, void *rendering_device, void **out)
+{
+    struct obj *o;
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (!(o = new_obj("Windows.UI.Composition.CompositionGraphicsDevice", i->obj))) return E_OUTOFMEMORY;
+    { void **v = add_itf(o, &id_gfxdevice, "ICompositionGraphicsDevice", TRUE);
+      v[6] = (void *)gd_CreateDrawingSurface;
+      v[7] = (void *)ca_add_event; v[8] = (void *)ca_remove_event;   /* RenderingDeviceReplaced: the device is never replaced */
+      v[9] = (void *)held_get; }
+    addref(rendering_device); o->held = rendering_device;
+    add_composition_object(o);
+    LOG("graphics device for %p (nothing drawn)\n", rendering_device);
+    *out = &o->itf[0];
+    return S_OK;
+}
+
+
+/* A class nothing is drawn for and nothing reads from: its default interface accepts every call (S_OK, outputs untouched) and it answers
+   every QueryInterface with itself.  Only for the ICompositor2 factory methods an app may call while setting a window up. */
+static HRESULT sink_ok(struct itf *i) { return S_OK; }
+static HRESULT sink_QI(struct itf *i, const ID_ *iid, void **out)
+{
+    if (!out) return E_POINTER; *out = &i->obj->itf[0]; InterlockedIncrement(&i->obj->ref); return S_OK;
+}
+static HRESULT make_sink(struct obj *compositor, const char *cls, void **out)
+{
+    struct obj *o; void **v; int n;
+    if (!out) return E_POINTER;
+    if (!(o = new_obj(cls, compositor))) return E_OUTOFMEMORY;
+    v = add_itf(o, &id_object, cls, TRUE);
+    for (n = 6; n < SLOTS; n++) v[n] = (void *)sink_ok;
+    v[0] = (void *)sink_QI; v[6] = (void *)co_get_Compositor;
+    LOG("created %s %p (accepts everything, draws nothing)\n", cls, o);
+    *out = &o->itf[0]; return S_OK;
+}
+#define SINKF(name, cls) static HRESULT name(struct itf *i, void **out) { return make_sink(i->obj, cls, out); }
+SINKF(c2_AmbientLight, "Windows.UI.Composition.AmbientLight")
+SINKF(c2_AnimationGroup, "Windows.UI.Composition.CompositionAnimationGroup")
+SINKF(c2_BackdropBrush, "Windows.UI.Composition.CompositionBackdropBrush")
+SINKF(c2_DistantLight, "Windows.UI.Composition.DistantLight")
+SINKF(c2_DropShadow, "Windows.UI.Composition.DropShadow")
+SINKF(c2_ImplicitAnimations, "Windows.UI.Composition.ImplicitAnimationCollection")
+SINKF(c2_LayerVisual, "Windows.UI.Composition.LayerVisual")
+SINKF(c2_MaskBrush, "Windows.UI.Composition.CompositionMaskBrush")
+SINKF(c2_NineGridBrush, "Windows.UI.Composition.CompositionNineGridBrush")
+SINKF(c2_PointLight, "Windows.UI.Composition.PointLight")
+SINKF(c2_SpotLight, "Windows.UI.Composition.SpotLight")
+SINKF(c2_StepEasing, "Windows.UI.Composition.StepEasingFunction")
+
 /* ICompositor */
 static HRESULT c_CreateColorBrush(struct itf *i, void **out) { return make_color_brush(i->obj, 0, out); }
 static HRESULT c_CreateColorBrushWithColor(struct itf *i, uint32_t c, void **out)
 { return make_color_brush(i->obj, c, out); }
 static HRESULT c_CreateContainerVisual(struct itf *i, void **out) { return make_visual(i->obj, FALSE, out); }
 static HRESULT c_CreateSpriteVisual(struct itf *i, void **out) { return make_visual(i->obj, TRUE, out); }
+
+/* surface brushes: nothing is painted, so the surface is not kept */
+static HRESULT c_CreateSurfaceBrush(struct itf *i, void **out) { return make_sink(i->obj, "Windows.UI.Composition.CompositionSurfaceBrush", out); }
+static HRESULT c_CreateSurfaceBrushWithSurface(struct itf *i, void *surface, void **out) { return c_CreateSurfaceBrush(i, out); }
 
 /* ICompositorDesktopInterop::CreateDesktopWindowTarget */
 static HRESULT dt_get_IsTopmost(struct itf *i, BYTE *b) { *b = i->obj->topmost; return S_OK; }
@@ -283,6 +405,14 @@ static HRESULT make_compositor(void **out)
     v = add_itf(o, &id_compositor, "ICompositor", TRUE);
     v[7] = (void *)c_CreateColorBrush; v[8] = (void *)c_CreateColorBrushWithColor;
     v[9] = (void *)c_CreateContainerVisual; v[22] = (void *)c_CreateSpriteVisual;
+    v[23] = (void *)c_CreateSurfaceBrush; v[24] = (void *)c_CreateSurfaceBrushWithSurface;
+    /* ICompositorInterop (CreateCompositionSurfaceForHandle, ...ForSwapChain, CreateGraphicsDevice): known, not implemented yet, so that a
+       trace names the first call an app makes on it */
+    { void **c2 = add_itf(o, &id_compositor2, "ICompositor2", TRUE);
+      c2[6] = (void *)c2_AmbientLight; c2[7] = (void *)c2_AnimationGroup; c2[8] = (void *)c2_BackdropBrush; c2[9] = (void *)c2_DistantLight;
+      c2[10] = (void *)c2_DropShadow; c2[11] = (void *)c2_ImplicitAnimations; c2[12] = (void *)c2_LayerVisual; c2[13] = (void *)c2_MaskBrush;
+      c2[14] = (void *)c2_NineGridBrush; c2[15] = (void *)c2_PointLight; c2[16] = (void *)c2_SpotLight; c2[17] = (void *)c2_StepEasing; }
+    add_itf(o, &id_interop, "ICompositorInterop", FALSE)[5] = (void *)ci_CreateGraphicsDevice;
     add_itf(o, &id_deskinterop, "ICompositorDesktopInterop", FALSE)[3] =
         (void *)di_CreateDesktopWindowTarget;
     add_composition_object(o);

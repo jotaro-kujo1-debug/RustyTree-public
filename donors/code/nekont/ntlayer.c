@@ -7,14 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <setjmp.h>
 /* signal handlers re-enter from 32-bit code during WoW64 callbacks (rsp off the altstack): without autodisarm the kernel would put that frame at the altstack top, over the live outer handler */
 #ifndef SS_AUTODISARM
 #define SS_AUTODISARM (1U << 31)
 #endif
+static __thread unsigned long nt_cb_limit;
+static __thread struct { unsigned api, depth, ret; unsigned long sp; } nt_cbring[16]; static __thread unsigned nt_cbring_n;   /* diag: this thread's last user callbacks */   /* diag: lowest live kernel frame while a user callback is outstanding */
 static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS_AUTODISARM hides it from sigaltstack(NULL) inside handlers) */
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <dirent.h>
 #include <fnmatch.h>
 #include <poll.h>
@@ -45,11 +49,21 @@ static __thread unsigned long alt_lo, alt_hi;   /* this thread's sigaltstack (SS
 #include <vulkan/vulkan.h>
 #endif
 
+/* getpid() is a real syscall (glibc no longer caches it), and in ntlayer-direct libc's syscalls are outside SUD's exempt range, so each one is a
+   SIGSYS round trip (~1 us). win32k asks PsGetCurrentProcessId and the shared-lock owner checks ask for the pid ~25 times per empty PeekMessage.
+   The pid is cached; every fork here goes through glibc fork(), whose atfork child handler clears it (a vfork child only _exits or execs). */
+static int nt_pid_cache;
+static void nt_pid_atfork_child(void) { nt_pid_cache = 0; }
+__attribute__((constructor)) static void nt_pid_init(void) { pthread_atfork(NULL, NULL, nt_pid_atfork_child); }
+static inline pid_t nt_getpid(void) { int p = __atomic_load_n(&nt_pid_cache, __ATOMIC_RELAXED); if (!p) { p = (int)syscall(SYS_getpid); __atomic_store_n(&nt_pid_cache, p, __ATOMIC_RELAXED); } return p; }
+#define getpid() nt_getpid()
+
 #define PR_SET_SYSCALL_USER_DISPATCH 59
 #define PR_SYS_DISPATCH_ON 1
 #define MS __attribute__((ms_abi))
 typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_t u8;
 typedef int32_t NTSTATUS; typedef int64_t *i64p; typedef int32_t *i32p;
+static int alt_floor_hit(u64 rsp, u64 fr, const char *what);
 #define ST_OK 0
 #define ST_NOTIMPL ((NTSTATUS)0xC0000002)
 #define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)
@@ -65,7 +79,7 @@ typedef int32_t NTSTATUS; typedef int64_t *i64p; typedef int32_t *i32p;
 #define ST_ACCESS_DENIED ((NTSTATUS)0xC0000022)
 
 static NTSTATUS ntk_cb_return(u64 res, u64 len, NTSTATUS st);
-static void ntk_fb_dump(void);
+static void ntk_fb_dump(void); static void ntk_w32_process_exit(void);
 static u8 **w32k_img_p;
 static const char *sysroot;
 static int trace = 1;
@@ -501,7 +515,7 @@ static int sem_take(struct sstate *s)
     return 0;
 }
 static u64 mut_me(void) { u64 t; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(t)); return (u64)getpid() << 32 | (u32)t; }
-struct handle { int type; int fd; char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given;  u64 nsid; int nsfd; struct sstate *ss;};
+struct handle { int type; int fd; u8 psrv; /* named pipe: server end */ char path[512]; u32 attrs; u8 *base; struct pe pe; int signaled; char **dnames; int dn, dpos; char dpat[260]; int dstarted; int pid, ctl, exited; u32 exit_status; u64 child_peb, child_peb32; int inherit; int delete_on_close; u64 secsize; int secanon; int *sigp; int async; u64 iocp, iocp_key; int imptoken; int fdsock; struct mstate *ms; void *rk_hive; u32 rk_cell, rk_gen; u32 gacc; int gaccv, nodacl; int skipcp; int xpl, pnowait, given;  u64 nsid; int nsfd; struct sstate *ss;};
 #define MAXH 32768
 #define INJ_BASE 24576  /* handle indices >= INJ_BASE are chosen by a parent that duplicates an object into this process (see inject_handle) */
 #define H_RESV 15       /* injected slot reserved by the parent (written into this process's htab with process_vm_writev) until its inj_msg is drained */
@@ -544,6 +558,7 @@ static int mem_readable(const void *p, size_t n) /* /dev/null writes never read 
 /* NT_HSTAT=1: tag every handle with the creating syscall and its first caller outside ntdll/kernel32/kernelbase; dump live counts every 10 s */
 static __thread const char *h_cursys; static __thread const u64 *h_cursp; static const char *h_tag[MAXH]; static u64 h_caller[MAXH];
 static char h_proto[MAXH][40];
+static struct { int tid; char how; } h_closed[MAXH];   /* last closer of each slot, for the failed-close log ('N' NtClose, 'O' win32k ObCloseHandle) */
 static long hc_closebad, hc_dupcs, hc_dupcs_ign, hc_dupx_fall;
 static long h_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
 static const char *mod_for(u64 a, u64 *off);
@@ -808,7 +823,9 @@ static int peer_proc_image(int pid, char *img, size_t isz, int *ppid)
     { char ex[PATH_MAX]; snprintf(p, sizeof p, "/proc/%d/exe", pid); ssize_t l = readlink(p, ex, sizeof ex - 1); if (l <= 0 || !ml) return 0; ex[l] = 0;
       const char *d = " (deleted)"; size_t dl = strlen(d); if ((size_t)l > dl && !strcmp(ex + l - dl, d)) ex[l - dl] = 0;   /* binary replaced while running */
       char mm[PATH_MAX]; snprintf(mm, sizeof mm, "%s", me); size_t m2 = strlen(mm); if (m2 > dl && !strcmp(mm + m2 - dl, d)) mm[m2 - dl] = 0;
-      if (strcmp(ex, mm)) return 0; }
+      if (strcmp(ex, mm)) {   /* the direct build (ntlayer-direct) runs beside the static one: same directory, both named ntlayer* */
+          char *ds = strrchr(ex, '/'), *dm = strrchr(mm, '/');
+          if (!ds || !dm || ds - ex != dm - mm || strncmp(ex, mm, (size_t)(ds - ex)) || strncmp(ds + 1, "ntlayer", 7) || strncmp(dm + 1, "ntlayer", 7)) return 0; } }
     snprintf(p, sizeof p, "/proc/%d/cmdline", pid); int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
     ssize_t n = read(fd, b, sizeof b - 1); close(fd); if (n <= 0) return 0; b[n] = 0;
     char *a1 = b + strlen(b) + 1; if (a1 >= b + n) return 0; char *a2 = a1 + strlen(a1) + 1; if (a2 >= b + n) return 0;
@@ -956,6 +973,11 @@ static void sigalrm_handler(int sig, siginfo_t *si, void *ctx)
 }
 /* ---------------- process state ---------------- */
 static __thread u8 *teb;   /* the current thread's TEB64 */
+/* Session: set while this thread runs a dead process's win32k exit callouts (ntk_reap_dead_processes). A failure in there (an unhandled
+   exception, a bug check) goes back to the reaper instead of ending this process: cleaning up after another process must not kill the
+   presenter. ntk_reap_abort is entered by returning from the NtRaiseException handler with rip pointing at it, never from inside a handler. */
+static __thread sigjmp_buf *ntk_reap_jb;
+static __attribute__((noreturn, used)) void ntk_reap_abort(void) { sud_selector = ALLOW; siglongjmp(*ntk_reap_jb, 1); }
 /* NT_EXITTRACE in a WoW64 process: the 32-bit context saved by wow64cpu at the syscall (TEB64 TlsSlots[1] + 4) and every
    dword on the 32-bit stack that points into a PEB32 Ldr module, named module+offset. Diagnostic only. */
 static void exit_bt32(void)
@@ -1046,7 +1068,9 @@ static int ctl_fd_parent_wait(struct handle *h, i64p tmo)
     int ms = -1; if (tmo && *tmo < 0) ms = (int)((u64)(-*tmo) / 10000); else if (tmo) ms = 0;
     int w = ms ? ntk_share_window_open() : 0; int r = poll(&p, 1, ms); ntk_share_window_close(w); if (r <= 0) return 0;
     u32 st = 0; ssize_t n = read(h->ctl, &st, 4); h->exit_status = n == 4 ? st : 0xC0000005; h->exited = 1;
-    int wst; waitpid(h->pid, &wst, WNOHANG); return 1;
+    int wst = 0; pid_t wr = waitpid(h->pid, &wst, WNOHANG);
+    if (getenv("NT_PROCLOG")) fprintf(stderr, "[proc %d] child %d ended: status %#x, reaped=%d wait=%#x%s\n", (int)getpid(), (int)h->pid, h->exit_status, (int)wr, wst, n == 4 ? "" : " (ctl closed with no status)");
+    return 1;
 }
 static int *ev_sig(struct handle *h) { return h->base ? (int *)(h->base + 4) : h->sigp ? h->sigp : &h->signaled; }
 #include "nsobj.inc"
@@ -1199,6 +1223,7 @@ static int cef_dir_has_libcef(const char *d, const char *stem)
 }
 
 #include "vkd_select.inc"
+static int kp_fd = -1;   /* the shared session arena's memfd (ntk.inc), kept across spawn */
 static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 *envp, u32 envsz, struct hello_msg *hello, int *ctl_out, pid_t *pid_out, const int *stdfd)
 {
     /* Inherited stdio: the parent's StandardInput/Output/Error handles (files, ttys, anonymous pipes) become the child's fds 0/1/2 and the
@@ -1224,7 +1249,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
         { int cs = fcntl(sp[1], F_DUPFD, 200), cf = fcntl(fp[1], F_DUPFD, 200); int tmp[3]; for (int i = 0; i < 3; i++) tmp[i] = sfd[i] >= 0 ? fcntl(sfd[i], F_DUPFD, 200) : -1;
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) dup2(tmp[i], i); dup2(cs, 100); dup2(cf, 101);
           for (int i = 0; i < 3; i++) if (tmp[i] >= 0) close(tmp[i]); close(cs); close(cf); }
-        { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101;
+        { static char lst[32768]; int ln = 0; lst[0] = 0; static int kf[1024]; int nk = 0; kf[nk++] = 100; kf[nk++] = 101; if (kp_fd > 2) kf[nk++] = kp_fd; { const char *fe = getenv("NT_SESSION_FBFD"); if (fe && atoi(fe) > 2) kf[nk++] = atoi(fe); }
           /* an inheritable real handle to ourselves has no host fd: send our pid in the size field, the child makes a handle to its parent */
           if (spawn_inherit_all) H_EACH(i, 4) if (i < INJ_BASE && htab[i].type == H_PROCESS && htab[i].inherit && htab[i].pid == getppid() && ln < (int)sizeof lst - 128)
               ln += snprintf(lst + ln, sizeof lst - ln, "%d:-1:%d:%d:0:0:0:0:0,", i, H_PROCESS, (int)getppid());
@@ -1256,6 +1281,7 @@ static int spawn_child(const char *img, const u8 *params_in, u32 plen, const u8 
 }
 
 static int child_mode;
+struct sring { const char *name; u32 st; u64 a0, a1, a2, a3; int tid; }; static struct sring sring[128]; static unsigned sring_n;   /* NT_EXITTRACE: the last syscalls, printed when the process exits */
 static int ctl_fd = -1;
 
 
@@ -1494,7 +1520,7 @@ static NTSTATUS npipe_create(u64 *ph, u32 access, const char *name, int inh)
     if (old >= 0 && (same >= 8 || slot < 0)) { close(npipes[old].cfd); npipes[old].name[0] = 0; slot = old; }
     if (slot < 0) { close(s); close(cl); return ST_NO_MEMORY; }
     snprintf(npipes[slot].name, sizeof npipes[slot].name, "%s", name); npipes[slot].cfd = cl; npipes[slot].seq = ++npipe_seq;
-    int i = h_alloc(H_FILE); npipes[slot].hidx = i; htab[i].fd = s; htab[i].inherit = inh; snprintf(htab[i].path, sizeof htab[i].path, "%s", name); *ph = I2H(i); return 0;
+    int i = h_alloc(H_FILE); npipes[slot].hidx = i; htab[i].fd = s; htab[i].psrv = 1; htab[i].inherit = inh; snprintf(htab[i].path, sizeof htab[i].path, "%s", name); *ph = I2H(i); return 0;
 }
 /* Cross-process named pipes. A real named pipe (not CreatePipe's Win32Pipes.*, not OLE's \lrpc\) also gets an abstract AF_UNIX listener
    named after the prefix root + the lowercased pipe name, shared by every instance of that name in the creating process. A client in
@@ -1579,6 +1605,7 @@ static NTSTATUS npipe_wait(const u8 *b, u32 len)
         if (ntk_now100() >= deadline) return (NTSTATUS)0xC00000B5;
         if (ut_multi()) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 20000); } else usleep(5000); pio_poll(); }
 }
+static int pipe_gone(struct handle *h) { char c; return h->fd >= 0 && recv(h->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0; }
 /* FSCTL_PIPE_LISTEN on a cross-process instance */
 static int ut_multi(void); static void ntk_watch_reset(void); static void ntk_watch_fd(int fd); static void ut_sleep_bo(i64 *bo, int timed, i64 deadline, i64 cap); static void pio_poll(void); static int pio_cancel(struct handle *h, u64 iosb);
 static int pio_queue_accept(struct handle *h, u64 evt, u64 ctx, u64 iosb);
@@ -1887,6 +1914,25 @@ static ssize_t file_rw(struct handle **hp, struct handle *snap, int wr, int fd, 
     return n;
 }
 
+static int ntk_global_atom(const u16 *nm, u32 chars, int add, u16 *atom, u32 *st);   /* ntk.inc */
+static int ntk_query_atom(u16 atom, void *out, u32 len, u32 *retlen, u32 *st);
+/* NtReleaseSemaphore and the event calls: do_syscall's, and nt_dsync's without walking its list of services (they sit hundreds of names down) */
+static NTSTATUS nt_sem_release(struct sc *c)
+{
+    struct handle *h = h_get(A(0)); if (!h || h->type != H_SEMA || !h->ss) return ST_INVALID_HANDLE; struct sstate *s = h->ss; int add = (int)A(1); if (add <= 0) return ST_INVALID_PARAM;
+    int cur = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
+    do { if (s->max && (u32)cur + (u32)add > (u32)s->max) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */ } while (!__atomic_compare_exchange_n(&s->count, &cur, cur + add, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (A(2)) *(u32 *)A(2) = (u32)cur; ntk_kick(&s->count); return ST_OK;
+}
+static NTSTATUS nt_event_op(const char *name, struct sc *c)   /* NtSetEvent, NtResetEvent, NtClearEvent, NtPulseEvent */
+{
+    struct handle *h = h_get(A(0)); if (!h || h->type != H_EVENT) return ST_INVALID_HANDLE;
+    int set = SCIS(name, "NtSetEvent");
+    if (!SCIS(name, "NtClearEvent") && A(1)) *(u32 *)A(1) = (*ev_sig(h));
+    static int tr = -1; if (tr < 0) tr = getenv("NT_EVTRACE") != NULL;
+    if (tr) { u64 tt; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tt)); fprintf(stderr, "[ev] tid=%u %s %#llx was=%d\n", (u32)tt, name, (unsigned long long)A(0), *ev_sig(h)); }
+    (*ev_sig(h)) = set ? 1 : 0; if (set) ntk_kick(ev_sig(h)); return ST_OK;
+}
 static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
 {
     greg_t *r = uc->uc_mcontext.gregs;
@@ -1921,18 +1967,25 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         u32 n = strlen(nm), need = 0x68 + n * 2 + 2; if (c->a[4]) *(u32 *)c->a[4] = need; if (len < need) return ST_INFO_LEN;
         memset(b, 0, 0x68); *(u16 *)b = n * 2; *(u16 *)(b + 2) = n * 2 + 2; *(u64 *)(b + 8) = (u64)(b + 0x68); *(u32 *)(b + 0x54) = 0x1f01ff; b[0x5a] = idx;
         for (u32 i = 0; i < n; i++) ((u16 *)(b + 0x68))[i] = nm[i]; ((u16 *)(b + 0x68))[n] = 0; return ST_OK; }
-    if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; return ST_OK; }
+    if (IS("NtQueryObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; u8 *b = (u8 *)c->a[2]; if (!h) return ST_INVALID_HANDLE; if (c->a[4]) *(u32 *)c->a[4] = 2; if ((u32)c->a[3] < 2) return ST_INFO_LEN; b[0] = h->inherit ? 1 : 0; b[1] = 0; if (getenv("NT_HTRACE")) fprintf(stderr, "[ht %d] handle flags %#llx type=%d inherit=%d path=%.60s\n", getpid(), (unsigned long long)c->a[0], h->type, (int)h->inherit, h->path); return ST_OK; }
     if (IS("NtSetInformationObject") && (u32)c->a[1] == 4) { struct handle *h = h_get(c->a[0]); if (h && h_is_selfproc(H2I(c->a[0]))) h = &htab[H2I(c->a[0])]; if (!h) return ST_INVALID_HANDLE; if ((u32)c->a[3] < 2) return ST_INFO_LEN; h->inherit = ((u8 *)c->a[2])[0] != 0; return ST_OK; }
     { int rh; NTSTATUS rs = reg_syscall(name, c->a, &rh); if (rh) return rs; }
     if (IS("NtClose") && h_is_selfproc(H2I(A(0)))) { htab[H2I(A(0))].type = H_NONE; return ST_OK; }
-    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { if (h->given) npipes[k].hidx = 0; else { close(npipes[k].cfd); npipes[k].name[0] = 0; } } xpl_release(h); }   /* a child holds the server end: the name stays open for clients */ dpend_on_close(h); h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; return ST_OK; }
+    if (IS("NtClose")) { struct handle *h = h_get(A(0)); if (!h || h == &htab[MAXH-1] || h == &htab[MAXH-2]) { if (++hc_closebad % 50 == 1 && getenv("NT_HSTAT")) { int ix = H2I(A(0)); fprintf(stderr, "[hstat] closebad h=%#llx idx=%d type=%d tag=%s\n", (unsigned long long)A(0), ix, ix > 0 && ix < MAXH ? htab[ix].type : -1, ix > 0 && ix < MAXH && h_tag[ix] ? h_tag[ix] : "-"); } static int nlog; if (A(0) && A(0) < (u64)-16 && getenv("NT_PROCLOG") && nlog++ < 200) {   /* NULL and pseudo handles are ordinary noise */ int ix = H2I(A(0)), in = ix > 0 && ix < MAXH; fprintf(stderr, "[close] pid=%d tid=%d NtClose(%#llx) fails: idx=%d type=%d last closed by tid=%d how=%c\n", (int)getpid(), (int)syscall(SYS_gettid), (unsigned long long)A(0), ix, in ? htab[ix].type : -1, in ? h_closed[ix].tid : 0, in && h_closed[ix].how ? h_closed[ix].how : '-'); } return ST_INVALID_HANDLE; } if (h->delete_on_close) { char dp[1100]; if (!nt_to_host(h->path, dp, sizeof dp)) { if (h->type == H_DIR) rmdir(dp); else unlink(dp); } h->delete_on_close = 0; } if (afd_isafd(h)) afd_cancel(h); if (h->type == H_FILE) pio_cancel(h, 0); if (h->type == H_FILE && h->xpl) { int k = xpl_slot((int)(h - htab)); if (k >= 0) { if (h->given) npipes[k].hidx = 0; else { close(npipes[k].cfd); npipes[k].name[0] = 0; } } xpl_release(h); }   /* a child holds the server end: the name stays open for clients */ dpend_on_close(h); h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; { int ix = (int)(h - htab); h_closed[ix].tid = (int)syscall(SYS_gettid); h_closed[ix].how = 'N'; } return ST_OK; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x110018 && h_get(A(0)) && h_get(A(0))->type == H_OTHER && !strcasecmp(h_get(A(0))->path, "\\Device\\NamedPipe\\")) {
         NTSTATUS r = npipe_wait((const u8 *)A(6), (u32)A(7)); PTR("wait -> %#x\n", r); if (A(4)) put_iosb(A(4), r, 0); return r; }
     if (IS("NtFsControlFile") && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {
         u32 code = (u32)A(5); NTSTATUS r = ST_OK; u64 info = 0;
-        if (code == 0x110008 && h_get(A(0))->async && !h_get(A(0))->xpl && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
+        if (code == 0x110030 && A(6) && (u32)A(7) >= 15 && (!memcmp((char *)A(6), "ClientProcessId", 15) || !memcmp((char *)A(6), "ServerProcessId", 15))) {   /* FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: GetNamedPipe{Client,Server}ProcessId (WebView2 opens its host this way to take handles from it) */
+            struct handle *ph = h_get(A(0)); struct ucred cr; socklen_t cl = sizeof cr; int want_server = *(char *)A(6) == 'S', pid = (int)getpid();
+            if (want_server != ph->psrv) { if (ph->fd >= 0 && !getsockopt(ph->fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) && cr.pid > 0) pid = cr.pid; else r = (NTSTATUS)0xC00000B0; }   /* STATUS_PIPE_DISCONNECTED */
+            if (r == ST_OK) { if ((u32)A(9) < 4 || !A(8)) r = ST_INFO_LEN; else { *(u32 *)A(8) = (u32)pid * 4; info = 4; } } }
+        else if (code == 0x110008 && h_get(A(0))->async && !h_get(A(0))->xpl && strcasestr(h_get(A(0))->path, "\\lrpc\\")) return 0x103;  /* LRPC (OLE/COM) server: no cross-process client ever connects; leave the overlapped listen pending instead of faking a connection (rpcrt4 would spin creating instances/threads) */
         if (code == 0x110008 && h_get(A(0))->xpl) { r = xpl_listen(h_get(A(0)), A(1), A(3), A(4)); PTR("listen %s -> %#x\n", h_get(A(0))->path, r); if (r == 0x103) return r; }
         else if (code == 0x110004 && h_get(A(0))->xpl) { xpl_disconnect(h_get(A(0))); r = ST_OK; }
+        else if (code == 0x110008 && pipe_gone(h_get(A(0)))) {             /* the only client left and none can ever connect: wait, don't claim a connection (crashpad-handler spun on listen/read) */
+            if (h_get(A(0))->async) return 0x103;
+            for (i64 bo = 0;;) { if (ut_multi()) { ntk_watch_reset(); ut_sleep_bo(&bo, 0, 0, 200000); } else usleep(20000); pio_poll(); } }
         else if (code == 0x110008) r = (NTSTATUS)0xC00000B2;               /* FSCTL_PIPE_LISTEN: client already connected (socketpair) */
         else if (code == 0x11400C) r = pipe_peek(h_get(A(0)), (u8 *)A(8), (u32)A(9), &info);   /* FSCTL_PIPE_PEEK */
         else if (code == 0x11C017) {   /* FSCTL_PIPE_TRANSCEIVE (TransactNamedPipe): write the request, then wait for and read the reply */
@@ -1989,7 +2042,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtDeviceIoControlFile")) { u64 *iosb = (u64 *)A(4); u64 info = 0; NTSTATUS st; if (aud_kind_of(h_get(A(0)))) st = aud_ioctl(h_get(A(0)), A(1), A(4), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info); else if (!idev_ioctl(h_get(A(0)), (u32)A(5), (u8 *)A(8), (u32)A(9), &info, &st)) st = console_ioctl(A(0), (u32)A(5), (u8 *)A(6), (u32)A(7), (u8 *)A(8), (u32)A(9), &info);
         if (st != ST_NOTIMPL && iosb) { *(i32 *)iosb = (i32)st; iosb[1] = info; } return st; }
     if (IS("NtFsControlFile") && (u32)A(5) == 0x900a8) { put_iosb(A(4),0xC0000275,0); return 0xC0000275; }
-    if (IS("NtTerminateProcess")) { struct handle *th = h_get(A(0)); if (th && th != &htab[MAXH-1] && th->type == H_PROCESS) { if (th->pid > 0 && !th->exited) { kill(th->pid, SIGKILL); th->exited = 1; th->exit_status = (u32)A(1); } return ST_OK; } if (A(0) == 0) { ut_terminate_others((u32)A(1)); return ST_OK; } if (child_mode && ctl_fd >= 0) { u32 xs = (u32)A(1); write(ctl_fd, &xs, 4); } if (trace || getenv("NT_EXITTRACE")) { fprintf(stderr, "[exit] pid=%d child=%d NtTerminateProcess status=%#x\n", (int)getpid(), child_mode, (u32)A(1)); if (getenv("NT_EXITTRACE")) { exit_bt32(); stackon_dump((const u8 *)"exit\n", 5); } } jobs_on_exit(); dpend_flush(); reg_save(); ntk_fb_dump(); fflush(NULL); _exit((int)A(1)); }
+    if (IS("NtTerminateProcess")) { struct handle *th = h_get(A(0)); if (th && th != &htab[MAXH-1] && th->type == H_PROCESS) { if (th->pid > 0 && !th->exited) { kill(th->pid, SIGKILL); th->exited = 1; th->exit_status = (u32)A(1); } return ST_OK; } if (A(0) == 0) { ut_terminate_others((u32)A(1)); return ST_OK; } if (child_mode && ctl_fd >= 0) { u32 xs = (u32)A(1); write(ctl_fd, &xs, 4); } if (trace || getenv("NT_EXITTRACE")) { fprintf(stderr, "[exit] pid=%d child=%d NtTerminateProcess status=%#x\n", (int)getpid(), child_mode, (u32)A(1)); if (getenv("NT_EXITTRACE")) for (unsigned k = sring_n > 128 ? sring_n - 128 : 0; k < sring_n; k++) { struct sring *e = &sring[k & 127]; fprintf(stderr, "   [last %d] %s(%#lx,%#lx,%#lx,%#lx) = %#x\n", e->tid, e->name, e->a0, e->a1, e->a2, e->a3, e->st); } if (getenv("NT_EXITTRACE")) { exit_bt32(); stackon_dump((const u8 *)"exit\n", 5); } } ntk_w32_process_exit(); jobs_on_exit(); dpend_flush(); reg_save(); ntk_fb_dump(); fflush(NULL); _exit((int)A(1)); }
     if (IS("NtTerminateThread")) { if (trace) fprintf(stderr, "[exit] NtTerminateThread\n"); _exit(0); }
     if (IS("NtCallbackReturn")) return ntk_cb_return(A(0), A(1), (NTSTATUS)A(2));
     if (IS("NtContinue")) {
@@ -2001,7 +2054,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         r[REG_R12] = *(u64 *)(ctx + 0xd8); r[REG_R13] = *(u64 *)(ctx + 0xe0); r[REG_R14] = *(u64 *)(ctx + 0xe8); r[REG_R15] = *(u64 *)(ctx + 0xf0);
         r[REG_RIP] = *(u64 *)(ctx + 0xf8);
         if (uc->uc_mcontext.fpregs && (*(u32 *)(ctx + 0x30) & 0x8)) for (int xi = 0; xi < 16; xi++) memcpy(&uc->uc_mcontext.fpregs->_xmm[xi], ctx + 0x1a0 + xi * 16, 16);
-        { static u64 ustart_addr; if (!ustart_addr) ustart_addr = (u64)find_export(ntdll_img, "RtlUserThreadStart"); if (r[REG_RIP] == ustart_addr && (r[REG_RSP] & 0xf) == 0) r[REG_RSP] -= 0x28; }
+        { static u64 ustart_addr; if (!ustart_addr) ustart_addr = (u64)find_export(ntdll_img, "RtlUserThreadStart"); if (r[REG_RIP] == ustart_addr) { if ((r[REG_RSP] & 0xf) == 0) r[REG_RSP] -= 0x28;
+            *(u64 *)r[REG_RSP] = 0; } }   /* RtlUserThreadStart's return slot ends every stack walk; the loader's frames left stale data there (Chromium's walk faulted in RtlVirtualUnwind) */
         r[REG_EFL] = *(u32 *)(ctx + 0x44);
         if (ns_depth) { ns_rec(r, 2); if (ns_sticky && ns_sb4) { ns_sticky = 0; ns_stop("continue-after-setb4"); } else if (--ns_depth > 0) r[REG_EFL] |= 0x100; else ns_stop("continue"); }
         if ((u8)A(1) && nuapc) apc_deliver(r, uc);   /* TestAlert: KiUserApcDispatcher's NtContinue(ctx, TRUE) runs the next queued APC */
@@ -2140,8 +2194,8 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             if (len < 16) return ST_INFO_LEN; struct handle *ph = h_get(A(0)); int pid = ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS && ph->pid > 0 ? ph->pid : getpid(); u64 ns = 0;
             if (pid == getpid()) { struct timespec ts; if (!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts)) ns = (u64)ts.tv_sec * 1000000000ull + ts.tv_nsec; }
             else { char pth[64], sb[1024]; u64 ut = 0, kt = 0; long hz = sysconf(_SC_CLK_TCK); snprintf(pth, sizeof pth, "/proc/%d/stat", pid); FILE *f = fopen(pth, "r");
-                if (!f) return ST_ACCESS_DENIED;
-                size_t n = fread(sb, 1, sizeof sb - 1, f); sb[n] = 0; fclose(f); char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 15; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); } }
+                size_t n = f ? fread(sb, 1, sizeof sb - 1, f) : 0; sb[n] = 0; if (f) fclose(f);   /* exited and reaped: Windows still answers; failing here CHECK-crashed the WebView2 browser */
+                char *p = strrchr(sb, ')'); if (p) { int fld = 2; for (p++; *p && fld < 15; p++) if (*p == ' ') { fld++; if (fld == 14) ut = strtoull(p + 1, 0, 10); if (fld == 15) kt = strtoull(p + 1, 0, 10); } }
                 ns = (ut + kt) * (1000000000ull / hz); }
             ((u64 *)buf)[0] = ((u64 *)buf)[1] = ns * 3; if (ret) *ret = 16; return ST_OK; }
         if (cls == 36) { if (len < 4) return ST_INFO_LEN; *(u32 *)buf = 0x5eed1234; if (ret) *ret = 4; return ST_OK; }
@@ -2279,7 +2333,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     }
     if (IS("NtOpenSection")) {   /* only sections that another handle created by name; KnownDlls etc. stay absent */
         struct objattr *oa = (struct objattr *)A(2); char n[300] = ""; if (oa) get_objname(oa, n, sizeof n); if (!n[0]) return ST_NOT_FOUND;
-        int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY;
+        int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY; htab[i].inherit = oa && (oa->attrs & 2) ? 1 : 0;
         if (!ns_section_open(n, oa, i)) { htab[i].type = H_NONE; return ST_NOT_FOUND; }
         htab[i].gacc = sec_map_generic((u32)A(1)); htab[i].gaccv = 1; *(u64 *)A(0) = I2H(i); return ST_OK; }
     if (IS("NtOpenFile") || IS("NtCreateFile")) {
@@ -2302,10 +2356,13 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (aud_open(n, ph, iosb)) return ST_OK;
         if (!strncasecmp(n, "\\Device\\HarddiskVolume", 22) && isdigit((unsigned char)n[22])) { char *e; int L = drv_of_volno((int)strtol(n + 22, &e, 10)); if (L >= 0 && (!*e || *e == '\\')) { char t[600]; snprintf(t, sizeof t, "\\??\\%c:%s", 'A' + L, *e ? e : "\\"); snprintf(n, sizeof n, "%s", t); } }
         if (!strcasecmp(n, "\\Device\\MountPointManager")) { int i = h_alloc(H_OTHER); snprintf(htab[i].path, sizeof htab[i].path, "\\Device\\MountPointManager"); *ph = I2H(i); put_iosb(iosb, ST_OK, 1); return ST_OK; }
-        if (!strncmp(n, "\\Device\\", 8) || !strncmp(n, "\\KnownDlls", 10)) return ST_NOT_FOUND;
+        /* the NUL device (\??\nul from CreateFile("NUL"), \Device\Null): Electron opens it at start-up and aborts without it */
+        int is_nul = !strcasecmp(n, "\\??\\nul") || !strcasecmp(n, "\\DosDevices\\nul") || !strcasecmp(n, "\\Device\\Null"); if (is_nul) disp = 1;
+        if (!is_nul && (!strncmp(n, "\\Device\\", 8) || !strncmp(n, "\\KnownDlls", 10))) return ST_NOT_FOUND;
         { /* "C:\dir\" names the same object as "C:\dir" (CreateDirectory("C:\windows\Installer\") from msi, then files inside it); keep "\??\C:\" */
           size_t L = strlen(n), keep = !strncmp(n, "\\??\\", 4) && nt_drive_of(n) >= 0 ? 7 : 1; while (L > keep && n[L - 1] == '\\') n[--L] = 0; }
         int rc = nt_to_host(n, hp, sizeof hp);
+        if (is_nul) { snprintf(hp, sizeof hp, "/dev/null"); rc = 0; }
         { const char *fs = getenv("NT_FILESUB"), *eq = fs ? strchr(fs, '=') : 0;   /* debug: NT_FILESUB=<substr>=<hostpath>, read-only opens with access 0x80100080 only */
           if (eq && (access == 0x80100080 || getenv("NT_FILESUB_ANY"))) {   /* NT_FILESUB_ANY: every open of the path, the loader's image map included */ char sub[256]; snprintf(sub, sizeof sub, "%.*s", (int)(eq - fs), fs); if (strcasestr(n, sub)) { snprintf(hp, sizeof hp, "%s", eq + 1); rc = 0; fprintf(stderr, "[filesub] %s -> %s\n", n, hp); } } }
         struct stat st; int exists = !rc && stat(hp, &st) == 0;
@@ -2341,6 +2398,13 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         else { memset(b, 0, 56); *(u64 *)b = ct; *(u64 *)(b + 8) = at; *(u64 *)(b + 16) = mt; *(u64 *)(b + 24) = mt; *(u64 *)(b + 32) = S_ISDIR(st.st_mode) ? 0 : (st.st_size + 4095) & ~4095ull; *(u64 *)(b + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size; *(u32 *)(b + 48) = nt_file_attrs(&st); }
         return ST_OK;
     }
+    if (IS("NtQueryInformationFile") && ((u32)A(4) == 23 || (u32)A(4) == 24) && h_get(A(0)) && h_get(A(0))->type == H_FILE && !strncasecmp(h_get(A(0))->path, "\\Device\\NamedPipe", 16)) {   /* Chromium asks which end a received pipe handle is */
+        struct handle *h = h_get(A(0)); u32 cls = (u32)A(4), need = cls == 23 ? 8 : 40, *o = (u32 *)A(2); if ((u32)A(3) < need) return ST_INFO_LEN;
+        memset(o, 0, need);
+        if (cls == 23) o[1] = h->pnowait;                                    /* FilePipeInformation {ReadMode, CompletionMode} */
+        else { int av = 0; if (h->fd >= 0) ioctl(h->fd, FIONREAD, &av);      /* FILE_PIPE_LOCAL_INFORMATION */
+            o[1] = 2 /* full duplex */; o[2] = ~0u; o[3] = 1; o[4] = o[6] = o[7] = 65536; o[5] = (u32)av; o[8] = 3 /* connected */; o[9] = h->psrv; }
+        put_iosb(A(1), 0, need); return ST_OK; }
     if (IS("NtQueryInformationFile")) {
         struct handle *h = h_get(A(0)); u64 iosb = A(1); u8 *buf = (u8 *)A(2); u32 len = (u32)A(3), cls = (u32)A(4);
         if (!h || h->fd < 0) return ST_INVALID_HANDLE;
@@ -2474,6 +2538,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
     if (IS("NtCreateSection")) {
         u64 *ph = (u64 *)A(0); u32 prot = (u32)A(4), attrs = (u32)A(5); struct handle *fh = h_get(A(6));
         int i = h_alloc(H_SECTION); if (!i) return ST_NO_MEMORY;
+        htab[i].inherit = A(2) && (((struct objattr *)A(2))->attrs & 2) ? 1 : 0;   /* CreateFileMapping's SECURITY_ATTRIBUTES.bInheritHandle: Chromium's broker puts DLL sections in the child's handle list, which kernel32 rejects (87) for non-inheritable ones */
         htab[i].attrs = attrs; htab[i].gacc = sec_map_generic((u32)A(1)); htab[i].gaccv = 1; htab[i].nodacl = A(2) && sd_empty_dacl(*(u8 **)(A(2) + 0x20));
         char sn[300] = ""; struct objattr *soa = (struct objattr *)A(2); if (soa) get_objname(soa, sn, sizeof sn);
         if (sn[0] && !(attrs & 0x1000000) && ns_section_open(sn, soa, i)) { *ph = I2H(i); return (NTSTATUS)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */ }
@@ -2544,7 +2609,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
                     : mmap(*pbase ? (void *)*pbase : NULL, (sz + 0xfff) & ~0xfffull, vprot, vfl | (*pbase ? MAP_FIXED_NOREPLACE : 0), s->fd, A(5) ? *(u64 *)A(5) : 0);
             if (getenv("NT_SHVIEW")) fprintf(stderr, "[shview] %s %s off=%#llx sz=%#llx prot=%#x -> %p\n", vfl == MAP_SHARED ? "SHARED" : "private", s->path, A(5) ? (unsigned long long)*(u64 *)A(5) : 0ULL, (unsigned long long)sz, (u32)A(9), m);
             if (m != MAP_FAILED && *pbase && (u64)m != *pbase) { munmap(m, (sz + 0xfff) & ~0xfffull); m = MAP_FAILED; }
-            if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; return ST_OK;
+            if (m == MAP_FAILED) return *pbase ? (NTSTATUS)0xC0000018 : ST_NO_MEMORY; resv_add_view((u64)m, (sz + 0xfff) & ~0xfffull); *pbase = (u64)m; *psize = (sz + 0xfff) & ~0xfffull; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm pid=%d] M file %s -> %#lx size=%#lx\n", (int)getpid(), s->path, (u64)m, (u64)*psize); return ST_OK;
         }
         void *m = mmap(NULL, 0x100000, vprot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); resv_add((u64)m, 0x100000); *pbase = (u64)m; return ST_OK;
     }
@@ -2555,10 +2620,17 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         static int nounmap = -1; if (nounmap < 0) nounmap = getenv("NT_NOUNMAP") != NULL;
         struct handle *ph = h_get(A(0)); if (nounmap || (ph && ph != &htab[MAXH-1] && ph->type == H_PROCESS)) return ST_OK;
         u64 a = A(1);
+        { static int vl = -1; if (vl < 0) vl = getenv("NT_VMLOG") != NULL;
+          if (vl) { int f = -1; for (int i = 0; i < nresv; i++) if (a >= resvs[i].base && a < resvs[i].base + resvs[i].size) { f = i; break; }
+              fprintf(stderr, "[vm pid=%d] U base=%#lx -> resv %s base=%#lx size=%#lx view=%d\n", (int)getpid(), a, f < 0 ? "none" : "hit", f < 0 ? 0 : resvs[f].base, f < 0 ? 0 : resvs[f].size, f < 0 ? 0 : resvs[f].view); } }
 #ifdef NT_VKD
         if (vkd_mem_overlaps(a, a + 1)) return (NTSTATUS)0xC0000019;   /* STATUS_NOT_MAPPED_VIEW: a host library's mapping is no view of the program's */
 #endif
-        for (int i = 0; i < nresv; i++) if (resvs[i].view && a >= resvs[i].base && a < resvs[i].base + resvs[i].size) {
+        /* only a view's own base unmaps it: NtUnmapViewOfSection with an address inside a view fails on Windows (STATUS_NOT_MAPPED_VIEW). Matching anywhere
+           inside let a stray unmap of 0x...d30000 (win32k's font view bookkeeping) drop the whole 3MB sortdefault.nls view of a WebView2 process, whose
+           next string compare then read through freed memory (kernelbase append_weights / get_char_type access violations) */
+        for (int i = 0; i < nresv; i++) if (resvs[i].view && a > resvs[i].base && a < resvs[i].base + resvs[i].size) return (NTSTATUS)0xC0000019;   /* STATUS_NOT_MAPPED_VIEW */
+        for (int i = 0; i < nresv; i++) if (resvs[i].view && a == resvs[i].base) {
             u64 b = resvs[i].base, sz = resvs[i].size; munmap((void *)b, sz); resv_del(b); if (b < 0x100000000ull) low_freed(b); return ST_OK; }
         /* The main exe's image view at its exact base is unmapped too (NT_IMGUNMAP=1: any image but ntdll; DLL views are otherwise
            still kept, FreeLibrary never unmapped them here): Wow_loader's anti-tamper remaps Wow.exe by copying it into a pagefile
@@ -2605,10 +2677,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (sema) { htab[i].ss = calloc(1, sizeof *htab[i].ss); if (!htab[i].ss) { htab[i].type = H_NONE; return ST_NO_MEMORY; } htab[i].ss->count = (int)A(3); htab[i].ss->max = (int)A(4); } else { htab[i].signaled = 1; htab[i].attrs = 0; htab[i].ms = calloc(1, sizeof(struct mstate)); if (A(3) & 0xff) { htab[i].ms->owner = mut_me(); htab[i].ms->count = 1; } }
         htab[i].inherit = oa && (oa->attrs & 2); *(u64 *)A(0) = I2H(i); return ST_OK;
     }
-    if (IS("NtReleaseSemaphore")) { struct handle *h = h_get(A(0)); if (!h || h->type != H_SEMA || !h->ss) return ST_INVALID_HANDLE; struct sstate *s = h->ss; int add = (int)A(1); if (add <= 0) return ST_INVALID_PARAM;
-        int cur = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
-        do { if (s->max && (u32)cur + (u32)add > (u32)s->max) return (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */ } while (!__atomic_compare_exchange_n(&s->count, &cur, cur + add, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-        if (A(2)) *(u32 *)A(2) = (u32)cur; ntk_kick(&s->count); return ST_OK; }
+    if (IS("NtReleaseSemaphore")) return nt_sem_release(c);
     if (IS("NtQuerySemaphore")) { struct handle *h = h_get(A(0)); u8 *buf = (u8 *)A(2); if (!h || h->type != H_SEMA || !h->ss) return ST_INVALID_HANDLE; if (A(3) < 8) return ST_INFO_LEN; *(u32 *)buf = (u32)h->ss->count; *(u32 *)(buf + 4) = (u32)h->ss->max; if (A(4)) *(u32 *)A(4) = 8; return ST_OK; }
     if (IS("NtReleaseMutant")) { struct handle *h = h_get(A(0)); if (!h || h->type != H_MUTANT) return ST_INVALID_HANDLE; return mut_release(h, (u32 *)A(1)); }
     if (IS("NtQueryMutant")) { /* class 0 MUTANT_BASIC_INFORMATION { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; } */
@@ -2640,12 +2709,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
            There is no SCM here: report it as already started so OpenSCManager fails fast on the RPC instead (Wow.exe stalled 180 s on it). */
         if (strcasestr(n, "SvcctrlStartEvent_A3752DX")) htab[i].signaled = 1;
         htab[i].inherit = oa && (oa->attrs & 2); *(u64 *)A(0) = I2H(i); return ST_OK; }
-    if (IS("NtSetEvent") || IS("NtResetEvent") || IS("NtClearEvent") || IS("NtPulseEvent")) {
-        struct handle *h = h_get(A(0)); if (!h || h->type != H_EVENT) return ST_INVALID_HANDLE;
-        if (!IS("NtClearEvent") && A(1)) *(u32 *)A(1) = (*ev_sig(h));
-        if (getenv("NT_EVTRACE")) { u64 tt; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tt)); fprintf(stderr, "[ev] tid=%u %s %#llx was=%d\n", (u32)tt, name, (unsigned long long)A(0), *ev_sig(h)); }
-        (*ev_sig(h)) = IS("NtSetEvent") ? 1 : 0; if (IS("NtSetEvent")) ntk_kick(ev_sig(h)); return ST_OK;
-    }
+    if (IS("NtSetEvent") || IS("NtResetEvent") || IS("NtClearEvent") || IS("NtPulseEvent")) return nt_event_op(name, c);
     if (IS("NtQueryEvent")) { struct handle *h = h_get(A(0)); u8 *buf = (u8 *)A(2); if (!h || h->type != H_EVENT) return ST_INVALID_HANDLE; if (A(3) < 8) return ST_INFO_LEN; *(u32 *)buf = h->attrs; *(u32 *)(buf + 4) = (*ev_sig(h)); if (A(4)) *(u32 *)A(4) = 8; return ST_OK; }
     if (IS("NtWaitForSingleObject") || IS("NtWaitForMultipleObjects")) {
         int multi = IS("NtWaitForMultipleObjects"); u32 cnt = multi ? (u32)A(0) : 1; u64 *hs = multi ? (u64 *)A(1) : &A(0); int any = multi ? ((u32)A(2) == 1) : 1; i64p tmo = (i64p)(multi ? A(4) : A(2));
@@ -2811,7 +2875,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if ((u32)A(6) & 1) { hc_dupcs_ign++; struct handle *tq = h_get(A(2)); if (tq && tq != &htab[MAXH-1]) hc_dupx_fall++; }
         int i = h_alloc(src->type); if (!i) return (NTSTATUS)0xC000009A; htab[i] = *src; ns_hold(&htab[i]);
         if (src->type == H_SECTION && !((u32)A(6) & 2) && !((u32)A(4) & 0x02000000)) { htab[i].gacc = sec_map_generic((u32)A(4)); htab[i].gaccv = 1; } if (src->fd >= 0) { h_share(src); htab[i].fd = dup(src->fd); h_share(&htab[i]); } if (!((u32)A(6) & 4)) htab[i].inherit = ((u32)A(5) & 2) ? 1 : 0; *out = I2H(i);
-        if (((u32)A(6) & 1) && src->type != H_OTHER) { h_unarm(src); if (src->fd >= 0) close(src->fd); ns_drop(src); src->type = H_NONE; }  /* DUPLICATE_CLOSE_SOURCE: the object lives on in the copy */
+        if (((u32)A(6) & 1) && src->type != H_OTHER) { h_unarm(src); if (src->fd >= 0) close(src->fd); ns_drop(src); src->type = H_NONE; h_closed[src - htab].tid = (int)syscall(SYS_gettid); h_closed[src - htab].how = 'D'; }  /* DUPLICATE_CLOSE_SOURCE: the object lives on in the copy */
         return ST_OK;
     }
     if (IS("NtOpenProcessToken") || IS("NtOpenProcessTokenEx") || IS("NtOpenThreadToken") || IS("NtOpenThreadTokenEx")) { if (IS("NtOpenThreadToken") || IS("NtOpenThreadTokenEx")) { struct handle *t = (i64)A(0) == -2 ? NULL : h_get(A(0)); if ((i64)A(0) == -2 ? !self_imptoken : (!t || t->type != H_THREAD || !t->imptoken)) return (NTSTATUS)0xC000007C; int i = h_alloc(H_TOKEN); htab[i].imptoken = 1 + 2; *(u64 *)A(IS("NtOpenThreadToken") ? 3 : 4) = I2H(i); return ST_OK; } int i = h_alloc(H_TOKEN); *(u64 *)A(IS("NtOpenProcessToken") ? 2 : 3) = I2H(i); return ST_OK; }
@@ -2896,14 +2960,17 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         static struct { char name[256]; u16 atom; int refs; } atoms[2048]; static int natoms; static u16 nextatom = 0xC000;
         char key[256]; if (len / 2 >= sizeof key) return (NTSTATUS)0xC0000106; u16_to_ascii(nm, len / 2, key, sizeof key);
         if (len == 0) return ST_INVALID_PARAM;
-        if (len == 4 && nm[0] == '#') { }
+        { u32 st; if (ntk_global_atom(nm, len / 2, add, outatom, &st)) return (NTSTATUS)st; }
         for (int i = 0; i < natoms; i++) if (!strcasecmp(atoms[i].name, key)) { if (add) atoms[i].refs++; if (outatom) *outatom = atoms[i].atom; return ST_OK; }
         if (!add) return ST_NOT_FOUND;
         if (natoms >= 2048) return ST_NO_MEMORY;
         snprintf(atoms[natoms].name, sizeof atoms[natoms].name, "%s", key); atoms[natoms].atom = nextatom++; atoms[natoms].refs = 1;
         if (outatom) *outatom = atoms[natoms].atom; natoms++; return ST_OK;
     }
-    if (IS("NtDeleteAtom")) return ST_OK;
+    if (IS("NtDeleteAtom")) { u32 st; if (ntk_global_atom(NULL, 0, -1, (u16 *)&(u16){(u16)A(0)}, &st)) return (NTSTATUS)st; return ST_OK; }
+    if (IS("NtQueryInformationAtom") && (u32)A(1) == 0) {
+        u32 st; if (ntk_query_atom((u16)A(0), (void *)A(2), (u32)A(3), (u32 *)A(4), &st)) return (NTSTATUS)st;
+    }
     if (IS("NtPowerInformation") && A(0) == 5 /* SystemBatteryState */ && A(3) && A(4) >= 0x20) {
         memset((void *)A(3), 0, 0x20); ((u8 *)A(3))[0] = 1; /* AcOnLine, no battery */ return ST_OK; }
     if (IS("NtQueryDefaultLocale")) { *(u32 *)A(1) = 0x409; return ST_OK; }
@@ -2961,6 +3028,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
         if (disp && uctx && uer && ++nre < 100000) {
             if (nre <= 4 && !getenv("NT_QUIET")) fprintf(stderr, "[seh] NtRaiseException %#x first chance -> KiUserExceptionDispatcher\n", *(u32 *)uer);
             u64 rsp0 = *(u64 *)(uctx + 0x98), fr = (rsp0 - 0x80 - 0x5c0) & ~0xfull; u8 *cx = (u8 *)fr, *er = cx + 0x4f0, *mf = cx + 0x590;
+            if (alt_floor_hit(rsp0, fr, "NtRaiseException")) goto nre_fatal;
             u8 tmpc[0x4d0], tmpe[0x98]; memcpy(tmpc, uctx, 0x4d0); memcpy(tmpe, uer, 0x98);
             memset(cx, 0, 0x5c0); memcpy(cx, tmpc, 0x4d0); memcpy(er, tmpe, 0x98);
             *(u64 *)mf = *(u64 *)(cx + 0xf8); *(u64 *)(mf + 8) = 0x33; *(u64 *)(mf + 0x10) = *(u32 *)(cx + 0x44); *(u64 *)(mf + 0x18) = rsp0; *(u64 *)(mf + 0x20) = 0x2b;
@@ -2968,7 +3036,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             return (NTSTATUS)0x7fffffff;
         }
     }
-    if (IS("NtRaiseException")) { u8 *er = (u8 *)A(0); fprintf(stderr, "[fatal] NtRaiseException code=%#x flags=%#x addr=%#lx nparams=%u first=%d\n", *(u32 *)er, *(u32 *)(er + 4), *(u64 *)(er + 0x10), *(u32 *)(er + 0x18), (int)(u8)A(2)); { u64 sb = user_sb, sl = user_sl; u8 *cx = (u8 *)A(1); fprintf(stderr, "[fatal]   ctx rsp=%#llx rip=%#llx teb stack %#llx..%#llx\n", *(unsigned long long *)(cx + 0x98), *(unsigned long long *)(cx + 0xf8), (unsigned long long)sl, (unsigned long long)sb);
+    if (IS("NtRaiseException")) nre_fatal: { u8 *er = (u8 *)A(0); { u8 *cx = (u8 *)A(1); if (cx && getenv("NT_CTXDUMP")) fprintf(stderr, "[fatal]   regs rax=%#lx rcx=%#lx rdx=%#lx rbx=%#lx rsp=%#lx rbp=%#lx rsi=%#lx rdi=%#lx r8=%#lx r9=%#lx r10=%#lx r11=%#lx r12=%#lx r13=%#lx r14=%#lx r15=%#lx exc.p1=%#lx p2=%#lx\n", *(u64 *)(cx + 0x78), *(u64 *)(cx + 0x80), *(u64 *)(cx + 0x88), *(u64 *)(cx + 0x90), *(u64 *)(cx + 0x98), *(u64 *)(cx + 0xa0), *(u64 *)(cx + 0xa8), *(u64 *)(cx + 0xb0), *(u64 *)(cx + 0xb8), *(u64 *)(cx + 0xc0), *(u64 *)(cx + 0xc8), *(u64 *)(cx + 0xd0), *(u64 *)(cx + 0xd8), *(u64 *)(cx + 0xe0), *(u64 *)(cx + 0xe8), *(u64 *)(cx + 0xf0), *(u64 *)(er + 0x20), *(u64 *)(er + 0x28)); } fprintf(stderr, "[fatal] NtRaiseException code=%#x flags=%#x addr=%#lx nparams=%u first=%d\n", *(u32 *)er, *(u32 *)(er + 4), *(u64 *)(er + 0x10), *(u32 *)(er + 0x18), (int)(u8)A(2)); { u64 sb = user_sb, sl = user_sl; u8 *cx = (u8 *)A(1); fprintf(stderr, "[fatal]   ctx rsp=%#llx rip=%#llx teb stack %#llx..%#llx\n", *(unsigned long long *)(cx + 0x98), *(unsigned long long *)(cx + 0xf8), (unsigned long long)sl, (unsigned long long)sb);
         { u64 ro = 0; const char *rm = mod_for(*(u64 *)(cx + 0xf8), &ro); u64 tg; __asm__ volatile("movq %%gs:0x48, %0" : "=r"(tg)); fprintf(stderr, "[fatal]   rip in %s+%#llx tid %u\n", rm, (unsigned long long)ro, (u32)tg); }
         if (wow64) { u8 *tb; __asm__ volatile("mov %%gs:0x30,%0" : "=r"(tb)); u8 *t32 = tb + 0x2000; u8 *cpu = *(u8 **)(tb + 0x1488);
             fprintf(stderr, "[fatal]   teb64=%p teb32 ExceptionList=%#x StackBase=%#x StackLimit=%#x DeallocationStack=%#x", tb, *(u32 *)t32, *(u32 *)(t32 + 4), *(u32 *)(t32 + 8), *(u32 *)(t32 + 0xe0c));
@@ -2976,6 +3044,7 @@ static NTSTATUS do_syscall(const char *name, struct sc *c, ucontext_t *uc)
             fprintf(stderr, " fiber=%#x\n", *(u32 *)(t32 + 0x10));
             for (u32 f = *(u32 *)t32, n = 0; f && f != 0xffffffffu && n < 12; n++) { fprintf(stderr, "    seh32 %#x handler %#x\n", f, mem_readable((void *)(u64)f, 8) ? *(u32 *)(u64)(f + 4) : 0); if (!mem_readable((void *)(u64)f, 8)) break; f = *(u32 *)(u64)f; } }
         u64 *sp = (u64 *)*(u64 *)(cx + 0x98); for (int k = 0; k < 400 && (u64)(sp + k) < sb; k++) { u64 v = sp[k]; u64 off = 0; const char *mn = mod_for(v, &off); if (strcmp(mn, "?")) fprintf(stderr, "    [%#llx] %s+%#llx\n", (unsigned long long)(u64)(sp + k), mn, (unsigned long long)off); } }
+        if (ntk_reap_jb) { u64 rs = (u64)r[REG_RSP]; r[REG_RIP] = (greg_t)ntk_reap_abort; r[REG_RSP] = (greg_t)(((rs - 0x100) & ~0xfull) - 8); return (NTSTATUS)0x7fffffff; }
         jobs_on_exit(); _exit(99); }
     if (IS("NtRaiseHardError")) { fprintf(stderr, "[fatal] NtRaiseHardError status=%#x\n", (u32)A(0));
         for (u32 i = 0, np = (u32)A(1), mask = (u32)A(2); A(3) && i < np && i < 8; i++) { u64 p = ((u64 *)A(3))[i];   /* the strings (missing DLL, entry point) */
@@ -3067,7 +3136,7 @@ extern u32 nt_tm_tid[4096]; extern u64 nt_tm_fs[4096], nt_tm_gs[4096];
 #include <pthread.h>
 static pthread_mutex_t nt_tm_lk = PTHREAD_MUTEX_INITIALIZER;
 /* NT_NODIRECT=0 direct calls (see nt_direct): the glibc TLS bases (fs) of ntlayer threads, two-way hashed, so the trampoline can tell from rdfsbase
-   alone whether %fs-relative TLS is safe to touch. nt_dtop: top of this thread's direct-call stack (the bottom 64 KB of its altstack; 0 = none). */
+   alone whether %fs-relative TLS is safe to touch. nt_dtop: top of this thread's direct-call stack (the bottom 512 KB of its altstack, below where signal frames go; 0 = none: the sync services run the whole dispatcher on it). */
 u64 nt_fsk[4096] __attribute__((aligned(64))); __thread u64 nt_mygs; __thread u64 nt_dnv[8]; static u64 nt_susp_vdso_lo; static int ut_k_enter(greg_t *r); static void ut_k_leave(int was); char nt_fsgs_ok; __thread u64 nt_dtop; __thread volatile char nt_dbusy; u64 nt_direct_fb, nt_direct_fb_rd; u32 nt_direct_rdid = ~0u; extern void nt_direct(void);
 static inline u32 nt_fsk_hash(u64 fs) { return ((u32)(fs >> 12) * 0x9E3779B1u) >> 20; }
 static void nt_tmap_set(u32 tid, u64 fs, u64 gs, int del)
@@ -3209,10 +3278,25 @@ static int rd_fast(u32 id, greg_t *r);   /* cached NtReadFile, below */
    fiber's committed limit (one page for CreateFiber(0, ...)), and RtlUnwindEx then rejects its own deeper Rsp
    (RtlpIsStackPointerValid) and returns: a __try/__except around Wow_loader's int3 handler (+0xaa2680 on its worker
    fibers) never reaches its target and the breakpoint ends up unhandled. Widen to DeallocationStack while rsp is in it. */
+/* Guest exception frames built on the host altstack (guest code dispatched from a handler, or an exception loop unwinding host frames)
+   must stop well above its bottom: below alt_lo lies the rest of .bss (and the direct-call stack sits in the lowest 64K), and a runaway
+   nested dispatch there silently corrupts host state before it dies. Refuse instead, so the fault is reported where it starts. */
+static int alt_floor_hit(u64 rsp, u64 fr, const char *what)
+{
+    if (!alt_hi || rsp < alt_lo || rsp >= alt_hi || fr >= alt_lo + 0x40000) return 0;
+    static int nw; if (nw++ < 4) { char b[240]; u64 sb = teb ? *(u64 *)(teb + 8) : 0, sl = teb ? *(u64 *)(teb + 0x10) : 0;
+        int n = snprintf(b, sizeof b, "[altfloor] %s frame at %#llx near the bottom of the host altstack %#lx..%#lx (teb stack %#llx..%#llx); not dispatched\n", what, (unsigned long long)fr, alt_lo, alt_hi, (unsigned long long)sl, (unsigned long long)sb); write(2, b, n); }
+    return 1;
+}
 static inline void widen_sl64(u64 rsp)
 {
     if (!teb) return; u64 sb = *(u64 *)(teb + 8), sl = *(u64 *)(teb + 0x10), ds = *(u64 *)(teb + 0x1478);
     if (ds && ds < sl && sl <= sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) *(u64 *)(teb + 0x10) = ds;
+    /* a mixed TEB (StackBase = guest top, StackLimit = host altstack, from a fiber switched out while guest code ran with the
+       altstack limits) lets RtlDispatchException/RtlVirtualUnwind walk host frames; give the guest its own limit back */
+    else if (alt_hi && sl >= alt_lo && sl < alt_hi && !(sb > alt_lo && sb <= alt_hi) && ds && ds < sb && sb - ds <= 0x40000000ull && rsp >= ds && rsp < sb) {
+        *(u64 *)(teb + 0x10) = ds;   /* sl < alt_hi: a guest stack mapped right above the altstack has StackLimit == alt_hi and is not mixed */
+        static int nw; if (sl != ds && nw++ < 4) { char b[200]; int n = snprintf(b, sizeof b, "[mixedteb] StackLimit %#llx was on the altstack (base %#llx, rsp %#llx); set to %#llx\n", (unsigned long long)sl, (unsigned long long)sb, (unsigned long long)rsp, (unsigned long long)ds); write(2, b, n); } }
 }
     /* WoW64 stack growth: reservations are mapped RW up front, so no guard page ever lowers TEB32 StackLimit (the
        kernel's MiCheckForUserStackOverflow). Fibers (CreateFiber + SwitchToFiber) reload the committed limit, and 32-bit
@@ -3230,6 +3314,54 @@ static inline void widen_sl32(void)
             if (nl < sb && sl != nl) *(u32 *)(t32 + 8) = nl; } }
 }
 static __thread u32 exc_code_override;   /* set by a caller that knows the NT status better than the signal does (int 0x2c, syscall TF) */
+/* Vectored handlers never see kernel-mode exceptions on NT. Here a fault in win32k (deliver_nt_exception) or its ExRaiseStatus
+   (ntdll!RtlRaiseStatus) is dispatched by the in-process RtlDispatchException, which calls the guest's vectored handlers first, on
+   the host altstack with the altstack TEB limits. Wow_loader's handler then runs its int3/fiber machinery there: a fiber switched
+   out records StackLimit = altstack, switching back gives StackBase = guest top / StackLimit = altstack, and int3 dispatches nest
+   down the altstack to its floor (the [mixedteb]/[altfloor] crash at ntdll+0x6295b). RtlAddVectoredException/ContinueHandler are
+   patched to register a per-handler thunk that returns EXCEPTION_CONTINUE_SEARCH when ExceptionAddress is in a kernel module
+   (win32k's own __try handlers still get the exception) and otherwise jumps to the guest's handler untouched. No TLS: guest fs
+   may be 0. NT_NOVEHFILTER=1 disables. */
+u64 nt_kmod_rng[16][2]; int nt_kmod_nrng; u64 nt_vehadd_ret[2]; static u8 *veh_pool; static int veh_n;
+extern void nt_veh_filter(void), nt_vehadd_hook0(void), nt_vehadd_hook1(void);
+__attribute__((ms_abi, no_stack_protector, used)) void *nt_veh_wrap(void *h)
+{
+    if (!h || !veh_pool) return h;
+    int i = __atomic_fetch_add(&veh_n, 1, __ATOMIC_RELAXED); if (i >= 0x1000 / 32) return h;
+    u8 *p = veh_pool + i * 32;
+    p[0] = 0x48; p[1] = 0xB8; *(u64 *)(p + 2) = (u64)h;                            /* movabs rax, handler */
+    p[10] = 0x49; p[11] = 0xBB; *(u64 *)(p + 12) = (u64)nt_veh_filter;           /* movabs r11, nt_veh_filter */
+    p[20] = 0x41; p[21] = 0xFF; p[22] = 0xE3;                                     /* jmp r11 */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return p;
+}
+__asm__(".text\n.globl nt_veh_filter\nnt_veh_filter:\n"            /* rcx = EXCEPTION_POINTERS, rax = the guest's handler */
+        "  movq (%rcx), %r10\n  testq %r10, %r10\n  jz 3f\n  movq 0x10(%r10), %r10\n"
+        "  leaq nt_kmod_rng(%rip), %r11\n  movl nt_kmod_nrng(%rip), %r9d\n"
+        "1:\n  testl %r9d, %r9d\n  jz 3f\n  cmpq (%r11), %r10\n  jb 2f\n  cmpq 8(%r11), %r10\n  jae 2f\n"
+        "  xorl %eax, %eax\n  ret\n"                                           /* EXCEPTION_CONTINUE_SEARCH */
+        "2:\n  addq $16, %r11\n  decl %r9d\n  jmp 1b\n"
+        "3:\n  jmp *%rax\n"
+        /* entry of Rtl*Add*Handler(First = ecx, Handler = rdx): wrap the handler, then run the 12 prologue bytes the jump replaced */
+        ".globl nt_vehadd_hook0\nnt_vehadd_hook0:\n  leaq nt_vehadd_ret(%rip), %rax\n  jmp 4f\n"
+        ".globl nt_vehadd_hook1\nnt_vehadd_hook1:\n  leaq nt_vehadd_ret+8(%rip), %rax\n"
+        "4:\n  pushq %rax\n  pushq %rcx\n  pushq %rdx\n  subq $0x20, %rsp\n  movq %rdx, %rcx\n  call nt_veh_wrap\n  addq $0x20, %rsp\n"
+        "  popq %rdx\n  popq %rcx\n  movq %rax, %rdx\n  popq %rax\n"
+        "  pushq %rsi\n  pushq %rdi\n  pushq %rbx\n  subq $0x20, %rsp\n  movq %rdx, %rbx\n  movl %ecx, %edi\n  jmp *(%rax)\n");
+static void veh_filter_install(void)
+{
+    static const u8 pro[12] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd3, 0x89, 0xcf };   /* push rsi/rdi/rbx; sub rsp,0x20; mov rbx,rdx; mov edi,ecx */
+    static const char *nm[2] = { "RtlAddVectoredExceptionHandler", "RtlAddVectoredContinueHandler" };
+    void (*hk[2])(void) = { nt_vehadd_hook0, nt_vehadd_hook1 };
+    if (getenv("NT_NOVEHFILTER")) return;
+    veh_pool = mmap(0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (veh_pool == MAP_FAILED) { veh_pool = NULL; return; }
+    for (int i = 0; i < 2; i++) {
+        u8 *f = find_export(ntdll_img, nm[i]);
+        if (!f || memcmp(f, pro, sizeof pro)) { fprintf(stderr, "[vehfilter] %s: unexpected prologue, kernel-mode exceptions reach its handlers\n", nm[i]); continue; }
+        nt_vehadd_ret[i] = (u64)f + sizeof pro;
+        f[0] = 0x48; f[1] = 0xB8; *(u64 *)(f + 2) = (u64)hk[i]; f[10] = 0xFF; f[11] = 0xE0;   /* movabs rax, hook; jmp rax */
+    }
+}
 static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si);
 /* A syscall executed with TF set (pushfq; or [rsp],0x100; popfq; syscall; ret: Wow_loader's direct-syscall probe). Windows reports
    STATUS_SINGLE_STEP with Rip at the instruction after the syscall, before it runs; returning to Linux with TF still set traps one
@@ -3274,6 +3406,53 @@ static void nt_uret_try(ucontext_t *uc)
 #endif
 static int ws_is_main_fwd(void);
 static void sst_timer_trap(struct sst *s, const greg_t *r);
+/* EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS) without a trap (NT_NOEDCACHE=1: off). Wine answers it in-process from a cached mode
+   (0.18 us); here every call trapped into win32k (2.7 us) - WoW asks about once a frame, launchers in loops. The first trapped call fills a
+   copy of the DEVMODEW win32k returned and rewrites the win32u stub it came from, keeping its `syscall; ret` in place (a thread inside the
+   call returns there): the padding after it gets `mov r10,rcx; mov eax,ID; mov r11,nt_direct; jmp r11`, then the stub's first two bytes
+   become a jmp to it (one aligned 2-byte store). nt_direct serves a matching request from the copy; anything else, and any call while the
+   mode may be changing, falls back to the trap. NtUserChangeDisplaySettings makes the generation odd for its duration and even after, so a
+   copy filled across a change is never served. Per process: off in the shared session, where another process can change the mode. */
+static u32 ed_id = ~0u, ed_cds_id = ~0u; static int ed_on = -1;
+static volatile u32 ed_gen, ed_lock, ed_cgen = 1, ed_flags; static u8 ed_dm[220];   /* sizeof(DEVMODEW) */
+static void ed_init(void)
+{
+    if (ed_on >= 0) return;
+    ed_on = nt_direct_fb && kp_fd < 0 && !getenv("NT_NOEDCACHE");
+    for (u32 i = 0x1000; i < 8192; i++) if (sysnames[i]) { if (!strcmp(sysnames[i], "NtUserEnumDisplaySettings")) ed_id = i; else if (!strcmp(sysnames[i], "NtUserChangeDisplaySettings")) ed_cds_id = i; }
+    if (ed_id == ~0u || ed_cds_id == ~0u) ed_on = 0;
+}
+static void ed_lk(void) { while (__atomic_exchange_n(&ed_lock, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+static void ed_ul(void) { __atomic_store_n(&ed_lock, 0, __ATOMIC_RELEASE); }
+static int ed_want(u64 dev, u64 mode, u64 dm) { return !dev && (u32)mode == 0xFFFFFFFFu && dm >= 0x10000 && dm < 0x7fff00000000ull && *(u16 *)(dm + 68) == 220 && *(u16 *)(dm + 70) == 0; }   /* dmSize, dmDriverExtra */
+/* nt_direct: 1 if served from the copy */
+static int ed_fast(u64 dev, u64 mode, u64 dm, u64 flags)
+{
+    if (ed_on <= 0 || !ed_want(dev, mode, dm)) return 0;
+    u8 tmp[220]; int ok = 0; ed_lk();
+    if (ed_cgen == __atomic_load_n(&ed_gen, __ATOMIC_ACQUIRE) && !(ed_cgen & 1) && ed_flags == (u32)flags) { memcpy(tmp, ed_dm, sizeof tmp); ok = 1; }
+    ed_ul(); if (ok) memcpy((void *)dm, tmp, sizeof tmp); return ok;
+}
+/* trap path, around a win32k call: before (g0 = generation) and after it */
+static u32 ed_before(u32 id) { ed_init(); if (ed_on > 0 && id == ed_cds_id) return __atomic_add_fetch(&ed_gen, 1, __ATOMIC_SEQ_CST) | 0x80000000u; return __atomic_load_n(&ed_gen, __ATOMIC_ACQUIRE); }
+static void ed_after(u32 id, u32 g0, u64 *a, int ok, greg_t *r)
+{
+    if (ed_on <= 0) return;
+    if (id == ed_cds_id) { if (g0 & 0x80000000u) __atomic_add_fetch(&ed_gen, 1, __ATOMIC_SEQ_CST); return; }
+    if (id != ed_id || !ok || (g0 & 1) || !ed_want(a[0], a[1], a[2])) return;
+    ed_lk(); if (__atomic_load_n(&ed_gen, __ATOMIC_ACQUIRE) == g0) { memcpy(ed_dm, (void *)a[2], sizeof ed_dm); ed_flags = (u32)a[3]; ed_cgen = g0; } ed_ul();
+    static volatile int patched; if (patched) return;
+    u8 *st = (u8 *)r[REG_RIP] - 10;   /* the stub's `syscall` is at +8; rip is after it */
+    if (((u64)st & 31) || st[0] != 0x4c || st[1] != 0x8b || st[2] != 0xd1 || st[3] != 0xb8 || *(u32 *)(st + 4) != id || st[8] != 0x0f || st[9] != 0x05 || st[10] != 0xc3) return;
+    for (int i = 11; i < 32; i++) if (st[i] && !strchr("\x66\x2e\x0f\x1f\x84\x90\xcc", st[i])) return;
+    if (__atomic_exchange_n(&patched, 1, __ATOMIC_SEQ_CST)) return;
+    u8 *pg = (u8 *)((u64)st & ~0xfffull); if (mprotect(pg, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC)) return;
+    u8 t[21] = { 0x4c, 0x8b, 0xd1, 0xb8 }; memcpy(t + 4, &id, 4); t[8] = 0x49; t[9] = 0xbb; u64 tgt = (u64)nt_direct; memcpy(t + 10, &tgt, 8); t[18] = 0x41; t[19] = 0xff; t[20] = 0xe3;
+    memcpy(st + 11, t, sizeof t); __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n((u16 *)st, (u16)(0xeb | (9 << 8)), __ATOMIC_SEQ_CST);   /* jmp st+11 */
+    mprotect(pg, 0x1000, PROT_READ | PROT_EXEC);
+    if (trace || getenv("NT_DIRECTLOG")) fprintf(stderr, "[direct] NtUserEnumDisplaySettings stub at %p calls ntlayer directly\n", (void *)st);
+}
 static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
@@ -3283,6 +3462,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         hostsys_forward(uc); sud_selector = BLOCK; return; }   /* a host library, not Windows */
 #endif
     sud_selector = ALLOW; int tf_in = (r[REG_EFL] & 0x100) != 0;
+    if (nt_cb_limit && (unsigned long)ctx >= nt_cb_limit && (unsigned long)ctx < alt_hi) { char b[200]; int n = snprintf(b, sizeof b, "[cbclobber] signal frame %p above callback limit %#lx (alt %#lx..%#lx) id=%#llx rip=%#llx ss=%p+%#lx\n", ctx, nt_cb_limit, alt_lo, alt_hi, (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RIP], uc->uc_stack.ss_sp, (unsigned long)uc->uc_stack.ss_size); write(2, b, n); }
     if (sst_on()) { struct sst *ss = sst_get(); if (ss) { u32 sid = (u32)r[REG_RAX] & 8191; ss->nt[sid]++; ss->total++;
         if (sysnames[sid] && !strcmp(sysnames[sid], "NtQueryPerformanceCounter")) sst_timer_trap(ss, r);
         sst_tick(ss, ws_is_main_fwd()); } }
@@ -3302,9 +3482,14 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     ut_note_regs(r);
     ut_preempt();
     widen_sl64((u64)r[REG_RSP]);
-    u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10); user_sb = save_sb; user_sl = save_sl; if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
+    u64 save_sb = *(u64 *)(teb + 8), save_sl = *(u64 *)(teb + 0x10), save_usb = user_sb, save_usl = user_sl; user_sb = save_sb; user_sl = save_sl;   /* user_sb/sl are restored at exit: a nested call made from guest code on the altstack must not leave the altstack limits behind for the outer call's user-mode callbacks */ if (alt_hi) { *(u64 *)(teb + 8) = alt_hi; *(u64 *)(teb + 0x10) = alt_lo; }
     u64 save_ursp = sc_user_rsp, save_urip = sc_user_rip; sc_user_rsp = (u64)r[REG_RSP]; sc_user_rip = (u64)r[REG_RIP];
-    if ((r[REG_CSGSFS] & 0xffff) == 0x23 || (alt_hi && sc_user_rsp >= alt_lo && sc_user_rsp < alt_hi)) sc_user_rsp = 0;   /* not a 64-bit guest stack */
+    if ((r[REG_CSGSFS] & 0xffff) == 0x23) sc_user_rsp = 0;   /* not a 64-bit guest stack */
+    else if (alt_hi && sc_user_rsp >= alt_lo && sc_user_rsp < alt_hi) {
+        /* guest code running on the altstack (a vectored handler or callback reached from kernel mode): its callbacks go below the
+           enclosing call's user rsp with that call's guest limits, as NT would run them, not on the altstack with the altstack limits
+           (a fiber switched there records StackLimit = altstack, the mixed TEB that unwinds into host frames). 0 if there is none. */
+        sc_user_rsp = save_ursp; sc_user_rip = save_urip; if (save_ursp) { user_sb = save_usb; user_sl = save_usl; } }
     u32 id = (u32)r[REG_RAX];
     if (ENVC("NT_ENTRY")) { char b[80]; int n = snprintf(b, sizeof b, "ENTRY id=%#x rip=%#llx rsp=%#llx\n", id, (unsigned long long)r[REG_RIP], (unsigned long long)r[REG_RSP]); write(2, b, n); }
     { extern void wle_arm_ext(u64); static int wa = -1; if (wa < 0) wa = getenv("NT_WATCHLE32") != NULL; if (wa && teb && *(u64 *)(teb + 0x1488)) wle_arm_ext((u64)teb); }
@@ -3343,13 +3528,15 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
     const char *name = id < 8192 && sysnames[id] ? sysnames[id] : "NtUnknown";
     static __thread char unkname[32]; if (name[2] == 'U' && !strcmp(name, "NtUnknown")) { snprintf(unkname, sizeof unkname, "NtUnknown#%x", (unsigned)id); name = unkname; }
     NTSTATUS st; u64 kret = 0; int kdone = 0;
-    if (id >= 0x1000) { if (!ENVC("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } } }
+    if (id >= 0x1000) { if (!ENVC("NT_WIN32K")) st = (NTSTATUS)0xC000001C; else { u32 edg = ed_before(id); sud_selector = BLOCK; st = ntk_syscall(id, c.a, &kret); sud_selector = ALLOW; if (st == 0) { kdone = 1; } ed_after(id, edg, c.a, st == 0 && (u32)kret == 0, r); } }
     else if (id == 0xFEE) st = ntgpu_syscall(&c);
     else { if (slow) { struct handle *sh = c.a[0] ? h_get(c.a[0]) : NULL; if (sh && sh != &htab[MAXH-1] && sh->path[0]) snprintf(sl_path, sizeof sl_path, "%s", sh->path); }
            h_cursys = name; h_cursp = sp; h_allocfail = 0;
            apc_alertable = IS_ALERTABLE(name, c.a);
            if (apc_alertable && nuapc && apc_pending(apc_cur_tid())) st = !SCIS(name, "NtTestAlert") ? (NTSTATUS)0xC0 /* STATUS_USER_APC */ : 0;   /* pending: no wait at all */
            else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+    if ((u32)st >= 0xFFFFFF00u && getenv("NT_VMLOG")) fprintf(stderr, "[sys:%d] %s(%#lx,%#lx,%#lx,%#lx) returned errno-like status %#x\n", (int)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st);
+    { static int rg = -1; if (rg < 0) rg = getenv("NT_EXITTRACE") != NULL; if (rg && st != (NTSTATUS)0x7fffffff) { struct sring *e = &sring[sring_n++ & 127]; e->name = name; e->st = (u32)st; e->a0 = c.a[0]; e->a1 = c.a[1]; e->a2 = c.a[2]; e->a3 = c.a[3]; e->tid = (int)syscall(SYS_gettid); } }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }
     else {
         if (trace) {
@@ -3387,7 +3574,7 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
         if (apc_alertable && (st == (NTSTATUS)0xC0 || SCIS(name, "NtTestAlert")) && nuapc) apc_deliver(r, uc);
     }
     apc_alertable = 0;
-    *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl; sc_user_rsp = save_ursp; sc_user_rip = save_urip;
+    *(u64 *)(teb + 8) = save_sb; *(u64 *)(teb + 0x10) = save_sl; sc_user_rsp = save_ursp; sc_user_rip = save_urip; user_sb = save_usb; user_sl = save_usl;
     if (slow) { u64 t2 = slow_now(), wait = slow_bw_ns - sl_w0, run = t2 - sl_t1; slow_run_ns += run; slow_calls++;
         if ((wait >= slow_ns || run >= slow_ns) && (slow_block || !slow_blocking(name))) {
             int oi = slow_oa_arg(name); if (oi >= 0 && st >= 0 && c.a[oi]) slow_oa_name(c.a[oi], sl_path, sizeof sl_path);
@@ -3402,17 +3589,44 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 }
 
 
+/* rip lies in an anonymous executable mapping that is not ntlayer's own text: code the guest allocated and wrote (Wow.exe runs its
+   unpacked code from a PAGE_EXECUTE_READWRITE region). Host libraries (libc, the Vulkan driver of ntlayer-direct) are file-backed. */
+static int guest_anon_code(u64 rip)
+{
+    if (rip >= (u64)&__executable_start && rip < (u64)&etext) return 0;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    static char buf[1 << 16]; static int busy; if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) { close(fd); return 0; }
+    int found = 0, len = 0, n; char *ln, *nl;
+    while ((n = read(fd, buf + len, sizeof buf - 1 - len)) > 0 || len) {
+        if (n > 0) len += n; buf[len] = 0;
+        for (ln = buf; (nl = strchr(ln, '\n')); ln = nl + 1) { *nl = 0; unsigned long lo, hi; char pr[8]; unsigned long fo; unsigned dmaj, dmin; unsigned long ino; int pos = 0;
+            if (sscanf(ln, "%lx-%lx %7s %lx %x:%x %lu %n", &lo, &hi, pr, &fo, &dmaj, &dmin, &ino, &pos) >= 7 && rip >= lo && rip < hi) {
+                found = pr[2] == 'x' && ino == 0 && (!pos || !ln[pos]); goto done; } }
+        len = strlen(ln); memmove(buf, ln, len); if (n <= 0) break; }
+done:
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE); close(fd); return found;
+}
+
 static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
 {
     greg_t *r = uc->uc_mcontext.gregs; u64 rip = r[REG_RIP];
     /* a rip in no known module is normally a host (ntlayer) fault, but 32-bit code is always guest: a call through a dead pointer
-       (Wow's exit-time VEH calls 0x8950fce4) or into manually mapped code faults there, and Windows dispatches that AV like any other */
-    u64 off; const char *mn = mod_for(rip, &off); if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23) return 0;
+       (Wow's exit-time VEH calls 0x8950fce4) or into manually mapped code faults there, and Windows dispatches that AV like any other.
+       So is 64-bit code in guest-allocated executable memory: Wow.exe's unpacked code read through a NULL pointer at 36 minutes, its own
+       handler never saw it and the whole game died. */
+    u64 off; const char *mn = mod_for(rip, &off);
+    /* a call through a NULL (or tiny) pointer: rip is unmapped, the faulting code is the caller whose return address is at [rsp]. A WoW
+       worker thread did this at 20 minutes in from its unpacked code and the host handler took the whole game down. */
+    int null_call = 0;
+    if (!strcmp(mn, "?") && teb && rip < 0x10000 && mem_readable((void *)r[REG_RSP], 8)) {
+        u64 ret = *(u64 *)r[REG_RSP], roff; null_call = strcmp(mod_for(ret, &roff), "?") || guest_anon_code(ret); }
+    if (!strcmp(mn, "?") && (r[REG_CSGSFS] & 0xffff) != 0x23 && !null_call && !(teb && guest_anon_code(rip))) return 0;
     static u64 disp; if (!disp) disp = (u64)find_export(ntdll_img, "KiUserExceptionDispatcher"); if (!disp) return 0;
     u32 code = sig == SIGSEGV || sig == SIGBUS ? 0xC0000005 : sig == SIGFPE ? (si->si_code == FPE_INTDIV ? 0xC0000094 : 0xC000008E) : sig == SIGILL ? 0xC000001D : sig == SIGTRAP ? (si->si_code == TRAP_TRACE ? 0x80000004 /* STATUS_SINGLE_STEP */ : 0x80000003) : 0xC0000005;
     if (exc_code_override) code = exc_code_override;
     if ((r[REG_CSGSFS] & 0xffff) != 0x23) widen_sl64((u64)r[REG_RSP]);
     u64 fr = ((u64)r[REG_RSP] - 0x80 - 0x5c0) & ~0xfull; u8 *cx = (u8 *)fr, *er = cx + 0x4f0, *mf = cx + 0x590;
+    if (alt_floor_hit((u64)r[REG_RSP], fr, "exception")) return 0;
     if (!mem_readable(cx, 0x640)) {
         fprintf(stderr, "[seh] no room for exception %#x frame: rip=%s+%#llx rsp=%#llx teb sb=%#llx sl=%#llx ds=%#llx\n", code, mn, (unsigned long long)off,
                 (unsigned long long)r[REG_RSP], teb ? *(unsigned long long *)(teb + 8) : 0ULL, teb ? *(unsigned long long *)(teb + 0x10) : 0ULL, teb ? *(unsigned long long *)(teb + 0x1478) : 0ULL);
@@ -3521,6 +3735,14 @@ static int deliver_nt_exception(ucontext_t *uc, int sig, siginfo_t *si)
             md = *e == ',' ? e + 1 : 0; }
         for (const char *md = getenv("NT_EXCATPTR"); md && *md; ) { char *e; u64 a = strtoull(md, &e, 0); md = *e == ',' ? e + 1 : 0;
             if (!mem_readable((void *)a, 8)) continue; u64 v = *(u64 *)a, o = 0; const char *m2 = mod_for(v, &o); fprintf(stderr, "[excatptr] %#llx -> %#llx %s+%#llx\n", (unsigned long long)a, (unsigned long long)v, m2, (unsigned long long)o); } }
+    /* a win32k fault that is not the known, survived UpdateLayeredWindow one has preceded the process dying: record what it was working on */
+    static int nk; if (code == 0xc0000005 && !strcmp(mn, "win32k.sys") && off != 0x78450 && getenv("NT_PROCLOG") && ++nk <= 8) {
+        fprintf(stderr, "[w32kfault] pid=%d tid=%ld win32k+%#llx rax=%#llx rbx=%#llx rcx=%#llx rdx=%#llx rsi=%#llx rdi=%#llx rbp=%#llx rsp=%#llx\n", (int)getpid(), (long)syscall(SYS_gettid), (unsigned long long)off,
+                (unsigned long long)r[REG_RAX], (unsigned long long)r[REG_RBX], (unsigned long long)r[REG_RCX], (unsigned long long)r[REG_RDX], (unsigned long long)r[REG_RSI], (unsigned long long)r[REG_RDI], (unsigned long long)r[REG_RBP], (unsigned long long)r[REG_RSP]);
+        u64 *q = (u64 *)r[REG_RSP]; for (int k = 0, n = 0; k < 1024 && n < 24 && mem_readable(q + k, 8); k++) { u64 o2; const char *m2 = q[k] >= 0x10000 ? mod_for(q[k], &o2) : "?"; if (strcmp(m2, "?")) { n++; fprintf(stderr, "[w32kfault]   sp+%#x %s+%#llx\n", k * 8, m2, (unsigned long long)o2); } }
+        for (unsigned k = nt_cbring_n > 16 ? nt_cbring_n - 16 : 0; k < nt_cbring_n; k++) fprintf(stderr, "[w32kfault]   cb #%u api=%u depth=%u %s sp=%#lx\n", k, nt_cbring[k % 16].api, nt_cbring[k % 16].depth, nt_cbring[k % 16].ret ? "returned" : "entered", nt_cbring[k % 16].sp);
+        const u8 *msg = (const u8 *)r[REG_RDI]; if (mem_readable(msg, 0x90)) { fprintf(stderr, "[w32kfault]   [rdi]:"); for (int k = 0; k < 18; k++) fprintf(stderr, "%s%016llx", k % 4 ? " " : "\n[w32kfault]     ", (unsigned long long)((u64 *)msg)[k]); fputc('\n', stderr); }
+        const u8 *obj = (const u8 *)r[REG_RSI]; if (mem_readable(obj, 0x100)) { fprintf(stderr, "[w32kfault]   [rsi]:"); for (int k = 0; k < 32; k++) fprintf(stderr, "%s%016llx", k % 4 ? " " : "\n[w32kfault]     ", (unsigned long long)((u64 *)obj)[k]); fputc('\n', stderr); } }
     static int nexc; if (++nexc <= 6 || getenv("NT_EXCALLLOG")) fprintf(stderr, "[seh] dispatching exception %#x at %s+%#llx addr=%p to KiUserExceptionDispatcher tid=%ld\n", code, mn, (unsigned long long)off, si->si_addr, (long)syscall(SYS_gettid));
     if (getenv("NT_EXCSTKLIM") && teb) fprintf(stderr, "[seh]   tid %u rsp=%#llx teb sb=%#llx sl=%#llx ds=%#llx rcx=%#llx\n", *(u32 *)(teb + 0x48), (unsigned long long)r[REG_RSP], *(unsigned long long *)(teb + 8), *(unsigned long long *)(teb + 0x10), *(unsigned long long *)(teb + 0x1478), (unsigned long long)r[REG_RCX]);
     if (getenv("NT_EXCSTKLIM") && code == 0x80000004) { u8 *a = (u8 *)rip - 24, *b = (u8 *)r[REG_RCX] - 24; u64 *sp = (u64 *)r[REG_RSP];
@@ -3657,9 +3879,42 @@ static int b32_trap(greg_t *r, int si_code) {
         *(u8 *)(u64)pc = b32_o[i]; r[REG_RIP] = pc; r[REG_EFL] |= 0x100ULL; b32_pend = pc; return 1; }
     return 0; }
 static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx);
+/* While win32k cleans up after a dead process it still reads and writes that process's user memory
+ * (GDI attribute pools, CLIENTINFO), which is not mapped here: back it with zero pages for the duration. */
+static __thread int ntk_reaping;
+static void *ntk_reap_pages[512];
+static int ntk_reap_npages;
+static int ntk_reap_fault(u64 a)
+{
+    if (!ntk_reaping || a < 0x10000 || a >= 0x7ff000000000ull || ntk_reap_npages >= 512) return 0;
+    void *p = (void *)(a & ~0xfffull);
+    if (mmap(p, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != p) return 0;
+    ntk_reap_pages[ntk_reap_npages++] = p; return 1;
+}
 #ifdef NT_VKD
 static int vkd_faulting(u64 rip); static __attribute__((noreturn)) void vkd_crash(int sig, siginfo_t *si, u64 rip);
 #endif
+/* guest faults reaching NT exception delivery, counted per rip (was one "<SEGV>" line each: millions in a WoW session). A line for the first faults
+   at each rip and when its count doubles; the SIGUSR2 dump lists the table. */
+static struct { u64 rip; u32 n; u32 sig; } segv_tab[256]; static u64 segv_total;
+static void segv_count(int sig, u64 rip, u64 addr, int code)
+{
+    u64 t = __atomic_add_fetch(&segv_total, 1, __ATOMIC_RELAXED); u32 c = 0; int i;
+    for (i = 0; i < 256; i++) { u64 e = __atomic_load_n(&segv_tab[i].rip, __ATOMIC_ACQUIRE);
+        if (e == rip) { c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; }
+        if (!e) { u64 z = 0; if (__atomic_compare_exchange_n(&segv_tab[i].rip, &z, rip, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { segv_tab[i].sig = sig; c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; }
+                  if (z == rip) { c = __atomic_add_fetch(&segv_tab[i].n, 1, __ATOMIC_RELAXED); break; } } }
+    if (c > 2 && (c & (c - 1))) return;
+    if (!c && t > 2 && (t & (t - 1))) return;   /* table full: thin out by the total instead (x0 = untracked rip) */
+    u64 o; const char *m = mod_for(rip, &o); char b[200];
+    int n = snprintf(b, sizeof b, "[segv] #%llu sig=%d rip=%s+%#llx addr=%#llx code=%d (x%u at this rip)\n", (unsigned long long)t, sig, m, (unsigned long long)o, (unsigned long long)addr, code, c); write(2, b, n);
+}
+static void segv_dump(void)
+{
+    char b[200]; int n = snprintf(b, sizeof b, "[DUMP] guest faults: %llu\n", (unsigned long long)segv_total); write(2, b, n);
+    for (int i = 0; i < 256 && segv_tab[i].rip; i++) if (segv_tab[i].n > 16) { u64 o; const char *m = mod_for(segv_tab[i].rip, &o);
+        n = snprintf(b, sizeof b, "[DUMP]   x%u sig=%u %s+%#llx\n", segv_tab[i].n, segv_tab[i].sig, m, (unsigned long long)o); write(2, b, n); }
+}
 static void sigsegv_handler(int sig, siginfo_t *si, void *ctx)
 {
 #ifdef NT_VKD
@@ -3679,6 +3934,7 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
     if (sig == SIGTRAP && si->si_code == TRAP_TRACE && ns_depth) { ns_step(((ucontext_t *)ctx)->uc_mcontext.gregs); sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && b32_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si->si_code)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && wrd_trap(((ucontext_t *)ctx)->uc_mcontext.gregs)) { sud_selector = BLOCK; return; }
+    if (sig == SIGSEGV && ntk_reap_fault((u64)si->si_addr)) { sud_selector = BLOCK; return; }
     if (sig == SIGSEGV && wrd_segv(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && wle_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
     if (sig == SIGTRAP && w64_trap(((ucontext_t *)ctx)->uc_mcontext.gregs, si)) { sud_selector = BLOCK; return; }
@@ -3698,9 +3954,9 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
             for (int k = 0; k < no; k++) { u64 o2; const char *m2 = mod_for(outer[k], &o2); fprintf(stderr, "[stkovf]   outer[%d] %s+%#llx\n", k, m2, (unsigned long long)o2); } }
         exc_code_override = 0xC00000FD; int ok = deliver_nt_exception(uz, sig, si); exc_code_override = 0;
         if (ok) return; sud_selector = BLOCK; return; }
-    write(2, "<SEGV>\n", 7);
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
     u64 rip = r[REG_RIP];
+    segv_count(sig, rip, (u64)si->si_addr, si->si_code);
     if (getenv("NT_EXC32ALL")) { u64 os; const char *ms = mod_for(rip, &os); fprintf(stderr, "[segvat] sig=%d code=%d addr=%p rip=%#llx %s+%#llx cs=%#llx rsp=%#llx\n", sig, si->si_code, si->si_addr, (unsigned long long)rip, ms, (unsigned long long)os, (unsigned long long)(r[REG_CSGSFS] & 0xffff), (unsigned long long)r[REG_RSP]);
       if ((r[REG_CSGSFS] & 0xffff) == 0x23 && mem_readable((void *)(r[REG_RSP] & 0xffffffffULL), 0x2000)) { u32 *s32 = (u32 *)(r[REG_RSP] & 0xffffffffULL);
         for (int i = 0; i < 2048; i++) { u64 o2; const char *m2 = s32[i] >= 0x10000 ? mod_for(s32[i], &o2) : "?"; if (strcmp(m2, "?")) fprintf(stderr, "[segvat]   [%#llx] %#x %s+%#llx\n", (unsigned long long)(u64)&s32[i], s32[i], m2, (unsigned long long)o2); } } }
@@ -3738,6 +3994,8 @@ static void sigsegv_handler_inner(int sig, siginfo_t *si, void *ctx)
         u32 svc = (u32)r[REG_RAX];
         u32 dl = (u32)r[REG_RDX]; char *dp = (char *)r[REG_RCX];
         if ((svc == 1 || svc == 2) && dl < 4096 && mem_readable(dp, dl)) { fprintf(stderr, "[dbg] %.*s", (int)dl, dp); fflush(stderr);
+            if (getenv("NT_DBGSTACK") && memmem(dp, dl, getenv("NT_DBGSTACK"), strlen(getenv("NT_DBGSTACK")))) { u64 *sp2 = (u64 *)r[REG_RSP]; fprintf(stderr, "[dbgstack] tid=%ld\n", (long)syscall(SYS_gettid));
+                for (int k = 0; k < 600 && mem_readable(sp2 + k, 8); k++) { u64 o2; const char *m2 = sp2[k] >= 0x10000 ? mod_for(sp2[k], &o2) : NULL; if (m2 && strcmp(m2, "?")) fprintf(stderr, "  [%d] %s+%#llx\n", k, m2, (unsigned long long)o2); } }
             const char *ms = getenv("NT_MEMSCAN"), *ma = getenv("NT_MEMSCAN_AT"); if (ms && ma && memmem(dp, dl, ma, strlen(ma))) memscan_dump(ms); }
         else { fprintf(stderr, "[dbg-svc %u len=%u ptr=%p]\n", svc, dl, dp); }
         r[REG_RAX] = 0; r[REG_RIP] = rip + 3; sud_selector = BLOCK; return;
@@ -3779,7 +4037,12 @@ struct share_req { int idx, op; };
    mutexes can be asked for by any nekoNT process of this user, e.g. a sibling holding a PROCESS_DUP_HANDLE. */
 static int share_same_runtime(int pid)
 {
-    char p[64]; snprintf(p, sizeof p, "/proc/%d/exe", pid); struct stat a, b; return !stat(p, &a) && !stat("/proc/self/exe", &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    char p[64]; snprintf(p, sizeof p, "/proc/%d/exe", pid); struct stat a, b;
+    if (!stat(p, &a) && !stat("/proc/self/exe", &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return 1;
+    /* the direct build (ntlayer-direct) is the same runtime in a sibling binary: same directory, both named ntlayer* */
+    char x[PATH_MAX], y[PATH_MAX]; ssize_t lx = readlink(p, x, sizeof x - 1), ly = readlink("/proc/self/exe", y, sizeof y - 1); if (lx <= 0 || ly <= 0) return 0; x[lx] = y[ly] = 0;
+    char *dx = strrchr(x, '/'), *dy = strrchr(y, '/');
+    return dx && dy && dx - x == dy - y && !strncmp(x, y, (size_t)(dx - x)) && !strncmp(dx + 1, "ntlayer", 7) && !strncmp(dy + 1, "ntlayer", 7);
 }
 static int share_descends(int pid, int anc)
 {
@@ -3809,7 +4072,7 @@ static void *share_server(void *arg)
                 else if (family && t != H_NONE && t != H_RESV && t != H_OTHER) {
                     /* the asker has taken its own hold on a named object before SHARE_CLOSE_COPIED, so dropping ours cannot destroy it */
                     if (q.op == SHARE_CLOSE) dpend_on_close(h);
-                    h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; rp.ok = 1; }
+                    h_unarm(h); if (h->fd >= 0) close(h->fd); ns_drop(h); h->type = H_NONE; h_closed[h - htab].tid = 0; h_closed[h - htab].how = 'R' /* another process: DUPLICATE_CLOSE_SOURCE */; rp.ok = 1; }
                 pthread_mutex_unlock(&ntk_baton); } }
         struct iovec iv = { &rp, sizeof rp }; union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u; struct msghdr mh = { 0 }; mh.msg_iov = &iv; mh.msg_iovlen = 1;
         if (pass >= 0) { mh.msg_control = u.b; mh.msg_controllen = sizeof u.b; struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS; cm->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(cm), &pass, sizeof pass); }
@@ -3848,7 +4111,7 @@ static int share_request(int pid, int idx, int op, struct handle *rep, int *repf
     close(c); return ok;
 }
 /* a process with a single thread blocks while holding the baton: let the share server run meanwhile */
-static int ntk_share_window_open(void) { if (!ntk_held || ntk_nthreads > 1) return 0; pthread_mutex_unlock(&ntk_baton); return 1; }
+static int ntk_share_window_open(void) { if (!ntk_held || ntk_nthreads > 1) return 0; pthread_mutex_unlock(&ntk_baton); if (ntk_npw) ntk_wake_flush(); return 1; }
 static void ntk_share_window_close(int opened) { if (opened) pthread_mutex_lock(&ntk_baton); }
 #ifdef NT_VKD
 #include "gpu/vkd_wire.h"
@@ -3904,6 +4167,43 @@ static int rd_fast(u32 id, greg_t *r)
    same ut_fast code as a plain call: only when rdfsbase is a registered ntlayer TLS (not WoW64's TEB32, not a foreign thread), the thread has a
    direct stack and is not already inside one; it switches to that stack, keeps rdi/rsi/rdx/r8-r10/xmm0-15, and returns the status like the
    syscall would. Anything else (baton held, NT_SERIAL, no uthread, ...) restores rax/args and jumps to a patched stub's `syscall; ret`. */
+/* The sync services nt_direct also takes (NT_NODIRECTSYNC=1: off): the NT waits, NtReleaseSemaphore, NtReleaseMutant, NtYieldExecution and the event calls, which sigsys_handler serves
+   with the baton and the ordinary dispatcher. Here the same dispatcher runs as a plain call (no SIGSYS round trip), baton and all, so a wait still
+   blocks exactly as it does there. Not for an alertable wait (a queued APC is delivered by rewriting the interrupted context, which only the trap has),
+   nor with the baton already held. */
+#define NT_DSYNC_N 9
+static u32 nt_dsync_id[NT_DSYNC_N] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+static const char *const nt_dsync_nm[NT_DSYNC_N] = { "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent",
+                                                     "NtReleaseMutant", "NtYieldExecution", "NtQueryDebugFilterState" };   /* Wow's main thread releases a mutex and (in an empty PeekMessage) yields about once a frame;
+                                                        every DbgPrint asks for its filter (WoW's main thread: >1000 a second while loading) */
+static int nt_dsync_k(u32 id) { for (int k = 0; k < NT_DSYNC_N; k++) if (nt_dsync_id[k] == id) return k; return -1; }
+static u64 nt_dsync(int k, u32 id, u64 a0, u64 a1, u64 a2, u64 a3, u64 usp)
+{
+    if (k == 8) return ST_OK;   /* NtQueryDebugFilterState: the filter is off, as do_syscall answers; no state, so no thread or baton needed */
+    struct nthread *nme = ntk_tls_me; struct uthread *me = ut_me;
+    if (!nme || !me || ntk_held) return ~0ull;
+    const char *name = sysnames[id];   /* SCIS compares these interned pointers */
+    struct sc c; ucontext_t fk; c.r = fk.uc_mcontext.gregs; for (int i = 0; i < 16; i++) c.a[i] = 0;
+    c.a[0] = a0; c.a[1] = a1; c.a[2] = a2; c.a[3] = a3;
+    if (k == 1) c.a[4] = ((u64 *)usp)[5];   /* NtWaitForMultipleObjects: the timeout is the fifth argument, above the return address and the shadow space */
+    if (IS_ALERTABLE(name, c.a)) return ~0ull;
+    ut_kill_check(me);
+    if (k == 7) { sched_yield(); return ST_OK; }   /* NtYieldExecution: really give up the CPU, as Windows does (the dispatcher only returns ST_OK; the trap's
+                                                      own cost used to stand in for a yield), and without the baton so nobody waits on it meanwhile */
+    int took = nt_baton_enter();
+    h_cursys = name; h_cursp = (const u64 *)usp; h_allocfail = 0; apc_alertable = 0;
+    ut_preempt();
+    NTSTATUS st;
+    switch (k) {   /* straight to the service, as do_syscall would reach it (ut_syscall serves the waits once there are threads) */
+    case 0: case 1: st = ut_multi() ? ut_wait(k ? (u32)c.a[0] : 1, k ? (u64 *)c.a[1] : &c.a[0], k ? (u32)c.a[2] == 1 : 1, (i64p)(k ? c.a[4] : c.a[2])) : do_syscall(name, &c, &fk); break;
+    case 2: st = nt_sem_release(&c); break;
+    case 3: case 4: case 5: st = nt_event_op(name, &c); break;
+    default: st = do_syscall(name, &c, &fk); break;
+    }
+    if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A;
+    nt_baton_leave(took);
+    (void)id; return (u32)st;
+}
 u64 nt_direct_c(u32 id, u64 a0, u64 a1, u64 a3, u64 a2, u64 usp)
 {
     char sel = sud_selector; sud_selector = ALLOW;
@@ -3915,7 +4215,10 @@ u64 nt_direct_c(u32 id, u64 a0, u64 a1, u64 a3, u64 a2, u64 usp)
     if (uk == 1) { greg_t *d = me->dregs; static const int nv[8] = { REG_RBX, REG_RBP, REG_R12, REG_R13, REG_R14, REG_R15, REG_RSI, REG_RDI };   /* as after the stub's ret */
         for (int i = 0; i < 8; i++) d[nv[i]] = (greg_t)nt_dnv[i]; d[REG_RIP] = (greg_t)*(u64 *)usp; d[REG_RSP] = (greg_t)(usp + 8); d[REG_CSGSFS] = 0x33; d[REG_EFL] = 0x202; me->regs = d; }
     u64 ws_t0 = 0; if (ws_on()) { ws_waker_clear(); ws_t0 = ws_clock(CLOCK_MONOTONIC); }
-    if (id == nt_direct_rdid) { r[REG_R8] = (greg_t)a2; r[REG_RSP] = (greg_t)usp; served = rd_fast(id, r); }   /* args 5..9 are on the guest stack */
+    int sk = nt_dsync_k(id);
+    if (sk >= 0) { u64 v = nt_dsync(sk, id, a0, a1, a2, a3, usp); served = v != ~0ull; if (served) r[REG_RAX] = (greg_t)v; }
+    else if (id == nt_direct_rdid) { r[REG_R8] = (greg_t)a2; r[REG_RSP] = (greg_t)usp; served = rd_fast(id, r); }
+    else if (id == ed_id) { served = ed_fast(a0, a1, a2, a3); if (served) r[REG_RAX] = 0; }   /* args 5..9 are on the guest stack */
     else served = ut_fast(id, r);
     if (served) { if (ws_t0) ws_add(id, ws_t0, usp, a1); nt_scstat(id, 1); res = (u32)r[REG_RAX]; if (uk == 1) me->dregs[REG_RAX] = (greg_t)res; }
     ut_k_leave(uk);
@@ -3961,11 +4264,16 @@ static void sst_timer_trap(struct sst *s, const greg_t *r)
 static void nt_direct_patch(u8 *nt)
 {
     if (getenv("NT_NODIRECT") || !ntk_par() || getenv("NT_NOFAST") || !(getauxval(AT_HWCAP2) & 2)) return;   /* HWCAP2_FSGSBASE: rdfsbase */
-    static const char *nm[6] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile" };
+    static const char *nm[6 + NT_DSYNC_N] = { "NtQueryPerformanceCounter", "NtAlertThreadByThreadId", "NtWaitForAlertByThreadId", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtReadFile",
+                                  "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtReleaseSemaphore", "NtSetEvent", "NtResetEvent", "NtClearEvent", "NtReleaseMutant", "NtYieldExecution",
+                                  "NtQueryDebugFilterState" };
     ut_fast_init(); int n = 0;
     int rd = !getenv("NT_NODIRECTREAD") && rd_fast_on();   /* NtReadFile: only the cached-read case rd_fast serves; the rest takes its own syscall */
-    for (int k = 0; k < 6; k++) {
-        u32 id = k < 5 ? ut_fid[k] : rd ? rd_fid : ~0u;
+    int sy = !getenv("NT_NODIRECTSYNC");
+    { const char *mk = getenv("NT_DIRECTSYNC"); unsigned mask = mk ? (unsigned)strtoul(mk, NULL, 16) : 0x1ff;   /* NT_DIRECTSYNC=<hex>: which of the nine (diagnostic) */
+      if (sy) for (int k = 0; k < NT_DSYNC_N; k++) if (mask >> k & 1) for (u32 i = 0; i < 0x1000; i++) if (sysnames[i] && !strcmp(sysnames[i], nt_dsync_nm[k])) nt_dsync_id[k] = i; }
+    for (int k = 0; k < 6 + NT_DSYNC_N; k++) {
+        u32 id = k < 5 ? ut_fid[k] : k == 5 ? (rd ? rd_fid : ~0u) : (sy ? nt_dsync_id[k - 6] : ~0u);
         u8 *s = find_export(nt, nm[k]); if (!s || ((u64)s & 31) || id == ~0u) continue;
         if (s[0] != 0x4c || s[1] != 0x8b || s[2] != 0xd1 || s[3] != 0xb8 || *(u32 *)(s + 4) != id || s[8] != 0x0f || s[9] != 0x05 || s[10] != 0xc3) continue;
         int pad = 1; for (int i = 11; i < 32; i++) if (!strchr("\x66\x2e\x0f\x1f\x84\x90\xcc", s[i]) && s[i]) pad = 0; if (!pad) continue;
@@ -4205,6 +4513,7 @@ int main(int argc, char **argv)
     /* RtlRestoreContext reloads FS from CONTEXT.SegFs (always 0 on Linux), which zeroes the FS base that libc's TLS lives in. This
        breaks any unwind that lands back in host C code (e.g. a win32k SEH handler returning into the syscall shim). NOP it out. */
     { int np = 0; for (u64 o = 0; o + 3 <= ntdll_pe.size; o++) { u8 *q = ntdll_img + o; if (q[0] == 0x8e && q[1] == 0x61 && q[2] == 0x3e) { q[0] = 0x0f; q[1] = 0x1f; q[2] = 0x00; np++; } } if (getenv("NT_SEHDBG")) fprintf(stderr, "[ntl] patched %d mov-fs in ntdll\n", np); }
+    veh_filter_install();
     nt_fsgs_ok = (getauxval(AT_HWCAP2) & 2) && !getenv("NT_NOFSGS");   /* HWCAP2_FSGSBASE: nt_sig_entry's syscall-free fs/gs path */
     build_sysnames(ntdll_img); nt_direct_patch(ntdll_img); img_secprot(ntdll_img);
     fprintf(stderr, "ntdll at %p, %u syscalls named\n", ntdll_img, sysnum_max + 1);
@@ -4240,7 +4549,7 @@ int main(int argc, char **argv)
 
     /* PEB, TEB, params */
     wow64 = exe_pe.machine == 0x14c;
-    teb = wow64 ? wow_low(0x4000) : mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* WoW64: TEB32 at teb+0x2000 must be 32-bit addressable */
+    teb = wow64 ? wow_low(0x4000) : (teb = ntk_teb_alloc()) ? teb : mmap(0, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* WoW64: TEB32 at teb+0x2000 must be 32-bit addressable */
     peb = mmap(0, 0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     resv_add((u64)teb, 0x4000); resv_add((u64)peb, 0x2000);
     u8 *params = mmap(0, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -4258,6 +4567,7 @@ int main(int argc, char **argv)
     { const char *il = getenv("NT_INHERIT"); /* handles inherited from the parent: "<handle index>:<host fd>," */
       while (il && *il) { int idx = 0, fd = 0, ty = H_FILE, sa = 0; unsigned long ss = 0; unsigned at = 0; int fl = 0; unsigned ga = 0; unsigned long ns = 0; char *e; idx = strtol(il, &e, 10); if (*e != ':') break; fd = strtol(e + 1, &e, 10);
           if (*e == ':') { ty = strtol(e + 1, &e, 10); if (*e == ':') { ss = strtoul(e + 1, &e, 10); if (*e == ':') { sa = strtol(e + 1, &e, 10); if (*e == ':') { at = strtoul(e + 1, &e, 10); if (*e == ':') { fl = strtol(e + 1, &e, 10); if (*e == ':') { ga = strtoul(e + 1, &e, 10); if (*e == ':') ns = strtoul(e + 1, &e, 10); } } } } } }
+          if (getenv("NT_PROCLOG")) fprintf(stderr, "[proc %d] inherited handle %#lx type=%ld fd=%d%s\n", (int)getpid(), (long)idx * 4, (long)ty, fd, idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE ? "" : " (NOT installed)");
           if (idx > 3 && idx < INJ_BASE && htab[idx].type == H_NONE) { if (idx >= h_top) h_top = idx + 1; h_share(&htab[idx]); htab[idx].type = ty; htab[idx].fd = fd; htab[idx].inherit = 1; htab[idx].secsize = ss; htab[idx].secanon = sa; htab[idx].attrs = at; htab[idx].async = fl & 1; htab[idx].gaccv = (fl >> 2) & 1; htab[idx].nodacl = (fl >> 3) & 1; htab[idx].gacc = ga; if (fl & 2) snprintf(htab[idx].path, sizeof htab[idx].path, "\\Device\\NamedPipe\\inherited");
               if (ty == H_PROCESS) { htab[idx].pid = (int)ss; htab[idx].ctl = -1; htab[idx].exit_status = 0x103; htab[idx].secsize = 0; }
               if (sync_type(ty)) { u8 *b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -4328,7 +4638,11 @@ int main(int argc, char **argv)
                     if (trace || getenv("NT_CEFLOG")) fprintf(stderr, "[dxvk %d] child %s\\%s.exe: NT_DXVK=1 (parent had none)\n", (int)getpid(), ip, stem); } } } }
 
     *(u64 *)(peb + 0x10) = (u64)exe_pe.base; *(u64 *)(peb + 0x20) = (u64)params;
-    *(u32 *)(peb + 0xb8) = 1; *(u32 *)(peb + 0x118) = 10; *(u32 *)(peb + 0x11c) = 0; *(u16 *)(peb + 0x120) = (u16)os_build(); *(u32 *)(peb + 0x124) = 2;
+    /* NumberOfProcessors: the count GetSystemInfo and NUMBER_OF_PROCESSORS report (64 at most, as the affinity map). It was 1, and ntdll reads it to
+       decide whether to spin at all: every critical section (and the heap lock) skipped spinning and slept on each contention, where Windows
+       and Wine spin first - a contended lock ran at 60% of Proton's rate with 7 threads. */
+    { long np = sysconf(_SC_NPROCESSORS_ONLN); *(u32 *)(peb + 0xb8) = (u32)(np < 1 ? 1 : np > 64 ? 64 : np); }
+    *(u32 *)(peb + 0x118) = 10; *(u32 *)(peb + 0x11c) = 0; *(u16 *)(peb + 0x120) = (u16)os_build(); *(u32 *)(peb + 0x124) = 2;
     if (getenv("NT_SNAPS")) *(u32 *)(peb + 0xbc) = 0x2;
     /* PEB64 heap tunables (Windows' MmHeap* defaults, as the PEB32 gets below): HeapSegmentReserve, HeapSegmentCommit, HeapDeCommitTotalFreeThreshold,
        HeapDeCommitFreeBlockThreshold. They were 0: ntdll's RtlCreateHeap takes them from here, so every heap extension reserved just the request
@@ -4353,7 +4667,8 @@ int main(int argc, char **argv)
       *(u64 *)(teb + 0x08) = (u64)ns + ssz; *(u64 *)(teb + 0x10) = (u64)ns; *(u64 *)(teb + 0x1478) = (u64)ns; stkz_arm((u64)ns, (u64)ns + ssz); (void)sp0; if (getenv("NT_VMLOG")) fprintf(stderr, "[vm] main stack %p..%p\n", ns, ns + ssz); }
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb)) { perror("ARCH_SET_GS"); return 1; }
 
-    static char sysstk[16 << 20]; stack_t sst = { sysstk, SS_AUTODISARM, sizeof sysstk }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk; alt_hi = alt_lo + sizeof sysstk; nt_dtop = (alt_lo + 0x10000) & ~0xfull;
+    static char sysstk[16 << 20] __attribute__((aligned(4096)));   /* the lowest page is a guard: below it lies the rest of .bss */
+    mprotect(sysstk, 0x1000, PROT_NONE); stack_t sst = { sysstk + 0x1000, SS_AUTODISARM, sizeof sysstk - 0x1000 }; sigaltstack(&sst, NULL); alt_lo = (unsigned long)sysstk + 0x1000; alt_hi = (unsigned long)sysstk + sizeof sysstk; nt_dtop = (alt_lo + 0x80000) & ~0xfull;
 #ifdef NT_VKD
     vkd_thread_init();
 #endif

@@ -7,6 +7,7 @@
 #define VKD_NSTUB 704
 _Static_assert(VKD_NID <= VKD_NSTUB, "more driver functions than gate stubs");
 void *vkd_gate_fn[VKD_NSTUB]; u8 vkd_gate_nstack[VKD_NSTUB];
+u8 vkd_gate_light[VKD_NSTUB];   /* 1: a call that only records into host memory and never waits (vkCmd*, vkUpdateDescriptorSets): the gate's light path */
 #define VKD_MAXSTACK 24                          /* stack argument slots the gate's frame has room for */
 __thread u64 vkd_top;                            /* top of this thread's host stack */
 __thread u64 vkd_nv[8];                          /* the caller's rbx rbp r12 r13 r14 r15 rsi rdi */
@@ -108,6 +109,21 @@ VKD_FAST void vkd_leave(void)
     }
     sud_selector = BLOCK;
 }
+/* The light path (vkd_gate_light): a call that records commands and never waits, so it is over in well under a microsecond. The thread stays
+   "in its own code" (in_user = 1) and writes no context: a suspender signals it until the call is over (the handler ignores a signal that lands
+   with the selector at ALLOW, as it does inside ntlayer's text), then it parks in the program's own code with a real context. A terminate request
+   is looked at on the way out, as in vkd_leave. The driver cannot run the program's code from inside such a call (it gets no program callbacks);
+   were in_user ever found dropped, it is published again and the suspend count looked at. */
+VKD_FAST void vkd_leave_light(void)
+{
+    vkd_in = 0;
+    struct uthread *me = ut_me;
+    if (me) {
+        if (__builtin_expect(__atomic_load_n(&me->kill_req, __ATOMIC_SEQ_CST), 0)) vkd_slow_killed(me);
+        if (__builtin_expect(!me->in_user, 0)) vkd_slow_park(me);
+    }
+    sud_selector = BLOCK;
+}
 /* A fault in a driver call, or on one of the driver's own threads: the driver (or what it was handed) broke. Not the program's exception to
    handle: say where, and end the process. Called first thing from the fault handler. */
 static int vkd_faulting(u64 rip) { return vkd_in || (!ut_me && !ntk_tls_me && hostsys_has(rip)); }
@@ -126,10 +142,23 @@ void vkd_no_stack(void) { sud_selector = ALLOW; fprintf(stderr, "[gpu] direct: d
 
 /* in: eax = id, rsp -> return address, Windows x64 arguments. Host frame (rsp 16-aligned):
    0..31 shadow space, 32..223 stack arguments, 240 rcx/rax-result, 248 rdx, 256 r8, 264 r9, 272 xmm0..xmm3, 336 caller rsp, 344 id.
-   xmm6..xmm15, which Windows code expects back, are not saved here: see vkd_enter */
+   xmm6..xmm15, which Windows code expects back, are not saved here: see vkd_enter.
+   fs first: Windows code may reload the fs selector (mov %fs,%ax ; mov %ax,%fs - harmless on Windows, where it reads 0x53), but under Linux the
+   selector reads 0 and loading it clears the fs base, so a guest thread can arrive here with fs = 0 and no signal since to heal it (Wow's
+   protector does this on the main thread). If rdfsbase is not a registered ntlayer TLS, look this thread's up in nt_tmap (as nt_sig_entry
+   does) and wrfsbase it; unknown threads keep fs as it is. Only r10/r11 (volatile, not arguments) are touched on the fast path. */
+_Static_assert(offsetof(struct uthread, kill_req) == 40 && offsetof(struct uthread, in_user) == 48, "vkd_gate's light path reads these two fields by offset");
 __asm__(".text\n.p2align 4\n.globl vkd_gate\n.type vkd_gate,@function\nvkd_gate:\n"
-        "  movq %fs:vkd_top@tpoff, %r11\n  testq %r11, %r11\n  jz 9f\n"
-        "  movq %rbx, %fs:vkd_nv@tpoff\n  movq %rbp, %fs:vkd_nv@tpoff+8\n  movq %r12, %fs:vkd_nv@tpoff+16\n  movq %r13, %fs:vkd_nv@tpoff+24\n"
+        "  cmpb $0, nt_fsgs_ok(%rip)\n  je 8f\n  rdfsbase %r11\n  testq %r11, %r11\n  jz 7f\n  cmpb $0, vkd_gate_light(%rax)\n  jne 8f\n  movq %r11, %r10\n  shrq $12, %r10\n"
+        "  imull $-1640531535, %r10d, %r10d\n  shrl $20, %r10d\n  cmpq %r11, nt_fsk(,%r10,8)\n  je 8f\n  xorl $1, %r10d\n  cmpq %r11, nt_fsk(,%r10,8)\n  je 8f\n"
+        "7:\n  pushq %rax\n  pushq %rcx\n  pushq %rdx\n  pushq %rsi\n  pushq %r8\n"
+        "  movl $186, %eax\n  syscall\n  movl %eax, %edx\n  andl $4095, %edx\n  movl $4096, %r8d\n"
+        "6:\n  movl nt_tm_tid(,%rdx,4), %esi\n  cmpl %esi, %eax\n  je 5f\n  testl %esi, %esi\n  jz 4f\n  incl %edx\n  andl $4095, %edx\n  decl %r8d\n  jnz 6b\n  jmp 4f\n"
+        "5:\n  movq nt_tm_fs(,%rdx,8), %rsi\n  testq %rsi, %rsi\n  jz 4f\n  wrfsbase %rsi\n"
+        "4:\n  popq %r8\n  popq %rsi\n  popq %rdx\n  popq %rcx\n  popq %rax\n"
+        "8:\n  movq %fs:vkd_top@tpoff, %r11\n  testq %r11, %r11\n  jz 9f\n"
+        "  cmpb $0, vkd_gate_light(%rax)\n  jne 20f\n"
+        "10:\n  movq %rbx, %fs:vkd_nv@tpoff\n  movq %rbp, %fs:vkd_nv@tpoff+8\n  movq %r12, %fs:vkd_nv@tpoff+16\n  movq %r13, %fs:vkd_nv@tpoff+24\n"
         "  movq %r14, %fs:vkd_nv@tpoff+32\n  movq %r15, %fs:vkd_nv@tpoff+40\n  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n"
         "  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n"
         "  movq %rcx, 240(%rsp)\n  movq %rdx, 248(%rsp)\n  movq %r8, 256(%rsp)\n  movq %r9, 264(%rsp)\n"
@@ -148,6 +177,23 @@ __asm__(".text\n.p2align 4\n.globl vkd_gate\n.type vkd_gate,@function\nvkd_gate:
         "  movq %fs:vkd_nv@tpoff+48, %rsi\n  movq %fs:vkd_nv@tpoff+56, %rdi\n"
         "  movq 336(%rsp), %rsp\n  ret\n"
         "9:\n  andq $-16, %rsp\n  call vkd_no_stack\n  ud2\n"
+        /* the light path: no C call before the driver's own, so rcx rdx r8 r9 xmm0-3 and rax (the id) stay where they are; only rsi/rdi (which the
+           driver clobbers) and the stack arguments are saved/copied. Up to four stack slots go over in two 16-byte moves (the caller has the
+           32 bytes of shadow space and its own frame above them, so reading four slots is safe whatever the real count); more take the loop. */
+        "20:\n  movq %rsi, %fs:vkd_nv@tpoff+48\n  movq %rdi, %fs:vkd_nv@tpoff+56\n  movq %rsp, %r10\n  leaq -768(%r11), %rsp\n  movq %r10, 336(%rsp)\n"
+        "  cmpb $4, vkd_gate_nstack(%rax)\n  ja 23f\n"
+        "  movups 40(%r10), %xmm4\n  movups 56(%r10), %xmm5\n  movups %xmm4, 32(%rsp)\n  movups %xmm5, 48(%rsp)\n"
+        "21:\n  movb $0, %fs:sud_selector@tpoff\n  movb $1, %fs:vkd_in@tpoff\n"   /* ALLOW, in a driver call */
+        "  movq vkd_gate_fn(,%rax,8), %r11\n  call *%r11\n"
+        /* vkd_leave_light inline: nothing to do when no kill is requested and the thread still counts as in its own code (the layout is asserted below);
+           otherwise the C version does it, with rax and xmm0 kept aside */
+        "  movb $0, %fs:vkd_in@tpoff\n  movq %fs:ut_me@tpoff, %r11\n  testq %r11, %r11\n  jz 25f\n"
+        "  cmpl $0, 40(%r11)\n  jne 24f\n  cmpl $0, 48(%r11)\n  je 24f\n"
+        "25:\n  movb $1, %fs:sud_selector@tpoff\n"   /* BLOCK */
+        "26:\n  movq %fs:vkd_nv@tpoff+48, %rsi\n  movq %fs:vkd_nv@tpoff+56, %rdi\n  movq 336(%rsp), %rsp\n  ret\n"
+        "24:\n  movq %rax, 240(%rsp)\n  movaps %xmm0, 272(%rsp)\n  call vkd_leave_light\n  movq 240(%rsp), %rax\n  movaps 272(%rsp), %xmm0\n  jmp 26b\n"
+        "23:\n  movzbl vkd_gate_nstack(%rax), %r11d\n  addl $1, %r11d\n  andl $-2, %r11d\n  shll $3, %r11d\n"   /* slots rounded up to pairs, in bytes */
+        "22:\n  movups 24(%r10,%r11), %xmm4\n  movups %xmm4, 16(%rsp,%r11)\n  subl $16, %r11d\n  jnz 22b\n  jmp 21b\n"
         ".size vkd_gate, .-vkd_gate\n"
         ".p2align 4\n.globl vkd_stubs\nvkd_stubs:\n.set vkd_i, 0\n.rept 704\n.p2align 4\n  movl $vkd_i, %eax\n  jmp vkd_gate\n.set vkd_i, vkd_i + 1\n.endr\n");
 static void vkd_gate_set(int id, void *fn, int nstack)
