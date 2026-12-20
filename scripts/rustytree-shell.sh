@@ -53,11 +53,12 @@ install_all() {
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
     "$WINE" 'C:\windows\system32\regsvr32.exe' /s 'C:\windows\system32\StartMenuHelper64.dll' || true
   fi
-  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/64-bit/RetroBar.exe" ]; then
     fetch https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip "$STATE/downloads/retrobar.zip"
     mkdir -p "$WINEPREFIX/drive_c/RetroBar"
     unzip -q -o "$STATE/downloads/retrobar.zip" -d "$WINEPREFIX/drive_c/RetroBar"
-    fetch https://aka.ms/dotnet/10.0/windowsdesktop-runtime-win-x64.exe "$STATE/downloads/dotnet-desktop.exe"
+    # .NET 9 not 10: Wine bug 59041 breaks .NET 10 WPF casting; 9 works.
+    fetch https://aka.ms/dotnet/9.0/windowsdesktop-runtime-win-x64.exe "$STATE/downloads/dotnet-desktop.exe"
     "$WINE" "$STATE/downloads/dotnet-desktop.exe" /install /quiet /norestart || true
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true
   fi
@@ -76,6 +77,8 @@ seed() {
   "$WINE" reg add "$k" /v SkinC1 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinC2 /t REG_SZ /d 'Windows XP Luna' /f >/dev/null
   "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >/dev/null
+  # WPF (RetroBar) on Wine: GDI renderer, no DXVK/Vulkan path.
+  "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
   for u in "$WINEPREFIX"/drive_c/users/*/; do
     mkdir -p "${u}AppData/Local/RetroBar"
     printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
@@ -90,7 +93,7 @@ run_shell() {
   fi
   size=${size:-1280x720}
   local retro='rem no RetroBar'
-  [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ] && retro='start "" "C:\RetroBar\RetroBar.exe"'
+  [ -f "$WINEPREFIX/drive_c/RetroBar/64-bit/RetroBar.exe" ] && retro='start "" "C:\RetroBar\64-bit\RetroBar.exe"'
   printf '@echo off\r\n%s\r\nstart "" "C:\\Program Files\\Open-Shell\\StartMenu.exe" -nohook -open\r\ncmd.exe\r\n' "$retro" \
     > "$WINEPREFIX/drive_c/rustytree-shell.bat"
   echo "RustyTree shell $size fullscreen desktop; close cmd / Exit desktop returns to KDE."

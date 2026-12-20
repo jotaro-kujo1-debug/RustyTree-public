@@ -26,7 +26,9 @@ That is the project: **one unified shell, not a unified kernel.**
 ## Download and run
 
 Download the release tarball (`rustytree-shell-*.tar.gz`) from
-GitHub Releases, or clone this repo. Then:
+[GitHub Releases](https://github.com/jotaro-kujo1-debug/RustyTree-public/releases/tag/shell-20261219),
+or clone this repo. Source package: install builds patched Wine on
+your machine; no prebuilt Wine/Microsoft binaries are shipped. Then:
 
 ```sh
 tar xzf rustytree-shell-*.tar.gz
@@ -36,9 +38,10 @@ cd rustytree-shell-*/
 ./scripts/rustytree-shell.sh stop
 ```
 
-`run` opens a desktop-sized (fullscreen) Wine shell window over KDE.
-Close the cmd window / Exit desktop and you are back on KDE. Nothing
-in KDE is replaced or modified. First install builds Wine from
+`run` opens a desktop-sized Wine shell window over KDE and asks the
+window manager for fullscreen (`wmctrl` if present; on KDE Wayland
+this is an XWayland window). Close the cmd window / Exit desktop and
+you are back on KDE. Nothing in KDE is replaced or modified. First install builds Wine from
 source and downloads Open-Shell/RetroBar/.NET from their official
 releases (Open-Shell sha256 pinned); expect a long first build.
 State lives in `~/.local/share/rustytree-shell/`.
@@ -72,10 +75,19 @@ Not proven yet, plainly:
 - Menu buttons: click test run 50561181289 — Control Panel submenu
   and Recent (empty) paint; Documents/Pictures/Music/Computer/
   Settings/Help/Run destinations did not paint windows in that run.
-  Menu paints; destinations are next.
-- RetroBar XP taskbar + XP Luna menu: seeded in script, proof run
-  50562028912 completed but frame shows ShellExecuteEx file-not-found
-  and Wine menu, not RetroBar/XP paint. Not claimed.
+  Menu paints; destinations are next. Search finding (en/ja/de/fr/
+  es/zh/ko/ru): Wine `explorer.exe` folder view is `winefile`
+  (`explorer /root,object` calls it), so destinations should route
+  to winefile windows inside the shell desktop.
+- RetroBar XP taskbar + XP Luna menu: seeded in script, proof runs
+  50562028912/50562964114 completed, .NET 10 Desktop Runtime
+  installed and loaded, but RetroBar exited and no XP taskbar/menu
+  painted. Not claimed. Search findings: RetroBar is WPF/
+  ManagedShell (Apache-2.0); WPF on Wine often needs GDI renderer
+  (`HKCU\Software\Wine\Direct3D renderer=gdi`), wine-mono present
+  before .NET Desktop Runtime, and .NET 10 WPF has Wine casting
+  bugs (Wine bug 59041) that .NET 9 does not — try .NET 9/8 Desktop
+  Runtime + GDI renderer next.
 - Start-button intercept (hooked phase still opens Wine menu;
   `-nohook -open` is the proven path), rich Programs shortcuts,
   guest SAM/LSA/profile truth (Unbound until bound; `user.reg` is a
@@ -85,7 +97,7 @@ Not proven yet, plainly:
 
 GPL-3.0 combined work. Wine LGPL-2.1-or-later, patch-set model:
 `patches/NOTICE-WINE.md`, `LICENSES/`. Open-Shell MIT, RetroBar
-GPL-3.0, fetched at install time, not vendored. All donor credits:
+Apache-2.0, fetched at install time, not vendored. All donor credits:
 `donors/CREDITS.md`. Shout-out to Microsoft Windows. No Microsoft
 binaries in this repo or release. Dedicated to Oliver Tree.
 
