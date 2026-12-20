@@ -46,12 +46,15 @@ jobs:
           NKAGENT_EFI: ${{ github.workspace }}/guest/nkagent/target/x86_64-unknown-uefi/release/nkagent.efi
         run: |
           set -o pipefail
+          ls -l /dev/kvm || true
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
           cd /tmp/nk
           KEEP=1 NK_REQUIRE_WINVM=1 NK_REQUIRE_FIXTURES=1 \
             BOOT_TEST_TIMEOUT=900 \
             tools/boot_test.py x86_64-win32-gui 2>&1 | tee /tmp/guest.log
           grep -E "pass=|nkgui|dwm" /tmp/guest.log | tail -20
       - name: Extract crossing frame, bridge + client assert
+        if: always()
         run: |
           set -o pipefail
           img=$(find /tmp/nk/target/qemu -name data.img | head -1)
