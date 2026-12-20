@@ -84,6 +84,8 @@ seed() {
   "$WINE" reg add "$k" /v SkinOptionsW7 /t REG_MULTI_SZ /d 'OPAQUE=1\0DISABLE_MASK=1\0USER_IMAGE=0\0USER_NAME=0' /f >/dev/null
   # WPF (RetroBar) on Wine: GDI renderer, no DXVK/Vulkan path.
   "$WINE" reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d gdi /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1 /f >/dev/null || true
+  "$WINE" reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d 96 /f >/dev/null || true
   # Folder destinations for existing prefixes (fresh gets wine.inf):
   # open command + DDE ViewFolder topic Shell.
   "$WINE" reg add 'HKCR\Folder\shell\open\command' /ve /t REG_SZ /d '"C:\windows\explorer.exe" "%1"' /f >/dev/null || true
@@ -92,7 +94,7 @@ seed() {
   "$WINE" reg add 'HKCR\Directory\shell\open\ddeexec\topic' /ve /t REG_SZ /d Shell /f >/dev/null || true
   for u in "$WINEPREFIX"/drive_c/users/*/; do
     mkdir -p "${u}AppData/Local/RetroBar"
-    printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
+    printf '{"Theme":"Windows XP Olive Green"}' > "${u}AppData/Local/RetroBar/settings.json"
   done
   "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true
 }

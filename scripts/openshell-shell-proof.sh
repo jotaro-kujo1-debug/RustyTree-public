@@ -154,10 +154,13 @@ if [ -n "${RETROBAR_DIR:-}" ] && [ -d "$RETROBAR_DIR" ]; then
   find "$WINEPREFIX/drive_c/RetroBar" -iname 'RetroBar.exe' | tee "$OUT/retrobar-files.txt"
   for u in "$WINEPREFIX"/drive_c/users/*/; do
     mkdir -p "${u}AppData/Local/RetroBar"
-    printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
+    printf '{"Theme":"Windows XP Olive Green"}' > "${u}AppData/Local/RetroBar/settings.json"
   done
   RETROBAR_WIN='C:\RetroBar\RetroBar.exe'
   say "retrobar_seeded=yes"
+  WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Software\Microsoft\Avalon.Graphics' /v DisableHWAcceleration /t REG_DWORD /d 1 /f >>"$OUT/reg-seed.log" 2>&1
+  WINEDEBUG=-all timeout 30 "$WINE" reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d 96 /f >>"$OUT/reg-seed.log" 2>&1
+  say "reg_seed_wpf_sw_exit=$?"
   # Direct diagnostic run first: capture crash/exit reason + paint
   # outside the shell desktop timing.
   WINEDLLOVERRIDES= DOTNET_ROLL_FORWARD=LatestMajor WINEDEBUG=err+all timeout 30 "$WINE" "$RETROBAR_WIN" >"$OUT/retrobar-direct.log" 2>&1 &
@@ -199,7 +202,10 @@ shot openshell-xp-luna-retrobar.png
 # Button-by-button: click each classic-menu entry, screenshot result,
 # then reopen menu by typing StartMenu -nohook -open in shell cmd.
 reopen_menu() {
-  xdotool mousemove 700 200 click 1 2>/dev/null; sleep 1
+  # close destination explorer/dialog window (X at ~625,15), then
+  # focus cmd via its taskbar button so typing lands in cmd
+  xdotool mousemove 625 15 click 1 2>/dev/null; sleep 1
+  xdotool mousemove 110 710 click 1 2>/dev/null; sleep 1
   xdotool mousemove 300 200 click 1 2>/dev/null; sleep 1
   xdotool type --delay 10 '"C:\Program Files\Open-Shell\StartMenu.exe" -nohook -open' 2>/dev/null
   xdotool key Return 2>/dev/null; sleep 5
@@ -220,6 +226,7 @@ click_button() { # name x y
 # Documents 338 Pictures 370 MyComputer 402 Recent 432 Settings 472
 # ControlPanel 502 Help 627 Run 657 ShutDown 690. No Music item in
 # classic style; Music destination via Run dialog shell:My Music.
+click_button documents 260 338
 click_button documents 260 338
 click_button pictures 260 370
 click_button computer 260 402
