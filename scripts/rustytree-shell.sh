@@ -241,8 +241,8 @@ run_shell() {
   # reg add + wineserver -k loses the color seed (registry saves
   # on clean exit, kill discards). Write user.reg directly while
   # the server is down: black desktop, olive taskbar face.
-  python3 - "$WINEPREFIX/user.reg" <<'PYEOF' || true
-import re, sys
+  RUSTYTREE_SIZE_SEED="$size" python3 - "$WINEPREFIX/user.reg" <<'PYEOF' || true
+import os, re, sys
 path = sys.argv[1]
 try: text = open(path, encoding='utf-8', errors='replace').read()
 except OSError: sys.exit(0)
@@ -258,6 +258,25 @@ def setval(sec, name, val):
 setval(r'Control Panel\\Colors', 'Background', '0 0 0')
 setval(r'Control Panel\\Colors', 'ButtonFace', '168 190 128')
 setval(r'Control Panel\\Desktop', 'Wallpaper', '')
+# EnableShell/ShowSystray/desktop size were seeded with reg add
+# then discarded by wineserver -k, leaving blue desktop icons
+# with no taskbar/Start on Mikal PC 2026-12-20. Persist directly.
+def setdword(sec, name, val):
+    global text
+    pat = re.compile(r'(\[' + re.escape(sec) + r'\][^\[]*?)"' + name + r'"=dword:[0-9a-fA-F]+', re.S)
+    if pat.search(text):
+        text = pat.sub(lambda m: m.group(1) + f'"{name}"=dword:{val:08x}', text, count=1)
+    elif f'[{sec}]' in text:
+        text = text.replace(f'[{sec}]', f'[{sec}]\n"{name}"=dword:{val:08x}', 1)
+    else:
+        text += f'\n[{sec}]\n"{name}"=dword:{val:08x}\n'
+setdword(r'Software\\Wine\\Explorer\\Desktops\\shell', 'EnableShell', 1)
+setdword(r'Software\\Wine\\Explorer\\Desktops\\Default', 'EnableShell', 1)
+setdword(r'Software\\Wine\\Explorer', 'ShowSystray', 1)
+size = os.environ.get('RUSTYTREE_SIZE_SEED', '')
+if size:
+    setval(r'Software\\Wine\\Explorer\\Desktops', 'shell', size)
+    setval(r'Software\\Wine\\Explorer\\Desktops', 'Default', size)
 open(path, 'w', encoding='utf-8').write(text)
 PYEOF
   echo "RustyTree shell $size fullscreen desktop; Start opens Open-Shell menu. Stop with: $0 stop"
@@ -289,7 +308,8 @@ PYEOF
   fi
   local pid=$!
   sleep 3
-  command -v wmctrl >/dev/null && wmctrl -r 'shell' -b add,fullscreen 2>/dev/null || true
+  # No wmctrl fullscreen: shell desktop already sized; forcing
+  # fullscreen trapped Mikal in KDE overview 2026-12-20.
   wait "$pid" || true
 }
 case "$cmd" in
