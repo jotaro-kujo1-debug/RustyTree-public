@@ -53,16 +53,17 @@ install_all() {
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
     "$WINE" 'C:\windows\system32\regsvr32.exe' /s 'C:\windows\system32\StartMenuHelper64.dll' || true
   fi
-  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/64-bit/RetroBar.exe" ]; then
-    fetch https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip "$STATE/downloads/retrobar.zip"
+  if [ "${RETROBAR:-1}" = 1 ] && [ ! -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+    fetch https://github.com/dremin/RetroBar/releases/download/v1.21.32/RetroBar.Portable.64-bit.zip "$STATE/downloads/retrobar.zip"
     mkdir -p "$WINEPREFIX/drive_c/RetroBar"
     unzip -q -o "$STATE/downloads/retrobar.zip" -d "$WINEPREFIX/drive_c/RetroBar"
-    # wine-mono first, then .NET 9 not 10: Wine bug 59041 breaks
-    # .NET 10 WPF casting; 9 works. Clear mscoree override to install.
+    # wine-mono first, then .NET 6 Desktop Runtime: RetroBar 1.21
+    # targets net6.0; 1.22 needs .NET 10, whose WPF Wine bug 59041
+    # breaks. Clear mscoree override to install.
     fetch https://dl.winehq.org/wine/wine-mono/11.3.0/wine-mono-11.3.0-x86.msi "$STATE/downloads/wine-mono.msi"
     WINEDLLOVERRIDES= "$WINE" msiexec /i "$STATE/downloads/wine-mono.msi" /qn || true
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true; sleep 2
-    fetch https://aka.ms/dotnet/9.0/windowsdesktop-runtime-win-x64.exe "$STATE/downloads/dotnet-desktop.exe"
+    fetch https://aka.ms/dotnet/6.0/windowsdesktop-runtime-win-x64.exe "$STATE/downloads/dotnet-desktop.exe"
     WINEDLLOVERRIDES= "$WINE" "$STATE/downloads/dotnet-desktop.exe" /install /quiet /norestart || true
     "$WINE_BUILD/server/wineserver" -k 2>/dev/null || true
   fi
@@ -103,7 +104,7 @@ run_shell() {
   fi
   size=${size:-1280x720}
   local retro='rem no RetroBar'
-  [ -f "$WINEPREFIX/drive_c/RetroBar/64-bit/RetroBar.exe" ] && retro='start "" "C:\RetroBar\64-bit\RetroBar.exe"'
+  [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ] && retro='set DOTNET_ROLL_FORWARD=LatestMajor && start "" "C:\RetroBar\RetroBar.exe"'
   printf '@echo off\r\n%s\r\nstart "" "C:\\Program Files\\Open-Shell\\StartMenu.exe" -nohook -open\r\ncmd.exe\r\n' "$retro" \
     > "$WINEPREFIX/drive_c/rustytree-shell.bat"
   echo "RustyTree shell $size fullscreen desktop; close cmd / Exit desktop returns to KDE."

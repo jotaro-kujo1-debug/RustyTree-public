@@ -89,9 +89,9 @@ jobs:
 
       - name: Download RetroBar portable + .NET Desktop Runtime (runner only)
         run: |
-          curl -sL -o retrobar.zip https://github.com/dremin/RetroBar/releases/download/v1.22.122/RetroBar.Portable.zip
+          curl -sL -o retrobar.zip https://github.com/dremin/RetroBar/releases/download/v1.21.32/RetroBar.Portable.64-bit.zip
           mkdir -p retrobar && unzip -q -o retrobar.zip -d retrobar && find retrobar -iname 'RetroBar.exe' | head
-          curl -sL -o dotnet-desktop.exe https://aka.ms/dotnet/9.0/windowsdesktop-runtime-win-x64.exe
+          curl -sL -o dotnet-desktop.exe https://aka.ms/dotnet/6.0/windowsdesktop-runtime-win-x64.exe
           curl -sL -o wine-mono.msi https://dl.winehq.org/wine/wine-mono/11.3.0/wine-mono-11.3.0-x86.msi
           ls -lh retrobar.zip dotnet-desktop.exe wine-mono.msi
 

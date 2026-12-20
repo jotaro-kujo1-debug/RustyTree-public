@@ -156,11 +156,11 @@ if [ -n "${RETROBAR_DIR:-}" ] && [ -d "$RETROBAR_DIR" ]; then
     mkdir -p "${u}AppData/Local/RetroBar"
     printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
   done
-  RETROBAR_WIN='C:\RetroBar\64-bit\RetroBar.exe'
+  RETROBAR_WIN='C:\RetroBar\RetroBar.exe'
   say "retrobar_seeded=yes"
   # Direct diagnostic run first: capture crash/exit reason + paint
   # outside the shell desktop timing.
-  WINEDLLOVERRIDES= WINEDEBUG=err+all timeout 30 "$WINE" "$RETROBAR_WIN" >"$OUT/retrobar-direct.log" 2>&1 &
+  WINEDLLOVERRIDES= DOTNET_ROLL_FORWARD=LatestMajor WINEDEBUG=err+all timeout 30 "$WINE" "$RETROBAR_WIN" >"$OUT/retrobar-direct.log" 2>&1 &
   sleep 15
   shot retrobar-direct.png
   say "retrobar_direct_log_tail:"
@@ -170,7 +170,7 @@ fi
 
 WIN_STARTMENU='C:\Program Files\Open-Shell\StartMenu.exe'
 RETRO_CMD='rem no RetroBar'
-[ -n "$RETROBAR_WIN" ] && RETRO_CMD="start \"\" \"$RETROBAR_WIN\""
+[ -n "$RETROBAR_WIN" ] && RETRO_CMD="set DOTNET_ROLL_FORWARD=LatestMajor && start \"\" \"$RETROBAR_WIN\""
 printf '@echo off\r\nstart "" "%s"\r\nping -n 11 127.0.0.1 >nul\r\n"%s" -open\r\nping -n 27 127.0.0.1 >nul\r\n"%s" -exit\r\nping -n 5 127.0.0.1 >nul\r\n%s\r\nping -n 11 127.0.0.1 >nul\r\nstart "" "%s" -nohook -open\r\ncmd.exe\r\n' \
   "$WIN_STARTMENU" "$WIN_STARTMENU" "$WIN_STARTMENU" "$RETRO_CMD" "$WIN_STARTMENU" > "$WINEPREFIX/drive_c/openshell-shell.bat"
 cat "$WINEPREFIX/drive_c/openshell-shell.bat"
@@ -216,19 +216,28 @@ click_button() { # name x y
   xdotool key Escape 2>/dev/null; sleep 1
   reopen_menu "$1"
 }
-click_button documents 260 320
-click_button pictures 260 350
-click_button music 260 380
-click_button recent 260 420
-click_button computer 260 455
-click_button settings 260 490
-click_button controlpanel 260 525
-click_button help 260 615
-click_button run 260 645
+# XP Luna classic menu coordinates (run 50565402602 frame):
+# Documents 338 Pictures 370 MyComputer 402 Recent 432 Settings 472
+# ControlPanel 502 Help 627 Run 657 ShutDown 690. No Music item in
+# classic style; Music destination via Run dialog shell:My Music.
+click_button documents 260 338
+click_button pictures 260 370
+click_button computer 260 402
+click_button recent 260 432
+click_button settings 260 472
+click_button controlpanel 260 502
+click_button help 260 627
+click_button run 260 657
+# Music folder through the Run dialog just opened by reopen cycle:
+xdotool mousemove 260 657 2>/dev/null; sleep 2; xdotool click 1 2>/dev/null; sleep 4
+xdotool type --delay 10 'shell:My Music' 2>/dev/null; xdotool key Return 2>/dev/null; sleep 6
+shot openshell-button-music.png
+say "button_music_via_run=shell:My Music"
+reopen_menu music
 # Control Panel submenu item (Add/Remove Programs) from hover submenu
-xdotool mousemove 260 525 2>/dev/null; sleep 3
+xdotool mousemove 260 502 2>/dev/null; sleep 3
 shot openshell-controlpanel-submenu.png
-xdotool mousemove 430 515 click 1 2>/dev/null; sleep 6
+xdotool mousemove 450 470 click 1 2>/dev/null; sleep 6
 shot openshell-controlpanel-addremove.png
 # Shutdown/Sleep last: Wine InitiateShutdown ends the Wine session
 # only (host untouched), SetSuspendState is a stub. Capture the
@@ -236,13 +245,13 @@ shot openshell-controlpanel-addremove.png
 reopen_menu shutdown
 xdotool mousemove 308 695 2>/dev/null; sleep 3
 shot openshell-shutdown-submenu.png
-xdotool mousemove 400 600 2>/dev/null; sleep 2
+xdotool mousemove 440 622 2>/dev/null; sleep 2
 shot openshell-shutdown-hover.png
 xdotool click 1 2>/dev/null; sleep 6
 shot openshell-sleep-click.png
 say "sleep_click_done=yes"
 reopen_menu shutdown2
-click_button shutdown 260 695
+click_button shutdown 260 690
 find "$WINEPREFIX/drive_c/users" -iname 'StartupLog.txt' -exec cp {} "$OUT/openshell-startuplog.txt" \; 2>/dev/null || true
 cat "$OUT/openshell-startuplog.txt" 2>/dev/null | tail -30
 WINEDEBUG=-all timeout 30 "$WINE" tasklist >"$OUT/tasklist.txt" 2>&1 || true
