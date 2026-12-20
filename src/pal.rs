@@ -206,6 +206,7 @@ pub enum Downcall {
     SystemTimeQuery,
     FrameBufferNotifyUpdate,
     InputEventRead,
+    DisplayMonitorsQuery,
 }
 
 pub const DOWN_CALLS: &[Downcall] = &[
@@ -229,6 +230,7 @@ pub const DOWN_CALLS: &[Downcall] = &[
     Downcall::SystemTimeQuery,
     Downcall::FrameBufferNotifyUpdate,
     Downcall::InputEventRead,
+    Downcall::DisplayMonitorsQuery,
 ];
 
 /// Upcalls: host -> library OS. The Drawbridge three.
@@ -280,6 +282,9 @@ pub struct WeaverTable {
     routes: HashMap<u32, OpRoute>,
     divergences: u64,
     dual_run_matches: u64,
+    dirty_served: u64,
+    clean_served: u64,
+    dual_served: u64,
 }
 
 impl WeaverTable {
@@ -326,6 +331,106 @@ impl WeaverTable {
     pub fn dual_run_matches(&self) -> u64 {
         self.dual_run_matches
     }
+
+    pub fn record_dirty_served(&mut self) { self.dirty_served += 1; }
+    pub fn record_clean_served(&mut self) { self.clean_served += 1; }
+    pub fn record_dual_served(&mut self) { self.dual_served += 1; }
+    pub fn dirty_served(&self) -> u64 { self.dirty_served }
+    pub fn clean_served(&self) -> u64 { self.clean_served }
+    pub fn dual_served(&self) -> u64 { self.dual_served }
+}
+
+// ---------------------------------------------------------------- display
+
+/// One host display as the clean library-OS answer source sees
+/// it. Same rect shape NtUserEnumDisplayMonitors marshals, so
+/// dual-run comparison is value equality, no translation fudge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayMonitor {
+    pub left: i64,
+    pub top: i64,
+    pub right: i64,
+    pub bottom: i64,
+    pub primary: bool,
+}
+
+/// Parse "1920x1080+0+0,1280x720+1920+0" (shell geometry config).
+pub fn parse_display_monitors(spec: &str) -> Result<Vec<DisplayMonitor>, PalError> {
+    let mut out = Vec::new();
+    for (i, part) in spec.split(',').filter(|p| !p.trim().is_empty()).enumerate() {
+        let part = part.trim();
+        let (size, pos) = part.split_once('+').ok_or(PalError::InvalidArgument)?;
+        let (w, h) = size.split_once('x').ok_or(PalError::InvalidArgument)?;
+        let (x, y) = pos.split_once('+').ok_or(PalError::InvalidArgument)?;
+        let parse = |v: &str| v.trim().parse::<i64>().map_err(|_| PalError::InvalidArgument);
+        let (w, h, x, y) = (parse(w)?, parse(h)?, parse(x)?, parse(y)?);
+        if w <= 0 || h <= 0 {
+            return Err(PalError::InvalidArgument);
+        }
+        out.push(DisplayMonitor {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+            primary: i == 0,
+        });
+    }
+    if out.is_empty() {
+        return Err(PalError::InvalidArgument);
+    }
+    Ok(out)
+}
+
+/// Clean local monitor answer: real host display info.
+/// Order: RUSTYTREE_DISPLAY_MONITORS shell geometry config if
+/// set, else connected DRM outputs from /sys/class/drm (first
+/// advertised mode per connector, laid out left to right).
+/// Headless with neither: honest NotImplemented, never an
+/// invented 1920x1080.
+pub fn host_display_monitors() -> Result<Vec<DisplayMonitor>, PalError> {
+    if let Ok(spec) = std::env::var("RUSTYTREE_DISPLAY_MONITORS") {
+        if !spec.trim().is_empty() {
+            return parse_display_monitors(&spec);
+        }
+    }
+    let mut monitors = Vec::new();
+    let mut x: i64 = 0;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Connector dirs look like card0-HDMI-A-1; skip card0 itself.
+            if !name.contains('-') {
+                continue;
+            }
+            let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+            if status.trim() != "connected" {
+                continue;
+            }
+            let modes = std::fs::read_to_string(path.join("modes")).unwrap_or_default();
+            let first = modes.lines().next().unwrap_or("").trim();
+            let Some((w, h)) = first.split_once('x') else { continue };
+            let (Ok(w), Ok(h)) = (w.parse::<i64>(), h.parse::<i64>()) else { continue };
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            monitors.push(DisplayMonitor {
+                left: x,
+                top: 0,
+                right: x + w,
+                bottom: h,
+                primary: monitors.is_empty(),
+            });
+            x += w;
+        }
+    }
+    if monitors.is_empty() {
+        return Err(PalError::NotImplemented(
+            "DisplayMonitorsQuery: no connected DRM output (headless)",
+        ));
+    }
+    Ok(monitors)
 }
 
 // ---------------------------------------------------------------- Linux PAL
@@ -792,6 +897,12 @@ impl LinuxPal {
 
     // ---- surfaces (broker damage queue; Wayland export later slice)
 
+    /// Clean EnumDisplayMonitors answer source (slice 5).
+    pub fn display_monitors_query(&self) -> Result<Vec<DisplayMonitor>, PalError> {
+        self.count(Downcall::DisplayMonitorsQuery);
+        host_display_monitors()
+    }
+
     pub fn surface_create(&self) -> Token {
         self.surfaces.lock().unwrap().issue(SurfaceObj {
             damage: Vec::new(),
@@ -871,7 +982,7 @@ mod tests {
 
     #[test]
     fn abi_surface_counts() {
-        assert_eq!(DOWN_CALLS.len(), 20);
+        assert_eq!(DOWN_CALLS.len(), 21);
         assert_eq!(UP_CALLS.len(), 3);
         assert_eq!(UP_CALLS[0], Upcall::LibOsInitialize);
     }
@@ -1022,6 +1133,30 @@ mod tests {
             pal.input_event_read(Some(Duration::from_millis(100))).unwrap(),
             InputEvent { kind: 1, code: 30, value: 1 }
         );
+    }
+
+    #[test]
+    fn display_monitors_parse_and_headless_honest() {
+        let m = parse_display_monitors("1920x1080+0+0,1280x720+1920+0").unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].right, m[0].bottom, m[0].primary), (1920, 1080, true));
+        assert_eq!((m[1].left, m[1].right, m[1].primary), (1920, 3200, false));
+        assert_eq!(parse_display_monitors("bogus"), Err(PalError::InvalidArgument));
+        assert_eq!(parse_display_monitors("0x0+0+0"), Err(PalError::InvalidArgument));
+        // Host query: real monitors or honest headless error,
+        // never invented geometry.
+        match host_display_monitors() {
+            Ok(monitors) => {
+                assert!(!monitors.is_empty());
+                assert!(monitors.iter().all(|m| m.right > m.left && m.bottom > m.top));
+                assert_eq!(monitors.iter().filter(|m| m.primary).count(), 1);
+            }
+            Err(PalError::NotImplemented(_)) => {}
+            Err(other) => panic!("unexpected host_display_monitors error: {other:?}"),
+        }
+        let pal = LinuxPal::new();
+        let _ = pal.display_monitors_query();
+        assert_eq!(pal.downcall_count(Downcall::DisplayMonitorsQuery), 1);
     }
 
     #[test]

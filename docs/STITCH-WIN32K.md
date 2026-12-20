@@ -227,3 +227,24 @@ futex-backed semaphore, file streams, clock_gettime.
 Queues only, no device yet: surface damage + input (Wayland
 export / input feed later slices; no frame claimed).
 Tests: pal 11 passed, full lib 139 passed.
+
+## Slice 5: EnumDisplayMonitors dual-run (2026-12-19)
+
+First real Norns weaver dual-run. Dirty answer = guest
+crossing response (0x104a). Clean answer = local PAL
+DisplayMonitorsQuery: RUSTYTREE_DISPLAY_MONITORS shell
+geometry config, else connected DRM outputs from
+/sys/class/drm (first mode per connector, left-to-right),
+else honest NotImplemented headless — never invented
+geometry. enum_display_monitors_routed dispatches on
+WeaverTable route: Dirty ignores clean, Clean serves local
+only, DualRun requires both and fails closed on divergence
+or clean unavailability. Counters: dual_run_matches,
+divergences, dirty/clean/dual served. Kill switch routes
+back to Dirty.
+
+Honest label: membrane, not heart-backed. Dirty side in
+tests is a constructed crossing response, not a live NK
+Session 1 genuine-win32k answer (slice 3 guest leg).
+Clean side in container is headless-honest error path;
+DRM path unproven on real display hardware here.

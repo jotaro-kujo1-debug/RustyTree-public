@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 
 use crate::nk_adapter::{ChannelFrame, ChannelId};
+use crate::pal::{DisplayMonitor, OpRoute, PalError, WeaverTable};
 
 /// Allowlisted win32k services for slice 1. (number, name, stack_args)
 pub const CROSSING_ALLOWLIST: &[(u32, &str, u32)] = &[
@@ -66,6 +67,11 @@ pub enum CrossingError {
     /// Session 0 never crosses; fail closed, no fallback.
     SessionZero,
     Malformed,
+    /// Dual-run dirty vs clean divergence: fail closed, no answer.
+    Divergence,
+    /// Clean route selected but local PAL answer unavailable
+    /// (e.g. headless): fail closed, never invent geometry.
+    CleanUnavailable,
 }
 
 impl Win32kRequest {
@@ -188,6 +194,76 @@ pub fn monitors_from_response(resp: &Win32kResponse) -> Result<Vec<MonitorRect>,
         .collect())
 }
 
+
+/// Which thread answered EnumDisplayMonitors (slice 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorSource {
+    /// Dirty: guest crossing answer only.
+    Dirty,
+    /// Clean: local PAL answer only.
+    Clean,
+    /// DualRun: both answered, values matched.
+    DualRunMatch,
+}
+
+impl From<DisplayMonitor> for MonitorRect {
+    fn from(m: DisplayMonitor) -> Self {
+        Self {
+            left: m.left,
+            top: m.top,
+            right: m.right,
+            bottom: m.bottom,
+            primary: m.primary,
+        }
+    }
+}
+
+/// EnumDisplayMonitors through the Norns weaver (slice 5, first
+/// real dual-run). Route comes from WeaverTable for 0x104a:
+/// Dirty serves the guest crossing response and ignores the
+/// clean result entirely; Clean serves the local PAL answer;
+/// DualRun requires both, compares value equality, and fails
+/// closed on divergence or clean unavailability. Kill switch
+/// (WeaverTable::kill_switch) routes back to Dirty.
+pub fn enum_display_monitors_routed(
+    weaver: &mut WeaverTable,
+    dirty: &Win32kResponse,
+    clean: Result<Vec<DisplayMonitor>, PalError>,
+) -> Result<(Vec<MonitorRect>, MonitorSource), CrossingError> {
+    match weaver.route_for(0x104a) {
+        OpRoute::Dirty => {
+            let monitors = monitors_from_response(dirty)?;
+            weaver.record_dirty_served();
+            Ok((monitors, MonitorSource::Dirty))
+        }
+        OpRoute::Clean => {
+            let monitors: Vec<MonitorRect> = clean
+                .map_err(|_| CrossingError::CleanUnavailable)?
+                .into_iter()
+                .map(MonitorRect::from)
+                .collect();
+            if monitors.is_empty() {
+                return Err(CrossingError::CleanUnavailable);
+            }
+            weaver.record_clean_served();
+            Ok((monitors, MonitorSource::Clean))
+        }
+        OpRoute::DualRun => {
+            let dirty_monitors = monitors_from_response(dirty)?;
+            let clean_monitors: Vec<MonitorRect> = clean
+                .map_err(|_| CrossingError::CleanUnavailable)?
+                .into_iter()
+                .map(MonitorRect::from)
+                .collect();
+            weaver
+                .dual_run_check(&dirty_monitors, &clean_monitors)
+                .map_err(|_| CrossingError::Divergence)?;
+            weaver.record_dual_served();
+            Ok((dirty_monitors, MonitorSource::DualRunMatch))
+        }
+    }
+}
+
 /// HWND identity across the membrane. Wine HWNDs and guest win32k
 /// HWNDs are different namespaces; neither side ever sees the
 /// other's raw value as its own. Slice 1 does not cross HWND
@@ -276,6 +352,106 @@ mod tests {
         assert_eq!(monitors[0].right, 1920);
         assert_eq!(monitors[0].bottom, 1080);
         assert!(monitors[0].primary);
+    }
+
+    fn dirty_resp(right: u64, bottom: u64) -> Win32kResponse {
+        Win32kResponse {
+            service: 0x104a,
+            status: 1,
+            values: vec![1, 0, 0, right, bottom, 1],
+        }
+    }
+
+    fn clean_monitor(right: i64, bottom: i64) -> Vec<DisplayMonitor> {
+        vec![DisplayMonitor { left: 0, top: 0, right, bottom, primary: true }]
+    }
+
+    #[test]
+    fn dual_run_match_serves_and_counts() {
+        let mut weaver = WeaverTable::default();
+        weaver.set_route(0x104a, OpRoute::DualRun);
+        let (monitors, source) = enum_display_monitors_routed(
+            &mut weaver,
+            &dirty_resp(1920, 1080),
+            Ok(clean_monitor(1920, 1080)),
+        )
+        .unwrap();
+        assert_eq!(source, MonitorSource::DualRunMatch);
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(weaver.dual_run_matches(), 1);
+        assert_eq!(weaver.dual_served(), 1);
+        assert_eq!(weaver.divergences(), 0);
+    }
+
+    #[test]
+    fn dual_run_divergence_fails_closed() {
+        let mut weaver = WeaverTable::default();
+        weaver.set_route(0x104a, OpRoute::DualRun);
+        // Guest says 1920x1080, clean PAL says 1280x720: no answer.
+        assert_eq!(
+            enum_display_monitors_routed(
+                &mut weaver,
+                &dirty_resp(1920, 1080),
+                Ok(clean_monitor(1280, 720)),
+            ),
+            Err(CrossingError::Divergence)
+        );
+        assert_eq!(weaver.divergences(), 1);
+        assert_eq!(weaver.dual_served(), 0);
+        // Clean unavailable in dual-run also fails closed.
+        assert_eq!(
+            enum_display_monitors_routed(
+                &mut weaver,
+                &dirty_resp(1920, 1080),
+                Err(PalError::NotImplemented("headless")),
+            ),
+            Err(CrossingError::CleanUnavailable)
+        );
+    }
+
+    #[test]
+    fn kill_switch_back_to_dirty_and_clean_route() {
+        let mut weaver = WeaverTable::default();
+        weaver.set_route(0x104a, OpRoute::DualRun);
+        assert!(enum_display_monitors_routed(
+            &mut weaver,
+            &dirty_resp(1920, 1080),
+            Ok(clean_monitor(1280, 720)),
+        )
+        .is_err());
+        // Kill switch: dirty answer serves even though clean
+        // disagrees / is unavailable.
+        weaver.kill_switch(0x104a);
+        let (monitors, source) = enum_display_monitors_routed(
+            &mut weaver,
+            &dirty_resp(1920, 1080),
+            Err(PalError::NotImplemented("headless")),
+        )
+        .unwrap();
+        assert_eq!(source, MonitorSource::Dirty);
+        assert_eq!(monitors[0].right, 1920);
+        assert_eq!(weaver.dirty_served(), 1);
+
+        // Clean route serves local answer only.
+        weaver.set_route(0x104a, OpRoute::Clean);
+        let (monitors, source) = enum_display_monitors_routed(
+            &mut weaver,
+            &dirty_resp(800, 600),
+            Ok(clean_monitor(1920, 1080)),
+        )
+        .unwrap();
+        assert_eq!(source, MonitorSource::Clean);
+        assert_eq!(monitors[0].right, 1920);
+        assert_eq!(weaver.clean_served(), 1);
+        // Clean route with no local answer fails closed.
+        assert_eq!(
+            enum_display_monitors_routed(
+                &mut weaver,
+                &dirty_resp(1920, 1080),
+                Err(PalError::NotImplemented("headless")),
+            ),
+            Err(CrossingError::CleanUnavailable)
+        );
     }
 
     #[test]
