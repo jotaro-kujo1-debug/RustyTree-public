@@ -134,7 +134,7 @@ if [ -n "${RETROBAR_DIR:-}" ] && [ -d "$RETROBAR_DIR" ]; then
     mkdir -p "${u}AppData/Local/RetroBar"
     printf '{"Theme":"Windows XP Blue"}' > "${u}AppData/Local/RetroBar/settings.json"
   done
-  RETROBAR_WIN='C:\RetroBar\RetroBar.exe'
+  RETROBAR_WIN='C:\RetroBar\64-bit\RetroBar.exe'
   say "retrobar_seeded=yes"
 fi
 
@@ -161,6 +161,7 @@ xdotool key Escape 2>/dev/null; sleep 1
 # HOOK_NONE separate-exe phase: bat exits hooked instance, then
 # StartMenu.exe -nohook -open (ToggleStartMenu, no injection).
 sleep 34
+sleep 12
 shot openshell-nohook-toggle.png
 shot openshell-xp-luna-retrobar.png
 # Button-by-button: click each classic-menu entry, screenshot result,
