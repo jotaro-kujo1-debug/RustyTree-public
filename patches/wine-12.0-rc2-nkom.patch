@@ -1977,7 +1977,7 @@ index d2a6d57..44dd738 100644
      wcmd[0] = '\0';
      retval = SHELL_FindExecutable(sei_tmp.lpDirectory, lpFile, sei_tmp.lpVerb, wcmd, wcmdLen, wszKeyname, &env, sei_tmp.lpIDList, sei_tmp.lpParameters);
 diff --git a/dlls/shell32/shlview_cmenu.c b/dlls/shell32/shlview_cmenu.c
-index e579547..ae1bc1f 100644
+index e579547..313e487 100644
 --- a/dlls/shell32/shlview_cmenu.c
 +++ b/dlls/shell32/shlview_cmenu.c
 @@ -231,14 +231,19 @@ static HRESULT WINAPI ItemMenu_QueryContextMenu(
@@ -2038,7 +2038,47 @@ index e579547..ae1bc1f 100644
      for (i = 0; i < menu->cidl; ++i)
      {
          LPITEMIDLIST abs_pidl = ILCombine(menu->pidl, menu->apidl[i]);
-@@ -1047,7 +1062,9 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
+@@ -965,6 +980,39 @@ static void DoOpenProperties(ContextMenu *This, HWND hwnd)
+ 	    IDataObject_Release(lpDo);
+ 	}
+ 
++	if (!psh.nPages)
++	{
++	    /* Virtual/CLSID items (My Computer, Control Panel, desktop
++	     * namespace items) have no CF_HDROP path, so no general page
++	     * was added and Properties silently did nothing. Add the
++	     * folder-properties page with the item's display name and
++	     * type so the dialog always paints with real identity. */
++	    struct file_properties_info *props = malloc(sizeof(*props));
++	    if (props)
++	    {
++		PROPSHEETPAGEW propsheet;
++		HPROPSHEETPAGE page;
++		lstrcpynW(props->path, wszFilename, ARRAY_SIZE(props->path));
++		lstrcpynW(props->dir, wszFiletype[0] ? wszFiletype : L"Shell namespace",
++		          ARRAY_SIZE(props->dir));
++		props->filename = props->path;
++		props->attrib = FILE_ATTRIBUTE_DIRECTORY;
++		memset(&propsheet, 0, sizeof(propsheet));
++		propsheet.dwSize = sizeof(propsheet);
++		propsheet.dwFlags = PSP_DEFAULT | PSP_USECALLBACK;
++		propsheet.hInstance = shell32_hInstance;
++		propsheet.pszTemplate = (LPWSTR)MAKEINTRESOURCE(IDD_FOLDER_PROPERTIES);
++		propsheet.pfnDlgProc = file_properties_proc;
++		propsheet.pfnCallback = file_properties_callback;
++		propsheet.lParam = (LPARAM)props;
++		page = CreatePropertySheetPageW(&propsheet);
++		if (page)
++		    Properties_AddPropSheetCallback(page, (LPARAM)&psh);
++		else
++		    free(props);
++	    }
++	}
++
+ 	if (psh.nPages)
+ 	    PropertySheetW(&psh);
+ 	else
+@@ -1047,7 +1095,9 @@ static HRESULT WINAPI ItemMenu_InvokeCommand(
      else
      {
          TRACE("Verb is %s\n",debugstr_a(lpcmi->lpVerb));
