@@ -208,3 +208,22 @@ user-mode win32k same process, PAL to Linux/Wayland. Stitch to
 NK guest genuine win32k is bootstrap/oracle and driver host,
 not the final boundary. Spectre control channel serves the
 guest leg while library-OS pieces mature (Norns weaver).
+
+## Slice 4: PAL boundary (2026-12-19, Mikal "build the PAL first")
+
+`src/pal.rs`: Drawbridge-shaped boundary, 20 downcalls
+implemented of the 45 (memory alloc/free/protect, thread
+create/exit/yield/delay, notification event, semaphore, stream
+open/read/write/close, system time, framebuffer notify, input
+read), 3 upcalls as trait with honest-error defaults.
+Opaque broker tokens (id+generation, stale fails closed),
+async correlation+generation registry, WeaverTable per-service
+dirty/dual-run/clean wired to crossing allowlist (allowlisted
+starts Dirty, rest Clean, dual-run divergence fails closed,
+kill switch back to Dirty).
+
+Real Linux: mmap/munmap/mprotect, std threads, eventfd,
+futex-backed semaphore, file streams, clock_gettime.
+Queues only, no device yet: surface damage + input (Wayland
+export / input feed later slices; no frame claimed).
+Tests: pal 11 passed, full lib 139 passed.
