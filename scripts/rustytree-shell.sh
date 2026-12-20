@@ -11,6 +11,7 @@ export WINEPREFIX=${WINEPREFIX:-"$STATE/prefix"}
 export WINEDLLOVERRIDES="mscoree,mshtml="
 WINE="$WINE_BUILD/loader/wine"
 cmd=${1:-run}
+prog=${2:-}
 
 openshell_ok() {
   # Uninstalling inside the shell leaves StartMenu.exe behind but
@@ -263,9 +264,17 @@ PYEOF
   # No cmd keepalive and no auto-opened menu: the shell desktop
   # remains open with no programs running, Start click opens the
   # classic menu. Closing any app must not kill the shell.
-  if [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
-    printf '@echo off\r\nset DOTNET_ROLL_FORWARD=LatestMajor\r\nstart "" "C:\\RetroBar\\RetroBar.exe"\r\n' \
-      > "$WINEPREFIX/drive_c/rustytree-shell.bat"
+  if [ -n "$prog" ] || { [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; }; then
+    {
+      printf '@echo off\r\nset DOTNET_ROLL_FORWARD=LatestMajor\r\n'
+      if [ "${RETROBAR:-1}" = 1 ] && [ -f "$WINEPREFIX/drive_c/RetroBar/RetroBar.exe" ]; then
+        printf 'start "" "C:\\RetroBar\\RetroBar.exe"\r\n'
+      fi
+      if [ -n "$prog" ]; then
+        winpath="Z:$(printf '%s' "$prog" | sed 's|/|\\\\|g')"
+        printf 'start "" "%s"\r\n' "$winpath"
+      fi
+    } > "$WINEPREFIX/drive_c/rustytree-shell.bat"
     WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" cmd.exe /c C:\\rustytree-shell.bat &
   else
     WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" &
@@ -279,5 +288,5 @@ case "$cmd" in
   install) install_all ;;
   run) run_shell ;;
   stop) "$WINE_BUILD/server/wineserver" -k ;;
-  *) echo "usage: $0 [install|run|stop]"; exit 2 ;;
+  *) echo "usage: $0 [install|run [program.exe]|stop]"; exit 2 ;;
 esac
