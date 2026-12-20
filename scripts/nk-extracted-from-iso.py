@@ -76,7 +76,7 @@ def main() -> int:
     # WIM image 1 root holds Windows/...; extract each pinned path.
     dest = WORK / "wim-out"
     dest.mkdir(exist_ok=True)
-    paths = [ntfs for _, ntfs, _ in files]
+    paths = ["/" + ntfs for _, ntfs, _ in files]
     subprocess.run(["wimlib-imagex", "extract", str(wim), "1",
                     "--dest-dir", str(dest), "--no-acls", *paths],
                    check=True)
@@ -88,7 +88,8 @@ def main() -> int:
                     if str(h).endswith(ntfs.replace("/", os.sep))]
             src = hits[0] if hits else src
         if not src.exists():
-            sys.exit(f"nk-extract: missing in WIM: {ntfs}")
+            tree = sorted(str(h.relative_to(dest)) for h in dest.rglob("*"))[:40]
+            sys.exit(f"nk-extract: missing in WIM: {ntfs} dest-tree={tree}")
         if pin and sha256(src) != pin:
             sys.exit(f"nk-extract: hash mismatch {rel}")
         target = OUT / rel
