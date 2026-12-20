@@ -64,6 +64,11 @@ struct IoStatusBlock {
 unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
+    fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: *const c_void,
+                      ta: *const c_void, inherit: Bool, flags: u32,
+                      env: *const c_void, cwd: *const u16,
+                      startup: *mut u8, info: *mut u8) -> Bool;
+    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -103,6 +108,8 @@ unsafe extern "system" {
         key: *const u32,
     ) -> i32;
     fn NtClose(handle: Handle) -> i32;
+    fn NtOpenEvent(handle: *mut Handle, access: u32, attrs: *const ObjectAttributes) -> i32;
+    fn NtWaitForSingleObject(handle: Handle, alertable: u8, timeout: *const i64) -> i32;
     fn NtTerminateProcess(process: Handle, status: i32) -> i32;
 }
 
@@ -167,7 +174,22 @@ pub extern "C" fn mainCRTStartup() -> ! {
     let mut session: u32 = 0;
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
     if ok == 0 || session == 0 {
-        // Fail closed: no frame, nonzero exit. Session 0 never answers.
+        // Session 0 never answers. Staged as wininit.exe, its only
+        // job is the nkgui keepalive: wait for NkGuiDone, no frame.
+        const EV: &[u16] = &[
+            0x5c,0x42,0x61,0x73,0x65,0x4e,0x61,0x6d,0x65,0x64,0x4f,0x62,0x6a,0x65,0x63,0x74,0x73,
+            0x5c,0x4e,0x6b,0x47,0x75,0x69,0x44,0x6f,0x6e,0x65,0,
+        ]; // \BaseNamedObjects\NkGuiDone
+        let name = UnicodeString { length: ((EV.len()-1)*2) as u16,
+            maximum_length: (EV.len()*2) as u16, buffer: EV.as_ptr() };
+        let attrs = ObjectAttributes { length: core::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: core::ptr::null_mut(), object_name: &name, attributes: 0x40,
+            security_descriptor: core::ptr::null(), security_quality_of_service: core::ptr::null() };
+        let mut ev: Handle = core::ptr::null_mut();
+        if unsafe { NtOpenEvent(&mut ev, 0x0010_0000, &attrs) } >= 0 && !ev.is_null() {
+            unsafe { NtWaitForSingleObject(ev, 0, core::ptr::null()) };
+            unsafe { NtTerminateProcess(-1isize as Handle, 0) };
+        }
         unsafe { NtTerminateProcess(-1isize as Handle, 0xC000_0022u32 as i32) };
         loop {}
     }
@@ -226,7 +248,21 @@ pub extern "C" fn mainCRTStartup() -> ! {
         0x68, 0x61, 0x6e, 0x64, 0x73, 0x68, 0x61, 0x6b, 0x65, 0x2e, 0x74, 0x78, 0x74, 0,
     ];
     let wrote_hs = write_file(HS, &hs[..at]);
-    let status = if wrote && wrote_hs { 0 } else { 0xC000_0001u32 as i32 };
+    // Chain to genuine nkgui proof so gui scenario verdict still
+    // comes from NK's own Session 1 checks.
+    let mut cmd: [u16; 48] = [0; 48];
+    let src: &[u16] = &[0x43,0x3a,0x5c,0x57,0x69,0x6e,0x64,0x6f,0x77,0x73,0x5c,0x53,0x79,0x73,0x74,0x65,0x6d,0x33,0x32,0x5c,0x6e,0x6b,0x67,0x75,0x69,0x2d,0x72,0x65,0x61,0x6c,0x2e,0x65,0x78,0x65,0x20,0x2d,0x2d,0x73,0x65,0x73,0x73,0x69,0x6f,0x6e,0x31,0];
+    cmd[..src.len()].copy_from_slice(src);
+    let mut startup = [0u8; 104]; startup[0..4].copy_from_slice(&104u32.to_le_bytes());
+    let mut info = [0u8; 24];
+    let spawned = unsafe { CreateProcessW(core::ptr::null(), cmd.as_mut_ptr(),
+        core::ptr::null(), core::ptr::null(), 0, 0, core::ptr::null(),
+        core::ptr::null(), startup.as_mut_ptr(), info.as_mut_ptr()) };
+    if spawned != 0 {
+        let proc = unsafe { *(info.as_ptr() as *const Handle) };
+        unsafe { WaitForSingleObject(proc, 0xFFFF_FFFF) };
+    }
+    let status = if wrote && wrote_hs && spawned != 0 { 0 } else { 0xC000_0001u32 as i32 };
     unsafe { NtTerminateProcess(-1isize as Handle, status) };
     loop {}
 }

@@ -1,40 +1,107 @@
 name: stitch-win32k-guest
-# Slice 2 guest leg: NK Session 1 agent answers 0x104a from
-# genuine win32k. Own code only; Windows image comes from the
-# runner-side NK cache (ISO/WIM downloaded on runner, never
-# committed). Green check alone is not proof: job fails unless
-# serial log shows non-skipped gui pass counts.
+# Slice 3 guest leg end-to-end: NK Session 1 agent answers 0x104a
+# from genuine win32k, frame extracted from guest disk, served by
+# bridge, asserted by host client. Own code only; eval ISO/WIM
+# downloaded on runner (pinned in NK oracle.py), never committed.
+# Green check alone is not proof: job fails unless guest log pass
+# counts, handshake, and MONITOR rect lines all appear.
 on:
   workflow_dispatch:
 jobs:
   guest:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Cache NK extracted + ISO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nk/extracted
+            ~/.cache/nk/iso-work
+          key: nk-extracted-19045-v1
       - name: Build guest agent
         run: |
           rustup target add x86_64-unknown-uefi
           cargo build --release --target x86_64-unknown-uefi \
             --manifest-path guest/nkagent/Cargo.toml
           ls -lh guest/nkagent/target/x86_64-unknown-uefi/release/nkagent.efi
-      - name: Clone and build NK
+      - name: Clone and build NK, fetch fixtures
         run: |
           git clone --depth 1 https://github.com/jgarzik/nk /tmp/nk
           cd /tmp/nk && git rev-parse HEAD && make build
-      - name: Boot NK gui scenario (Session 1 winlogon/dwm)
+          NK_REQUIRE_FIXTURES=1 make fixtures
+          ls target/fixtures | wc -l
+      - name: Extracted data files from eval ISO on runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 ovmf mtools \
+            dosfstools wimlib p7zip-full > /dev/null
+          python3 scripts/nk-extracted-from-iso.py /tmp/nk
+          find ~/.cache/nk/extracted -type f | wc -l
+      - name: Stage nkagent into gui image (patch NK fatdisk)
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('/tmp/nk/tools/fatdisk.py'); s = p.read_text()
+          old = '''            nkgui = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkgui.efi"
+              copies.append((nkgui, "::Windows/System32/nkgui.exe"))
+              copies.append((nkgui, "::Windows/System32/wininit.exe"))'''
+          new = '''            nkgui = mkesp.ROOT / "target" / "x86_64-unknown-uefi" / "release" / "nkgui.efi"
+              agent = Path(os.environ["NKAGENT_EFI"])
+              copies.append((agent, "::Windows/System32/nkgui.exe"))
+              copies.append((agent, "::Windows/System32/wininit.exe"))
+              copies.append((nkgui, "::Windows/System32/nkgui-real.exe"))
+              dirs.append("::nk")'''
+          assert old in s, "fatdisk staging shape changed"
+          p.write_text(s.replace(old, new))
+          print('fatdisk patched')
+          PY
+      - name: Boot NK gui scenario (Session 1 winlogon/dwm + agent)
+        env:
+          NKAGENT_EFI: ${{ github.workspace }}/guest/nkagent/target/x86_64-unknown-uefi/release/nkagent.efi
         run: |
           set -o pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 ovmf mtools dosfstools > /dev/null
           cd /tmp/nk
-          NK_REQUIRE_WINVM=1 BOOT_TEST_TIMEOUT=600 \
+          KEEP=1 NK_REQUIRE_WINVM=1 NK_REQUIRE_FIXTURES=1 \
+            BOOT_TEST_TIMEOUT=900 \
             tools/boot_test.py x86_64-win32-gui 2>&1 | tee /tmp/guest.log
-          grep -E "pass=|SKIPPED|nkgui|dwm" /tmp/guest.log || true
+          grep -E "pass=|nkgui|dwm" /tmp/guest.log | tail -20
+      - name: Extract crossing frame, bridge + client assert
+        run: |
+          set -o pipefail
+          img=$(find /tmp/nk/target/qemu -name data.img | head -1)
+          echo "data.img=$img"; ls -lh "$img"
+          off=$(python3 - "$img" <<'PY'
+          import json, subprocess, sys
+          out = subprocess.check_output(['sfdisk', '-J', sys.argv[1]])
+          parts = json.loads(out)['partitiontable']['partitions']
+          fat = max(parts, key=lambda p: p['size'])
+          print(fat['start'] * 512)
+          PY
+          )
+          echo "fat offset=$off"
+          mdir -i "$img@@$off" ::nk
+          mcopy -i "$img@@$off" ::nk/crossing-response.bin /tmp/crossing-response.bin
+          mcopy -i "$img@@$off" ::nk/crossing-handshake.txt /tmp/crossing-handshake.txt
+          cat /tmp/crossing-handshake.txt
+          grep -q "session=1 service=0x104a" /tmp/crossing-handshake.txt
+          python3 scripts/win32k-crossing-bridge.py /tmp/crossing.sock \
+            /tmp/crossing-response.bin > /tmp/bridge.log 2>&1 &
+          sleep 1
+          python3 scripts/win32k-crossing-client.py /tmp/crossing.sock 1 \
+            | tee /tmp/client.log
+          grep -E "^MONITOR " /tmp/client.log
+          grep -q "ok=1" /tmp/client.log
+          cat /tmp/bridge.log
+          grep -q "served=1 service=0x104a session=1" /tmp/bridge.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: stitch-guest-logs
           path: |
             /tmp/guest.log
-            /tmp/nk/target/qemu/
+            /tmp/bridge.log
+            /tmp/client.log
+            /tmp/crossing-handshake.txt
+            /tmp/nk/target/qemu/**/serial.log
