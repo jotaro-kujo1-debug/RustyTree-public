@@ -62,8 +62,12 @@ fi
 # DLL generated from LiberNT advapi32 exports + honest stub.
 if [ ! -f sysroot/c/Windows/system32/advapi32_real.dll ]; then
   mkdir -p shim
+  # Parse only [Ordinal/Name Pointer] Table. Export Address Table
+  # lines contain +base[ N], which old sed turned into bogus
+  # +base[ exports and broke Fedora MinGW ld (2026-12-20).
   x86_64-w64-mingw32-objdump -p sysroot/c/Windows/system32/advapi32.dll \
-    | sed -n 's/.*\[ *[0-9]*\] \([A-Za-z0-9_]*\).*/\1/p' > shim/exports.txt
+    | awk '/\[Ordinal\/Name Pointer\] Table/{f=1;next} f&&/^\t\[/{print $NF}' \
+    > shim/exports.txt
   { echo "LIBRARY advapi32"; echo EXPORTS
     sed 's/.*/  &=advapi32_real.&/' shim/exports.txt
     echo "  InitiateShutdownW"; } > shim/advapi32.def
