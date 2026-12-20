@@ -277,7 +277,10 @@ PYEOF
       fi
       if [ -n "$prog" ]; then
         winpath="Z:$(printf '%s' "$prog" | sed 's|/|\\\\|g')"
-        printf 'start "" "%s"\r\n' "$winpath"
+        windir="Z:$(dirname "$prog" | sed 's|/|\\\\|g')"
+        # Games load data relative to cwd; starting from C:\\
+        # made e.g. Baseball Stars exit silently (2026-12-19).
+        printf 'cd /d "%s"\r\nstart "" "%s"\r\n' "$windir" "$winpath"
       fi
     } > "$WINEPREFIX/drive_c/rustytree-shell.bat"
     WINEDEBUG=${WINEDEBUG:-err+all} "$WINE" explorer "/desktop=shell,$size" cmd.exe /c C:\\rustytree-shell.bat &

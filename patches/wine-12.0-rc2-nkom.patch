@@ -1991,10 +1991,32 @@ index d2a6d5700d49b5656accecdffef1064ca25e4a18..cea743594502ea26d0b9dfe9bfe8f95d
      wcmd[0] = '\0';
      retval = SHELL_FindExecutable(sei_tmp.lpDirectory, lpFile, sei_tmp.lpVerb, wcmd, wcmdLen, wszKeyname, &env, sei_tmp.lpIDList, sei_tmp.lpParameters);
 diff --git a/dlls/shell32/shlview.c b/dlls/shell32/shlview.c
-index af0978715b74aa5f66892bf7c436e305abb28fcd..8c0b21a8c240cebdcaf15683f50f67eb5a04aa60 100644
+index af0978715b74aa5f66892bf7c436e305abb28fcd..ed29848141d27e8243a6277c578be1163bc53786 100644
 --- a/dlls/shell32/shlview.c
 +++ b/dlls/shell32/shlview.c
-@@ -435,9 +435,13 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
+@@ -364,6 +364,12 @@ static LRESULT CALLBACK listview_subclass_proc(HWND hwnd, UINT msg, WPARAM wPara
+         return CallWindowProcW(orig_proc, hwnd, msg, wParam, lParam);
+     }
+ 
++    /* WM_CONTEXTMENU lands on the listview child; DefView parent
++     * owns ShellView_DoContextMenu. Forward or right-click is
++     * dead (desktop icons, Mikal PC 2026-12-19). */
++    if (msg == WM_CONTEXTMENU)
++        return SendMessageW(GetParent(hwnd), msg, wParam, lParam);
++
+     ret = CallWindowProcW(orig_proc, hwnd, msg, wParam, lParam);
+ 
+     /* Select all on Ctrl-A */
+@@ -395,7 +401,7 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
+ 	TRACE("%p\n",This);
+ 
+ 	dwStyle = WS_TABSTOP | WS_VISIBLE | WS_CHILDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN |
+-		  LVS_SHAREIMAGELISTS | LVS_EDITLABELS | LVS_ALIGNLEFT | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS;
++		  LVS_SHAREIMAGELISTS | LVS_EDITLABELS | LVS_ALIGNLEFT | LVS_SHOWSELALWAYS;
+         dwExStyle = WS_EX_CLIENTEDGE;
+ 
+         dwStyle |= ViewModeToListStyle(This->FolderSettings.ViewMode);
+@@ -435,9 +441,13 @@ static BOOL ShellView_CreateList (IShellViewImpl * This)
             if (0)
               SendMessageW(This->hWndList, LVM_SETTEXTBKCOLOR, 0, CLR_NONE);
             else
@@ -2009,6 +2031,31 @@ index af0978715b74aa5f66892bf7c436e305abb28fcd..8c0b21a8c240cebdcaf15683f50f67eb
          }
  
          /*  UpdateShellSettings(); */
+@@ -1011,7 +1021,7 @@ static HRESULT ShellView_OpenSelectedItems(IShellViewImpl * This)
+ 	  attribs = SFGAO_FOLDER;
+ 	  hr = IShellFolder_GetAttributesOf(This->pSFParent, 1, &pidl, &attribs);
+ 
+-	  if (SUCCEEDED(hr) && ! (attribs & SFGAO_FOLDER))
++	  if (SUCCEEDED(hr)) /* folders/virtual icons open too, desktop */
+ 	  {
+ 	    SHELLEXECUTEINFOW shexinfo;
+ 
+@@ -1540,6 +1550,15 @@ static LRESULT ShellView_OnNotify(IShellViewImpl * This, UINT CtlID, LPNMHDR lpn
+ 	          {
+ 	            DWORD dwEffect2;
+ 		    DoDragDrop(pda, pds, dwEffect, &dwEffect2);
++            if (This->FolderSettings.fFlags & FWF_DESKTOP)
++            {
++              POINT pt; RECT rc; int idx = -1;
++              GetCursorPos(&pt); ScreenToClient(This->hWndList, &pt);
++              GetClientRect(This->hWndList, &rc);
++              if (PtInRect(&rc, pt))
++                while ((idx = SendMessageW(This->hWndList, LVM_GETNEXTITEM, idx, MAKELPARAM(LVNI_SELECTED, 0))) >= 0)
++                  SendMessageW(This->hWndList, LVM_SETITEMPOSITION, idx, MAKELPARAM(max(pt.x-16,0), max(pt.y-16,0)));
++            }
+ 		  }
+ 	          IDataObject_Release(pda);
+ 	      }
 diff --git a/dlls/shell32/shlview_cmenu.c b/dlls/shell32/shlview_cmenu.c
 index e5795471c018ad4ea17cfe48411537cf83930201..313e4872f853ceac6b93643cca97b40bf0f88e8b 100644
 --- a/dlls/shell32/shlview_cmenu.c
@@ -2122,8 +2169,141 @@ index e5795471c018ad4ea17cfe48411537cf83930201..313e4872f853ceac6b93643cca97b40b
              DoDelete(This);
          else if (strcmp(lpcmi->lpVerb,"copy")==0)
              do_copy(This, lpcmi->hwnd, DROPEFFECT_COPY | DROPEFFECT_LINK);
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index f974ccbeb404fd4f155fe60529d4b7258bfc05f7..18d145f3c38408f272db20a5231650a67821b6e8 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -37,6 +37,95 @@
+ #include "immdev.h"
+ #include "wine/debug.h"
+ 
++/* RustyTree stitch: live crossing client (env-gated).
++ * RUSTYTREE_WIN32K_CROSSING_CREATE=1 enables create/destroy/
++ * post/get crossing; transport unix datagram
++ * RUSTYTREE_WIN32K_CROSSING_SOCK or TCP length-prefixed
++ * RUSTYTREE_WIN32K_CROSSING_TCP=127.0.0.1:PORT (live bridge).
++ * Fail closed when enabled: no silent Wine answer. */
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++static int rt_crossing_enabled(void)
++{
++    const char *e = getenv( "RUSTYTREE_WIN32K_CROSSING_CREATE" );
++    return e && e[0] == '1';
++}
++static int rt_crossing_request( unsigned int service, unsigned long long *args,
++                                int nargs, unsigned long long *values, int max_values )
++{
++    unsigned char frame[24 + 12 + 8 * 8], resp[4096];
++    const char *tcp = getenv( "RUSTYTREE_WIN32K_CROSSING_TCP" );
++    const char *path = getenv( "RUSTYTREE_WIN32K_CROSSING_SOCK" );
++    int fd, n, i, count;
++    memset( frame, 0, sizeof(frame) );
++    memcpy( frame, "NKVC", 4 ); frame[4] = 1; frame[6] = 5; frame[9] = 1;
++    frame[12] = 1;
++    *(unsigned int *)(frame + 20) = 12 + nargs * 8;
++    *(unsigned int *)(frame + 24) = service;
++    frame[28] = 1; /* session 1, never 0 */
++    *(unsigned int *)(frame + 32) = nargs;
++    for (i = 0; i < nargs; i++) *(unsigned long long *)(frame + 36 + i * 8) = args[i];
++    if (tcp && *tcp)
++    {
++        struct sockaddr_in addr; unsigned int len = 24 + 12 + nargs * 8, rlen;
++        char host[64]; int port = 0;
++        if (sscanf( tcp, "%63[^:]:%d", host, &port ) != 2) return -1;
++        fd = socket( AF_INET, SOCK_STREAM, 0 ); if (fd < 0) return -1;
++        memset( &addr, 0, sizeof(addr) );
++        addr.sin_family = AF_INET; addr.sin_port = htons( port );
++        addr.sin_addr.s_addr = inet_addr( host );
++        if (connect( fd, (struct sockaddr *)&addr, sizeof(addr) ) < 0) { close(fd); return -1; }
++        if (write( fd, &len, 4 ) != 4 || write( fd, frame, len ) != (int)len) { close(fd); return -1; }
++        if (read( fd, &rlen, 4 ) != 4 || rlen > sizeof(resp)) { close(fd); return -1; }
++        n = 0; while (n < (int)rlen) { int r = read( fd, resp + n, rlen - n ); if (r <= 0) break; n += r; }
++        close( fd );
++        if (n != (int)rlen) return -1;
++    }
++    else if (path && *path)
++    {
++        struct sockaddr_un addr, self; struct timeval tv;
++        fd = socket( AF_UNIX, SOCK_DGRAM, 0 ); if (fd < 0) return -1;
++        memset( &self, 0, sizeof(self) ); self.sun_family = AF_UNIX;
++        snprintf( self.sun_path, sizeof(self.sun_path), "/tmp/rt-cross-%d-%u.sock", (int)getpid(), service );
++        unlink( self.sun_path );
++        if (bind( fd, (struct sockaddr *)&self, sizeof(self) ) < 0) { close(fd); return -1; }
++        tv.tv_sec = 5; tv.tv_usec = 0;
++        setsockopt( fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv) );
++        memset( &addr, 0, sizeof(addr) ); addr.sun_family = AF_UNIX;
++        if (strlen( path ) >= sizeof(addr.sun_path)) { close(fd); return -1; }
++        strcpy( addr.sun_path, path );
++        if (sendto( fd, frame, 24 + 12 + nargs * 8, 0, (struct sockaddr *)&addr, sizeof(addr) ) < 0)
++        { close(fd); return -1; }
++        n = recv( fd, resp, sizeof(resp), 0 ); close( fd );
++        if (n < 36) return -1;
++    }
++    else return -1;
++    if (memcmp( resp, "NKVC", 4 ) || resp[6] != 5 || resp[8] != 1 || resp[9] != 1) return -1;
++    count = *(unsigned int *)(resp + 32);
++    if (count > max_values || n < 36 + count * 8) return -1;
++    for (i = 0; i < count; i++) values[i] = *(unsigned long long *)(resp + 36 + i * 8);
++    return count;
++}
++static void rt_crossed_hwnd_write( unsigned long long hwnd )
++{
++    char path[128]; FILE *f;
++    snprintf( path, sizeof(path), "/tmp/rt-crossed-hwnd-%d", (int)getpid() );
++    f = fopen( path, "w" ); if (f) { fprintf( f, "%llu", hwnd ); fclose( f ); }
++}
++static unsigned long long rt_crossed_hwnd_read(void)
++{
++    char path[128]; FILE *f; unsigned long long hwnd = 0;
++    snprintf( path, sizeof(path), "/tmp/rt-crossed-hwnd-%d", (int)getpid() );
++    f = fopen( path, "r" ); if (f) { if (fscanf( f, "%llu", &hwnd ) != 1) hwnd = 0; fclose( f ); }
++    return hwnd;
++}
++
+ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+@@ -3636,6 +3725,17 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
+  */
+ BOOL WINAPI NtUserGetMessage( MSG *msg, HWND hwnd, UINT first, UINT last )
+ {
++    if (rt_crossing_enabled() && hwnd && (unsigned long long)(ULONG_PTR)hwnd == rt_crossed_hwnd_read())
++    {
++        unsigned long long args[1] = { (unsigned long long)(ULONG_PTR)hwnd };
++        unsigned long long values[8];
++        int n = rt_crossing_request( 0x1006, args, 1, values, 8 );
++        if (n != 7 || values[0] != args[0] || !values[1] || !values[2]) return FALSE;
++        memset( msg, 0, sizeof(*msg) );
++        msg->hwnd = hwnd; msg->message = (UINT)values[3];
++        msg->wParam = (WPARAM)values[4]; msg->lParam = (LPARAM)values[5];
++        return TRUE;
++    }
+     struct peek_message_filter filter = {.hwnd = hwnd, .first = first, .last = last};
+     HANDLE server_queue = get_server_queue_handle();
+     unsigned int mask = QS_POSTMESSAGE | QS_SENDMESSAGE;  /* Always selected */
+@@ -4734,6 +4834,14 @@ static BOOL send_message_callback( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
+  */
+ BOOL WINAPI NtUserPostMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
++    if (rt_crossing_enabled() && hwnd && (unsigned long long)(ULONG_PTR)hwnd == rt_crossed_hwnd_read())
++    {
++        unsigned long long args[4] = { (unsigned long long)(ULONG_PTR)hwnd, msg,
++                                       (unsigned long long)wparam, (unsigned long long)lparam };
++        unsigned long long values[8];
++        int n = rt_crossing_request( 0x100f, args, 4, values, 8 );
++        return n == 7 && values[0] == args[0] && values[1] && values[3] == msg;
++    }
+     struct send_message_info info;
+ 
+     if (is_pointer_message( msg, wparam ))
 diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
-index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..ea664fe60838fe176f46f2f3289d726b761cf85e 100644
+index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..d639620079fbe5917352e1f848a8e89dec27f5aa 100644
 --- a/dlls/win32u/sysparams.c
 +++ b/dlls/win32u/sysparams.c
 @@ -26,6 +26,11 @@
@@ -2138,10 +2318,99 @@ index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..ea664fe60838fe176f46f2f3289d726b
  
  #include "ntstatus.h"
  #include "ntgdi_private.h"
-@@ -4703,11 +4708,137 @@ static BOOL should_enumerate_monitor( struct monitor *monitor, const POINT *orig
+@@ -4703,11 +4708,257 @@ static BOOL should_enumerate_monitor( struct monitor *monitor, const POINT *orig
      return intersect_rect( rect, rect, limit );
  }
  
++/* RustyTree stitch: live crossing client (env-gated).
++ * RUSTYTREE_WIN32K_CROSSING_CREATE=1 enables create/destroy/
++ * post/get crossing; transport unix datagram
++ * RUSTYTREE_WIN32K_CROSSING_SOCK or TCP length-prefixed
++ * RUSTYTREE_WIN32K_CROSSING_TCP=127.0.0.1:PORT (live bridge).
++ * Fail closed when enabled: no silent Wine answer. */
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++static int rt_crossing_enabled(void)
++{
++    const char *e = getenv( "RUSTYTREE_WIN32K_CROSSING_CREATE" );
++    return e && e[0] == '1';
++}
++static int rt_crossing_request( unsigned int service, unsigned long long *args,
++                                int nargs, unsigned long long *values, int max_values )
++{
++    unsigned char frame[24 + 12 + 8 * 8], resp[4096];
++    const char *tcp = getenv( "RUSTYTREE_WIN32K_CROSSING_TCP" );
++    const char *path = getenv( "RUSTYTREE_WIN32K_CROSSING_SOCK" );
++    int fd, n, i, count;
++    memset( frame, 0, sizeof(frame) );
++    memcpy( frame, "NKVC", 4 ); frame[4] = 1; frame[6] = 5; frame[9] = 1;
++    frame[12] = 1;
++    *(unsigned int *)(frame + 20) = 12 + nargs * 8;
++    *(unsigned int *)(frame + 24) = service;
++    frame[28] = 1; /* session 1, never 0 */
++    *(unsigned int *)(frame + 32) = nargs;
++    for (i = 0; i < nargs; i++) *(unsigned long long *)(frame + 36 + i * 8) = args[i];
++    if (tcp && *tcp)
++    {
++        struct sockaddr_in addr; unsigned int len = 24 + 12 + nargs * 8, rlen;
++        char host[64]; int port = 0;
++        if (sscanf( tcp, "%63[^:]:%d", host, &port ) != 2) return -1;
++        fd = socket( AF_INET, SOCK_STREAM, 0 ); if (fd < 0) return -1;
++        memset( &addr, 0, sizeof(addr) );
++        addr.sin_family = AF_INET; addr.sin_port = htons( port );
++        addr.sin_addr.s_addr = inet_addr( host );
++        if (connect( fd, (struct sockaddr *)&addr, sizeof(addr) ) < 0) { close(fd); return -1; }
++        if (write( fd, &len, 4 ) != 4 || write( fd, frame, len ) != (int)len) { close(fd); return -1; }
++        if (read( fd, &rlen, 4 ) != 4 || rlen > sizeof(resp)) { close(fd); return -1; }
++        n = 0; while (n < (int)rlen) { int r = read( fd, resp + n, rlen - n ); if (r <= 0) break; n += r; }
++        close( fd );
++        if (n != (int)rlen) return -1;
++    }
++    else if (path && *path)
++    {
++        struct sockaddr_un addr, self; struct timeval tv;
++        fd = socket( AF_UNIX, SOCK_DGRAM, 0 ); if (fd < 0) return -1;
++        memset( &self, 0, sizeof(self) ); self.sun_family = AF_UNIX;
++        snprintf( self.sun_path, sizeof(self.sun_path), "/tmp/rt-cross-%d-%u.sock", (int)getpid(), service );
++        unlink( self.sun_path );
++        if (bind( fd, (struct sockaddr *)&self, sizeof(self) ) < 0) { close(fd); return -1; }
++        tv.tv_sec = 5; tv.tv_usec = 0;
++        setsockopt( fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv) );
++        memset( &addr, 0, sizeof(addr) ); addr.sun_family = AF_UNIX;
++        if (strlen( path ) >= sizeof(addr.sun_path)) { close(fd); return -1; }
++        strcpy( addr.sun_path, path );
++        if (sendto( fd, frame, 24 + 12 + nargs * 8, 0, (struct sockaddr *)&addr, sizeof(addr) ) < 0)
++        { close(fd); return -1; }
++        n = recv( fd, resp, sizeof(resp), 0 ); close( fd );
++        if (n < 36) return -1;
++    }
++    else return -1;
++    if (memcmp( resp, "NKVC", 4 ) || resp[6] != 5 || resp[8] != 1 || resp[9] != 1) return -1;
++    count = *(unsigned int *)(resp + 32);
++    if (count > max_values || n < 36 + count * 8) return -1;
++    for (i = 0; i < count; i++) values[i] = *(unsigned long long *)(resp + 36 + i * 8);
++    return count;
++}
++static void rt_crossed_hwnd_write( unsigned long long hwnd )
++{
++    char path[128]; FILE *f;
++    snprintf( path, sizeof(path), "/tmp/rt-crossed-hwnd-%d", (int)getpid() );
++    f = fopen( path, "w" ); if (f) { fprintf( f, "%llu", hwnd ); fclose( f ); }
++}
++static unsigned long long rt_crossed_hwnd_read(void)
++{
++    char path[128]; FILE *f; unsigned long long hwnd = 0;
++    snprintf( path, sizeof(path), "/tmp/rt-crossed-hwnd-%d", (int)getpid() );
++    f = fopen( path, "r" ); if (f) { if (fscanf( f, "%llu", &hwnd ) != 1) hwnd = 0; fclose( f ); }
++    return hwnd;
++}
++
 +/* RustyTree stitch slice 6: clean route. If
 + * RUSTYTREE_WIN32K_CLEAN_MONITORS is set ("1920x1080+0+0,...",
 + * same geometry spec the Rust PAL DisplayMonitorsQuery parses),
@@ -2197,6 +2466,37 @@ index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..ea664fe60838fe176f46f2f3289d726b
 +static BOOL crossing_enum_display_monitors( MONITORENUMPROC proc, LPARAM lparam, BOOL *handled )
 +{
 +    const char *path = getenv( "RUSTYTREE_WIN32K_CROSSING_SOCK" );
++    const char *tcp = getenv( "RUSTYTREE_WIN32K_CROSSING_TCP" );
++    if (tcp && *tcp)
++    {
++        unsigned long long values[64];
++        int n = rt_crossing_request( 0x104a, NULL, 0, values, 64 );
++        int i, count;
++        *handled = TRUE;
++        if (n < 6) return FALSE;
++        count = (int)values[0];
++        if (count < 1 || n != 1 + count * 5) return FALSE;
++        for (i = 0; i < count; i++)
++        {
++            struct enum_display_monitor_params params;
++            void *ret_ptr; ULONG ret_len; NTSTATUS status; BOOL ret;
++            params.proc = proc;
++            params.monitor = (HMONITOR)(ULONG_PTR)(i + 1);
++            params.hdc = NULL;
++            params.rect.left = (LONG)(long long)values[1 + i * 5];
++            params.rect.top = (LONG)(long long)values[2 + i * 5];
++            params.rect.right = (LONG)(long long)values[3 + i * 5];
++            params.rect.bottom = (LONG)(long long)values[4 + i * 5];
++            params.lparam = lparam;
++            status = KeUserModeCallback( NtUserCallEnumDisplayMonitor, &params, sizeof(params),
++                                         &ret_ptr, &ret_len );
++            if (status || ret_len != sizeof(ret)) return FALSE;
++            ret = *(BOOL *)ret_ptr;
++            if (!ret) return FALSE;
++        }
++        return TRUE;
++    }
++
 +    unsigned char frame[24 + 12], resp[4096];
 +    struct sockaddr_un addr;
 +    int fd, n, i, count;
@@ -2276,6 +2576,145 @@ index a79d7adbaa2c72a52236890f1b29a0c4d1cb4ded..ea664fe60838fe176f46f2f3289d726b
      struct monitor_enum_info enum_buf[8], *enum_info = enum_buf;
      struct enum_display_monitor_params params;
      struct monitor *monitor;
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index b823cc23f564e3645db26c9e3c6abe11d7098555..dae393f5de1bb1993e5b84a2b159713ac7129c92 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -32,6 +32,95 @@
+ #include "wine/server.h"
+ #include "wine/debug.h"
+ 
++/* RustyTree stitch: live crossing client (env-gated).
++ * RUSTYTREE_WIN32K_CROSSING_CREATE=1 enables create/destroy/
++ * post/get crossing; transport unix datagram
++ * RUSTYTREE_WIN32K_CROSSING_SOCK or TCP length-prefixed
++ * RUSTYTREE_WIN32K_CROSSING_TCP=127.0.0.1:PORT (live bridge).
++ * Fail closed when enabled: no silent Wine answer. */
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++static int rt_crossing_enabled(void)
++{
++    const char *e = getenv( "RUSTYTREE_WIN32K_CROSSING_CREATE" );
++    return e && e[0] == '1';
++}
++static int rt_crossing_request( unsigned int service, unsigned long long *args,
++                                int nargs, unsigned long long *values, int max_values )
++{
++    unsigned char frame[24 + 12 + 8 * 8], resp[4096];
++    const char *tcp = getenv( "RUSTYTREE_WIN32K_CROSSING_TCP" );
++    const char *path = getenv( "RUSTYTREE_WIN32K_CROSSING_SOCK" );
++    int fd, n, i, count;
++    memset( frame, 0, sizeof(frame) );
++    memcpy( frame, "NKVC", 4 ); frame[4] = 1; frame[6] = 5; frame[9] = 1;
++    frame[12] = 1;
++    *(unsigned int *)(frame + 20) = 12 + nargs * 8;
++    *(unsigned int *)(frame + 24) = service;
++    frame[28] = 1; /* session 1, never 0 */
++    *(unsigned int *)(frame + 32) = nargs;
++    for (i = 0; i < nargs; i++) *(unsigned long long *)(frame + 36 + i * 8) = args[i];
++    if (tcp && *tcp)
++    {
++        struct sockaddr_in addr; unsigned int len = 24 + 12 + nargs * 8, rlen;
++        char host[64]; int port = 0;
++        if (sscanf( tcp, "%63[^:]:%d", host, &port ) != 2) return -1;
++        fd = socket( AF_INET, SOCK_STREAM, 0 ); if (fd < 0) return -1;
++        memset( &addr, 0, sizeof(addr) );
++        addr.sin_family = AF_INET; addr.sin_port = htons( port );
++        addr.sin_addr.s_addr = inet_addr( host );
++        if (connect( fd, (struct sockaddr *)&addr, sizeof(addr) ) < 0) { close(fd); return -1; }
++        if (write( fd, &len, 4 ) != 4 || write( fd, frame, len ) != (int)len) { close(fd); return -1; }
++        if (read( fd, &rlen, 4 ) != 4 || rlen > sizeof(resp)) { close(fd); return -1; }
++        n = 0; while (n < (int)rlen) { int r = read( fd, resp + n, rlen - n ); if (r <= 0) break; n += r; }
++        close( fd );
++        if (n != (int)rlen) return -1;
++    }
++    else if (path && *path)
++    {
++        struct sockaddr_un addr, self; struct timeval tv;
++        fd = socket( AF_UNIX, SOCK_DGRAM, 0 ); if (fd < 0) return -1;
++        memset( &self, 0, sizeof(self) ); self.sun_family = AF_UNIX;
++        snprintf( self.sun_path, sizeof(self.sun_path), "/tmp/rt-cross-%d-%u.sock", (int)getpid(), service );
++        unlink( self.sun_path );
++        if (bind( fd, (struct sockaddr *)&self, sizeof(self) ) < 0) { close(fd); return -1; }
++        tv.tv_sec = 5; tv.tv_usec = 0;
++        setsockopt( fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv) );
++        memset( &addr, 0, sizeof(addr) ); addr.sun_family = AF_UNIX;
++        if (strlen( path ) >= sizeof(addr.sun_path)) { close(fd); return -1; }
++        strcpy( addr.sun_path, path );
++        if (sendto( fd, frame, 24 + 12 + nargs * 8, 0, (struct sockaddr *)&addr, sizeof(addr) ) < 0)
++        { close(fd); return -1; }
++        n = recv( fd, resp, sizeof(resp), 0 ); close( fd );
++        if (n < 36) return -1;
++    }
++    else return -1;
++    if (memcmp( resp, "NKVC", 4 ) || resp[6] != 5 || resp[8] != 1 || resp[9] != 1) return -1;
++    count = *(unsigned int *)(resp + 32);
++    if (count > max_values || n < 36 + count * 8) return -1;
++    for (i = 0; i < count; i++) values[i] = *(unsigned long long *)(resp + 36 + i * 8);
++    return count;
++}
++static void rt_crossed_hwnd_write( unsigned long long hwnd )
++{
++    char path[128]; FILE *f;
++    snprintf( path, sizeof(path), "/tmp/rt-crossed-hwnd-%d", (int)getpid() );
++    f = fopen( path, "w" ); if (f) { fprintf( f, "%llu", hwnd ); fclose( f ); }
++}
++static unsigned long long rt_crossed_hwnd_read(void)
++{
++    char path[128]; FILE *f; unsigned long long hwnd = 0;
++    snprintf( path, sizeof(path), "/tmp/rt-crossed-hwnd-%d", (int)getpid() );
++    f = fopen( path, "r" ); if (f) { if (fscanf( f, "%llu", &hwnd ) != 1) hwnd = 0; fclose( f ); }
++    return hwnd;
++}
++
+ WINE_DEFAULT_DEBUG_CHANNEL(win);
+ 
+ #define USER_HANDLE_TO_INDEX(hwnd) ((LOWORD(hwnd) - FIRST_USER_HANDLE) >> 1)
+@@ -5698,6 +5787,13 @@ static BOOL user_destroy_window( HWND hwnd, BOOL winevent )
+ 
+ BOOL WINAPI NtUserDestroyWindow( HWND hwnd )
+ {
++    if (rt_crossing_enabled() && (unsigned long long)(ULONG_PTR)hwnd == rt_crossed_hwnd_read())
++    {
++        unsigned long long args[1] = { (unsigned long long)(ULONG_PTR)hwnd };
++        unsigned long long values[8];
++        int n = rt_crossing_request( 0x109a, args, 1, values, 8 );
++        return n == 3 && values[0] == args[0] && values[1] && !values[2];
++    }
+     return user_destroy_window( hwnd, TRUE );
+ }
+ 
+@@ -5997,6 +6093,24 @@ HWND WINAPI NtUserCreateWindowEx( DWORD ex_style, UNICODE_STRING *class_name,
+            ex_style, debugstr_us(class_name), debugstr_us(version), debugstr_us(window_name), style, x, y, cx, cy,
+            parent, menu, class_instance, params, flags, instance, debugstr_w(class), ansi );
+ 
++    /* Probe window identity: STATIC class, 320x200 at 10,10.
++     * Window name does not survive user32->win32u as a usable
++     * UNICODE_STRING in this build (Length 0 observed), so the
++     * crossing gate keys on class+geometry, env-gated anyway. */
++    if (rt_crossing_enabled() && class_name && class_name->Buffer &&
++        class_name->Length == 12 &&
++        !memcmp( class_name->Buffer, "\x53\0\x54\0\x41\0\x54\0\x49\0\x43\0", 12 ) &&
++        x == 10 && y == 10 && cx == 320 && cy == 200)
++    {
++        unsigned long long values[8];
++        int n = rt_crossing_request( 0x1074, NULL, 0, values, 8 );
++        if (n == 6 && values[0] && values[1])
++        {
++            rt_crossed_hwnd_write( values[0] );
++            return (HWND)(ULONG_PTR)values[0];
++        }
++        return NULL;
++    }
+     cs.lpCreateParams = params;
+     cs.hInstance  = instance ? instance : class_instance;
+     cs.hMenu      = menu;
 diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
 index 68a40492a92d05338846f6bc5057359227b03ba4..200f7f7334a44cd3b9476082452b6d7a4d3836a0 100644
 --- a/include/wine/server_protocol.h
@@ -2433,18 +2872,19 @@ index 3ca8f7b6adc7f4635221623d3bdaec6f4f917298..7bf0419a3b0a0cecd67571457cd41e98
  HKCR,folder\shellnew,"Directory",,""
  HKCR,folder\shellnew,"ItemName",,"@%11%\shell32.dll,-142"
 diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
-index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa447bad4e 100644
+index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..dc6b4a5bf2ab9d7bca326c406817950c31a5b89c 100644
 --- a/programs/explorer/desktop.c
 +++ b/programs/explorer/desktop.c
-@@ -179,6 +179,7 @@ struct shellbrowserwindow
+@@ -179,6 +179,8 @@ struct shellbrowserwindow
      IServiceProvider IServiceProvider_iface;
      IShellBrowser IShellBrowser_iface;
      IShellView *view;
++    HWND hwnd;
 +    HWND view_hwnd;
  };
  
  static struct shellwindows shellwindows;
-@@ -205,7 +206,7 @@ static inline struct shellbrowserwindow *impl_from_IShellBrowser(IShellBrowser *
+@@ -205,7 +207,7 @@ static inline struct shellbrowserwindow *impl_from_IShellBrowser(IShellBrowser *
  }
  
  static void shellwindows_init(void);
@@ -2453,14 +2893,15 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
  
  static RECT get_icon_rect( unsigned int index )
  {
-@@ -800,13 +801,14 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -800,13 +802,15 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
          switch(wp & 0xfff0)
          {
          case SC_CLOSE:
 -            ExitWindows( 0, 0 );
-+            /* RustyTree shell: one click must not close the whole
-+             * virtual display (Mikal PC 2026-12-19). Stop is the
-+             * script's wineserver kill, not a window button. */
++            /* Guard only desktop itself. Alt+F4 to an app goes
++             * straight to that app's root window (win32u defwnd),
++             * never here; forwarding to foreground killed tray/
++             * explorer in proof. Eat SC_CLOSE, desktop stays. */
              return 0;
          }
          break;
@@ -2470,7 +2911,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
          return 0;
  
      case WM_SETCURSOR:
-@@ -816,7 +818,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -816,7 +820,16 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
          return HTCLIENT;
  
      case WM_ERASEBKGND:
@@ -2488,7 +2929,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
          return TRUE;
  
      case WM_SETTINGCHANGE:
-@@ -824,6 +835,17 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -824,6 +837,17 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
              SystemParametersInfoW( SPI_SETDESKWALLPAPER, 0, NULL, FALSE );
          return 0;
  
@@ -2506,7 +2947,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
      case WM_PARENTNOTIFY:
          handle_parent_notify( (HWND)lp, wp );
          return 0;
-@@ -842,7 +864,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
+@@ -842,7 +866,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
              BeginPaint( hwnd, &ps );
              if (!using_root)
              {
@@ -2515,7 +2956,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
                  draw_launchers( ps.hdc, ps.rcPaint );
              }
              EndPaint( hwnd, &ps );
-@@ -1316,7 +1338,7 @@ void manage_desktop( WCHAR *arg )
+@@ -1316,7 +1340,7 @@ void manage_desktop( WCHAR *arg )
          }
      }
  
@@ -2524,7 +2965,46 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
      shellwindows_init();
  
      /* Ideally we would set the window of an IShellView here, but we never
-@@ -2545,9 +2567,12 @@ static const IShellBrowserVtbl shellbrowservtbl = {
+@@ -2429,8 +2453,13 @@ static ULONG WINAPI shellbrowser_Release(IShellBrowser *iface)
+ 
+ static HRESULT WINAPI shellbrowser_GetWindow(IShellBrowser *iface, HWND *phwnd)
+ {
+-    FIXME("%p\n", phwnd);
+-    return E_NOTIMPL;
++    struct shellbrowserwindow *This = impl_from_IShellBrowser(iface);
++    /* RustyTree: desktop view parents itself to this window.
++     * E_NOTIMPL left hWndParent NULL, view never attached to
++     * desktop, icons painted (launchers) but clicks/drag dead
++     * (Mikal PC 2026-12-19). */
++    *phwnd = This->hwnd;
++    return This->hwnd ? S_OK : E_FAIL;
+ }
+ 
+ static HRESULT WINAPI shellbrowser_ContextSensitiveHelp(IShellBrowser *iface, BOOL mode)
+@@ -2479,8 +2508,20 @@ static HRESULT WINAPI shellbrowser_TranslateAcceleratorSB(IShellBrowser *iface,
+ 
+ static HRESULT WINAPI shellbrowser_BrowseObject(IShellBrowser *iface, LPCITEMIDLIST pidl, UINT flags)
+ {
+-    FIXME("%p %x\n", pidl, flags);
+-    return E_NOTIMPL;
++    struct shellbrowserwindow *This = impl_from_IShellBrowser(iface);
++    SHELLEXECUTEINFOW shex;
++    TRACE("%p %x\n", pidl, flags);
++    if (!pidl) return E_INVALIDARG;
++    /* Desktop has no navigation; opening a folder/virtual icon
++     * means a new Explorer window via shell execute verb open. */
++    memset(&shex, 0, sizeof(shex));
++    shex.cbSize = sizeof(shex);
++    shex.fMask = SEE_MASK_INVOKEIDLIST;
++    shex.hwnd = This->hwnd;
++    shex.lpVerb = L"open";
++    shex.nShow = SW_SHOWNORMAL;
++    shex.lpIDList = (void *)pidl;
++    return ShellExecuteExW(&shex) ? S_OK : E_FAIL;
+ }
+ 
+ static HRESULT WINAPI shellbrowser_GetViewStateStream(IShellBrowser *iface, DWORD mode, IStream **stream)
+@@ -2545,9 +2586,12 @@ static const IShellBrowserVtbl shellbrowservtbl = {
      shellbrowser_SetToolbarItems
  };
  
@@ -2538,7 +3018,7 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
  
      desktopshellbrowserwindow.IWebBrowser2_iface.lpVtbl = &webbrowser2vtbl;
      desktopshellbrowserwindow.IServiceProvider_iface.lpVtbl = &serviceprovidervtbl;
-@@ -2556,7 +2581,27 @@ static void desktopshellbrowserwindow_init(void)
+@@ -2556,7 +2600,36 @@ static void desktopshellbrowserwindow_init(void)
      if (FAILED(SHGetDesktopFolder(&folder)))
          return;
  
@@ -2553,15 +3033,24 @@ index ce70c5dd79dd41836deb5014c4fcf3d48b04f55d..29ff8211a14ba5f9e0f696cc7e2556fa
 +     * PaintDesktop surface with no icons. */
 +    if (!hwnd) return;
 +    fs.ViewMode = FVM_ICON;
-+    fs.fFlags = FWF_DESKTOP | FWF_AUTOARRANGE | FWF_NOCLIENTEDGE | FWF_NOSCROLL;
++    desktopshellbrowserwindow.hwnd = hwnd;
++    /* No FWF_AUTOARRANGE: icons must be pick-up-and-move-able. */
++    fs.fFlags = FWF_DESKTOP | FWF_NOCLIENTEDGE | FWF_NOSCROLL;
 +    GetClientRect( hwnd, &rect );
 +    if (SUCCEEDED(IShellView_CreateViewWindow( desktopshellbrowserwindow.view, NULL, &fs,
 +                                               &desktopshellbrowserwindow.IShellBrowser_iface,
 +                                               &rect, &view_hwnd )))
 +    {
 +        desktopshellbrowserwindow.view_hwnd = view_hwnd;
++        /* Real listview icons replace painted launchers; keeping
++         * both stacks two icon layers and launchers eat nothing
++         * but paint under the view. */
++        nb_launchers = 0;
 +        IShellView_UIActivate( desktopshellbrowserwindow.view, SVUIA_ACTIVATE_NOFOCUS );
 +        ShowWindow( view_hwnd, SW_SHOW );
++        SetWindowPos( view_hwnd, HWND_TOP, 0, 0, 0, 0,
++                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW );
++        EnableWindow( view_hwnd, TRUE );
 +        InvalidateRect( hwnd, NULL, TRUE );
 +    }
  }
@@ -2863,10 +3352,16 @@ literal 0
 HcmV?d00001
 
 diff --git a/programs/explorer/systray.c b/programs/explorer/systray.c
-index d662f2168e70954828c390f20e27c2ee95a0c073..f1c975e006c79e27d4f1f6e2684a495e175edf04 100644
+index d662f2168e70954828c390f20e27c2ee95a0c073..638f2c75e8e552e91ed5a059559cedcd536b8400 100644
 --- a/programs/explorer/systray.c
 +++ b/programs/explorer/systray.c
-@@ -149,6 +149,25 @@ static WNDCLASSEXW shell_traywnd_class =
+@@ -144,11 +144,30 @@ static BOOL delete_icon( struct icon *icon );
+ static WNDCLASSEXW shell_traywnd_class =
+ {
+     .cbSize = sizeof(WNDCLASSEXW),
+-    .style = CS_DBLCLKS | CS_HREDRAW,
++    .style = CS_DBLCLKS | CS_HREDRAW | CS_NOCLOSE,
+     .lpfnWndProc = shell_traywnd_proc,
      .hbrBackground = (HBRUSH)COLOR_WINDOW,
      .lpszClassName = L"Shell_TrayWnd",
  };
@@ -2885,7 +3380,7 @@ index d662f2168e70954828c390f20e27c2ee95a0c073..f1c975e006c79e27d4f1f6e2684a495e
 +static WNDCLASSEXW progman_class =
 +{
 +    .cbSize = sizeof(WNDCLASSEXW),
-+    .style = CS_DBLCLKS,
++    .style = CS_DBLCLKS | CS_NOCLOSE,
 +    .lpfnWndProc = progman_wndproc,
 +    .lpszClassName = L"Progman",
 +};
@@ -2941,7 +3436,7 @@ index d662f2168e70954828c390f20e27c2ee95a0c073..f1c975e006c79e27d4f1f6e2684a495e
 +        progman_class.hCursor = shell_traywnd_class.hCursor;
 +        if (RegisterClassExW( &progman_class ))
 +        {
-+            HWND progman = CreateWindowExW( WS_EX_NOACTIVATE, progman_class.lpszClassName,
++            HWND progman = CreateWindowExW( WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, progman_class.lpszClassName,
 +                                            L"Program Manager", WS_POPUP | WS_VISIBLE,
 +                                            GetSystemMetrics( SM_XVIRTUALSCREEN ),
 +                                            GetSystemMetrics( SM_YVIRTUALSCREEN ),
