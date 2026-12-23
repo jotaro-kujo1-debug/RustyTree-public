@@ -9,3 +9,19 @@ Fedora note: default install root `/opt/SoftWindows2`; point
 `install_root` at your own install, set `binary_sha256` to your
 binary hash, run `python3 patch_layer.py config.json` for launch
 plan JSON. Test: `python3 test_patch_layer.py` PASS=3.
+
+## Patch seam (seam.py)
+
+RustyTree as patches that use that seam: guest shim (WI*) paired
+host thunk (WH*) per Win32 DLL — kernel32 WIKRNL32/WHKRNL32 to
+NK object/registry, user32 WIUSER32/WHUSER32 to win32k/window,
+gdi32 WIGDI32/WHGDI32 to KWin/Qt present, ntdll WINTDLL/WHNTDLL
+to NT syscall trap. Translator seam: guest call stops, host
+answers, guest resumes eax. Unknown DLL/bad call fail closed,
+guest not resumed, no zero placeholder, binary never patched.
+Reference shape only, own code. Test: `python3 test_seam.py` PASS=8.
+
+Base/install: none installed on PC. Reference binaries are
+MIPS/SPARC/PowerPC and do not run on x86_64 Fedora base; they
+are seam reference only. Actual open translator piece in tree
+is TWIN intp32 (lx-services/wabi-twin).
