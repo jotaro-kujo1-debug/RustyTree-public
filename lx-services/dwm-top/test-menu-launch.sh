@@ -1727,6 +1727,298 @@ leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mappi
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after start-pinned legs (no marker)"
 leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (start-pinned regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after start-pinned legs (no marker)"
+
+# 110+ Recent items discovery: per-user Recent folder
+# Users\<user>\AppData\Roaming\Microsoft\Windows\Recent
+# (flat .lnk only, no all-users/Public source) discovered
+# most-recent-first by .lnk mtime, rendered as RECENT rows
+# in a panel above the Programs submenu by the presenter,
+# selected row launches through the same fenced .lnk path,
+# no menu-apps.conf consulted. Relevance: UE-V + NK arms +
+# Wine Mono + fences, one root/session/shell/profile; a
+# real Windows Start Menu shows Recent items from the
+# profile's Recent folder, and without it the shell cannot
+# reopen recently used apps/documents like Windows.
+REC="$ROOT/Users/mikal/AppData/Roaming/Microsoft/Windows/Recent"
+mkdir -p "$REC/SubFolder"
+write_lnk "$REC/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/rec-user "two words"' 'C:\Users' 7
+write_lnk "$REC/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/rec-zebra' __NONE__ 1
+write_lnk "$REC/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/rec-alpha' __NONE__ 1
+write_lnk "$REC/Aaron.lnk" 'C:\Windows\System32\rt-settings.exe' '/rec-aaron' __NONE__ 1
+write_lnk "$REC/Beta.lnk" 'C:\Windows\System32\rt-settings.exe' '/rec-beta' __NONE__ 1
+write_lnk "$REC/SubFolder/Inner.lnk" 'C:\Windows\System32\rt-settings.exe' '/inner' __NONE__ 1
+echo not-a-shortcut > "$REC/notes.txt"
+ln -s "$TMP/outside.lnk" "$REC/Escape.lnk"
+write_lnk "$REC/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$REC/Back\\Slash.lnk" 'C:\Windows\System32\rt-settings.exe' '/backslash' __NONE__ 1
+write_lnk "$REC/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+# mtimes prove the order: Shared newest, Aaron/Beta tied
+# (name tiebreak Aaron first), Alpha, Zebra oldest. Name
+# sort would give Aaron/Alpha/Beta/Shared/Zebra instead.
+touch -d @1700000300 "$REC/Shared.lnk"
+touch -d @1700000200 "$REC/Beta.lnk" "$REC/Aaron.lnk"
+touch -d @1700000100 "$REC/Alpha.lnk"
+touch -d @1700000050 "$REC/Zebra.lnk"
+
+# 110 flat list exact most-recent-first: notes.txt ignored,
+# subfolder + symlink + control + backslash + 170-byte
+# names excluded skipped=5
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-recent 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "Shared
+Aaron
+Beta
+Alpha
+Zebra
+menu-launch status=recent-listed count=5 skipped=5 spawned=0" ]
+ok $? "list-recent flat exact mtime-desc count=5 skipped=5 (tie Aaron<Beta, subfolder/non-lnk/symlink/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-recent spawned nothing (no marker)"
+
+# 111 discovered Shared (most recent) launches its
+# shortcut: args/Start-in/Run from the .lnk, CLI appends,
+# exit 7 reaped, no conf
+prog --recent-item Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched recent='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "recent-item Shared launched profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/rec-user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "recent-item Shared child exact: cwd=Start-in RT_SHOW=minimized argv shortcut+CLI (marker)"
+
+# 112 case + .lnk suffix normalize to the same entry
+prog --recent-item 'SHARED.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched recent='Shared'" \
+  && grep -q '^argv1=/rec-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "recent-item SHARED.lnk normalized, launched (marker)"
+
+# 113 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder excluded
+prog --recent-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-recent-item recent='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown recent item unknown-recent-item rc=2 no spawn"
+prog --recent-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-recent-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator recent name bad-recent-name bad-component rc=2 no spawn"
+prog --recent-item '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-recent-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot recent name bad-recent-name escapes-root rc=2 no spawn"
+prog --recent-item 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-recent-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive recent name bad-recent-name absolute rc=2 no spawn"
+prog --recent-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-recent-item recent='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk recent item unknown-recent-item rc=2 no spawn (never followed)"
+prog --recent-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-recent-item recent='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .lnk recent item unknown-recent-item rc=2 no spawn (flat, not descended)"
+
+# 114 bad profile user / no create root refuse whole; unset
+# profile user = no source (per-user only), empty list exact
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-recent 2>&1); rc=$?
+echo "$out"
+out2=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-recent 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=recent-refused reason=bad-profile-user' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=recent-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER / no root recent-refused rc=2"
+out=$(env -u RT_PROFILE_USER RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-recent 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=recent-listed count=0 skipped=0 spawned=0" ]
+ok $? "unset RT_PROFILE_USER list-recent empty count=0 (per-user source only)"
+
+# 115 entry cap exact: 5 candidates + 257 = 262 > 256
+# refuses whole, no entries printed, never truncation
+i=1; while [ $i -le 257 ]; do : > "$REC/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-recent 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=recent-refused reason=too-many-entries limit=256 discovered=262 skipped=5 spawned=0" ]
+ok $? "recent cap recent-refused too-many-entries discovered=262 no entries rc=2"
+rm -f "$REC"/Cap*.lnk
+
+# 116+ RECENT rows in the presenter: dwm_top queries the
+# real --list-recent discovery, renders rows in a panel
+# above the Programs submenu (pixel-checked vs
+# panel-suppressed compose, torn=0, menu geometry and
+# opens=4/closes=4 unchanged), scripted menu-open
+# selection launches that exact entry via --recent-item
+# -> fenced .lnk path.
+recleg() { # $1 scripted rendered-row index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_RECENT=1 RT_RECENT_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${REC_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${REC_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'recent|menu-launch|presenter|PASS|FAIL'
+}
+
+# 116 rendered Shared row (index 0, most recent) launches
+# exact; 5 entries, 4 rows fit, overflow=1 counted
+recleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "recent state=listed count=5 skipped=5 .*index=0 rendered=4 overflow=1 clipped=0 rec_px=[1-9][0-9]* rec_diff_px=[1-9][0-9]* rec_text_px=[1-9][0-9]* rec_restored_diff_px=0 selected='Shared'" \
+  && echo "$out" | grep -q "status=launched recent='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "recent rows rendered count=5 overflow=1, Shared row launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/rec-user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "recent Shared row child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 117 second row is Aaron (mtime tiebreak order rendered,
+# not name sort), launches exact
+recleg 1
+[ $rc = 0 ] && echo "$out" | grep -q "selected='Aaron'" \
+  && grep -q '^argv1=/rec-aaron$' "$MARKER"
+ok $? "recent row 1 is Aaron (mtime order), launched (marker)"
+
+# 118 empty discovery renders NO RECENT panel (diff/text
+# nonzero), spawns nothing
+REC_ROOT="$TMP/empty-root" recleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "recent state=listed count=0 .*rendered=0 overflow=0 .*rec_diff_px=[1-9][0-9]* rec_text_px=[1-9][0-9]* rec_restored_diff_px=0 selected='none'" \
+  && echo "$out" | grep -q 'recent_launch_skipped reason=recent-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "recent empty discovery renders NO RECENT, launch_skipped, no spawn"
+
+# 119 refused discovery renders REFUSED + reason, no spawn
+REC_USER='a/b' recleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "recent state=refused count=0 .*reason=bad-profile-user .*rec_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'recent_launch_skipped reason=recent-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "recent refused discovery rendered bad-profile-user, no spawn"
+
+# 120 scripted index past the rendered rows spawns nothing;
+# overflowed index 4 (Zebra, no rendered row) likewise
+recleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "recent state=listed count=5 .*index=99 rendered=4 overflow=1 .*selected='none'" \
+  && echo "$out" | grep -q 'recent_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "recent index 99 out-of-range rendered rows, no spawn"
+recleg 4
+[ $rc = 0 ] && echo "$out" | grep -q "count=5 .*index=4 rendered=4 overflow=1 .*selected='none'" \
+  && echo "$out" | grep -q 'recent_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "recent overflowed index 4 no rendered row, no spawn"
+
+# 121 long label clips on the row (counted) but launches
+# whole; newest mtime puts it at row 0
+write_lnk "$REC/A Very Long Recent Name That Clips Here.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/rec-long' __NONE__ 1
+touch -d @1700000400 "$REC/A Very Long Recent Name That Clips Here.lnk"
+recleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=6 .*rendered=4 overflow=2 clipped=1 .*selected='A Very Long Recent Name That Clips Here'" \
+  && grep -q '^argv1=/rec-long$' "$MARKER"
+ok $? "recent long label clipped=1 rendered, full name launched (marker)"
+rm -f "$REC/A Very Long Recent Name That Clips Here.lnk"
+
+# 122 quote/dollar name is one inert argv, never
+# shell-evaluated; newest mtime puts it at row 0
+write_lnk "$REC/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/rec-quoted' __NONE__ 1
+touch -d @1700000400 "$REC/O'Brien \$(touch pwn).lnk"
+recleg 0
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/rec-quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "recent quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$REC/O'Brien \$(touch pwn).lnk"
+
+# 123 malformed discovery output renders REFUSED, no spawn
+out=$(RT_RECENT=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'recent|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "recent state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'recent_launch_skipped reason=recent-refused spawned=0'
+ok $? "recent malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 124 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$REC/Cap$i.lnk"; i=$((i+1)); done
+recleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "recent state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'recent_launch_skipped reason=recent-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "recent too-many-entries rendered REFUSED, no spawn"
+rm -f "$REC"/Cap*.lnk
+
+# 125 recent mode without helper refuses to guess a list
+out=$(RT_RECENT=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_RECENT=1 without helper refuses rc=1"
+
+# 126 combined Programs submenu + Desktop icons + taskbar
+# pinned + Start Menu pinned + Recent: all five rendered,
+# all five selections launch through the fenced path.
+# Recent selection closes the menu and the Start-pinned
+# click reopens it: opens=5 closes=5 exact.
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_START_PINNED=1 RT_START_PINNED_INDEX=1 \
+      RT_RECENT=1 RT_RECENT_INDEX=0 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=5 closes=5 intent=none intent_count=5' \
+  && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
+  && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "startpinned state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "recent state=listed count=5 .*selected='Shared'" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched recent='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned+startpinned+recent all rendered/launched intent_count=5 torn=0"
+grep -q '^argv1=/rec-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined final child is recent Shared (marker, launch order programs/desktop/pinned/startpinned/recent)"
+
+# 127 regressions after recent legs: LOG OFF / SHUT DOWN
+# intent-only despite mapping, spawn nothing; conf item
+# still launches exact
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (recent regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after recent legs (no marker)"
+leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (recent regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after recent legs (no marker)"
 stop_seat
 
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"

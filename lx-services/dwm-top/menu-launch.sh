@@ -14,7 +14,10 @@
 #        menu-launch.sh --pinned-item '<name>' [-- args...]
 #        menu-launch.sh --list-start-pinned
 #        menu-launch.sh --start-pinned-item '<name>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned discovery, below;
+#        menu-launch.sh --list-recent
+#        menu-launch.sh --recent-item '<name>' [-- args...]
+#   (Programs/Desktop/Pinned/Start-pinned/Recent discovery,
+#   below;
 #   no menu-apps.conf
 #   mapping needed or consulted.)
 #
@@ -328,6 +331,68 @@
 # start menu and launches the selected row via
 # --start-pinned-item (fork/exec argv, no shell).
 #
+# Recent items discovery: relevance -- UE-V + NK arms +
+# Wine Mono + fences, one root/session/shell/profile; a
+# real Windows Start Menu shows Recent items from the
+# profile's Recent folder, and without it the shell
+# cannot reopen recently used apps/documents like
+# Windows, so wiring discovery+render+launch through
+# the same fenced path moves RustyTree toward Windows
+# apps native on Linux.
+#   --list-recent prints one discovered entry per line
+#   (display name, basename minus .lnk; flat), most
+#   recent first as Windows shows them: ordered by the
+#   .lnk file mtime descending, deterministic ASCII
+#   case-insensitive name tiebreak (then exact display),
+#   then:
+#     menu-launch status=recent-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and parses no shortcut.
+#   --recent-item '<name>' launches that discovered
+#   shortcut through the exact same fenced .lnk path as
+#   --start-pinned-item/--pinned-item/--desktop-item/
+#   --program (target/args/"Start in"/"Run:" from the
+#   shortcut, launch-plan + seat svc5 default-deny
+#   unchanged, CLI args append after shortcut args; no
+#   menu-apps.conf consulted). Name matching is ASCII
+#   case-insensitive, trailing .lnk optional; a name
+#   carrying a path separator is bad-recent-name.
+# Source, inside $RT_LX_CREATE_ROOT only (no root =
+# status=recent-refused reason=no-create-root, exit 2),
+# single per-user source, no all-users/Public Recent
+# folder exists on Windows:
+#   Users\<user>\AppData\Roaming\Microsoft\Windows\
+#     Recent
+# only when $RT_PROFILE_USER is set (same validation as
+# Programs/Desktop/Pinned/Start-pinned; set-but-bad
+# refuses whole recent-refused
+# reason=bad-profile-user; unset = no source, empty
+# list). Flat only .lnk directly in that folder
+# (extension case-insensitive); other files ignored; a
+# subfolder is never descended and counts once in
+# skipped=M; a missing folder contributes nothing.
+# Same fail-closed exclusions as Start-pinned, counted
+# in skipped=M, never silent: symlinked .lnk/subfolder
+# never followed, control-char/backslash names, names
+# or guest .lnk paths over 160 bytes, a source root
+# resolving outside the create root (counts once,
+# contributes nothing), and a .lnk whose mtime cannot
+# be read (recent order would be a guess). More than
+# 256 candidate shortcuts refuses whole with no
+# entries printed (recent-refused
+# reason=too-many-entries), never truncated. An empty/
+# absolute/drive/dotdot/control/separator name refuses
+# status=bad-recent-name; a clean name with no
+# discovered entry (including one excluded above)
+# refuses status=unknown-recent-item; both exit 2,
+# nothing spawned. Case-variant duplicates of one name
+# (impossible on a Windows profile, possible on the
+# host filesystem) keep the most recent shortcut.
+# Presenter panel: dwm_top (RT_RECENT=1) renders this
+# list as RECENT rows in a panel above the Programs
+# submenu beside the Start-pinned panel (empty renders
+# NO RECENT) and launches the selected row via
+# --recent-item (fork/exec argv, no shell).
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
 # /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
@@ -374,7 +439,8 @@ has_control() {
 lower_ascii() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 
 # Programs discovery (header). Records are tab-joined
-# lower-rel / priority / display-rel / guest-lnk-path lines;
+# lower-rel / priority / display-rel / guest-lnk-path /
+# mtime lines (mtime only read for Recent, else 0);
 # display names carry no tab/control/backslash (excluded in
 # the walk), so the join is exact.
 PROG_TAB=$(printf '\t')
@@ -400,7 +466,7 @@ walk_programs() {
     if [ -d "$p" ]; then
       # Desktop is flat: a subfolder is a folder icon (out
       # of scope), never descended, counted once in skipped.
-      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ]; then
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ]; then
         PROG_SKIPPED=$((PROG_SKIPPED+1)); continue
       fi
       if has_control "$name"; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
@@ -423,8 +489,18 @@ walk_programs() {
     if [ "$(blen "$rel")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
     guest="$5\\$(printf '%s' "$2$name" | tr '/' '\\')"
     if [ "$(blen "$guest")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+    # Recent order is .lnk mtime descending (header); an
+    # unreadable/non-numeric mtime excludes the entry
+    # counted in skipped, never a guessed position.
+    mtime=0
+    if [ "$DISC_KIND" = recent ]; then
+      mtime=$(stat -c %Y "$p" 2>/dev/null)
+      case "$mtime" in
+        ""|*[!0-9-]*) PROG_SKIPPED=$((PROG_SKIPPED+1)); continue ;;
+      esac
+    fi
     PROG_CANDIDATES=$((PROG_CANDIDATES+1))
-    PROG_RECORDS="$PROG_RECORDS$(lower_ascii "$rel")$PROG_TAB$4$PROG_TAB$rel$PROG_TAB$guest
+    PROG_RECORDS="$PROG_RECORDS$(lower_ascii "$rel")$PROG_TAB$4$PROG_TAB$rel$PROG_TAB$guest$PROG_TAB$mtime
 "
   done
 }
@@ -478,6 +554,10 @@ discover_entries() {
       scan_programs_source \
         "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/StartMenu" \
         "C:\\Users\\$u\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\StartMenu" 1
+    elif [ "$DISC_KIND" = recent ]; then
+      scan_programs_source \
+        "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Recent" \
+        "C:\\Users\\$u\\AppData\\Roaming\\Microsoft\\Windows\\Recent" 1
     else
       scan_programs_source \
         "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
@@ -488,8 +568,8 @@ discover_entries() {
     scan_programs_source \
       "$PROG_ROOT_P/Users/Public/Desktop" \
       'C:\Users\Public\Desktop' 2
-  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ]; then
-    : # per-user only; no all-users/Public pinned source
+  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ]; then
+    : # per-user only; no all-users/Public pinned/recent source
   else
     scan_programs_source \
       "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
@@ -504,10 +584,20 @@ discover_entries() {
   fi
   if [ -n "$PROG_RECORDS" ]; then
     # Sort by lower-rel, then priority (shadowing), then exact
-    # display; keep the first record per lower-rel.
-    PROG_ENTRIES=$(printf '%s' "$PROG_RECORDS" \
-      | LC_ALL=C sort -t "$PROG_TAB" -k1,1 -k2,2n -k3,3 \
-      | awk -F "$PROG_TAB" '!seen[$1]++')
+    # display; keep the first record per lower-rel. Recent
+    # instead sorts mtime descending (most recent first, as
+    # Windows shows it), lower-rel then exact display as the
+    # deterministic tiebreak; the dedup then keeps the most
+    # recent of any case-variant duplicate name.
+    if [ "$DISC_KIND" = recent ]; then
+      PROG_ENTRIES=$(printf '%s' "$PROG_RECORDS" \
+        | LC_ALL=C sort -t "$PROG_TAB" -k5,5nr -k1,1 -k3,3 \
+        | awk -F "$PROG_TAB" '!seen[$1]++')
+    else
+      PROG_ENTRIES=$(printf '%s' "$PROG_RECORDS" \
+        | LC_ALL=C sort -t "$PROG_TAB" -k1,1 -k2,2n -k3,3 \
+        | awk -F "$PROG_TAB" '!seen[$1]++')
+    fi
     PROG_COUNT=$(printf '%s\n' "$PROG_ENTRIES" | grep -c '')
   fi
 }
@@ -515,10 +605,11 @@ discover_entries() {
 MODE=item
 PROG_FIELD=""
 case "${1:-}" in
---list-programs|--list-desktop|--list-pinned|--list-start-pinned)
+--list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
   [ "$1" = --list-pinned ] && DISC_KIND=pinned
   [ "$1" = --list-start-pinned ] && DISC_KIND=start-pinned
+  [ "$1" = --list-recent ] && DISC_KIND=recent
   if [ $# -ne 1 ]; then
     echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
   fi
@@ -526,11 +617,12 @@ case "${1:-}" in
   if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
   echo "menu-launch status=$DISC_KIND-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
   exit 0 ;;
---program|--desktop-item|--pinned-item|--start-pinned-item)
+--program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item)
   MODE=program
   [ "$1" = --desktop-item ] && DISC_KIND=desktop
   [ "$1" = --pinned-item ] && DISC_KIND=pinned
   [ "$1" = --start-pinned-item ] && DISC_KIND=start-pinned
+  [ "$1" = --recent-item ] && DISC_KIND=recent
   if [ $# -lt 2 ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=desktop-refused reason=missing-desktop-name spawned=0"
@@ -538,6 +630,8 @@ case "${1:-}" in
       echo "menu-launch status=pinned-refused reason=missing-pinned-name spawned=0"
     elif [ "$DISC_KIND" = start-pinned ]; then
       echo "menu-launch status=start-pinned-refused reason=missing-start-pinned-name spawned=0"
+    elif [ "$DISC_KIND" = recent ]; then
+      echo "menu-launch status=recent-refused reason=missing-recent-name spawned=0"
     else
       echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"
     fi
@@ -569,8 +663,8 @@ case "${1:-}" in
     esac
     if [ -z "$prog_bad" ]; then
       slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
-      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ]; then
-        # Flat: any separator is a path, not a desktop/pinned name.
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ]; then
+        # Flat: any separator is a path, not a desktop/pinned/recent name.
         [ "$slashes" -gt 0 ] && prog_bad=bad-component
       else
         [ "$slashes" -gt 4 ] && prog_bad=too-deep
@@ -584,6 +678,8 @@ case "${1:-}" in
       echo "menu-launch status=bad-pinned-name reason=$prog_bad spawned=0"
     elif [ "$DISC_KIND" = start-pinned ]; then
       echo "menu-launch status=bad-start-pinned-name reason=$prog_bad spawned=0"
+    elif [ "$DISC_KIND" = recent ]; then
+      echo "menu-launch status=bad-recent-name reason=$prog_bad spawned=0"
     else
       echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"
     fi
@@ -600,6 +696,8 @@ case "${1:-}" in
       echo "menu-launch status=unknown-pinned-item pinned='$PROG_REL' spawned=0"
     elif [ "$DISC_KIND" = start-pinned ]; then
       echo "menu-launch status=unknown-start-pinned-item start-pinned='$PROG_REL' spawned=0"
+    elif [ "$DISC_KIND" = recent ]; then
+      echo "menu-launch status=unknown-recent-item recent='$PROG_REL' spawned=0"
     else
       echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"
     fi
@@ -616,6 +714,9 @@ case "${1:-}" in
   elif [ "$DISC_KIND" = start-pinned ]; then
     PROG_FIELD=" start-pinned='$PROG_DISPLAY'"
     NORM=START-PINNED
+  elif [ "$DISC_KIND" = recent ]; then
+    PROG_FIELD=" recent='$PROG_DISPLAY'"
+    NORM=RECENT
   else
     PROG_FIELD=" program='$PROG_DISPLAY'"
     NORM=PROGRAMS

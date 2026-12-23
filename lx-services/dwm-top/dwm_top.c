@@ -155,7 +155,42 @@ static atomic_int writer_done;
  * row (out-of-range or overflowed), selects nothing and
  * spawns nothing. May combine with RT_MENU_PROGRAMS=1,
  * RT_DESKTOP_ICONS=1, and RT_TASKBAR_PINNED=1 (all
- * selections launch). LOG OFF/SHUT DOWN unchanged. */
+ * selections launch). LOG OFF/SHUT DOWN unchanged.
+ *
+ * Recent items (RT_RECENT=1, helper required):
+ * relevance -- UE-V + NK arms + Wine Mono + fences,
+ * one root/session/shell/profile; a real Windows Start
+ * Menu shows Recent items from the profile's Recent
+ * folder, and without it the shell cannot reopen
+ * recently used apps/documents like Windows. The
+ * presenter queries real Recent discovery (helper
+ * --list-recent, fork/exec, no shell; the helper
+ * orders most-recent-first by .lnk mtime) before the
+ * present loop and renders RECENT rows in a panel
+ * above the Programs submenu, beside the Start-pinned
+ * panel (x=380..620, y=0..120, header + 4 rows; menu
+ * items, Programs submenu, and Start-pinned geometry
+ * never move). Overflow beyond the 4 rows that fit is
+ * counted exact in the status line and the panel
+ * header, never silently dropped; labels over 26
+ * chars clip with a '>' marker, counted, the full
+ * name still launches. The scripted RT_RECENT_INDEX
+ * selection with the menu open records that exact
+ * entry and, after the loop, launches it via helper
+ * --recent-item '<name>' (fork/exec argv, quotes/$()
+ * inert) through the same fenced lnk-parse/launch-
+ * plan/seat svc5 default-deny path. Empty discovery
+ * renders the panel with NO RECENT; refused/malformed
+ * renders REFUSED + reason in the panel; either, or a
+ * scripted index with no rendered row (out-of-range
+ * or overflowed), selects nothing and spawns nothing.
+ * May combine with RT_MENU_PROGRAMS=1,
+ * RT_DESKTOP_ICONS=1, RT_TASKBAR_PINNED=1, and
+ * RT_START_PINNED=1 (all selections launch; a Recent
+ * selection closes the menu, so the scripted
+ * Start-pinned click reopens it first -- opens/closes
+ * each +1 exactly in that combination). LOG OFF/SHUT
+ * DOWN unchanged. */
 #define MENU_W 380
 #define MENU_H 320
 #define MENU_X 0
@@ -321,6 +356,49 @@ static int sp_clipped(void)
     return n;
 }
 
+/* Recent items state: filled from helper --list-recent
+ * before the writer thread starts, read-only afterwards.
+ * Panel above the Programs submenu, beside the
+ * Start-pinned panel, so no existing geometry moves.
+ * Helper order is most-recent-first; rows render in
+ * that exact order, never re-sorted here. */
+#define REC_X0 SUB_X
+#define REC_Y 0
+#define REC_W SUB_W
+#define REC_H MENU_Y /* 120: header + 4 rows, flush on submenu */
+#define REC_HEADER 24
+#define REC_ROW_H 24
+#define REC_ROWS 4
+#define REC_CLIP 26 /* rendered label chars, '>' marks clipping */
+static int rec_mode = 0;
+static int rec_state = 0; /* 0 listed, 1 refused */
+static char rec_entries[PROG_MAX][161];
+static int rec_count = 0, rec_skipped = 0;
+static char rec_reason[64] = "";
+static int script_rec_index = 0;
+static int intent_rec = -1;
+static int rec_suppress = 0; /* pixel-diff compose only */
+
+static int rec_rendered(void)
+{
+    if (rec_state != 0)
+        return 0;
+    return rec_count > REC_ROWS ? REC_ROWS : rec_count;
+}
+static int rec_overflow(void)
+{
+    return rec_state == 0 && rec_count > REC_ROWS
+               ? rec_count - REC_ROWS : 0;
+}
+static int rec_clipped(void)
+{
+    int n = 0;
+    for (int i = 0; i < rec_rendered(); i++)
+        if ((int)strlen(rec_entries[i]) > REC_CLIP)
+            n++;
+    return n;
+}
+
 static int pin_rendered(void)
 {
     if (pin_state != 0)
@@ -409,6 +487,20 @@ static int shell_pointer(int x, int y)
             int row = (y - SP_Y - SP_HEADER) / SP_ROW_H;
             if (y >= SP_Y + SP_HEADER && row < sp_rendered()) {
                 intent_sp = row; intent_count++;
+                set_menu(0);
+                return 2;
+            }
+            return 0;
+        }
+        if (rec_mode &&
+            in_rect(x, y, REC_X0, REC_Y, REC_W, REC_H)) {
+            /* Rendered RECENT row selects that exact entry;
+             * header / NO RECENT / refused rows select
+             * nothing, spawn nothing, menu stays open for
+             * Esc/outside. */
+            int row = (y - REC_Y - REC_HEADER) / REC_ROW_H;
+            if (y >= REC_Y + REC_HEADER && row < rec_rendered()) {
+                intent_rec = row; intent_count++;
                 set_menu(0);
                 return 2;
             }
@@ -647,6 +739,43 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu)
             }
         }
     }
+    if (menu && rec_mode && !rec_suppress) {
+        /* RECENT panel above the Programs submenu, dark
+         * Olive. Empty discovery renders NO RECENT;
+         * refused renders REFUSED + reason. */
+        char hdr[48];
+        rect(fb, REC_X0, REC_Y, REC_W, REC_H, 0x35451f);
+        rect(fb, REC_X0, REC_Y, REC_W, REC_HEADER, 0x3f5526);
+        rect(fb, REC_X0, REC_Y, REC_W, 2, 0x6b7c3f);
+        rect(fb, REC_X0 + REC_W - 2, REC_Y, 2, REC_H, 0x6b7c3f);
+        if (rec_overflow() > 0)
+            snprintf(hdr, sizeof hdr, "RECENT +%d MORE",
+                     rec_overflow());
+        else
+            snprintf(hdr, sizeof hdr, "RECENT");
+        draw_label(fb, REC_X0 + 12, REC_Y + 7, hdr, 0xd8e6c0);
+        if (rec_state != 0) {
+            draw_label(fb, REC_X0 + 12, REC_Y + REC_HEADER + 7,
+                       "REFUSED", 0xd8e6c0);
+            draw_label_clip(fb, REC_X0 + 12,
+                            REC_Y + REC_HEADER + REC_ROW_H + 7,
+                            rec_reason, REC_CLIP, 0xd8e6c0);
+        } else if (rec_count == 0) {
+            draw_label(fb, REC_X0 + 12, REC_Y + REC_HEADER + 7,
+                       "NO RECENT", 0xd8e6c0);
+        } else {
+            for (int i = 0; i < rec_rendered(); i++) {
+                int ry = REC_Y + REC_HEADER + i * REC_ROW_H;
+                if (i & 1)
+                    rect(fb, REC_X0, ry, REC_W, REC_ROW_H,
+                         0x2e3a1e);
+                rect(fb, REC_X0 + 12, ry + 5, 12, 12, 0x3a6ea5);
+                draw_label_clip(fb, REC_X0 + 32, ry + 7,
+                                rec_entries[i], REC_CLIP,
+                                0xd8e6c0);
+            }
+        }
+    }
     if (menu && submenu) { /* Programs submenu, dark Olive */
         rect(fb, SUB_X, SUB_Y, SUB_W, SUB_H, 0x35451f);
         rect(fb, SUB_X, SUB_Y, SUB_W, SUB_HEADER, 0x3f5526);
@@ -736,7 +865,7 @@ static void *writer(void *arg)
         case 50:  shell_pointer(45, H - 20); break;
         case 90:  shell_pointer(45, H - 20); break;
         case 130: shell_pointer(45, H - 20); break;
-        case 170: shell_pointer(600, 100); break;
+        case 170: shell_pointer(630, 200); break; /* outside: not RECENT panel (x<620,y<120) */
         case 200: shell_pointer(45, H - 20); break;
         case 205: if (pin_mode && pin_rendered() > 0)
                       /* menu open: pinned click blocked exact */
@@ -761,8 +890,8 @@ static void *writer(void *arg)
                                         SUB_Y + SUB_HEADER +
                                             row * SUB_ROW_H + 10);
                       }
-                  } else if (desk_mode || pin_mode || sp_mode)
-                      shell_pointer(600, 100); /* close: desktop/pinned next */
+                  } else if (desk_mode || pin_mode || sp_mode || rec_mode)
+                      shell_pointer(630, 200); /* close: desktop/pinned next, outside RECENT panel */
                   else
                       shell_pointer(
                           MENU_X + (script_item / 4) * (MENU_W / 2) + 40,
@@ -811,7 +940,35 @@ static void *writer(void *arg)
                   }
                   break;
         case 225: shell_pointer(45, H - 20); break;
+        case 227: if (rec_mode) {
+                      /* Menu open: click the rendered RECENT
+                       * row for the scripted index;
+                       * empty/refused click the first row
+                       * slot (NO RECENT / REFUSED), out-of-
+                       * range/overflowed click the panel
+                       * header: neither selects nor spawns,
+                       * menu stays open. A selected row
+                       * closes the menu. */
+                      if (rec_state == 0 && rec_count > 0 &&
+                          script_rec_index < rec_rendered())
+                          shell_pointer(REC_X0 + 40,
+                                        REC_Y + REC_HEADER +
+                                            script_rec_index *
+                                                REC_ROW_H + 12);
+                      else if (rec_state == 0 && rec_count > 0)
+                          shell_pointer(REC_X0 + 40, REC_Y + 12);
+                      else
+                          shell_pointer(REC_X0 + 40,
+                                        REC_Y + REC_HEADER + 12);
+                  }
+                  break;
         case 228: if (sp_mode) {
+                      /* A Recent selection just closed the
+                       * menu; reopen it so the Start-pinned
+                       * click below is a menu-open click,
+                       * exactly as without Recent. */
+                      if (!atomic_load(&menu_open))
+                          shell_pointer(45, H - 20);
                       /* Menu open again: click the rendered
                        * pinned row for the scripted index;
                        * empty/refused click the first row
@@ -881,7 +1038,8 @@ static int64_t now_ns(void)
 }
 
 /* Query real discovery: fork/exec helper --list-programs /
- * --list-desktop / --list-pinned / --list-start-pinned
+ * --list-desktop / --list-pinned / --list-start-pinned /
+ * --list-recent
  * (no shell), parse exact
  * status line. Any
  * malformation is a refused list (rendered REFUSED
@@ -961,7 +1119,8 @@ static void load_list(const char *helper, const char *flag,
                     if (ch < 32 || ch == 127 || ch == '\\' ||
                         ((strcmp(kind, "desktop") == 0 ||
                           strcmp(kind, "pinned") == 0 ||
-                          strcmp(kind, "start-pinned") == 0) &&
+                          strcmp(kind, "start-pinned") == 0 ||
+                          strcmp(kind, "recent") == 0) &&
                          ch == '/'))
                         return;
                 }
@@ -1134,6 +1293,33 @@ int main(int argc, char **argv)
                   &sp_state, sp_reason);
     }
 
+    const char *erec = getenv("RT_RECENT");
+    if (erec) {
+        if (strcmp(erec, "1") != 0) {
+            fprintf(stderr, "RT_RECENT %s not 1\n", erec);
+            return 1;
+        }
+        if (!helper || !*helper) {
+            fprintf(stderr, "RT_RECENT=1 but "
+                            "RT_MENU_LAUNCH_HELPER unset; refusing\n");
+            return 1;
+        }
+        rec_mode = 1;
+        const char *eidx = getenv("RT_RECENT_INDEX");
+        if (eidx) {
+            char *end = NULL;
+            long v = strtol(eidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_RECENT_INDEX %s bad\n", eidx);
+                return 1;
+            }
+            script_rec_index = (int)v;
+        }
+        load_list(helper, "--list-recent", "recent",
+                  rec_entries, &rec_count, &rec_skipped,
+                  &rec_state, rec_reason);
+    }
+
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
         perror("pthread_create");
@@ -1148,6 +1334,8 @@ int main(int argc, char **argv)
     long pinned_px = -1, pinned_diff_px = -1, pinned_text_px = -1;
     long sp_px = -1, sp_diff_px = -1, sp_text_px = -1;
     long sp_restored_diff_px = -1;
+    long rec_px = -1, rec_diff_px = -1, rec_text_px = -1;
+    long rec_restored_diff_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -1260,6 +1448,27 @@ int main(int argc, char **argv)
                     }
                 }
         }
+        if (rec_mode && rec_px < 0 && gen_menu[gen]) {
+            /* RECENT panel (rows / NO RECENT / REFUSED)
+             * distinct from the same seq with the panel
+             * suppressed; empty renders NO RECENT, so its
+             * diff is nonzero too */
+            static unsigned norec[W * H];
+            rec_suppress = 1;
+            compose(norec, gen, gen_menu[gen], gen_submenu[gen]);
+            rec_suppress = 0;
+            rec_px = rec_diff_px = rec_text_px = 0;
+            for (int j = REC_Y; j < REC_Y + REC_H; j++)
+                for (int i = REC_X0; i < REC_X0 + REC_W; i++) {
+                    if (front[j * W + i] != norec[j * W + i]) {
+                        rec_diff_px++;
+                        if (front[j * W + i])
+                            rec_px++;
+                        if (front[j * W + i] == 0xd8e6c0)
+                            rec_text_px++;
+                    }
+                }
+        }
         if (gen_menu[gen] && menu_px < 0) {
             /* menu region non-black + distinct from same seq closed */
             static unsigned closed[W * H];
@@ -1284,6 +1493,14 @@ int main(int argc, char **argv)
                      i++)
                     if (front[j * W + i] != closed[j * W + i])
                         restored_diff_px++;
+            if (rec_mode) {
+                /* RECENT panel region restored exact too */
+                rec_restored_diff_px = 0;
+                for (int j = REC_Y; j < REC_Y + REC_H; j++)
+                    for (int i = REC_X0; i < REC_X0 + REC_W; i++)
+                        if (front[j * W + i] != closed[j * W + i])
+                            rec_restored_diff_px++;
+            }
             if (sp_mode) {
                 /* pinned panel region restored exact too */
                 sp_restored_diff_px = 0;
@@ -1379,8 +1596,20 @@ int main(int argc, char **argv)
                sp_clipped(), sp_px, sp_diff_px, sp_text_px,
                sp_restored_diff_px,
                intent_sp >= 0 ? sp_entries[intent_sp] : "none");
+    if (rec_mode)
+        printf("recent state=%s count=%d skipped=%d reason=%s "
+               "index=%d rendered=%d overflow=%d clipped=%d "
+               "rec_px=%ld rec_diff_px=%ld rec_text_px=%ld "
+               "rec_restored_diff_px=%ld selected='%s'\n",
+               rec_state ? "refused" : "listed", rec_count,
+               rec_skipped, rec_state ? rec_reason : "none",
+               script_rec_index, rec_rendered(), rec_overflow(),
+               rec_clipped(), rec_px, rec_diff_px, rec_text_px,
+               rec_restored_diff_px,
+               intent_rec >= 0 ? rec_entries[intent_rec] : "none");
     int menu_ok;
-    if (prog_mode || desk_mode || pin_mode || sp_mode) {
+    if (prog_mode || desk_mode || pin_mode || sp_mode ||
+        rec_mode) {
         int want_prog = prog_mode && prog_state == 0 &&
                         prog_count > 0 &&
                         script_prog_index < prog_count;
@@ -1393,18 +1622,28 @@ int main(int argc, char **argv)
         int want_sp = sp_mode && sp_state == 0 &&
                       sp_count > 0 &&
                       script_sp_index < sp_rendered();
-        menu_ok = opens == 4 && closes == 4 && oob_rejected == 1 &&
+        int want_rec = rec_mode && rec_state == 0 &&
+                       rec_count > 0 &&
+                       script_rec_index < rec_rendered();
+        /* Recent selection closes the menu and the scripted
+         * Start-pinned click reopens it: +1 open/close
+         * exactly when both modes run and Recent selected */
+        int extra_oc = (rec_mode && sp_mode && want_rec) ? 1 : 0;
+        menu_ok = opens == 4 + extra_oc &&
+                  closes == 4 + extra_oc && oob_rejected == 1 &&
                   menu_px > 100000 && menu_diff_px > 50000 &&
                   restored_diff_px == 0 && !atomic_load(&menu_open) &&
                   !atomic_load(&submenu_open) && intent_item == -1 &&
                   intent_count == (want_prog ? 1 : 0) +
                                       (want_desk ? 1 : 0) +
                                       (want_pin ? 1 : 0) +
-                                      (want_sp ? 1 : 0) &&
+                                      (want_sp ? 1 : 0) +
+                                      (want_rec ? 1 : 0) &&
                   intent_prog == (want_prog ? script_prog_index : -1) &&
                   intent_desk == (want_desk ? script_desk_index : -1) &&
                   intent_pin == (want_pin ? script_pin_index : -1) &&
                   intent_sp == (want_sp ? script_sp_index : -1) &&
+                  intent_rec == (want_rec ? script_rec_index : -1) &&
                   pin_blocked ==
                       (pin_mode && pin_rendered() > 0 ? 1 : 0);
         if (prog_mode)
@@ -1433,6 +1672,13 @@ int main(int argc, char **argv)
             else
                 menu_ok = menu_ok && sp_px > 0 &&
                           sp_diff_px > 0 && sp_text_px > 0;
+        }
+        if (rec_mode) {
+            /* empty renders NO RECENT: diff/text nonzero,
+             * unlike the Start-pinned empty no-panel */
+            menu_ok = menu_ok && rec_restored_diff_px == 0 &&
+                      rec_px > 0 && rec_diff_px > 0 &&
+                      rec_text_px > 0;
         }
         if (pin_mode) {
             if (pin_state != 0)
@@ -1583,8 +1829,38 @@ int main(int argc, char **argv)
             launch_ok = launch_ok && helper_rc == expect;
         }
     }
+    if (rec_mode && intent_rec < 0) {
+        printf("menu-launch recent_launch_skipped reason=%s "
+               "spawned=0\n",
+               rec_state ? "recent-refused"
+                         : (rec_count == 0 ? "recent-empty"
+                                           : "index-out-of-range"));
+    } else if (rec_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--recent-item",
+                      rec_entries[intent_rec], (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "recent='%s'\n",
+                   helper_rc, expect, rec_entries[intent_rec]);
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
     if (!prog_mode && !desk_mode && !pin_mode && !sp_mode &&
-        helper && *helper) {
+        !rec_mode && helper && *helper) {
         const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
         if (!eexpect || intent_item < 0) {
             printf("menu-launch helper set but %s; refusing to guess\n",
