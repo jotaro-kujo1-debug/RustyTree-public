@@ -269,7 +269,12 @@ LOUD(CmpDestroyHive)
 LOUD(CmpDestroyTemporaryHive)
 LOUD(CmpDoQueueLateUnloadWorker)
 LOUD(CmpDropFileObjectForHive)
+#ifndef RT_CM_VALUE_REAL
+/* Value set/query lane defines RT_CM_VALUE_REAL and links the
+ * own WIN64-branch CmpFindValueByNameFromCache in
+ * cm-value-shims.c (real CmQueryValueKey reaches it). */
 LOUD(CmpFindValueByNameFromCache)
+#endif
 LOUD(CmpFixHiveUsageCount)
 LOUD(CmpFlushNotify)
 LOUD(CmpForceForceFlush)
@@ -329,7 +334,11 @@ LOUD(CmpSearchForOpenSubKeys)
 LOUD(CmpSearchKeyControlBlockTree)
 
 PVOID __imp_RtlAddAccessAllowedAce = (PVOID)rt_loud;
+#ifndef RT_CM_VALUE_REAL
+/* Value lane supplies a real RtlCompareMemory (identical
+ * re-set reaches it via CmpCompareNewValueDataAgainstKCBCache). */
 PVOID __imp_RtlCompareMemory = (PVOID)rt_loud;
+#endif
 PVOID __imp_RtlCreateAcl = (PVOID)rt_loud;
 PVOID __imp_RtlCreateSecurityDescriptor = (PVOID)rt_loud;
 PVOID __imp_RtlEqualUnicodeString = (PVOID)rt_loud;
