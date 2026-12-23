@@ -166,8 +166,9 @@ verified before staging, private key never packaged) and
 no private-key material, packaged cert == catalog embedded
 cert, staged payloads byte-identical to build outputs,
 script fail-closed markers, tamper detection: 59/59 PASS.
-Guest scripts are written, not run (no pwsh in container,
-syntax not machine-checked; guest run is the proof).
+Guest scripts are written, not run (no pwsh in container;
+`check_ps1.py` static lex/balance 21/21 PASS incl. mutation
+self-tests, not a PowerShell parse; guest run is the proof).
 (3) guest
 with TESTSIGNING enabled and that certificate trusted — which
 requires Secure Boot disabled (Microsoft: TESTSIGNING requires

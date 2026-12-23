@@ -17,6 +17,7 @@ MINGW=${MINGW:-x86_64-w64-mingw32-gcc}
     -o /tmp/test_lxbar test_lxbar.c rt_lxbar.c rt_lxflip.c rt_lxring.c
 /tmp/test_lxbar
 python3 check_inf.py
+python3 check_ps1.py
 if command -v "$MINGW" >/dev/null 2>&1; then
     "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 -I/usr/share/mingw-w64/include/ddk \
         -c rt_lxcore_drv.c -o /tmp/rt_lxcore_drv.o

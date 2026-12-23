@@ -80,6 +80,7 @@ jobs:
           grep -E 'lxbar: 17 checks, 0 failures' /tmp/lxflip.log
           grep -E 'check_cat: 34/34 PASS' /tmp/lxflip.log
           grep -E 'test-signed catalog ok' /tmp/lxflip.log
+          grep -E 'check_ps1: 21/21 PASS' /tmp/lxflip.log
           grep -E 'check_pkg: [0-9]+/[0-9]+ PASS' /tmp/lxflip.log
           grep -E 'staged rt_lxcore package ok' /tmp/lxflip.log
 
