@@ -4233,6 +4233,81 @@ grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt" \
   && grep -q '^argv1=/runcombined$' "$MARKER"
 ok $? "combined final children search programs Shared + run command, logoff spawned nothing (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/help/run/logoff)"
 
+# 265b combined again with Shut Down instead of Log Off
+# (lifecycle-exclusive: both confirms in one run cannot
+# both succeed, the first disarms the session): all
+# fifteen rendered, fourteen launched + Shut Down
+# requested over seat svc84 spawning nothing and powering
+# nothing off, opens=15 closes=15 intent_count=15.
+arm_session mikal > "$TMP/arm-shutdown.log" 2>&1
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_START_PINNED=1 RT_START_PINNED_INDEX=1 \
+      RT_RECENT=1 RT_RECENT_INDEX=0 \
+      RT_DOCUMENTS=1 RT_DOCUMENTS_INDEX=3 \
+      RT_PICTURES=1 RT_PICTURES_INDEX=3 \
+      RT_MUSIC=1 RT_MUSIC_INDEX=3 \
+      RT_VIDEOS=1 RT_VIDEOS_INDEX=3 \
+      RT_DOWNLOADS=1 RT_DOWNLOADS_INDEX=3 \
+      RT_SETTINGS=1 RT_SETTINGS_INDEX=4 \
+      RT_SEARCH=1 RT_SEARCH_QUERY=shared RT_SEARCH_INDEX=0 \
+      RT_HELP=1 RT_HELP_INDEX=4 \
+      RT_RUN=1 RT_RUN_COMMAND='C:\Windows\System32\rt-settings.exe /runcombined' \
+      RT_SHUTDOWN=1 RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      SEAT_SESSION_BIN="$SEAT_SESSION" \
+      RT_TRAY_CLOCK=23:59 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|help|run|shutdown|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=15 closes=15 intent=none intent_count=15' \
+  && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
+  && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "startpinned state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "recent state=listed count=5 .*selected='Shared'" \
+  && echo "$out" | grep -q "documents state=listed count=5 .*doc_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "pictures state=listed count=5 .*pic_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "music state=listed count=5 .*mus_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "videos state=listed count=5 .*vid_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "downloads state=listed count=5 .*dwn_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "settings state=listed count=5 .*cfg_opens=1 .*selected='sysdm'" \
+  && echo "$out" | grep -q "search state=listed count=10 skipped=60 .*srch_opens=1 .*selected='Shared' selected_source='programs'" \
+  && echo "$out" | grep -q "help state=listed count=5 skipped=5 .*hlp_opens=1 .*selected='omega'" \
+  && printf '%s\n' "$out" | grep -qF "run state=listed count=1 reason=none command='C:\\Windows\\System32\\rt-settings.exe /runcombined' clipped=1 run_opens=1" \
+  && echo "$out" | grep -q "shutdown state=listed count=1 reason=none label='SHUT DOWN mikal SESSION 1' clipped=0 shut_opens=1 .*selected='SHUT DOWN mikal SESSION 1'" \
+  && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched recent='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched documents='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pictures='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched music='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched videos='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched downloads='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched settings='sysdm' .*exe=rundll32.exe .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched search='Shared' source='programs' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched help='omega' .*exe=hh.exe .*exit_code=7" \
+  && printf '%s\n' "$out" | grep -q "status=launched run='C:.*rt-settings.exe' profile_args=1 .*exit_code=7" \
+  && echo "$out" | grep -q "status=shutdown-requested session=1 user='mikal' force=0 established=0 spawned=0" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+help+run+shutdown+trayclock intent_count=15 torn=0"
+grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt" \
+  && grep -q '^argv1=/runcombined$' "$MARKER"
+ok $? "combined final children search programs Shared + run command, shutdown spawned nothing (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/help/run/shutdown)"
+
+
 # 266 regressions after search legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
@@ -4918,6 +4993,203 @@ leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapp
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after logoff legs (no marker)"
 leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (logoff regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after logoff legs (no marker)"
+
+# 312+ Shut Down wired to the nk-logon arm: SHUT DOWN row
+# opens a confirm panel (RT_SHUTDOWN=1), confirm requests
+# the session shutdown over seat svc84 via seat-session,
+# session+user bound to the session svc82 armed, spawns
+# nothing on the host in every outcome, powers nothing
+# off, established=0 membrane exact. Without RT_SHUTDOWN
+# the SHUT DOWN row keeps intent-only behavior, never
+# spawns even if conf-mapped.
+# Relevance: UE-V + NK arms + Wine Mono + fences, one
+# root/session/shell/profile; a real Windows Start Menu
+# Shut Down ends the session through the logon authority,
+# and wiring it to the nk-logon arm instead of a dead
+# intent-only row completes the menu's session lifecycle
+# (logon arm svc82, logoff svc83, shutdown svc84) and
+# moves RustyTree toward one real session lifecycle on
+# Linux. Stub NK seat from leg 265 is still up, session
+# disarmed by the combined shutdown / logoff legs.
+shut() { # extra env assignments passed as VAR=val args
+  rm -f "$MARKER"
+  out=$(env RT_PROFILE_USER=mikal RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+        SEAT_SESSION_BIN="$SEAT_SESSION" "$@" \
+        ./menu-launch.sh --shutdown 2>&1); rc=$?
+  echo "$out" | grep -E 'menu-launch|svc84' || true
+}
+
+# 312 list-shutdown config validation exact, spawns nothing
+out=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=shutdown-listed count=1 skipped=0 spawned=0" ]
+ok $? "list-shutdown valid config count=1 spawned=0"
+out=$(env -u RT_PROFILE_USER ./menu-launch.sh --list-shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=no-profile-user'
+ok $? "list-shutdown no user shutdown-refused no-profile-user rc=2"
+out=$(RT_PROFILE_USER='bad\user' ./menu-launch.sh --list-shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=bad-profile-user'
+ok $? "list-shutdown backslash user shutdown-refused bad-profile-user rc=2"
+out=$(RT_PROFILE_USER=mikal RT_SHUTDOWN_SESSION=0 ./menu-launch.sh --list-shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=session-zero'
+ok $? "list-shutdown session 0 shutdown-refused session-zero rc=2 (no session-0 fallback)"
+out=$(RT_PROFILE_USER=mikal RT_SHUTDOWN_SESSION=abc ./menu-launch.sh --list-shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=bad-session'
+ok $? "list-shutdown non-numeric session shutdown-refused bad-session rc=2"
+out=$(RT_PROFILE_USER=mikal RT_SHUTDOWN_FORCE=2 ./menu-launch.sh --list-shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=bad-force'
+ok $? "list-shutdown force=2 shutdown-refused bad-force rc=2"
+
+# 313 argv shape + no seat address refuse exact, no spawn
+out=$(RT_PROFILE_USER=mikal ./menu-launch.sh --shutdown extra 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=unexpected-args'
+ok $? "shutdown with args shutdown-refused unexpected-args rc=2"
+out=$(env -u RT_NK_SEAT_TCP RT_PROFILE_USER=mikal \
+      SEAT_SESSION_BIN="$SEAT_SESSION" ./menu-launch.sh --shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 6 ] && echo "$out" | grep -q "status=no-seat item='SHUT DOWN' session=1 user='mikal'"
+ok $? "shutdown no seat address no-seat rc=6"
+
+# 314 shutdown with nothing armed refused, spawns nothing
+shut
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=no-session-armed' && [ ! -f "$MARKER" ]
+ok $? "shutdown nothing armed shutdown-refused no-session-armed rc=2 no spawn"
+
+# 315 arm the session over svc82, wrong user/session
+# shutdowns refuse and change nothing, exact shutdown is
+# requested established=0, second shutdown refused
+out=$(arm_session mikal 2>&1); rc=$?
+echo "$out" | head -1
+[ $rc = 0 ] && echo "$out" | grep -q 'svc82 established=1 steps_ok=6 steps_total=6'
+ok $? "seat-session logon-arm svc82 established=1 (stub)"
+shut RT_PROFILE_USER=other
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=wrong-user' && [ ! -f "$MARKER" ]
+ok $? "shutdown wrong user shutdown-refused wrong-user rc=2 no spawn"
+shut RT_SHUTDOWN_SESSION=2
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=wrong-session' && [ ! -f "$MARKER" ]
+ok $? "shutdown wrong session shutdown-refused wrong-session rc=2 no spawn"
+shut
+[ $rc = 0 ] && echo "$out" | grep -q "status=shutdown-requested session=1 user='mikal' force=0 established=0 spawned=0" && [ ! -f "$MARKER" ]
+ok $? "shutdown exact session+user shutdown-requested established=0 rc=0 no spawn"
+shut
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=no-session-armed'
+ok $? "second shutdown shutdown-refused no-session-armed rc=2"
+
+# 316 force shutdown labeled exact; unreachable seat is
+# no-seat rc=6, never a fake shutdown
+arm_session mikal > /dev/null 2>&1
+shut RT_SHUTDOWN_FORCE=1
+[ $rc = 0 ] && echo "$out" | grep -q "status=shutdown-requested session=1 user='mikal' force=1 established=0"
+ok $? "force shutdown shutdown-requested force=1 established=0 rc=0"
+stop_nkseat
+out=$(RT_PROFILE_USER=mikal RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      SEAT_SESSION_BIN="$SEAT_SESSION" ./menu-launch.sh --shutdown 2>&1); rc=$?
+echo "$out"
+[ $rc = 6 ] && echo "$out" | grep -q 'status=no-seat'
+ok $? "shutdown unreachable seat no-seat rc=6 (never fake)"
+start_nkseat
+
+# 317 SHUT DOWN confirm panel in the presenter: dwm_top
+# queries --list-shutdown, scripted SHUT DOWN row click
+# opens the panel (pixel-checked vs panel-suppressed
+# compose, torn=0, opens=4/closes=4), confirm click
+# requests the shutdown via --shutdown -> svc84.
+shutleg() { # extra env assignments passed as VAR=val args
+  rm -f "$MARKER"
+  out=$(env RT_SHUTDOWN=1 RT_PROFILE_USER=mikal \
+        RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+        SEAT_SESSION_BIN="$SEAT_SESSION" \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 "$@" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'shutdown|startmenu|menu-launch|PASS|FAIL'
+}
+arm_session mikal > /dev/null 2>&1
+shutleg
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=4 closes=4 intent=none intent_count=1' \
+  && echo "$out" | grep -q "shutdown state=listed count=1 reason=none label='SHUT DOWN mikal SESSION 1' clipped=0 shut_opens=1 .*selected='SHUT DOWN mikal SESSION 1'" \
+  && echo "$out" | grep -q "status=shutdown-requested session=1 user='mikal' force=0 established=0 spawned=0" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input' \
+  && [ ! -f "$MARKER" ]
+ok $? "shutdown panel rendered, SHUT DOWN row opened it, confirm requested svc84 shutdown torn=0 restored exact no spawn"
+
+# 318 refused config renders REFUSED + reason, selects
+# and spawns nothing (no user, then session-zero)
+out=$(env -u RT_PROFILE_USER RT_SHUTDOWN=1 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shutdown|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shutdown state=refused count=0 reason=no-profile-user .*selected='none'" \
+  && echo "$out" | grep -q 'shutdown_launch_skipped reason=shutdown-refused spawned=0' \
+  && echo "$out" | grep -q 'intent_count=0'
+ok $? "shutdown no user rendered REFUSED no-profile-user, no select/spawn"
+shutleg RT_SHUTDOWN_SESSION=0
+[ $rc = 0 ] && echo "$out" | grep -q "shutdown state=refused count=0 reason=session-zero .*selected='none'" \
+  && echo "$out" | grep -q 'shutdown_launch_skipped reason=shutdown-refused spawned=0'
+ok $? "shutdown session-zero rendered REFUSED session-zero, no select/spawn"
+
+# 319 malformed list output renders REFUSED, no spawn
+out=$(RT_SHUTDOWN=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shutdown|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shutdown state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'shutdown_launch_skipped reason=shutdown-refused spawned=0'
+ok $? "shutdown malformed list rendered REFUSED malformed-list, no spawn"
+
+# 320 long user label clips on the panel (counted) but
+# the full exact user still shuts down
+arm_session 'a-very-long-profile-user-name' > /dev/null 2>&1
+shutleg RT_PROFILE_USER='a-very-long-profile-user-name'
+[ $rc = 0 ] && echo "$out" | grep -q "label='SHUT DOWN a-very-long-profile-user-name SESSION 1' clipped=1" \
+  && echo "$out" | grep -q "status=shutdown-requested session=1 user='a-very-long-profile-user-name'"
+ok $? "shutdown long label clipped=1 rendered, full user shut down exact"
+
+# 321 shutdown mode without helper / bad flag refuses
+out=$(RT_SHUTDOWN=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_SHUTDOWN=1 without helper refuses rc=1"
+out=$(RT_SHUTDOWN=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_SHUTDOWN 2 not 1'
+ok $? "RT_SHUTDOWN=2 refuses rc=1"
+
+# 322 regressions after shutdown legs: without
+# RT_SHUTDOWN SHUT DOWN stays intent-only despite
+# mapping; LOG OFF intent-only without RT_LOGOFF too,
+# spawn nothing
+printf 'SETTINGS=rt-settings.exe\nSHUT DOWN=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 10 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (shutdown regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after shutdown legs (no marker)"
+leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (shutdown regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after shutdown legs (no marker)"
+
+
+# 323 LOG OFF and SHUT DOWN are lifecycle-exclusive:
+# whichever confirm runs first disarms the session, the
+# second refuses no-session-armed and spawns nothing
+arm_session mikal > /dev/null 2>&1
+loff
+[ $rc = 0 ] && echo "$out" | grep -q 'status=logoff-requested' && [ ! -f "$MARKER" ]
+ok $? "lifecycle: logoff first requested established=0 no spawn"
+shut
+[ $rc = 2 ] && echo "$out" | grep -q 'status=shutdown-refused reason=no-session-armed' && [ ! -f "$MARKER" ]
+ok $? "lifecycle: shutdown after logoff refused no-session-armed rc=2 no spawn"
+arm_session mikal > /dev/null 2>&1
+shut
+[ $rc = 0 ] && echo "$out" | grep -q 'status=shutdown-requested' && [ ! -f "$MARKER" ]
+ok $? "lifecycle: shutdown first requested established=0 no spawn, nothing powered off"
+loff
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=no-session-armed' && [ ! -f "$MARKER" ]
+ok $? "lifecycle: logoff after shutdown refused no-session-armed rc=2 no spawn"
 
 stop_nkseat
 

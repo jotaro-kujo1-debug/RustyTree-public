@@ -246,3 +246,29 @@ fn svc82_arm_then_svc83_logoff_one_tcp_seat() {
     assert!(!client.logoff(&logoff(1, "mikal")).unwrap().logged_off);
     assert!(client.logon_arm(&logon_payload()).unwrap().established);
 }
+
+#[test]
+fn svc82_arm_then_svc84_shutdown_one_tcp_seat() {
+    // Full session lifecycle over real TCP: arm, wrong-user
+    // shutdown refused (session stays up), exact shutdown accepted
+    // with established=false, second shutdown refused, re-arm.
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let shutdown = |session: u32, user: &str| {
+        let text = format!("session={session}\nuser={user}\nforce=0\n");
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(text.as_bytes());
+        v
+    };
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert!(!client.shutdown(&shutdown(1, "mikal")).unwrap().shut_down);
+    assert!(client.logon_arm(&logon_payload()).unwrap().established);
+    assert!(!client.shutdown(&shutdown(1, "other")).unwrap().shut_down);
+    // State persists across connections, same seat.
+    drop(client);
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.shutdown(&shutdown(1, "mikal")).unwrap();
+    assert!(r.shut_down && !r.established);
+    assert_eq!((r.steps_ok, r.steps_total), (3, 3));
+    assert!(!client.shutdown(&shutdown(1, "mikal")).unwrap().shut_down);
+    assert!(client.logon_arm(&logon_payload()).unwrap().established);
+}

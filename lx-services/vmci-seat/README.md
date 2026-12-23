@@ -163,6 +163,37 @@ dwm-top menu-launch.sh --logoff drives. Membrane loopback
 transport only; NOT in the seat-listen-tcp ledger because no
 guest answerer speaks 83 yet (unknown service there fails
 closed, never a fake logoff).
+Service 84 shutdown: relevance -- UE-V + NK arms + Wine
+Mono + fences, one root/session/shell/profile; a real
+Windows Start Menu Shut Down ends the session through the
+logon authority, it does not spawn a program and it is not
+a host poweroff, so wiring SHUT DOWN to the nk-logon arm
+completes the menu's session lifecycle on Linux. Request
+version u32=1 + nk-logon shutdown key=value request
+(session/user/force, <=4096), session+user bound to the
+one session svc82 armed (same LogonArmState, one lifecycle
+on one seat; no armed session, wrong session, wrong user,
+or session 0 refuses whole and changes nothing; no
+session-0 fallback; logoff/shutdown lifecycle-exclusive,
+second verb refuses no-session-armed). A plaintext
+password field is refused un-echoed as
+STATUS_INVALID_PARAMETER. Response 24-byte header
+(version, shut_down, steps_ok, steps_total, established=0,
+text_len) + shutdown render text, same shape as 83;
+established is always 0 in the membrane -- shut_down is
+the stub-acceptance signal (accepted + disarmed, next
+logon arm may create the session again; Winlogon values
+and LSA-secret reference persist across shutdown), never a
+claim a real NK guest session shut down, and nothing is
+powered off. Host `client.shutdown(payload)`, answerer
+`answer_shutdown_with_state`; parser rejects header/text
+lies including established=1. `seat-session` bin is the
+shell-facing client (logon-arm / logoff / shutdown /
+serve-stub; exit 0 accepted, 2 refused, 6 no-seat) that
+dwm-top menu-launch.sh --shutdown drives. Membrane
+loopback transport only; NOT in the seat-listen-tcp ledger
+because no guest answerer speaks 84 yet (unknown service
+there fails closed, never a fake shutdown).
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

@@ -95,6 +95,45 @@ request only (sends nothing); the seat call is vmci-seat's
 `seat-session logoff`, driven by dwm-top menu-launch.sh
 --logoff (RT_LOGOFF=1 confirm panel).
 
+## Shutdown verb (seat svc84)
+
+Relevance, plain: UE-V + NK arms + Wine Mono + fences, one
+root/session/shell/profile. A real Windows Start Menu Shut
+Down ends the session through the logon authority
+(winlogon), it does not spawn a program and it is not a
+host poweroff; wiring the shell's SHUT DOWN row to this arm
+instead of a dead intent-only row completes the menu's
+session lifecycle (logon arm svc82, logoff svc83, shutdown
+svc84) and moves RustyTree toward one real session
+lifecycle on Linux. The shutdown verb (`ShutdownConfig` /
+`encode_shutdown_request` / `StubNkLogonArm::shutdown`,
+seat svc84 in vmci-seat, same stub state svc82 arms)
+mirrors logoff exactly: session+user bound to the one armed
+interactive session (>= 1, no session-0 fallback) and its
+user; no armed session, wrong session, or wrong user
+refuses whole and changes nothing. `force` is
+ExitWindowsEx EWX_SHUTDOWN|EWX_FORCE shape, opt-in only,
+labeled, never widens who may shut down. Ordered steps
+validate -> shutdown-session -> disarm-session; a
+successful stub shutdown disarms the session so the next
+logon arm (next boot) may create it again (Winlogon
+autologon values + LSA-secret reference persist across
+shutdown, exactly as on Windows; armed ForceAutoLogon
+warns the autologon values persist into the next boot).
+Logoff and shutdown are lifecycle-exclusive: whichever
+runs first disarms, the second refuses no-session-armed.
+No password field exists; one on the wire is refused
+un-echoed. `established` stays false even when the stub
+accepts -- `shut_down` is the stub signal, no NK guest
+session is shut down here and nothing is powered off.
+CLI `nk-logon shutdown --session <n> --user <u> [--force]`
+validates/renders the request only (sends nothing, powers
+nothing off); the seat call is vmci-seat's `seat-session
+shutdown`, driven by dwm-top menu-launch.sh --shutdown
+(RT_SHUTDOWN=1 confirm panel). Without RT_SHUTDOWN=1 the
+SHUT DOWN row keeps intent-only behavior, never spawns
+even if conf-mapped.
+
 ## Run
 
 ```text
@@ -106,7 +145,7 @@ cargo run --offline -- plan --user mikal --domain RUSTYTREE \
 
 ## Honest state: membrane, container only
 
-Proven 2026-12-23: `cargo test --offline` 18/18 (14 unit + 4
+Proven 2026-12-23: `cargo test --offline` 23/23 (18 unit + 5
 CLI, incl. svc82 wire round-trip, plaintext field refused
 un-echoed, stub arm success/second-session refusal, bad
 target refusal, reverse unwind: exact keys, count/force opt-in, missing user/domain/secret
@@ -118,7 +157,12 @@ plaintext refused, arm -> logoff -> re-arm -> logoff
 lifecycle with established=false throughout, wrong
 session/user/session-0 refusals changing nothing, force
 labeled, ForceAutoLogon relogon warning, CLI logoff request
-validation). Real CLI run wrote an 8192-byte
+validation; shutdown verb: wire round-trip + plaintext
+refused, arm -> shutdown -> re-arm -> shutdown lifecycle
+with established=false throughout and nothing powered off,
+wrong session/user/session-0 refusals changing nothing,
+force labeled, ForceAutoLogon next-boot warning, CLI
+shutdown request validation). Real CLI run wrote an 8192-byte
 REGF fragment; the emitted manifest fed through the existing
 `nk-stack provision-regf` also wrote 8192 bytes of verified
 REGF.
@@ -126,8 +170,9 @@ REGF.
 NOT proven: NK guest autologon (needs an overlay boot with the
 fragment merged into a real SOFTWARE hive + LSA secret stored,
 reaching userinit/explorer), LSA secret storage under NK,
-NK guest logoff (guest answerer does not speak svc83 yet;
-winlogon session teardown unproven), anything on a PC/VM. Mikal is the bare-metal tester. No driver
+NK guest logoff/shutdown (guest answerer does not speak
+svc83/svc84 yet; winlogon session teardown unproven),
+anything on a PC/VM. Mikal is the bare-metal tester. No driver
 is ready to test from this lane; RustyTree is not fully built.
 
 Sources (searched 2026-12-23, tvly absent in container,

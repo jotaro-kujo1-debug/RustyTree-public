@@ -87,3 +87,23 @@ fn cli_logoff_request_validates_session_bound() {
     ]);
     assert!(!ok && !out.contains("hunter2-secret-value"), "{out}");
 }
+
+#[test]
+fn cli_shutdown_request_validates_session_bound() {
+    let (ok, out) = run(&["shutdown", "--session", "1", "--user", "mikal"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("session=1 user=mikal force=0"), "{out}");
+    assert!(out.contains("not sent, no session ended, nothing powered off"), "{out}");
+    assert!(out.contains("established=false"), "{out}");
+    // Session 0 and missing user fail closed.
+    let (ok, out) = run(&["shutdown", "--session", "0", "--user", "mikal"]);
+    assert!(!ok && out.contains("session 0"), "{out}");
+    let (ok, out) = run(&["shutdown", "--session", "1"]);
+    assert!(!ok && out.contains("no user"), "{out}");
+    // Plaintext password refused un-echoed on this verb too.
+    let (ok, out) = run(&[
+        "shutdown", "--session", "1", "--user", "mikal",
+        "--password", "hunter2-secret-value",
+    ]);
+    assert!(!ok && !out.contains("hunter2-secret-value"), "{out}");
+}

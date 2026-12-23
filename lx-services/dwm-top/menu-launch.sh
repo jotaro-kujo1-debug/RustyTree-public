@@ -36,7 +36,9 @@
 #        menu-launch.sh --run-item '<command>' [-- args...]
 #        menu-launch.sh --list-logoff
 #        menu-launch.sh --logoff
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Help/Search/Run/Logoff
+#        menu-launch.sh --list-shutdown
+#        menu-launch.sh --shutdown
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Help/Search/Run/Logoff/Shutdown
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -1060,8 +1062,10 @@
 # nothing. Clicking the rendered confirm row requests the
 # logoff via helper --logoff (fork/exec argv) after the loop.
 # Without RT_LOGOFF=1 the LOG OFF row keeps its intent-only
-# behavior unchanged (never spawns even if conf-mapped);
-# SHUT DOWN is unchanged, never spawn, in every mode.
+# behavior unchanged (never spawns even if conf-mapped).
+# SHUT DOWN has its own opt-in below (RT_SHUTDOWN=1); without
+# it the SHUT DOWN row likewise keeps intent-only behavior,
+# never spawns even if conf-mapped.
 #
 # Logoff semantics exact, fail closed, spawns nothing on the
 # host in every outcome: the request is session+user bound --
@@ -1085,7 +1089,8 @@
 # session+user. Accepted = status=logoff-requested
 # session=N user='<u>' force=F established=0 spawned=0 exit
 # 0 -- established stays 0, membrane exact: the stub accepted
-# and disarmed, no NK guest session was ended. Answerer
+# and disarmed, no NK guest session was shut down and
+# nothing was powered off. Answerer
 # refusal = status=logoff-refused reason=no-session-armed /
 # wrong-session / wrong-user / session-zero / no-user /
 # bad-user / seat-refused, exit 2, session still up, nothing
@@ -1093,6 +1098,69 @@
 # a malformed reply = status=no-seat exit 6, nothing spawned,
 # never a fake logoff. The guest C answerer does not speak
 # svc83 yet (unknown service there fails closed).
+#
+# Shut Down (RT_SHUTDOWN=1 in the presenter, helper required):
+# relevance -- UE-V + NK arms + Wine Mono + fences, one
+# root/session/shell/profile; a real Windows Start Menu Shut
+# Down ends the session through the logon authority
+# (winlogon), it does not spawn a program and it is not a
+# host poweroff, so wiring SHUT DOWN to the nk-logon arm
+# instead of a dead intent-only row completes the menu's
+# session lifecycle (logon arm svc82, logoff svc83, shutdown
+# svc84) and moves RustyTree toward one real session
+# lifecycle on Linux. The
+# presenter queries helper --list-shutdown (fork/exec argv, no
+# shell) before the present loop: config validation only,
+# spawns nothing, prints status=shutdown-listed count=1
+# skipped=0 spawned=0, or status=shutdown-refused
+# reason=<exact> spawned=0 exit 2. Clicking the SHUT DOWN row
+# (menu item 11, second column sixth row; indices unchanged)
+# opens a SHUT DOWN confirm panel in the Programs/Documents/
+# Pictures/Music/Videos/Downloads/Settings/Search/Help/Run/
+# LogOff geometry (all twelve mutually exclusive) rendering
+# 'SHUT DOWN <user> SESSION <n>' clipped over 26 chars with a
+# '>' marker counted, the full request still sent; refused/
+# malformed renders REFUSED + reason and selects/spawns
+# nothing. Clicking the rendered confirm row requests the
+# shutdown via helper --shutdown (fork/exec argv) after the loop.
+# Without RT_SHUTDOWN=1 the SHUT DOWN row keeps its
+# intent-only behavior unchanged, never spawns even if
+# conf-mapped, in every mode. LOG OFF and SHUT DOWN are
+# lifecycle-exclusive: whichever confirm runs first disarms
+# the session, the second refuses no-session-armed.
+#
+# Shutdown semantics exact, fail closed, spawns nothing on the
+# host in every outcome: the request is session+user bound --
+# user from $RT_PROFILE_USER (required; unset/empty =
+# shutdown-refused reason=no-profile-user, set-but-bad --
+# over 64 bytes, control char, backslash, quote, leading/
+# trailing space -- = bad-profile-user), session from
+# $RT_SHUTDOWN_SESSION (default 1; non-numeric/over 9999 =
+# bad-session, 0 = session-zero: session 0 is services-only,
+# no session-0 fallback, ever), force from $RT_SHUTDOWN_FORCE
+# (unset/0 = 0, 1 = 1, anything else = bad-force; force is
+# ExitWindowsEx EWX_SHUTDOWN|EWX_FORCE shape, opt-in only,
+# never widens who may shut down). No menu-apps.conf mapping is consulted;
+# --shutdown takes no arguments (any = shutdown-refused
+# reason=unexpected-args exit 2). Confirm sends the request
+# to the logon authority over seat svc84 via the seat-session
+# client ($SEAT_SESSION_BIN, else
+# ../vmci-seat/target/{release,debug}/seat-session, else
+# PATH) at $RT_NK_SEAT_TCP: the answerer (nk-logon stub arm,
+# same state svc82 armed) accepts only the exact armed
+# session+user. Accepted = status=shutdown-requested
+# session=N user='<u>' force=F established=0 spawned=0 exit
+# 0 -- established stays 0, membrane exact: the stub accepted
+# and disarmed, no NK guest session was shut down and
+# nothing was powered off. Answerer
+# refusal = status=shutdown-refused reason=no-session-armed /
+# wrong-session / wrong-user / session-zero / no-user /
+# bad-user / seat-refused, exit 2, session still up, nothing
+# spawned. No seat address, no client, unreachable seat, or
+# a malformed reply = status=no-seat exit 6, nothing spawned,
+# never a fake shutdown, and nothing is powered off in
+# any outcome. The guest C answerer does not speak
+# svc84 yet (unknown service there fails closed).
 #
 # stdio-drain (svc40 poll + svc43 wait) records the real exit
 # code and proves reaping.
@@ -1752,6 +1820,20 @@ $EXE"
   MODE=logoff
   set --
   ;;
+--list-shutdown)
+  if [ $# -gt 1 ]; then
+    echo "menu-launch status=shutdown-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  MODE=list-shutdown
+  set --
+  ;;
+--shutdown)
+  if [ $# -gt 1 ]; then
+    echo "menu-launch status=shutdown-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  MODE=shutdown
+  set --
+  ;;
 *)
   LABEL=${1:-}
   if [ $# -gt 0 ]; then shift; fi
@@ -1974,6 +2056,39 @@ validate_logoff_config() {
   esac
   return 0
 }
+# Shutdown config validation exact (header): session+user
+# bound, spawns nothing. Sets SHUT_USER / SHUT_SESSION /
+# SHUT_FORCE on success, SHUT_REASON on refusal.
+SHUT_USER=""; SHUT_SESSION=1; SHUT_FORCE=0; SHUT_REASON=""
+validate_shutdown_config() {
+  SHUT_USER=""; SHUT_SESSION=1; SHUT_FORCE=0; SHUT_REASON=""
+  SHUT_USER=${RT_PROFILE_USER:-}
+  if [ -z "$SHUT_USER" ]; then SHUT_REASON=no-profile-user; return 1; fi
+  if [ "$(blen "$SHUT_USER")" -gt 64 ] || has_control "$SHUT_USER"; then
+    SHUT_REASON=bad-profile-user; return 1
+  fi
+  case "$SHUT_USER" in
+    *\\*|*'"'*|' '*|*' ') SHUT_REASON=bad-profile-user; return 1 ;;
+  esac
+  case "${RT_SHUTDOWN_SESSION:-1}" in
+    ''|*[!0-9]*) SHUT_REASON=bad-session; return 1 ;;
+  esac
+  # Leading zeros are still the same session number; bound
+  # the digit count first so arithmetic cannot overflow.
+  if [ "$(blen "${RT_SHUTDOWN_SESSION:-1}")" -gt 4 ]; then
+    SHUT_REASON=bad-session; return 1
+  fi
+  SHUT_SESSION=$(printf '%s' "${RT_SHUTDOWN_SESSION:-1}" | sed 's/^0*//')
+  [ -n "$SHUT_SESSION" ] || SHUT_SESSION=0
+  if [ "$SHUT_SESSION" = 0 ]; then SHUT_REASON=session-zero; return 1; fi
+  if [ "$SHUT_SESSION" -gt 9999 ]; then SHUT_REASON=bad-session; return 1; fi
+  case "${RT_SHUTDOWN_FORCE:-0}" in
+    0) SHUT_FORCE=0 ;;
+    1) SHUT_FORCE=1 ;;
+    *) SHUT_REASON=bad-force; return 1 ;;
+  esac
+  return 0
+}
 find_seat_session() {
   if [ -n "${SEAT_SESSION_BIN:-}" ]; then printf '%s' "$SEAT_SESSION_BIN"; return; fi
   for cand in ../vmci-seat/target/release/seat-session ../vmci-seat/target/debug/seat-session; do
@@ -2026,6 +2141,54 @@ if [ "$MODE" = logoff ]; then
       exit 2 ;;
     *)
       echo "menu-launch status=no-seat item='LOG OFF' session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE spawned=0"
+      exit 6 ;;
+  esac
+fi
+if [ "$MODE" = list-shutdown ]; then
+  if validate_shutdown_config; then
+    echo "menu-launch status=shutdown-listed count=1 skipped=0 spawned=0"
+    exit 0
+  fi
+  echo "menu-launch status=shutdown-refused reason=$SHUT_REASON spawned=0"
+  exit 2
+fi
+if [ "$MODE" = shutdown ]; then
+  if ! validate_shutdown_config; then
+    echo "menu-launch status=shutdown-refused reason=$SHUT_REASON spawned=0"
+    exit 2
+  fi
+  SEAT_SESSION=$(find_seat_session)
+  if [ -z "$SEAT_SESSION" ] || [ -z "${RT_NK_SEAT_TCP:-}" ]; then
+    echo "menu-launch status=no-seat item='SHUT DOWN' session=$SHUT_SESSION user='$SHUT_USER' force=$SHUT_FORCE spawned=0"
+    exit 6
+  fi
+  if [ "$SHUT_FORCE" = 1 ]; then
+    OUT=$("$SEAT_SESSION" shutdown "$RT_NK_SEAT_TCP" \
+      --session "$SHUT_SESSION" --user "$SHUT_USER" --force 2>&1); rc=$?
+  else
+    OUT=$("$SEAT_SESSION" shutdown "$RT_NK_SEAT_TCP" \
+      --session "$SHUT_SESSION" --user "$SHUT_USER" 2>&1); rc=$?
+  fi
+  printf '%s\n' "$OUT" | sed 's/^/  /'
+  # Exact summary line from the client, never guessed: the
+  # session/user/force it reports must be the ones requested.
+  SUMMARY=$(printf '%s\n' "$OUT" | head -1)
+  case "$SUMMARY" in
+    "seat-session svc84 shut_down=1 established=0 "*" session=$SHUT_SESSION user=$SHUT_USER force=$SHUT_FORCE reason=none")
+      [ $rc = 0 ] || { echo "menu-launch status=no-seat item='SHUT DOWN' session=$SHUT_SESSION user='$SHUT_USER' force=$SHUT_FORCE spawned=0"; exit 6; }
+      echo "menu-launch status=shutdown-requested session=$SHUT_SESSION user='$SHUT_USER' force=$SHUT_FORCE established=0 spawned=0"
+      exit 0 ;;
+    "seat-session svc84 shut_down=0 established=0 "*" session=$SHUT_SESSION user=$SHUT_USER force=$SHUT_FORCE reason="*)
+      [ $rc = 2 ] || { echo "menu-launch status=no-seat item='SHUT DOWN' session=$SHUT_SESSION user='$SHUT_USER' force=$SHUT_FORCE spawned=0"; exit 6; }
+      reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
+      case "$reason" in
+        no-session-armed|wrong-session|wrong-user|session-zero|no-user|bad-user|seat-refused) ;;
+        *) reason=seat-refused ;;
+      esac
+      echo "menu-launch status=shutdown-refused reason=$reason session=$SHUT_SESSION user='$SHUT_USER' force=$SHUT_FORCE spawned=0"
+      exit 2 ;;
+    *)
+      echo "menu-launch status=no-seat item='SHUT DOWN' session=$SHUT_SESSION user='$SHUT_USER' force=$SHUT_FORCE spawned=0"
       exit 6 ;;
   esac
 fi
