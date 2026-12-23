@@ -278,12 +278,16 @@ LOUD(CmpCmdHiveClose)
 #ifndef RT_CM_LOAD_REAL
 LOUD(CmpCmdHiveOpen)
 #endif
+#ifndef RT_CM_SAVRES_REAL
 LOUD(CmpCopyKeyPartial)
+#endif
 LOUD(CmpDelayDerefKeyControlBlock)
 #ifndef RT_CM_LOAD_REAL
 LOUD(CmpDestroyHive)
 #endif
+#ifndef RT_CM_SAVRES_REAL
 LOUD(CmpDestroyTemporaryHive)
+#endif
 LOUD(CmpDoQueueLateUnloadWorker)
 #ifndef RT_CM_LOAD_REAL
 LOUD(CmpDropFileObjectForHive)
@@ -309,7 +313,9 @@ LOUD(CmpKCBLockForceAcquireAllowed)
 #ifndef RT_CM_LOAD_REAL
 LOUD(CmpLinkHiveToMaster)
 #endif
+#ifndef RT_CM_SAVRES_REAL
 LOUD(CmpOverwriteHive)
+#endif
 #ifndef RT_CM_LOAD_REAL
 LOUD(CmpRemoveFromHiveFileList)
 #endif
@@ -317,8 +323,12 @@ LOUD(CmpRunDownDelayDerefKCBEngine)
 #ifndef RT_CM_LOAD_REAL
 LOUD(CmpSetGlobalQuotaAllowed)
 #endif
+#ifndef RT_CM_SAVRES_REAL
 LOUD(CmpShiftHiveFreeBins)
+#endif
+#ifndef RT_CM_SAVRES_REAL
 LOUD(CmpSwitchStorageAndRebuildMappings)
+#endif
 LOUD(CmpTraceRoutine)
 LOUD(CmpTryToLockHashEntryByIndexExclusive)
 LOUD(CmpWmiDumpKcb)

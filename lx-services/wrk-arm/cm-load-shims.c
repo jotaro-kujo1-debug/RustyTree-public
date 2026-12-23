@@ -124,9 +124,12 @@ ULONG rt_cm_load_hive_list_count(void) {
     return n;
 }
 
-/* ---- per-hive file callbacks (primary only) ---- */
-static HANDLE rt_hive_file(PHHIVE hive) {
-    return ((PCMHIVE)hive)->FileHandles[HFILE_TYPE_PRIMARY];
+/* ---- per-hive file callbacks (primary + external;
+ * external is the CmDumpKey/CmSaveKey target handle) ---- */
+static HANDLE rt_hive_file(PHHIVE hive, ULONG type) {
+    if (type >= HFILE_TYPE_MAX || type == HFILE_TYPE_LOG)
+        return NULL;
+    return ((PCMHIVE)hive)->FileHandles[type];
 }
 static PVOID rt_hive_alloc(ULONG len, BOOLEAN io, ULONG tag) {
     (void)io; (void)tag;
@@ -138,12 +141,12 @@ static VOID rt_hive_free(PVOID p, ULONG quota) {
 }
 static BOOLEAN rt_hive_setsize(PHHIVE h, ULONG type, ULONG size,
                                ULONG old) {
+    HANDLE file = rt_hive_file(h, type);
     (void)old;
-    if (type != HFILE_TYPE_PRIMARY) return FALSE;
-    if (SetFilePointer(rt_hive_file(h), (long)size, 0, 0) ==
-        0xFFFFFFFF)
+    if (!file) return FALSE;
+    if (SetFilePointer(file, (long)size, 0, 0) == 0xFFFFFFFF)
         return FALSE;
-    return SetEndOfFile(rt_hive_file(h)) ? TRUE : FALSE;
+    return SetEndOfFile(file) ? TRUE : FALSE;
 }
 static BOOLEAN rt_hive_write(PHHIVE h, ULONG type,
                              PCMP_OFFSET_ARRAY a, ULONG n,
@@ -151,14 +154,14 @@ static BOOLEAN rt_hive_write(PHHIVE h, ULONG type,
     ULONG i;
     int WriteFile(void *, const void *, unsigned long,
                   unsigned long *, void *);
-    if (type != HFILE_TYPE_PRIMARY) return FALSE;
+    HANDLE file = rt_hive_file(h, type);
+    if (!file) return FALSE;
     for (i = 0; i < n; i++) {
         unsigned long wrote = 0;
-        if (SetFilePointer(rt_hive_file(h),
-                           (long)a[i].FileOffset, 0, 0) ==
+        if (SetFilePointer(file, (long)a[i].FileOffset, 0, 0) ==
             0xFFFFFFFF)
             return FALSE;
-        if (!WriteFile(rt_hive_file(h), a[i].DataBuffer,
+        if (!WriteFile(file, a[i].DataBuffer,
                        a[i].DataLength, &wrote, 0) ||
             wrote != a[i].DataLength)
             return FALSE;
@@ -169,11 +172,11 @@ static BOOLEAN rt_hive_write(PHHIVE h, ULONG type,
 static BOOLEAN rt_hive_read(PHHIVE h, ULONG type, PULONG off,
                             PVOID buf, ULONG len) {
     unsigned long got = 0;
-    if (type != HFILE_TYPE_PRIMARY) return FALSE;
-    if (SetFilePointer(rt_hive_file(h), (long)*off, 0, 0) ==
-        0xFFFFFFFF)
+    HANDLE file = rt_hive_file(h, type);
+    if (!file) return FALSE;
+    if (SetFilePointer(file, (long)*off, 0, 0) == 0xFFFFFFFF)
         return FALSE;
-    if (!ReadFile(rt_hive_file(h), buf, len, &got, 0) ||
+    if (!ReadFile(file, buf, len, &got, 0) ||
         got != len)
         return FALSE;
     *off += len;
@@ -181,9 +184,10 @@ static BOOLEAN rt_hive_read(PHHIVE h, ULONG type, PULONG off,
 }
 static BOOLEAN rt_hive_flush(PHHIVE h, ULONG type,
                              PLARGE_INTEGER off, ULONG len) {
+    HANDLE file = rt_hive_file(h, type);
     (void)off; (void)len;
-    if (type != HFILE_TYPE_PRIMARY) return FALSE;
-    return FlushFileBuffers(rt_hive_file(h)) ? TRUE : FALSE;
+    if (!file) return FALSE;
+    return FlushFileBuffers(file) ? TRUE : FALSE;
 }
 
 /* ---- security client context: empty, no token ---- */

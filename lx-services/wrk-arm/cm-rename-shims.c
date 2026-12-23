@@ -47,8 +47,12 @@
  *    and rehashes each whose ConvKey changed, shallowest
  *    first so parent ConvKeys are final; SearchIfExist /
  *    SearchAndCount / SearchAndTagNoDelayClose scan the same
- *    way; SearchAndDeref (restore path, not this lane) fails
- *    loud. Donor's CmpCleanUpKCBCacheTable pre-pass has no
+ *    way; SearchAndDeref (restore path, save/restore lane)
+ *    marks each non-read-only descendant Delete, flushes its
+ *    notifies, unlinks it from the hash and nils its cell
+ *    (donor cmsubs.c shape), counting only read-only
+ *    descendants it could not dereference.
+ *    Donor's CmpCleanUpKCBCacheTable pre-pass has no
  *    membrane counterpart: no delayed close, KCBs clean up
  *    immediately at refcount 0 (cm-parse-key-shims.c).
  * Donor local/read-only, never committed. Membrane only: not
@@ -273,7 +277,6 @@ ULONG CmpSearchForOpenSubKeys(PCM_KEY_CONTROL_BLOCK kcb,
     ULONG i, n = 0, count = 0;
     (void)reg_lock_held_ex;
     (void)search_context;
-    if (search_type == SearchAndDeref) ExitProcess(6);
     for (i = 0; i < CmpHashTableSize; i++) {
         PCM_KEY_HASH current = CmpCacheTable[i].Entry;
         while (current) {
@@ -286,6 +289,19 @@ ULONG CmpSearchForOpenSubKeys(PCM_KEY_CONTROL_BLOCK kcb,
             }
             current = sub->NextHash;
         }
+    }
+    if (search_type == SearchAndDeref) {
+        count = 0;
+        for (i = 0; i < n; i++) {
+            if (CmIsKcbReadOnly(found[i])) { count++; continue; }
+            CmpFlushNotifiesOnKeyBodyList(found[i], TRUE);
+            if (found[i]->ParentKcb)
+                CmpCleanUpSubKeyInfo(found[i]->ParentKcb);
+            found[i]->Delete = TRUE;
+            CmpRemoveKeyHash(&found[i]->KeyHash);
+            found[i]->KeyCell = HCELL_NIL;
+        }
+        return count;
     }
     if (search_type == SearchAndTagNoDelayClose) {
         for (i = 0; i < n; i++)
