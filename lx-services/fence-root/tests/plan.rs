@@ -27,3 +27,30 @@ fn escapes_fail_closed() {
     assert!(plan("mikal", "box", 1, "/tmp/../etc").is_err());
     assert!(plan("mikal", "box", 1, "").is_err());
 }
+
+#[test]
+fn arm_establishes_ordered_and_unwinds_on_partial_failure() {
+    let p = fence_root::plan("mikal", "oldgame", 1, "/tmp/profile").unwrap();
+    let payload = fence_root::encode_arm_request(&p).unwrap();
+    let mut arm = fence_root::StubNkArm::default();
+    let r = arm.establish(&payload).unwrap();
+    assert!(r.established);
+    assert_eq!(r.steps.iter().map(|s| s.name).collect::<Vec<_>>(),
+        vec!["mount", "dirs", "symlinks", "tag", "token"]);
+    assert_eq!(r.steps[1].nk_status, "partial");
+    assert_eq!(r.steps[4].nk_status, "partial");
+    // Duplicate mount fails closed, unwinds nothing new.
+    let r2 = arm.establish(&payload).unwrap();
+    assert!(!r2.established && !r2.steps[0].ok);
+
+    // Fault at token: prior four unwind in reverse, state clean.
+    let mut arm2 = fence_root::StubNkArm { fail_at: Some("token"), ..Default::default() };
+    let r3 = arm2.establish(&payload).unwrap();
+    assert!(!r3.established);
+    assert_eq!(r3.unwound, vec!["untag", "remove-symlinks", "remove-dirs", "unload-hive"]);
+    assert!(arm2.mounted.is_empty() && arm2.dirs.is_empty() && arm2.tags.is_empty());
+
+    // Bad payloads fail closed.
+    assert!(arm2.establish(b"").is_err());
+    assert!(arm2.establish(&[9,0,0,0,65]).is_err());
+}

@@ -14,8 +14,11 @@
 //!                key/IPC roots, object dirs, symlinks, process
 //!                tag, token rule, trap list) BEFORE anything;
 //!                bad name/session/traversal fails closed and
-//!                launch does not proceed. Plan in rope only:
-//!                NK mount/tag not yet actual.
+//!                launch does not proceed. Then NK arm call
+//!                seat svc81 fence-establish (membrane stub NK
+//!                handler, ordered mount/dirs/symlinks/tag/token,
+//!                reverse unwind); arm failure = no launch.
+//!                Actual NK guest mount unproven.
 //!   1. trigger   exe name (+ optional bin file version) seen
 //!   2. shims     SDB match + Layers merge -> fix plan
 //!   3. mediator  NK merged hive (base + virtual store); plan and
@@ -41,7 +44,7 @@ use lx_uev_bridge::{apply, capture, parse_template, Template};
 use nk_uev::{Hive, MergedHive, RegValue as NkValue};
 use rt_vmci_seat::{
     answer_dxg_fence_with_state, parse_dxg_fence_result, DxgFenceRequest, DxgFenceState,
-    DXG_FENCE_SIGNAL, DXG_FENCE_WAIT_CHECK,
+    DXG_FENCE_SIGNAL, DXG_FENCE_WAIT_CHECK, SVC_FENCE_ESTABLISH,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -145,6 +148,8 @@ pub struct RopeReport {
     pub fence_completed: u64,
     pub base_untouched: bool,
     pub fence_plan: Option<fence_root::FencePlan>,
+    pub fence_arm: Option<fence_root::ArmResult>,
+    pub fence_arm_calls: usize,
 }
 
 impl RopeReport {
@@ -177,9 +182,24 @@ pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
         rep.stages.push(format!("fence-root: {line}"));
     }
     rep.stages.push(format!(
-        "fence-root: plan carried pre-launch gaps={} (NK mount/tag not yet actual)",
+        "fence-root: plan carried pre-launch gaps={}",
         fence.gaps().len()
     ));
+    // NK arm fence call, seat svc81 shape. Membrane stub NK
+    // handler in-process; escape/bad plan above never reaches it.
+    let payload = fence_root::encode_arm_request(&fence)
+        .ok_or("fence-arm: plan too large (launch not proceeding)")?;
+    let mut arm = fence_root::StubNkArm::default();
+    let arm_res = arm.establish(&payload)
+        .map_err(|e| format!("{e} (launch not proceeding)"))?;
+    rep.fence_arm_calls = arm.calls;
+    for line in arm_res.render().lines() {
+        rep.stages.push(format!("fence-arm svc{SVC_FENCE_ESTABLISH}: {line}"));
+    }
+    if !arm_res.established {
+        return Err("fence-arm: not established, unwound (launch not proceeding)".into());
+    }
+    rep.fence_arm = Some(arm_res);
     rep.fence_plan = Some(fence);
 
     // 1. Process-start trigger: exe name + optional version,

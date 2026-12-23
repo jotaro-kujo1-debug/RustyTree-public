@@ -48,7 +48,11 @@ fn rope_end_to_end_then_apply_on_next_start() {
     assert_eq!(fence.key_root, r"\REGISTRY\USER\RustyTree_mikal_oldgame");
     assert!(rep.render().contains("fence-root: fence user=mikal box=oldgame session=1"));
     assert!(rep.render().contains("fence-root: trap ZwLoadKey/ZwUnloadKey nk=implemented"));
-    assert!(rep.render().contains("NK mount/tag not yet actual"));
+    assert!(rep.render().contains("fence-arm svc81: arm established=true"));
+    assert!(rep.render().contains("arm step dirs ZwCreateDirectoryObject nk=partial ok"));
+    assert!(rep.render().contains("arm step token SeFilterToken nk=partial ok"));
+    assert_eq!(rep.fence_arm_calls, 1);
+    assert!(rep.fence_arm.as_ref().unwrap().established);
 
     // Second process-start: captured package applies pre-launch.
     let work2 = tmpdir("e2e2");
@@ -86,5 +90,9 @@ fn fence_escape_fails_closed_no_launch() {
         assert!(err.contains("fence-root"), "{err}");
         assert!(err.contains("launch not proceeding"), "{err}");
         assert!(!work.join("package-out").exists(), "no capture after fence failure");
+        // Bad plan fails at plan stage, before any arm call:
+        // run_rope returns Err with no report, so no arm result
+        // exists to carry; error names fence-root, not fence-arm.
+        assert!(!err.contains("fence-arm"), "arm must not be called: {err}");
     }
 }

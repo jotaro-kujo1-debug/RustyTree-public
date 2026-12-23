@@ -184,3 +184,112 @@ impl FencePlan {
         self.traps.iter().filter(|t| t.nk_status != "implemented").collect()
     }
 }
+
+// ---- NK arm fence call (seat service 81, membrane) ----
+// Request payload: version u32 LE =1, then plan render() text.
+// Handler is labelled stub NK side in-process: ordered steps
+// mount -> dirs -> symlinks -> tag -> token, each fail-closed,
+// partial failure unwinds completed steps in reverse. Partial
+// NK primitives (ZwCreateDirectoryObject, SeFilterToken) are
+// labelled partial in every result, never upgraded.
+pub const FENCE_ARM_VERSION: u32 = 1;
+pub const FENCE_ARM_MAX: usize = 16384;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmStep { pub name: &'static str, pub primitive: &'static str, pub nk_status: &'static str, pub ok: bool }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmResult { pub steps: Vec<ArmStep>, pub unwound: Vec<&'static str>, pub established: bool }
+impl ArmResult {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        for st in &self.steps { s.push_str(&format!("arm step {} {} nk={} {}\n", st.name, st.primitive, st.nk_status, if st.ok {"ok"} else {"FAILED"})); }
+        for u in &self.unwound { s.push_str(&format!("arm unwind {u}\n")); }
+        s.push_str(&format!("arm established={} (membrane stub NK; actual NK guest mount unproven)\n", self.established));
+        s
+    }
+}
+
+pub fn encode_arm_request(plan: &FencePlan) -> Option<Vec<u8>> {
+    let text = plan.render();
+    if text.len() + 4 > FENCE_ARM_MAX { return None; }
+    let mut v = FENCE_ARM_VERSION.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    Some(v)
+}
+
+#[derive(Default)]
+pub struct StubNkArm {
+    pub mounted: Vec<String>, pub dirs: Vec<String>, pub symlinks: Vec<String>,
+    pub tags: Vec<String>, pub tokens: Vec<String>,
+    /// Test-only fault injection: step name that fails.
+    pub fail_at: Option<&'static str>,
+    pub calls: usize,
+}
+
+const STEPS: [(&str,&str,&str,&str);5] = [
+    ("mount","ZwLoadKey","implemented","unload-hive"),
+    ("dirs","ZwCreateDirectoryObject","partial","remove-dirs"),
+    ("symlinks","ZwCreateSymbolicLinkObject","implemented","remove-symlinks"),
+    ("tag","PsSetCreateProcessNotifyRoutineEx","implemented","untag"),
+    ("token","SeFilterToken","partial","restore-token"),
+];
+
+impl StubNkArm {
+    pub fn establish(&mut self, payload: &[u8]) -> Result<ArmResult, String> {
+        self.calls += 1;
+        if payload.len() < 5 || payload.len() > FENCE_ARM_MAX { return Err("fence-arm: bad payload length (fail closed)".into()); }
+        if u32::from_le_bytes(payload[..4].try_into().unwrap()) != FENCE_ARM_VERSION {
+            return Err("fence-arm: bad version (fail closed)".into());
+        }
+        let text = std::str::from_utf8(&payload[4..]).map_err(|_| "fence-arm: payload not utf8 (fail closed)".to_string())?;
+        let get = |k:&str| text.lines().find_map(|l| l.strip_prefix(k)).map(|s|s.trim().to_string());
+        let hive = get("hive-file ").ok_or("fence-arm: missing hive-file")?;
+        let key = get("key-root ").ok_or("fence-arm: missing key-root")?;
+        let ipc = get("ipc-root ").ok_or("fence-arm: missing ipc-root")?;
+        if !key.starts_with(r"\REGISTRY\USER\RustyTree_") || !ipc.starts_with(r"\RustyTree\") || hive.contains("..") {
+            return Err("fence-arm: plan roots outside fence (fail closed)".into());
+        }
+        let dirs: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("object-dir ")).map(|s|s.trim().into()).collect();
+        let links: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("symlink ")).map(|s|s.trim().into()).collect();
+        if dirs.is_empty() || links.is_empty() || get("process-tag ").is_none() || get("token ").is_none() {
+            return Err("fence-arm: incomplete plan (fail closed)".into());
+        }
+        let mut res = ArmResult { steps: vec![], unwound: vec![], established: false };
+        for (name, prim, status, _undo) in STEPS {
+            let dup = match name {
+                "mount" => self.mounted.contains(&key),
+                "dirs" => dirs.iter().any(|d| self.dirs.contains(d)),
+                "symlinks" => links.iter().any(|d| self.symlinks.contains(d)),
+                "tag" => self.tags.contains(&ipc),
+                _ => self.tokens.contains(&ipc),
+            };
+            if dup || self.fail_at == Some(name) {
+                res.steps.push(ArmStep{name, primitive:prim, nk_status:status, ok:false});
+                // Unwind completed steps in reverse.
+                for (n,_,_,undo) in STEPS.iter().rev() {
+                    if res.steps.iter().any(|s| s.name==*n && s.ok) {
+                        match *n {
+                            "mount" => self.mounted.retain(|x| x!=&key),
+                            "dirs" => self.dirs.retain(|x| !dirs.contains(x)),
+                            "symlinks" => self.symlinks.retain(|x| !links.contains(x)),
+                            "tag" => self.tags.retain(|x| x!=&ipc),
+                            _ => self.tokens.retain(|x| x!=&ipc),
+                        }
+                        res.unwound.push(undo);
+                    }
+                }
+                return Ok(res);
+            }
+            match name {
+                "mount" => self.mounted.push(key.clone()),
+                "dirs" => self.dirs.extend(dirs.iter().cloned()),
+                "symlinks" => self.symlinks.extend(links.iter().cloned()),
+                "tag" => self.tags.push(ipc.clone()),
+                _ => self.tokens.push(ipc.clone()),
+            }
+            res.steps.push(ArmStep{name, primitive:prim, nk_status:status, ok:true});
+        }
+        res.established = true;
+        Ok(res)
+    }
+}

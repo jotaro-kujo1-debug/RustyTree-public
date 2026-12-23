@@ -19,7 +19,7 @@
 //! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
 //! 4 event wait-check, 5 create-process, window 10-15, files
 //! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
-//! 60-63, reverse 101-103, seat block 70-80 (80 reg-enum).
+//! 60-63, reverse 101-103, seat block 70-81 (80 reg-enum, 81 fence-establish).
 //! This crate adds SVC_SEAT_PING=70
 //! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
 //! for host composition) in the free 70-99 block.
@@ -275,6 +275,13 @@ pub const DXG_FENCE_FLAGS_KNOWN: u32 = 7;
 /// partial page. Membrane: loopback fake + harness only;
 /// PC guest run unproven (Mikal is bare-metal tester).
 pub const SVC_REG_ENUM: u32 = 80;
+/// Fence establish (NK arm): payload version u32=1 + fence-root
+/// plan text; handler steps mount->dirs->symlinks->tag->token,
+/// fail-closed, reverse unwind. Free id in seat block 70-99.
+/// Membrane stub NK side in fence-root crate; actual NK guest
+/// mount unproven.
+pub const SVC_FENCE_ESTABLISH: u32 = 81;
+pub const FENCE_ESTABLISH_VERSION: u32 = 1;
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
 pub const REG_ENUM_SUBKEYS: u32 = 1;
