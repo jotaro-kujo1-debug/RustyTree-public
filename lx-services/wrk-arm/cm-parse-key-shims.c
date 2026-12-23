@@ -15,9 +15,14 @@
  *  - Callbacks: CmpCallBackCount is 0, so CmpCallCallBacks with
  *    none registered returns SUCCESS; if any were registered it
  *    fails closed STATUS_NOT_IMPLEMENTED.
- *  - Create: CmpDoCreate/CmpDoCreateChild fail closed
- *    STATUS_NOT_IMPLEMENTED. This membrane is open/query over a
- *    read-only hive fixture; no fake create success.
+ *  - Create: by default CmpDoCreate/CmpDoCreateChild fail closed
+ *    STATUS_NOT_IMPLEMENTED (read-only parse membrane). With
+ *    RT_CM_CREATE_REAL the real cmparse2.o provides them and
+ *    cm-create-shims.c provides the security/notify/free shims;
+ *    no fake create success either way.
+ *  - CachedSecurity: filled from the node's real in-hive 'ks'
+ *    security cell (descriptor copied), so CmpDoCreate's parent
+ *    descriptor is the hive's own, not invented.
  *  - Delayed close: not implemented; KCBs clean up immediately
  *    at refcount 0 (DelayedCloseIndex stays at the not-queued
  *    sentinel), so no negative-cache retention across opens.
@@ -44,7 +49,9 @@ EX_PUSH_LOCK CmpHiveListHeadLock;
 static LONG rt_registry_depth;
 static CMHIVE rt_master_hive;
 PCMHIVE CmpMasterHive = &rt_master_hive;
-static ULONG rt_key_object_type_storage;
+/* Sized for CmpKeyObjectType->TypeInfo field reads in
+ * cmparse2.o (GenericMapping/PoolType); zeroed, membrane only. */
+static unsigned char rt_key_object_type_storage[1024];
 POBJECT_TYPE CmpKeyObjectType = (POBJECT_TYPE)&rt_key_object_type_storage;
 static WCHAR rt_symlink_name[] = L"SymbolicLinkValue";
 UNICODE_STRING CmSymbolicLinkValueName = {
@@ -138,6 +145,7 @@ static VOID rt_destroy_kcb(PCM_KEY_CONTROL_BLOCK kcb) {
     CmpRemoveKeyControlBlock(kcb);
     CmpCleanUpSubKeyInfo(kcb);
     CmpCleanUpKcbValueCache(kcb);
+    rt_free(kcb->CachedSecurity);
     rt_free(kcb->NameBlock);
     rt_free(kcb);
     if (parent) CmpDereferenceKeyControlBlockWithLock(parent, FALSE);
@@ -207,6 +215,27 @@ static BOOLEAN rt_name_equal(PCM_KEY_CONTROL_BLOCK kcb,
     return TRUE;
 }
 
+static VOID rt_fill_cached_security(PCM_KEY_CONTROL_BLOCK kcb,
+                                    PCM_KEY_NODE node) {
+    PCM_KEY_SECURITY ks;
+    PCM_KEY_SECURITY_CACHE cache;
+    if (!kcb || !node || kcb->CachedSecurity) return;
+    if (node->Security == HCELL_NIL) return;
+    ks = (PCM_KEY_SECURITY)HvGetCell(kcb->KeyHive, node->Security);
+    if (!ks || ks->Signature != CM_KEY_SECURITY_SIGNATURE) return;
+    if (ks->DescriptorLength < sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+        ks->DescriptorLength > 65536) return;
+    cache = (PCM_KEY_SECURITY_CACHE)rt_alloc(
+        sizeof(CM_KEY_SECURITY_CACHE) + ks->DescriptorLength);
+    if (!cache) return;
+    memset(cache, 0, sizeof(CM_KEY_SECURITY_CACHE) + ks->DescriptorLength);
+    cache->Cell = node->Security;
+    cache->DescriptorLength = ks->DescriptorLength;
+    memcpy(&cache->Descriptor, &ks->Descriptor, ks->DescriptorLength);
+    kcb->CachedSecurity = cache;
+    HvReleaseCell(kcb->KeyHive, node->Security);
+}
+
 PCM_KEY_CONTROL_BLOCK CmpCreateKeyControlBlock(
     PHHIVE hive, HCELL_INDEX cell, PCM_KEY_NODE node,
     PCM_KEY_CONTROL_BLOCK parent, ULONG control_flags,
@@ -244,6 +273,7 @@ PCM_KEY_CONTROL_BLOCK CmpCreateKeyControlBlock(
             kcb->KcbMaxNameLen = (USHORT)node->MaxNameLen;
             kcb->KcbMaxValueNameLen = (USHORT)node->MaxValueNameLen;
             kcb->KcbMaxValueDataLen = node->MaxValueDataLen;
+            rt_fill_cached_security(kcb, node);
             return kcb;
         }
         cur = cur->NextHash;
@@ -287,6 +317,7 @@ PCM_KEY_CONTROL_BLOCK CmpCreateKeyControlBlock(
     kcb->KcbMaxNameLen = (USHORT)node->MaxNameLen;
     kcb->KcbMaxValueNameLen = (USHORT)node->MaxValueNameLen;
     kcb->KcbMaxValueDataLen = node->MaxValueDataLen;
+    rt_fill_cached_security(kcb, node);
     kcb->NextHash = CmpCacheTable[GET_HASH_INDEX(conv)].Entry;
     CmpCacheTable[GET_HASH_INDEX(conv)].Entry = &kcb->KeyHash;
     return kcb;
@@ -327,6 +358,7 @@ NTSTATUS CmpCallCallBacks(REG_NOTIFY_CLASS type, PVOID arg, BOOLEAN wind,
     if (CmpCallBackCount == 0) return STATUS_SUCCESS;
     return STATUS_NOT_IMPLEMENTED;
 }
+#ifndef RT_CM_CREATE_REAL
 NTSTATUS CmpDoCreate(PHHIVE hive, HCELL_INDEX cell,
                      PACCESS_STATE access, PUNICODE_STRING name,
                      KPROCESSOR_MODE mode, PCM_PARSE_CONTEXT ctx,
@@ -349,6 +381,7 @@ NTSTATUS CmpDoCreateChild(PHHIVE hive, HCELL_INDEX parent_cell,
     *object = NULL;
     return STATUS_NOT_IMPLEMENTED;
 }
+#endif /* RT_CM_CREATE_REAL */
 
 NTSTATUS ObCreateObject(KPROCESSOR_MODE mode, POBJECT_TYPE type,
                         POBJECT_ATTRIBUTES attrs, KPROCESSOR_MODE probe,

@@ -21,7 +21,7 @@ VOID ExFreePoolWithTag(PVOID p, ULONG tag){(void)tag;zfree(p);}
 VOID CmpFree(PVOID p, ULONG q){(void)q;zfree(p);}
 #define STUB0(n) ULONG_PTR n(){return 0;}
 STUB0(CcPurgeCacheSection) STUB0(CmpAcquireFileObjectForFile)
-STUB0(CmpCanGrowSystemHive) STUB0(CmpDereferenceHiveView)
+STUB0(CmpDereferenceHiveView)
 STUB0(CmpDereferenceHiveViewWithLock) STUB0(CmpDestroyHiveViewList)
 STUB0(CmpDoFileSetSize) STUB0(CmpFileWriteThroughCache)
 STUB0(CmpFreeCmView) STUB0(CmpLogError) STUB0(CmpMapCmView)
@@ -36,21 +36,33 @@ STUB0(KiCheckForKernelApcDelivery)
 /* RTL bitmap: real, over ULONG words */
 static VOID my_RtlInitializeBitMap(PRTL_BITMAP b, PULONG buf, ULONG size){
     b->SizeOfBitMap=size; b->Buffer=buf;}
+/* Guard NULL/empty bitmaps (volatile storage before its first
+ * bin: SizeOfBitMap=0, Buffer=NULL) like real Rtl: no reads. */
 static VOID my_RtlClearAllBits(PRTL_BITMAP b){
-    zmemset(b->Buffer,0,((b->SizeOfBitMap+31)/32)*4);}
+    if(b->Buffer) zmemset(b->Buffer,0,((b->SizeOfBitMap+31)/32)*4);}
 static VOID my_RtlClearBits(PRTL_BITMAP b, ULONG start, ULONG count){
-    ULONG i; for(i=0;i<count;i++){ULONG bit=start+i;b->Buffer[bit/32]&=~(1u<<(bit%32));}}
+    ULONG i; if(!b->Buffer) return;
+    for(i=0;i<count;i++){ULONG bit=start+i;
+        if(bit<b->SizeOfBitMap) b->Buffer[bit/32]&=~(1u<<(bit%32));}}
 static VOID my_RtlSetBits(PRTL_BITMAP b, ULONG start, ULONG count){
-    ULONG i; for(i=0;i<count;i++){ULONG bit=start+i;b->Buffer[bit/32]|=(1u<<(bit%32));}}
+    ULONG i; if(!b->Buffer) return;
+    for(i=0;i<count;i++){ULONG bit=start+i;
+        if(bit<b->SizeOfBitMap) b->Buffer[bit/32]|=(1u<<(bit%32));}}
 static BOOLEAN my_RtlAreBitsClear(PRTL_BITMAP b, ULONG start, ULONG count){
-    ULONG i; for(i=0;i<count;i++){ULONG bit=start+i;
-        if(b->Buffer[bit/32]&(1u<<(bit%32))) return FALSE;} return TRUE;}
+    ULONG i; if(!b->Buffer) return TRUE;
+    for(i=0;i<count;i++){ULONG bit=start+i;
+        if(bit<b->SizeOfBitMap &&
+           (b->Buffer[bit/32]&(1u<<(bit%32)))) return FALSE;} return TRUE;}
 static ULONG my_RtlNumberOfSetBits(PRTL_BITMAP b){
-    ULONG i,n=0; for(i=0;i<b->SizeOfBitMap;i++)
+    ULONG i,n=0; if(!b->Buffer) return 0;
+    for(i=0;i<b->SizeOfBitMap;i++)
         if(b->Buffer[i/32]&(1u<<(i%32))) n++; return n;}
 static ULONG my_DbgPrintEx(ULONG id, ULONG lvl, PCH fmt, ...){
     (void)id;(void)lvl;(void)fmt; return 0;}
 static ULONG_PTR my_ZwStub(){return 0;}
+/* HvpAddBin refuses to grow any storage (incl. first volatile
+ * bin) when this is FALSE; membrane hive may grow in memory. */
+ULONG_PTR CmpCanGrowSystemHive(){return 1;}
 PVOID __imp_RtlInitializeBitMap=(PVOID)my_RtlInitializeBitMap;
 PVOID __imp_RtlClearAllBits=(PVOID)my_RtlClearAllBits;
 PVOID __imp_RtlClearBits=(PVOID)my_RtlClearBits;
