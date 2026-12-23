@@ -28,7 +28,9 @@
 #        menu-launch.sh --downloads-item '<name>' [-- args...]
 #        menu-launch.sh --list-settings
 #        menu-launch.sh --settings-item '<name>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings
+#        menu-launch.sh --list-search '<query>'
+#        menu-launch.sh --search-item '<query>' '<source>' '<name>' [-- args...]
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Search
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -817,6 +819,80 @@
 # (RT_LX_CREATE_ROOT / RT_LX_CREATE_ALLOW) decide; this helper
 # cannot widen them. Guest exe shape C:\Windows\System32\<exe>,
 # same as nk-stack/run-dwm argv. Real pid from the seat, then
+# Search (RT_SEARCH=1 + RT_SEARCH_QUERY in the presenter,
+# helper required): relevance -- UE-V + NK arms + Wine Mono +
+# fences, one root/session/shell/profile; a real Windows
+# Start Menu Search finds installed/profile apps by name
+# and launches them, and without it the shell cannot find
+# apps like Windows, so wiring search discovery+render+
+# select moves RustyTree toward running Windows apps
+# natively on Linux. The presenter queries real search
+# discovery (helper --list-search '<query>', fork/exec
+# argv, no shell; the scripted query is RT_SEARCH_QUERY,
+# quotes/$() in it are inert) before the present loop.
+# Clicking the SEARCH row (menu item 7, second column
+# second row; the menu is two columns of six rows, both
+# full, indices unchanged) opens a SEARCH submenu panel
+# beside the Olive start menu in the same geometry as
+# the Programs/Documents/Pictures/Music/Videos/Downloads/
+# Settings submenus (all eight mutually exclusive;
+# Start-pinned and Recent geometry never move), 10 rows
+# per page, page follows the scripted RT_SEARCH_INDEX,
+# rendered rows are '<SOURCE>: <name>' clipped over 26
+# chars with a '>' marker counted, the full name still
+# launches. Clicking a rendered row records that exact
+# entry and, after the loop, launches it via helper
+# --search-item '<query>' '<source>' '<name>' (fork/exec
+# argv) through the same fenced lnk-parse/launch-plan/
+# seat svc5 default-deny path as that source's own item
+# mode, never a direct exec. No matches (including an
+# empty/whitespace-only query) renders NO RESULTS;
+# refused/malformed renders REFUSED + reason; either, or
+# a scripted index with no rendered row, selects nothing
+# and spawns nothing. Without RT_SEARCH=1 the SEARCH row
+# keeps its conf-mapped intent behavior unchanged. May
+# combine with every other mode (all selections launch;
+# a Search selection closes the menu, so the scripted
+# Recent / Start-pinned clicks reopen it first, and a
+# Documents/Pictures/Music/Videos/Downloads/Settings
+# selection reopens it for the Search click -- opens/
+# closes each +1 exactly per such reopen). LOG OFF/SHUT
+# DOWN unchanged.
+#
+# Search discovery semantics exact: --list-search
+# '<query>' trims leading/trailing spaces, then matches
+# ASCII case-insensitively as a substring of the display
+# name (Programs display includes its subfolder prefix,
+# so a folder name matches its entries; non-ASCII bytes
+# match exact). Sources, in this exact order, are every
+# already-wired profile .lnk discovery source, reused
+# as-is: programs, desktop, pinned, start-pinned,
+# recent, documents, pictures, music, videos, downloads
+# (each with its own merging/shadowing/order/exclusions;
+# skipped=M is the exact sum over all ten). LIMIT exact:
+# Settings .cpl applets are a system source, not profile
+# shortcuts, and are not merged into search; regular
+# files have no fenced association opener and stay
+# counted skipped by their source, never opened or
+# faked. No dedup across sources: the same name in two
+# sources is two distinct shortcuts, printed as
+# '<source><TAB><name>' lines in source order, then
+# status=search-listed count=N skipped=M spawned=0.
+# Empty/whitespace-only query short-circuits before any
+# discovery: count=0 skipped=0, spawns nothing. Control
+# chars or a query over 160 bytes refuse whole
+# (search-refused bad-query / query-too-long); a source
+# refusing (no-create-root, bad-profile-user, or over
+# 256 candidates in one source) refuses the whole
+# search under that reason, never a partial list; over
+# 256 matches total refuses whole too-many-entries with
+# the exact match count, never truncated.
+# --search-item re-validates query/source/name exact:
+# the name must still be discovered in that source AND
+# still match the query, else unknown-search-item rc=2
+# nothing spawned; bad source/query/name refuse rc=2
+# exact; CLI args append after the shortcut arguments.
+#
 # stdio-drain (svc40 poll + svc43 wait) records the real exit
 # code and proves reaping.
 # Membrane: container/scripted input, not PC, not fully built.
@@ -965,13 +1041,22 @@ scan_programs_source() {
   fi
 }
 DISC_KIND=programs
+DISC_REFUSED_KIND=""
 discover_entries() {
+  # Reset per call so Search can reuse this discovery for
+  # each profile source in turn; single-source modes call
+  # it once, exactly as before. DISC_REFUSED_KIND lets
+  # Search refuse whole under search-refused while keeping
+  # the exact reason (no-create-root/bad-profile-user/
+  # too-many-entries) of the source that refused.
+  PROG_RECORDS=""; PROG_SKIPPED=0; PROG_CANDIDATES=0
+  PROG_ENTRIES=""; PROG_COUNT=0
   if [ -z "${RT_LX_CREATE_ROOT:-}" ]; then
-    echo "menu-launch status=$DISC_KIND-refused reason=no-create-root spawned=0"; exit 2
+    echo "menu-launch status=${DISC_REFUSED_KIND:-$DISC_KIND}-refused reason=no-create-root spawned=0"; exit 2
   fi
   PROG_ROOT_P=$(cd "$RT_LX_CREATE_ROOT" 2>/dev/null && pwd -P)
   if [ -z "$PROG_ROOT_P" ]; then
-    echo "menu-launch status=$DISC_KIND-refused reason=no-create-root spawned=0"; exit 2
+    echo "menu-launch status=${DISC_REFUSED_KIND:-$DISC_KIND}-refused reason=no-create-root spawned=0"; exit 2
   fi
   if [ "$DISC_KIND" = settings ]; then
     scan_programs_source \
@@ -990,7 +1075,7 @@ discover_entries() {
       CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) bad_user=1 ;;
     esac
     if [ "$bad_user" = 1 ]; then
-      echo "menu-launch status=$DISC_KIND-refused reason=bad-profile-user spawned=0"; exit 2
+      echo "menu-launch status=${DISC_REFUSED_KIND:-$DISC_KIND}-refused reason=bad-profile-user spawned=0"; exit 2
     fi
     if [ "$DISC_KIND" = desktop ]; then
       scan_programs_source \
@@ -1049,7 +1134,7 @@ discover_entries() {
       'C:\Users\Public\Start Menu\Programs' 3
   fi
   if [ "$PROG_CANDIDATES" -gt 256 ]; then
-    echo "menu-launch status=$DISC_KIND-refused reason=too-many-entries limit=256 discovered=$PROG_CANDIDATES skipped=$PROG_SKIPPED spawned=0"
+    echo "menu-launch status=${DISC_REFUSED_KIND:-$DISC_KIND}-refused reason=too-many-entries limit=256 discovered=$PROG_CANDIDATES skipped=$PROG_SKIPPED spawned=0"
     exit 2
   fi
   if [ -n "$PROG_RECORDS" ]; then
@@ -1072,8 +1157,32 @@ discover_entries() {
   fi
 }
 
+# Search query validation exact (header): trim spaces;
+# empty after trim is the empty query (listed count=0 for
+# --list-search, refused for --search-item); control
+# chars / over 160 bytes refuse whole. Sets SEARCH_QUERY
+# (trimmed) and SEARCH_QUERY_LOWER.
+SEARCH_QUERY=""; SEARCH_QUERY_LOWER=""
+validate_search_query() {
+  SEARCH_QUERY=$1
+  while case "$SEARCH_QUERY" in ' '*) true ;; *) false ;; esac; do
+    SEARCH_QUERY=${SEARCH_QUERY# }
+  done
+  while case "$SEARCH_QUERY" in *' ') true ;; *) false ;; esac; do
+    SEARCH_QUERY=${SEARCH_QUERY% }
+  done
+  if has_control "$SEARCH_QUERY"; then
+    echo "menu-launch status=search-refused reason=bad-query spawned=0"; exit 2
+  fi
+  if [ "$(blen "$SEARCH_QUERY")" -gt 160 ]; then
+    echo "menu-launch status=search-refused reason=query-too-long spawned=0"; exit 2
+  fi
+  SEARCH_QUERY_LOWER=$(lower_ascii "$SEARCH_QUERY")
+}
+
 MODE=item
 PROG_FIELD=""
+SEARCH_MODE=0
 case "${1:-}" in
 --list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads|--list-settings)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
@@ -1093,7 +1202,45 @@ case "${1:-}" in
   if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
   echo "menu-launch status=$DISC_KIND-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
   exit 0 ;;
---program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item|--settings-item)
+--list-search)
+  if [ $# -ne 2 ]; then
+    echo "menu-launch status=search-refused reason=missing-query spawned=0"; exit 2
+  fi
+  validate_search_query "$2"
+  if [ -z "$SEARCH_QUERY" ]; then
+    echo "menu-launch status=search-listed count=0 skipped=0 spawned=0"
+    exit 0
+  fi
+  SEARCH_ENTRIES=""; SEARCH_COUNT=0; SEARCH_SKIPPED=0
+  DISC_REFUSED_KIND=search
+  for src in programs desktop pinned start-pinned recent documents pictures music videos downloads; do
+    DISC_KIND=$src
+    discover_entries
+    SEARCH_SKIPPED=$((SEARCH_SKIPPED + PROG_SKIPPED))
+    if [ -n "$PROG_ENTRIES" ]; then
+      # $1 of each record is the ASCII-lowered display;
+      # substring test exact, query via ENVIRON so
+      # backslash/quote/$() bytes are inert data.
+      hits=$(printf '%s\n' "$PROG_ENTRIES" \
+        | RT_SEARCH_Q="$SEARCH_QUERY_LOWER" awk -F "$PROG_TAB" \
+            'index($1, ENVIRON["RT_SEARCH_Q"]) { print $3 }')
+      if [ -n "$hits" ]; then
+        n=$(printf '%s\n' "$hits" | grep -c '')
+        SEARCH_COUNT=$((SEARCH_COUNT + n))
+        SEARCH_ENTRIES="$SEARCH_ENTRIES$(printf '%s\n' "$hits" \
+          | awk -v src="$src" '{ print src "\t" $0 }')
+"
+      fi
+    fi
+  done
+  if [ "$SEARCH_COUNT" -gt 256 ]; then
+    echo "menu-launch status=search-refused reason=too-many-entries limit=256 discovered=$SEARCH_COUNT skipped=$SEARCH_SKIPPED spawned=0"
+    exit 2
+  fi
+  if [ -n "$SEARCH_ENTRIES" ]; then printf '%s' "$SEARCH_ENTRIES"; fi
+  echo "menu-launch status=search-listed count=$SEARCH_COUNT skipped=$SEARCH_SKIPPED spawned=0"
+  exit 0 ;;
+--program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item|--settings-item|--search-item)
   MODE=program
   [ "$1" = --desktop-item ] && DISC_KIND=desktop
   [ "$1" = --pinned-item ] && DISC_KIND=pinned
@@ -1105,6 +1252,32 @@ case "${1:-}" in
   [ "$1" = --videos-item ] && DISC_KIND=videos
   [ "$1" = --downloads-item ] && DISC_KIND=downloads
   [ "$1" = --settings-item ] && DISC_KIND=settings
+  if [ "$1" = --search-item ]; then
+    # --search-item '<query>' '<source>' '<name>' [-- args]
+    # Query/source validated exact here; the name then goes
+    # through the same validation/discovery/match below as
+    # that source's own item mode, plus the query-match
+    # re-check after the match.
+    SEARCH_MODE=1
+    if [ $# -lt 4 ]; then
+      echo "menu-launch status=search-refused reason=missing-search-args spawned=0"; exit 2
+    fi
+    validate_search_query "$2"
+    if [ -z "$SEARCH_QUERY" ]; then
+      echo "menu-launch status=search-refused reason=empty-query spawned=0"; exit 2
+    fi
+    case "$3" in
+      programs|desktop|pinned|start-pinned|recent|documents|pictures|music|videos|downloads)
+        DISC_KIND=$3 ;;
+      *)
+        echo "menu-launch status=search-refused reason=bad-search-source spawned=0"; exit 2 ;;
+    esac
+    SEARCH_SOURCE=$3
+    # Drop the flag+query+source, keep '<name>' [-- args]
+    # in the exact shape the shared path below expects.
+    shift 3
+    set -- --search-item "$@"
+  fi
   if [ $# -lt 2 ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=desktop-refused reason=missing-desktop-name spawned=0"
@@ -1170,7 +1343,9 @@ case "${1:-}" in
     fi
   fi
   if [ -n "$prog_bad" ]; then
-    if [ "$DISC_KIND" = desktop ]; then
+    if [ "$SEARCH_MODE" = 1 ]; then
+      echo "menu-launch status=bad-search-name reason=$prog_bad spawned=0"
+    elif [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=bad-desktop-name reason=$prog_bad spawned=0"
     elif [ "$DISC_KIND" = pinned ]; then
       echo "menu-launch status=bad-pinned-name reason=$prog_bad spawned=0"
@@ -1199,8 +1374,20 @@ case "${1:-}" in
   MATCH=$(printf '%s\n' "$PROG_ENTRIES" \
     | awk -F "$PROG_TAB" -v want="$(lower_ascii "$PROG_REL")" \
         '$1 == want { print; exit }')
+  if [ "$SEARCH_MODE" = 1 ] && [ -n "$MATCH" ]; then
+    # Still discovered in that source is not enough: the
+    # exact display must still match the query, else the
+    # selection is not a search result and spawns nothing.
+    match_lower=$(printf '%s' "$MATCH" | cut -f1)
+    case "$match_lower" in
+      *"$SEARCH_QUERY_LOWER"*) ;;
+      *) MATCH="" ;;
+    esac
+  fi
   if [ -z "$MATCH" ]; then
-    if [ "$DISC_KIND" = desktop ]; then
+    if [ "$SEARCH_MODE" = 1 ]; then
+      echo "menu-launch status=unknown-search-item search='$PROG_REL' source='$SEARCH_SOURCE' spawned=0"
+    elif [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=unknown-desktop-item desktop='$PROG_REL' spawned=0"
     elif [ "$DISC_KIND" = pinned ]; then
       echo "menu-launch status=unknown-pinned-item pinned='$PROG_REL' spawned=0"
@@ -1227,7 +1414,10 @@ case "${1:-}" in
   fi
   PROG_DISPLAY=$(printf '%s' "$MATCH" | cut -f3)
   EXE=$(printf '%s' "$MATCH" | cut -f4)
-  if [ "$DISC_KIND" = desktop ]; then
+  if [ "$SEARCH_MODE" = 1 ]; then
+    PROG_FIELD=" search='$PROG_DISPLAY' source='$SEARCH_SOURCE'"
+    NORM=SEARCH
+  elif [ "$DISC_KIND" = desktop ]; then
     PROG_FIELD=" desktop='$PROG_DISPLAY'"
     NORM=DESKTOP
   elif [ "$DISC_KIND" = pinned ]; then

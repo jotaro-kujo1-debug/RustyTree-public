@@ -3841,20 +3841,283 @@ echo "$out"
 ok $? "RT_SETTINGS=1 without helper refuses rc=1"
 
 
-# 245 combined Programs + Desktop + taskbar pinned +
+# 245+ Search items: SEARCH row (item 7) opens a SEARCH
+# submenu over every already-wired profile .lnk source
+# (programs/desktop/pinned/start-pinned/recent/
+# documents/pictures/music/videos/downloads, exact
+# order, no dedup across sources; Settings .cpl system
+# applets not merged, named limit), ASCII
+# case-insensitive substring match on the display name,
+# selected row launches through --search-item ->
+# fenced lnk-parse/launch-plan/seat svc5 path of that
+# source. Relevance: UE-V + NK arms + Wine Mono +
+# fences, one root/session/shell/profile; a real
+# Windows Start Menu Search finds installed/profile
+# apps by name and launches them, and without it the
+# shell cannot find apps like Windows.
+
+# 245 list-search shared exact: one Shared per source,
+# source order exact, skipped=60 exact sum
+# (5+5+5+5+5+7+7+7+7+7), spawns nothing
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search shared 2>&1); rc=$?
+echo "$out"
+exp=$(printf 'programs\tShared\ndesktop\tShared\npinned\tShared\nstart-pinned\tShared\nrecent\tShared\ndocuments\tShared\npictures\tShared\nmusic\tShared\nvideos\tShared\ndownloads\tShared')
+[ $rc = 0 ] && [ "$out" = "$exp
+menu-launch status=search-listed count=10 skipped=60 spawned=0" ]
+ok $? "list-search shared exact source order count=10 skipped=60"
+[ ! -f "$MARKER" ] && [ ! -f "$ROOT/Users/menu-marker.txt" ]
+ok $? "list-search spawned nothing (no marker)"
+
+# 246 match semantics exact: ASCII case-insensitive
+# substring (SHA), Programs folder prefix matches
+# (accessories -> accessories/notepad only), Settings
+# applet sysdm is not merged (count=0, never faked)
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search SHA 2>&1); rc=$?
+echo "$out" | tail -1
+[ $rc = 0 ] && echo "$out" | grep -q 'status=search-listed count=10 skipped=60'
+ok $? "list-search SHA case-insensitive substring count=10"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search accessories 2>&1); rc=$?
+echo "$out"
+exp=$(printf 'programs\taccessories/notepad')
+[ $rc = 0 ] && [ "$out" = "$exp
+menu-launch status=search-listed count=1 skipped=60 spawned=0" ]
+ok $? "list-search accessories folder-prefix match count=1 exact"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search sysdm 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=search-listed count=0 skipped=60 spawned=0" ]
+ok $? "list-search sysdm count=0 (Settings .cpl not merged, named limit)"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search ' shared ' 2>&1); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -q 'status=search-listed count=10 skipped=60'
+ok $? "list-search query spaces trimmed exact count=10"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search '*' 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=search-listed count=0 skipped=60 spawned=0" ]
+ok $? "list-search glob query literal, no match count=0"
+
+# 247 empty/whitespace query short-circuits count=0
+# skipped=0; control/too-long/missing refuse whole
+out=$(./menu-launch.sh --list-search '' 2>&1); rc=$?
+out2=$(./menu-launch.sh --list-search '   ' 2>&1); rc2=$?
+[ $rc = 0 ] && [ "$out" = "menu-launch status=search-listed count=0 skipped=0 spawned=0" ] \
+  && [ $rc2 = 0 ] && [ "$out2" = "$out" ]
+ok $? "list-search empty/whitespace query count=0 skipped=0"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search "$(printf 'a\tb')" 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=bad-query'
+ok $? "list-search control-char query search-refused bad-query rc=2"
+LONGQ=$(printf 'q%.0s' $(seq 1 161))
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search "$LONGQ" 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=query-too-long'
+ok $? "list-search 161-byte query search-refused query-too-long rc=2"
+out=$(./menu-launch.sh --list-search 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=missing-query'
+ok $? "list-search missing query search-refused rc=2"
+out=$(env -u RT_LX_CREATE_ROOT RT_PROFILE_USER=mikal ./menu-launch.sh --list-search shared 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=no-create-root'
+ok $? "list-search no root search-refused no-create-root rc=2"
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search shared 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=bad-profile-user'
+ok $? "list-search bad profile user search-refused bad-profile-user rc=2"
+
+# 248 search-item programs Shared launches the per-user
+# Programs shortcut exact (args/Start-in/Run from .lnk)
+prog --search-item shared programs Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched search='Shared' source='programs' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "search-item programs Shared launched profile_args=2 show=minimized exit_code=7"
+grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt" \
+  && grep -q '^argv2=two words$' "$ROOT/Users/menu-marker.txt" \
+  && grep -q '^argv3=extra1$' "$ROOT/Users/menu-marker.txt"
+ok $? "search-item programs Shared child exact argv user+CLI (marker)"
+
+# 249 same name, desktop source routes to the Desktop
+# shortcut exact (no dedup, source decides)
+prog --search-item SHA desktop Shared
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched search='Shared' source='desktop' .*exit_code=7" \
+  && grep -q '^argv1=/desk-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "search-item desktop Shared launched Desktop shortcut (marker)"
+
+# 250 refusals spawn nothing (marker-proven): name not
+# matching query, bad source, empty query, dotdot name,
+# undiscovered name, missing args
+prog --search-item zebra programs Shared
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-search-item search='Shared' source='programs'" && [ ! -f "$MARKER" ] && [ ! -f "$ROOT/Users/menu-marker.txt" ]
+ok $? "search-item query mismatch unknown-search-item rc=2 no spawn"
+prog --search-item shared settings sysdm
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=bad-search-source' && [ ! -f "$MARKER" ]
+ok $? "search-item settings source search-refused bad-search-source rc=2 no spawn"
+prog --search-item '  ' programs Shared
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=empty-query' && [ ! -f "$MARKER" ]
+ok $? "search-item empty query search-refused empty-query rc=2 no spawn"
+prog --search-item shared programs '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-search-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "search-item dotdot name bad-search-name escapes-root rc=2 no spawn"
+prog --search-item shared programs NopeShared
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-search-item search='NopeShared'" && [ ! -f "$MARKER" ]
+ok $? "search-item undiscovered unknown-search-item rc=2 no spawn"
+prog --search-item shared programs
+[ $rc = 2 ] && echo "$out" | grep -q 'status=search-refused reason=missing-search-args' && [ ! -f "$MARKER" ]
+ok $? "search-item missing name search-refused rc=2 no spawn"
+
+# 251 match cap exact: 26 CapSearch per source x10 =
+# 260 matches > 256 refuses whole, no entries printed
+for d in "$PD" "$UD" "$PIN" "$SPIN" "$REC" "$DOC" "$PIC" "$MUS" "$VID" "$DWN"; do
+  i=1; while [ $i -le 26 ]; do : > "$d/CapSearch$i.lnk"; i=$((i+1)); done
+done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-search capsearch 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=search-refused reason=too-many-entries limit=256 discovered=260 skipped=60 spawned=0" ]
+ok $? "list-search cap search-refused too-many-entries discovered=260 no entries rc=2"
+for d in "$PD" "$UD" "$PIN" "$SPIN" "$REC" "$DOC" "$PIC" "$MUS" "$VID" "$DWN"; do
+  rm -f "$d"/CapSearch*.lnk
+done
+
+# 252+ SEARCH submenu in the presenter: dwm_top queries
+# the real --list-search discovery, the scripted SEARCH
+# row click opens the submenu (pixel-checked vs
+# submenu-suppressed compose, torn=0, opens=4/closes=4
+# unchanged), scripted row selection launches that
+# exact entry via --search-item -> fenced path.
+srchleg() { # $1 scripted rendered-row index, $2 query
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_SEARCH=1 RT_SEARCH_INDEX=$1 RT_SEARCH_QUERY="$2" \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER=mikal \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${SRCH_ROOT-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'search|menu-launch|presenter|PASS|FAIL'
+}
+
+# 252 rendered programs Shared row (index 0) launches exact
+srchleg 0 shared
+[ $rc = 0 ] && echo "$out" | grep -q "search state=listed count=10 skipped=60 .*query='shared' index=0 page=1 pages=1 rendered=10 clipped=0 srch_opens=1 srch_px=[1-9][0-9]* srch_diff_px=[1-9][0-9]* srch_text_px=[1-9][0-9]* selected='Shared' selected_source='programs'" \
+  && echo "$out" | grep -q "status=launched search='Shared' source='programs' .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "search submenu rendered count=10, SEARCH row opened it, programs Shared launched torn=0 restored exact"
+grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt"
+ok $? "search programs Shared child exact argv /user (marker)"
+
+# 253 row 1 is desktop Shared (source order rendered)
+srchleg 1 shared
+[ $rc = 0 ] && echo "$out" | grep -q "selected='Shared' selected_source='desktop'" \
+  && grep -q '^argv1=/desk-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "search row 1 is desktop Shared (source order), launched (marker)"
+
+# 254 empty query renders NO RESULTS, spawns nothing
+srchleg 0 ''
+[ $rc = 0 ] && echo "$out" | grep -q "search state=listed count=0 skipped=0 .*rendered=0 .*srch_diff_px=[1-9][0-9]* srch_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'search_launch_skipped reason=search-empty spawned=0' \
+  && [ ! -f "$MARKER" ] && [ ! -f "$ROOT/Users/menu-marker.txt" ]
+ok $? "search empty query renders NO RESULTS, launch_skipped, no spawn"
+
+# 255 no matches renders NO RESULTS, spawns nothing
+srchleg 0 zzznope
+[ $rc = 0 ] && echo "$out" | grep -q "search state=listed count=0 skipped=60 .*selected='none'" \
+  && echo "$out" | grep -q 'search_launch_skipped reason=search-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "search no matches renders NO RESULTS, launch_skipped, no spawn"
+
+# 256 refused discovery renders REFUSED + reason, no spawn
+SRCH_ROOT= srchleg 0 shared
+[ $rc = 0 ] && echo "$out" | grep -q "search state=refused count=0 .*reason=no-create-root .*srch_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'search_launch_skipped reason=search-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "search refused discovery rendered no-create-root, no spawn"
+
+# 257 scripted index past the rendered rows spawns nothing
+srchleg 99 shared
+[ $rc = 0 ] && echo "$out" | grep -q "search state=listed count=10 .*index=99 .*rendered=10 .*selected='none'" \
+  && echo "$out" | grep -q 'search_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "search index 99 out-of-range rendered rows, no spawn"
+
+# 258 paging: 13 matches, page follows scripted index
+# 12 (page 2, 3 rendered), last row downloads Shared
+for n in 1 2 3; do
+  write_lnk "$PD/SharedExtra$n.lnk" 'C:\Windows\System32\rt-settings.exe' "/sharedextra$n" __NONE__ 1
+done
+srchleg 12 shared
+[ $rc = 0 ] && echo "$out" | grep -q "search state=listed count=13 .*index=12 page=2 pages=2 rendered=3 .*selected='Shared' selected_source='downloads'" \
+  && grep -q '^argv1=/dwn-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "search paging page=2/2 rendered=3, index 12 downloads Shared launched (marker)"
+rm -f "$PD"/SharedExtra*.lnk
+
+# 259 long rendered label clips (counted) but launches whole
+write_lnk "$PD/A Very Long Search Name Here.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/longsearch' __NONE__ 1
+srchleg 0 'very long'
+[ $rc = 0 ] && echo "$out" | grep -q "count=1 .*rendered=1 clipped=1 .*selected='A Very Long Search Name Here' selected_source='programs'" \
+  && grep -q '^argv1=/longsearch$' "$MARKER"
+ok $? "search long label clipped=1 rendered, full name launched (marker)"
+rm -f "$PD/A Very Long Search Name Here.lnk"
+
+# 260 quote/dollar query and name are inert argv, never
+# shell-evaluated
+write_lnk "$PD/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/quotedsearch' __NONE__ 1
+srchleg 0 "o'brien \$(touch"
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)' selected_source='programs'" \
+  && grep -q '^argv1=/quotedsearch$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "search quoted/\$() query+name launched exact, no shell eval (marker)"
+rm -f "$PD/O'Brien \$(touch pwn).lnk"
+
+# 261 malformed discovery output renders REFUSED, no spawn
+out=$(RT_SEARCH=1 RT_SEARCH_QUERY=shared RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'search|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "search state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'search_launch_skipped reason=search-refused spawned=0'
+ok $? "search malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 262 one source over its 256 cap refuses whole search
+i=1; while [ $i -le 257 ]; do : > "$PD/CapSearch$i.lnk"; i=$((i+1)); done
+srchleg 0 capsearch
+[ $rc = 0 ] && echo "$out" | grep -q "search state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'search_launch_skipped reason=search-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "search source too-many-entries rendered REFUSED, no spawn"
+rm -f "$PD"/CapSearch*.lnk
+
+# 263 search mode without helper / bad flag refuses
+out=$(RT_SEARCH=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_SEARCH=1 without helper refuses rc=1"
+out=$(RT_SEARCH=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_SEARCH 2 not 1'
+ok $? "RT_SEARCH=2 refuses rc=1"
+
+# 264 without RT_SEARCH the SEARCH row keeps conf-mapped
+# intent behavior unchanged (item 7 launches mapping)
+printf 'SEARCH=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 7 0 'launched .*exit_code=7 reaped=1' "SEARCH conf-mapped intent unchanged without RT_SEARCH"
+
+
+# 265 combined Programs + Desktop + taskbar pinned +
 # Start pinned + Recent + Documents + Pictures + Music
-# + Videos + Downloads + Settings + tray clock: all
-# eleven rendered, all eleven selections launch through
-# the fenced path (Settings via rundll32.exe per-exe
-# plan + seat allowlist). Documents selection closes
+# + Videos + Downloads + Settings + Search + tray
+# clock: all twelve rendered, all twelve selections
+# launch through the fenced path (Settings via
+# rundll32.exe per-exe plan + seat allowlist, Search
+# query shared programs Shared). Documents selection closes
 # the menu, Pictures click reopens it, Pictures
 # selection closes it, Music click reopens it, Music
 # selection closes it, Videos click reopens it, Videos
 # selection closes it, Downloads click reopens it,
 # Downloads selection closes it, Settings click reopens
-# it, Settings selection closes it, Recent click
+# it, Settings selection closes it, Search click
+# reopens it, Search selection closes it, Recent click
 # reopens it, Recent selection closes it, Start-pinned
-# click reopens it: opens=11 closes=11.
+# click reopens it: opens=12 closes=12.
 rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
 out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
@@ -3867,6 +4130,7 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_VIDEOS=1 RT_VIDEOS_INDEX=3 \
       RT_DOWNLOADS=1 RT_DOWNLOADS_INDEX=3 \
       RT_SETTINGS=1 RT_SETTINGS_INDEX=4 \
+      RT_SEARCH=1 RT_SEARCH_QUERY=shared RT_SEARCH_INDEX=0 \
       RT_TRAY_CLOCK=23:59 \
       RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
       RT_MENU_LAUNCH_EXPECT_RC=0 \
@@ -3876,8 +4140,8 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_LX_CREATE_ROOT="$ROOT" \
       NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
-echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q 'opens=11 closes=11 intent=none intent_count=11' \
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=12 closes=12 intent=none intent_count=12' \
   && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
   && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
   && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
@@ -3889,6 +4153,7 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "videos state=listed count=5 .*vid_opens=1 .*selected='Shared'" \
   && echo "$out" | grep -q "downloads state=listed count=5 .*dwn_opens=1 .*selected='Shared'" \
   && echo "$out" | grep -q "settings state=listed count=5 .*cfg_opens=1 .*selected='sysdm'" \
+  && echo "$out" | grep -q "search state=listed count=10 skipped=60 .*srch_opens=1 .*selected='Shared' selected_source='programs'" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
   && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
@@ -3901,20 +4166,21 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "status=launched videos='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched downloads='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched settings='sysdm' .*exe=rundll32.exe .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched search='Shared' source='programs' .*exit_code=7" \
   && echo "$out" | grep -q 'torn=0' \
   && echo "$out" | grep -q 'restored_diff_px=0' \
   && echo "$out" | grep -q 'PASS start-menu scripted input'
-ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+trayclock intent_count=11 torn=0"
-grep -q '^argv2=sysdm.cpl$' "$MARKER"
-ok $? "combined final child is settings sysdm (marker, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings)"
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+trayclock intent_count=12 torn=0"
+grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined final child is search programs Shared (marker, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search)"
 
-# 246 regressions after settings legs: LOG OFF / SHUT
+# 266 regressions after search legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (settings regression)"
-[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after settings legs (no marker)"
-leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (settings regression)"
-[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after settings legs (no marker)"
+leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (search regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after search legs (no marker)"
+leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (search regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after search legs (no marker)"
 
 
 stop_seat
