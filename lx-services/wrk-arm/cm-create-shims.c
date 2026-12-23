@@ -73,7 +73,11 @@ VOID rt_cm_init_cmhive(PCMHIVE cmhive) {
     memset(view_lock, 0, sizeof(KGUARDED_MUTEX));
     view_lock->Count = 1;
     cmhive->ViewLock = view_lock;
-    InitializeListHead(&cmhive->NotifyList);
+    /* NotifyList is NULL-terminated in the donor (cmnotify.c
+     * walks Flink to NULL, CmpNotifyChangeKey inserts with
+     * Flink=NULL at the tail), not a circular list head. */
+    cmhive->NotifyList.Flink = NULL;
+    cmhive->NotifyList.Blink = NULL;
     InitializeListHead(&cmhive->HiveList);
     InitializeListHead(&cmhive->LRUViewListHead);
     InitializeListHead(&cmhive->PinViewListHead);
@@ -205,11 +209,15 @@ NTSTATUS CmpAssignSecurityDescriptorWrapper(
     return STATUS_SUCCESS;
 }
 
+#ifndef RT_CM_NOTIFY_REAL
+/* Notify lane defines RT_CM_NOTIFY_REAL and links the real
+ * cmnotify.o CmpReportNotify instead of this counting stub. */
 VOID CmpReportNotify(PCM_KEY_CONTROL_BLOCK kcb, PHHIVE hive,
                      HCELL_INDEX cell, ULONG mask) {
     (void)kcb; (void)hive; (void)cell; (void)mask;
     rt_notify_count++;
 }
+#endif /* RT_CM_NOTIFY_REAL */
 
 #ifndef RT_CM_FREEKEY_REAL
 /* Enum/delete lane defines RT_CM_FREEKEY_REAL and links the

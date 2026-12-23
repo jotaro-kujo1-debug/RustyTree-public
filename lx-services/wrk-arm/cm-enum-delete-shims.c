@@ -118,6 +118,10 @@ BOOLEAN CmpTryConvertKCBLockSharedToExclusive(
  *  - CmpRemoveFromSecurityCache: real search of the hive
  *    security cache array; this membrane never populates it
  *    (SecurityCount 0), so not-found return is the real path. */
+#ifndef RT_CM_NOTIFY_REAL
+/* Notify lane defines RT_CM_NOTIFY_REAL and links the
+ * cmsubs.c-shape version in cm-notify-shims.c that flushes
+ * real notify blocks instead of loud-failing on them. */
 VOID CmpFlushNotifiesOnKeyBodyList(PCM_KEY_CONTROL_BLOCK kcb,
                                    BOOLEAN lock_held) {
     PLIST_ENTRY entry;
@@ -134,6 +138,7 @@ VOID CmpFlushNotifiesOnKeyBodyList(PCM_KEY_CONTROL_BLOCK kcb,
         if (body && body->NotifyBlock) ExitProcess(6);
     }
 }
+#endif /* RT_CM_NOTIFY_REAL */
 
 BOOLEAN CmpFreeKeyBody(PHHIVE hive, HCELL_INDEX cell) {
     PCELL_DATA key = (PCELL_DATA)HvGetCell(hive, cell);
@@ -276,7 +281,9 @@ LOUD(CmpDropFileObjectForHive)
 LOUD(CmpFindValueByNameFromCache)
 #endif
 LOUD(CmpFixHiveUsageCount)
+#ifndef RT_CM_NOTIFY_REAL
 LOUD(CmpFlushNotify)
+#endif
 LOUD(CmpForceForceFlush)
 LOUD(CmpFreeKeyControlBlock)
 LOUD(CmpGetHiveName)
@@ -299,21 +306,29 @@ LOUD(ExAcquireSharedStarveExclusive)
 LOUD(ExIsResourceAcquiredExclusiveLite)
 LOUD(ExRaiseDatatypeMisalignment)
 LOUD(ExReleaseResourceLite)
+#ifndef RT_CM_NOTIFY_REAL
 LOUD(KeSetEvent)
+#endif
 LOUD(MmSecureVirtualMemory)
 LOUD(MmUnsecureVirtualMemory)
 LOUD(ObAssignObjectSecurityDescriptor)
 LOUD(ObOpenObjectByName)
 LOUD(ObReferenceObjectByHandle)
+#ifndef RT_CM_NOTIFY_REAL
 LOUD(ObReferenceObjectSafe)
+#endif
 LOUD(PsGetProcessImageFileName)
 LOUD(PsLookupProcessByProcessId)
 LOUD(SeAccessCheck)
+#ifndef RT_CM_NOTIFY_REAL
 LOUD(SeCaptureSubjectContext)
+#endif
 LOUD(SeCreateClientSecurity)
 LOUD(SeLockSubjectContext)
 LOUD(SeQuerySecurityDescriptorInfo)
+#ifndef RT_CM_NOTIFY_REAL
 LOUD(SeReleaseSubjectContext)
+#endif
 LOUD(SeSetSecurityDescriptorInfo)
 LOUD(SeTokenType)
 LOUD(SeUnlockSubjectContext)
