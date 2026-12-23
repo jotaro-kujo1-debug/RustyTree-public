@@ -68,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install mingw
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc gcc-mingw-w64-x86-64
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc gcc-mingw-w64-x86-64 osslsigncode openssl python3-cryptography
       - name: lx-flip dispatch core + driver skeleton compile
         run: |
           cd lx-services/lx-flip
@@ -78,6 +78,8 @@ jobs:
           grep -E 'PASS lx-agent' /tmp/lxflip.log
           grep -E 'mingw guest agent exe compile ok' /tmp/lxflip.log
           grep -E 'lxbar: 17 checks, 0 failures' /tmp/lxflip.log
+          grep -E 'check_cat: 34/34 PASS' /tmp/lxflip.log
+          grep -E 'test-signed catalog ok' /tmp/lxflip.log
 
   skips-labelled:
     runs-on: ubuntu-latest
