@@ -77,6 +77,7 @@ jobs:
           grep -E 'mingw driver skeleton compile ok' /tmp/lxflip.log
           grep -E 'PASS lx-agent' /tmp/lxflip.log
           grep -E 'mingw guest agent exe compile ok' /tmp/lxflip.log
+          grep -E 'lxbar: 17 checks, 0 failures' /tmp/lxflip.log
 
   skips-labelled:
     runs-on: ubuntu-latest

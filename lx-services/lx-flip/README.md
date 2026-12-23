@@ -63,14 +63,25 @@ nothing here cuts that down.
 - `test_lxagent.c` — membrane harness: identical agent core vs
   labelled in-process mailbox stub (queue + captured responses,
   build/spawn stub providers). NOT driver, NOT guest.
-- `rt_lxcore_drv.c` — guest WDM skeleton: DriverEntry,
+- `rt_lxbar.{h,c}` — portable BAR selection from a PnP translated
+  resource list. QEMU ivshmem facts: BAR0 256-byte registers,
+  BAR1 MSI-X (doorbell only), BAR2 shared memory. Candidate =
+  read/write memory resource, page-aligned nonzero start, length
+  at least ring size (69632); exactly one must remain, zero or
+  ambiguous fails closed, never guess largest. MemoryLarge
+  length scales decoded (40/48/64). `test_lxbar.c`: 17 checks.
+- `rt_lxcore_drv.c` — guest WDM driver: DriverEntry control device
   `\Device\lxcore` + `\\.\lxcore` symlink, IOCTL create/query/
-  dispatch + reverse-dispatch into same core. Guest agent mailbox
+  dispatch + reverse-dispatch into same core, guest agent mailbox
   IOCTLs 0x805 register / 0x806 get-pending / 0x807 complete /
-  0x808 unregister; core handler is the mailbox and fails closed
-  until an agent registers. Ring send attaches to ivshmem BAR2
-  base when mapped; BAR is never mapped in the skeleton, so send
-  fails closed NOT_IMPLEMENTED there.
+  0x808 unregister, core handler fails closed until an agent
+  registers. PnP: AddDevice attaches one FDO to the ivshmem PDO
+  (second device rejected), IRP_MN_START_DEVICE forwards down,
+  then `rt_lxbar_select` + MmMapIoSpace maps the ring window at
+  BAR2 offset 0 (MmNonCached, ring size only, published last);
+  stop/surprise-remove/remove unmap (global cleared first, ring
+  zeroed). No PnP start (legacy service-load): control device +
+  mailbox only, ring send fails closed NOT_IMPLEMENTED.
 
 ## Membrane label, exact
 Ran: Linux lx-flip test 39 checks PASS (dispatch/reverse 18;
@@ -78,13 +89,22 @@ ring 21: fwd req=8 reply=8 control2/data5 bad1, rev req=7
 reply=7, agent bad4) + agent harness 15 checks PASS (register/
 get/complete/unregister x4, 0x900 build 26300, 0x901 pid 7000,
 0x902 pointer 640,480, unknown/bad/oversize fail closed, exit
-codes 3/4/5/6, bounded idle), mingw driver+core+ring object
-compile ok, mingw agent exe PE32+ compile ok (/tmp only).
-Did not run: driver load (never, anywhere), ivshmem BAR mapping,
-pico provider registration, agent exe in any guest, guest/PC
-anything. Window input recorded only, no injection claimed.
-LiberNT guest route per code check: in-tree lxcore service-load
-driver, PsPicoRegisterProvider, no INF/test-signing in subsystem
-tree — PnP/INF/test-signing is a stock Windows gate, not a
-LiberNT gap. Remaining: BAR2 mapping in the LiberNT guest, pico
-registration, then Mikal go-ahead PC run with driver + agent.
+codes 3/4/5/6, bounded idle) + BAR selection 17 checks PASS
+(doorbell/plain shapes pick BAR2, exact/under ring size, regs
+only, ambiguous two-large, ro/wo/unaligned/zero excluded,
+MemoryLarge 40/48/64 decode, null/empty invalid), mingw
+driver+core+ring+bar object compile ok (-Werror clean, imports
+MmMapIoSpace/MmUnmapIoSpace/IoAttachDeviceToDeviceStack present),
+mingw agent exe PE32+ compile ok (/tmp only).
+Did not run: driver load (never, anywhere), PnP start in a guest,
+actual ivshmem BAR mapping, pico provider registration, agent
+exe in any guest, guest/PC anything. Window input recorded only,
+no injection claimed. Sources for BAR/PnP facts: QEMU
+ivshmem-spec (BAR0 regs/BAR1 MSI-X/BAR2 shared, 1af4:1110),
+Microsoft Learn mapping-bus-relative-addresses + IRP_MN_START_DEVICE
+(translated CmResourceTypeMemory -> MmMapIoSpace, unmap on
+stop/remove). Remaining: INF matching PCI VEN_1AF4 DEV_1110 +
+test-signing gate in a stock guest (LiberNT service-load route
+has no BAR), pico registration, then Mikal go-ahead PC run with
+driver + agent. Driver is NOT ready for Mikal to test yet: no
+INF, no guest PnP start proven.

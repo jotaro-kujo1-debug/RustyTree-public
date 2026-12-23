@@ -3,19 +3,24 @@
  * host seat via ivshmem ring. Guest thinks host is its LXCore.
  *
  * MEMBRANE LABEL, exact: this cross-compiles with mingw DDK headers.
- * It has NEVER loaded in any guest. ivshmem BAR2 is never mapped
- * here, so ring send fails closed NOT_IMPLEMENTED. LiberNT guest
- * route per code check: in-tree lxcore is a service-load driver
- * registering PsPicoRegisterProvider, no INF/test-signing in the
- * subsystem tree; that gate is stock Windows only, not a LiberNT
- * gap. Remaining: BAR2 mapping in the LiberNT guest, pico
- * registration, Mikal go-ahead PC run. Guest agent exe
- * (rt_lxagent.c) now speaks the mailbox; still never run.
+ * It has NEVER loaded in any guest. BAR2 mapping is now wired:
+ * PnP AddDevice attaches to the ivshmem PDO, IRP_MN_START_DEVICE
+ * picks the one shared-memory memory resource (rt_lxbar.c, fail
+ * closed on none/ambiguous) and MmMapIoSpace maps the ring window
+ * at BAR2 offset 0; stop/surprise-remove/remove unmap it. Until a
+ * PnP start actually runs in a guest, g_ivshmem_bar stays NULL and
+ * ring send fails closed NOT_IMPLEMENTED. Legacy service-load
+ * (LiberNT in-tree lxcore shape) gets the control device and
+ * mailbox only, no BAR, same fail-closed send. Remaining: INF/PnP
+ * match for PCI VEN_1AF4 DEV_1110 in a guest, pico registration,
+ * Mikal go-ahead PC run. Guest agent exe (rt_lxagent.c) speaks
+ * the mailbox; still never run.
  */
 #define RT_LXFLIP_KERNEL 1
 #include <ntddk.h>
 #include "rt_lxflip.h"
 #include "rt_lxring.h"
+#include "rt_lxbar.h"
 #include "rt_lxmailbox.h"
 
 /* IOCTLs: function codes 0x800/0x802 from spec, METHOD_BUFFERED. */
@@ -51,7 +56,15 @@
 static struct rt_lxflip g_flip;
 static struct rt_provider_routines g_routines;
 static struct rt_lxring g_ring;
-static volatile void *g_ivshmem_bar; /* BAR2: never mapped yet */
+static volatile void *g_ivshmem_bar; /* BAR2 ring window, NULL until PnP start maps it */
+static PDEVICE_OBJECT g_control_dev; /* \Device\lxcore, agent opens this */
+static PDEVICE_OBJECT g_fdo;         /* PnP FDO on the ivshmem PDO, one seat only */
+
+struct rt_dev_ext {
+    PDEVICE_OBJECT lower;      /* PDO stack below the FDO */
+    volatile void *bar;        /* mapped BAR2 ring window */
+    ULONG bar_mapped_size;     /* bytes mapped, for MmUnmapIoSpace */
+};
 
 /* Guest agent mailbox: one pending reverse request at a time.
  * state 0 none, 1 pending for agent, 2 completed by agent. */
@@ -105,8 +118,10 @@ static rt_status rt_guest_agent_handle(void *ctx, uint32_t number,
 }
 
 /* Seat transport over ivshmem ring v2 (lx-direct layout, BAR2
- * offset 0). BAR never mapped in skeleton: fails closed. Once
- * mapped, attach validates magic/version/ready before any frame. */
+ * offset 0). No PnP start yet: BAR unmapped, fails closed. Once
+ * mapped, attach validates magic/version/ready before any frame;
+ * a failed attach clears ring base so a later send retries once
+ * the host seat has published the header. */
 static rt_status rt_seat_send_ivshmem(void *ctx, uint32_t service,
                                       const uint8_t *payload, uint32_t payload_len,
                                       uint8_t *resp, uint32_t resp_cap,
@@ -121,6 +136,175 @@ static rt_status rt_seat_send_ivshmem(void *ctx, uint32_t service,
         return RT_STATUS_INVALID_PARAMETER;
     return rt_lxring_guest_send(&g_ring, service, payload, payload_len,
                                 resp, resp_cap, resp_len);
+}
+
+/* Unmap the BAR2 ring window. Global cleared first so a racing
+ * send sees NULL and fails closed instead of touching unmapped
+ * memory; ring state zeroed so no stale attach survives. */
+static void RtUnmapBar(struct rt_dev_ext *ext)
+{
+    g_ivshmem_bar = NULL;
+    RtlZeroMemory(&g_ring, sizeof(g_ring));
+    if (ext->bar) {
+        MmUnmapIoSpace((PVOID)ext->bar, ext->bar_mapped_size);
+        ext->bar = NULL;
+        ext->bar_mapped_size = 0;
+    }
+}
+
+/* IRP_MN_START_DEVICE: pick the shared-memory BAR from the
+ * translated resources and map only the ring window at its base
+ * (BAR2 offset 0), not the whole BAR. No candidate or ambiguous:
+ * start fails closed, device does not pretend the seat exists. */
+static NTSTATUS RtMapBar(struct rt_dev_ext *ext,
+                         PCM_RESOURCE_LIST translated)
+{
+    struct rt_lxbar_resource res[64];
+    struct rt_lxbar_pick pick;
+    uint32_t n = 0;
+    ULONG i, j;
+    PHYSICAL_ADDRESS phys;
+    PVOID mapped;
+
+    if (!translated)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (ext->bar)
+        RtUnmapBar(ext); /* restart with new resources */
+    for (i = 0; i < translated->Count; i++) {
+        PCM_PARTIAL_RESOURCE_LIST partial =
+            &translated->List[i].PartialResourceList;
+        for (j = 0; j < partial->Count; j++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d =
+                &partial->PartialDescriptors[j];
+            if (n >= 64)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            res[n].type = d->Type;
+            res[n].flags = d->Flags;
+            res[n].start = (uint64_t)d->u.Memory.Start.QuadPart;
+            res[n].length = rt_lxbar_memory_length(
+                d->Type, d->Flags, d->u.Memory.Length);
+            n++;
+        }
+    }
+    if (rt_lxbar_select(res, n, &pick) != RT_STATUS_SUCCESS)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    phys.QuadPart = (LONGLONG)pick.start;
+    mapped = MmMapIoSpace(phys, RT_LXRING_SHM_SIZE, MmNonCached);
+    if (!mapped)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    ext->bar = mapped;
+    ext->bar_mapped_size = RT_LXRING_SHM_SIZE;
+    RtlZeroMemory(&g_ring, sizeof(g_ring));
+    g_ivshmem_bar = mapped; /* published last */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS RtPnpComplete(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
+{
+    (void)dev;
+    (void)irp;
+    KeSetEvent((PKEVENT)ctx, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* Forward a PnP IRP down and wait, so start maps BAR only after
+ * the bus driver has started the PDO. */
+static NTSTATUS RtForwardAndWait(struct rt_dev_ext *ext, PIRP irp)
+{
+    KEVENT event;
+    NTSTATUS status;
+    KeInitializeEvent(&event, SynchronizationEvent, FALSE);
+    IoCopyCurrentIrpStackLocationToNext(irp);
+    IoSetCompletionRoutine(irp, RtPnpComplete, &event, TRUE, TRUE, TRUE);
+    status = IoCallDriver(ext->lower, irp);
+    if (status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = irp->IoStatus.Status;
+    }
+    return status;
+}
+
+static NTSTATUS RtPnp(PDEVICE_OBJECT dev, PIRP irp)
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    struct rt_dev_ext *ext = dev->DeviceExtension;
+    NTSTATUS status;
+
+    if (!ext || !ext->lower) { /* control device: no PnP stack */
+        irp->IoStatus.Status = STATUS_NOT_IMPLEMENTED;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    switch (stack->MinorFunction) {
+    case IRP_MN_START_DEVICE:
+        status = RtForwardAndWait(ext, irp);
+        if (NT_SUCCESS(status))
+            status = RtMapBar(ext, stack->Parameters.StartDevice
+                                       .AllocatedResourcesTranslated);
+        irp->IoStatus.Status = status;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return status;
+    case IRP_MN_STOP_DEVICE:
+    case IRP_MN_SURPRISE_REMOVAL:
+        RtUnmapBar(ext);
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->lower, irp);
+    case IRP_MN_REMOVE_DEVICE: {
+        PDEVICE_OBJECT lower = ext->lower;
+        RtUnmapBar(ext);
+        IoSkipCurrentIrpStackLocation(irp);
+        status = IoCallDriver(lower, irp);
+        IoDetachDevice(lower);
+        if (g_fdo == dev)
+            g_fdo = NULL;
+        IoDeleteDevice(dev);
+        return status;
+    }
+    default:
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->lower, irp);
+    }
+}
+
+static NTSTATUS RtPower(PDEVICE_OBJECT dev, PIRP irp)
+{
+    struct rt_dev_ext *ext = dev->DeviceExtension;
+    PoStartNextPowerIrp(irp);
+    if (!ext || !ext->lower) {
+        irp->IoStatus.Status = STATUS_NOT_IMPLEMENTED;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+    IoSkipCurrentIrpStackLocation(irp);
+    return PoCallDriver(ext->lower, irp);
+}
+
+/* PnP found the ivshmem PDO (INF match is the guest-side gate,
+ * not yet done): one FDO, one seat. A second device fails closed
+ * instead of silently replacing the ring BAR. */
+static NTSTATUS RtAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
+{
+    PDEVICE_OBJECT fdo = NULL;
+    struct rt_dev_ext *ext;
+    NTSTATUS status;
+
+    if (g_fdo)
+        return STATUS_DEVICE_ALREADY_ATTACHED;
+    status = IoCreateDevice(driver, sizeof(struct rt_dev_ext), NULL,
+                            FILE_DEVICE_UNKNOWN, 0, FALSE, &fdo);
+    if (!NT_SUCCESS(status))
+        return status;
+    ext = fdo->DeviceExtension;
+    RtlZeroMemory(ext, sizeof(*ext));
+    ext->lower = IoAttachDeviceToDeviceStack(fdo, pdo);
+    if (!ext->lower) {
+        IoDeleteDevice(fdo);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    fdo->Flags |= DO_BUFFERED_IO;
+    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    g_fdo = fdo;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS RtDispatch(PDEVICE_OBJECT dev, PIRP irp)
@@ -212,10 +396,15 @@ static NTSTATUS RtDispatch(PDEVICE_OBJECT dev, PIRP irp)
 static void RtUnload(PDRIVER_OBJECT driver)
 {
     UNICODE_STRING link;
+    (void)driver;
+    /* PnP FDO is detached/deleted on IRP_MN_REMOVE_DEVICE before
+     * unload; only the control device is ours to delete here. */
     RtlInitUnicodeString(&link, L"\\DosDevices\\lxcore");
     IoDeleteSymbolicLink(&link);
-    if (driver->DeviceObject)
-        IoDeleteDevice(driver->DeviceObject);
+    if (g_control_dev) {
+        IoDeleteDevice(g_control_dev);
+        g_control_dev = NULL;
+    }
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING reg_path)
@@ -244,7 +433,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING reg_path)
     driver->MajorFunction[IRP_MJ_CREATE] = RtDispatch;
     driver->MajorFunction[IRP_MJ_CLOSE] = RtDispatch;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = RtDispatch;
+    driver->MajorFunction[IRP_MJ_PNP] = RtPnp;
+    driver->MajorFunction[IRP_MJ_POWER] = RtPower;
+    driver->DriverExtension->AddDevice = RtAddDevice;
     driver->DriverUnload = RtUnload;
+    g_control_dev = dev;
     dev->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 }
