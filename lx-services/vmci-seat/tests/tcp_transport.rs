@@ -1,0 +1,189 @@
+//! Real TCP transport for the seat frame, svc81 fence-establish
+//! + svc82 logon-arm. Length-prefixed frames over a TcpStream
+//! to a stub NK seat on 127.0.0.1. Membrane exact: loopback
+//! socket in-container, stub answerer; not PC, not vsock, not
+//! an NK guest. What is proven: the socket round-trip and
+//! fail-closed behavior (refusal, truncated/corrupt frame,
+//! timeout) on the same framing the proven PC seat path uses.
+
+use rt_vmci_seat::*;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn logon_payload() -> Vec<u8> {
+    // Literal wire text, LSA-secret reference only.
+    let text = concat!(
+        "user=mikal\n",
+        "domain=RUSTYTREE\n",
+        "secret-ref=lsa:DefaultPassword\n",
+        "count=omit\n",
+        "force=0\n",
+        "target-session=1\n",
+        "existing-sessions=\n",
+        "target=software-hive\n",
+    );
+    let mut v = 1u32.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+fn fence_payload() -> Vec<u8> {
+    let text = concat!(
+        "fence user=mikal box=oldgame session=1\n",
+        "file-root /tmp/profile/mikal/oldgame\n",
+        "hive-file /tmp/profile/mikal/oldgame/RegHive\n",
+        "key-root \\REGISTRY\\USER\\RustyTree_mikal_oldgame\n",
+        "ipc-root \\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "pipe-root \\Device\\NamedPipe\\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "object-dir \\RustyTree\\mikal\n",
+        "object-dir \\RustyTree\\mikal\\oldgame\n",
+        "object-dir \\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "symlink \\RustyTree\\mikal\\oldgame\\Session_1\\BaseNamedObjects -> \\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "process-tag tag descendants box=oldgame\n",
+        "token restrict token before launch\n",
+    );
+    let mut v = FENCE_ESTABLISH_VERSION.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+#[test]
+fn svc82_then_svc81_one_tcp_connection() {
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    client.ping().unwrap();
+    let logon = client.logon_arm(&logon_payload()).unwrap();
+    assert!(logon.established);
+    assert_eq!((logon.steps_ok, logon.steps_total, logon.unwound), (6, 6, 0));
+    let fence = client.fence_establish(&fence_payload()).unwrap();
+    assert!(fence.established);
+    assert_eq!((fence.steps_ok, fence.steps_total, fence.unwound), (5, 5, 0));
+    // Unknown service on the arm seat fails closed, not empty ok.
+    assert_eq!(client.call(999, b"x").unwrap_err(), SeatError::UnknownService(999));
+}
+
+#[test]
+fn established_false_travels_over_tcp() {
+    // Second logon arm on the same seat: single-session guard,
+    // established=false with the refusal record, not a bare
+    // status. Caller must treat it as no launch (rope does).
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert!(client.logon_arm(&logon_payload()).unwrap().established);
+    let again = client.logon_arm(&logon_payload()).unwrap();
+    assert!(!again.established);
+    assert!(again.text.contains("already exist"));
+    // State also persists across a fresh connection.
+    drop(client);
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert!(!client.logon_arm(&logon_payload()).unwrap().established);
+}
+
+#[test]
+fn tcp_refusal_fail_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let started = Instant::now();
+    let err = SeatClient::connect_tcp(&addr, Duration::from_secs(2))
+        .err()
+        .expect("refused connect must fail");
+    assert_eq!(err, SeatError::Refused);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Zero timeout and unparseable address also fail closed.
+    assert!(SeatClient::connect_tcp(&addr, Duration::ZERO).is_err());
+    assert!(SeatClient::connect_tcp("not an addr", Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn tcp_truncated_frame_fail_closed() {
+    // Server reads the svc81 request, replies with a header
+    // promising a body, sends part of it, hangs up.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tcp.read(&mut buf);
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&SVC_FENCE_ESTABLISH.to_le_bytes());
+        hdr.extend_from_slice(&64u32.to_le_bytes());
+        hdr.extend_from_slice(&[0u8; 10]); // short body, then drop
+        let _ = tcp.write_all(&hdr);
+    });
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let err = client.fence_establish(&fence_payload()).unwrap_err();
+    assert_eq!(err, SeatError::GuestDead);
+}
+
+#[test]
+fn tcp_corrupt_frame_fail_closed() {
+    // Wrong service in the reply frame: mismatch, never success.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tcp.read(&mut buf);
+        let body = STATUS_OK.to_le_bytes();
+        let _ = tcp.write_all(&frame(SVC_LOGON_ARM, &body).unwrap());
+    });
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        client.fence_establish(&fence_payload()).unwrap_err(),
+        SeatError::ServiceMismatch { want: SVC_FENCE_ESTABLISH, got: SVC_LOGON_ARM }
+    );
+
+    // Reply body shorter than the 4-byte status: truncated.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tcp.read(&mut buf);
+        let _ = tcp.write_all(&frame(SVC_LOGON_ARM, &[0u8; 2]).unwrap());
+    });
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        client.logon_arm(&logon_payload()).unwrap_err(),
+        SeatError::Truncated
+    );
+
+    // Oversize length header: rejected before body allocation.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = tcp.read(&mut buf);
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&SVC_LOGON_ARM.to_le_bytes());
+        hdr.extend_from_slice(&((MAX_FRAME + 1) as u32).to_le_bytes());
+        let _ = tcp.write_all(&hdr);
+        thread::sleep(Duration::from_millis(300));
+    });
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        client.logon_arm(&logon_payload()).unwrap_err(),
+        SeatError::Oversize
+    );
+}
+
+#[test]
+fn tcp_timeout_fail_closed() {
+    // Server accepts and never answers the svc82 request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (_tcp, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(5));
+    });
+    let mut client =
+        SeatClient::connect_tcp(&addr, Duration::from_millis(200)).unwrap();
+    let started = Instant::now();
+    let err = client.logon_arm(&logon_payload()).unwrap_err();
+    assert_eq!(err, SeatError::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

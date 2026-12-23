@@ -35,7 +35,7 @@
 //! guest, Windows guest answerer, any PC run. See README.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub const SVC_REG_QUERY: u32 = 1;
@@ -1629,6 +1629,10 @@ pub enum SeatError {
     ServiceMismatch { want: u32, got: u32 },
     /// No complete response inside the deadline. Fail closed.
     Timeout,
+    /// TCP connect refused: nothing is listening at the seat
+    /// address. Distinct from a dead established channel so the
+    /// caller can tell "seat not up" from "seat died mid-frame".
+    Refused,
     /// EOF from guest: VM powered off, answerer died, channel cut.
     GuestDead,
     Io(String),
@@ -1638,6 +1642,7 @@ impl From<io::Error> for SeatError {
     fn from(e: io::Error) -> Self {
         match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SeatError::Timeout,
+            io::ErrorKind::ConnectionRefused => SeatError::Refused,
             io::ErrorKind::UnexpectedEof
             | io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
@@ -1781,10 +1786,36 @@ impl SeatClient {
         SeatClient::from_stream(SeatStream::Tcp(s), timeout)
     }
 
-    /// Loopback TCP stand-in (container tests, same framing).
+    /// Real TCP transport for the seat frame: length-prefixed
+    /// frames (service u32 LE, payload_len u32 LE, payload) over
+    /// a TcpStream, same framing as vsock. This is the shape of
+    /// the proven PC seat path (guest seat over TCP); pointing
+    /// it at 127.0.0.1 in container tests is membrane only, not
+    /// PC, not vsock, not an NK guest. Connect is bounded by
+    /// `timeout` (a dead address cannot hang the caller on the
+    /// OS connect timeout), read/write get the same deadline,
+    /// refusal is SeatError::Refused, and short/corrupt frames
+    /// fail closed in `call`. Zero timeout fails closed.
     pub fn connect_tcp(addr: &str, timeout: Duration) -> Result<Self, SeatError> {
-        let s = TcpStream::connect(addr)?;
-        SeatClient::from_stream(SeatStream::Tcp(s), timeout)
+        if timeout.is_zero() {
+            return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+        }
+        let mut last_err: Option<SeatError> = None;
+        let addrs = addr
+            .to_socket_addrs()
+            .map_err(|e| SeatError::Io(format!("seat tcp addr {addr}: {e}")))?;
+        for sock_addr in addrs {
+            match TcpStream::connect_timeout(&sock_addr, timeout) {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    return SeatClient::from_stream(SeatStream::Tcp(s), timeout);
+                }
+                Err(e) => last_err = Some(e.into()),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            SeatError::Io(format!("seat tcp addr {addr}: no addresses"))
+        }))
     }
 
     /// Real channel: AF_VSOCK stream to (guest_cid, SEAT_PORT).
@@ -2233,6 +2264,72 @@ pub fn serve_connection(
         let resp = frame(service, &body)?;
         stream.write_all(&resp)?;
     }
+}
+
+/// Stub NK seat answerer for the arm services: svc82 logon-arm
+/// and svc81 fence-establish (plus svc70 ping echo), everything
+/// else STATUS_NOT_IMPLEMENTED. State persists across calls and
+/// across connections, so a second logon arm hits the
+/// single-session guard and a duplicate fence-establish fails
+/// on the mounted hive, exactly as one long-lived seat would.
+/// Membrane: this is the stub NK arm shape, not an NK guest;
+/// established=true here proves the wire round-trip only.
+#[derive(Default)]
+pub struct StubNkSeat {
+    pub logon: LogonArmState,
+    pub fence: FenceEstablishState,
+}
+
+impl StubNkSeat {
+    pub fn handle(&mut self, service: u32, payload: &[u8]) -> (i32, Vec<u8>) {
+        match service {
+            SVC_SEAT_PING => (STATUS_OK, payload.to_vec()),
+            SVC_LOGON_ARM => answer_logon_arm_with_state(&mut self.logon, payload),
+            SVC_FENCE_ESTABLISH => {
+                answer_fence_establish_with_state(&mut self.fence, payload)
+            }
+            _ => (STATUS_NOT_IMPLEMENTED, Vec::new()),
+        }
+    }
+}
+
+/// Serve the stub NK seat on a TCP listener forever: accept one
+/// connection at a time (the seat is a synchronous
+/// question/answer channel), answer frames until the client
+/// hangs up or sends a short/corrupt frame, then accept the
+/// next. A bad connection fails that connection only, never
+/// the listener; answerer state persists across connections.
+pub fn serve_stub_nk_tcp(listener: TcpListener) -> Result<(), SeatError> {
+    let mut seat = StubNkSeat::default();
+    loop {
+        let (tcp, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let _ = tcp.set_nodelay(true);
+        // A client that connects and goes silent cannot wedge
+        // the seat for the next connection.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        let mut stream = SeatStream::Tcp(tcp);
+        let _ = serve_connection(&mut stream, &mut |service, payload| {
+            seat.handle(service, payload)
+        });
+    }
+}
+
+/// Spawn the stub NK seat on 127.0.0.1 with an ephemeral port.
+/// Returns the address to connect_tcp to. Membrane/container
+/// shape: loopback socket, stub answerer; not PC, not vsock,
+/// not an NK guest.
+pub fn spawn_stub_nk_tcp() -> Result<(String, std::thread::JoinHandle<()>), SeatError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let handle = std::thread::spawn(move || {
+        let _ = serve_stub_nk_tcp(listener);
+    });
+    Ok((addr, handle))
 }
 
 #[cfg(target_os = "linux")]

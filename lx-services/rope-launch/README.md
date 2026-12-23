@@ -27,3 +27,11 @@ applying the first run's captured package pre-launch; Mono
 hello exit 42; fence signaled. Membrane only — NK guest
 logon, .NET inside NK, real UE-V agent, in-process shim
 hooking, and PC run remain unproven. Mikal bare-metal tester.
+
+Seat transport selection: stub NK seat on 127.0.0.1 by
+default (membrane loopback, one connection svc82 then svc81);
+`--seat-tcp <addr> [--seat-timeout-ms n]` connects the same
+length-prefixed frame to an external seat address over a real
+TcpStream. Refusal/timeout/short-or-corrupt frame/
+established=false = no launch, either way. Loopback stub
+proof is not PC/vsock/NK-guest proof.

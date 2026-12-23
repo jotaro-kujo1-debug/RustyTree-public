@@ -19,13 +19,18 @@
 //!                reference only, single-session guard) over the
 //!                seat frame, then NK arm call seat svc81
 //!                fence-establish over the seat frame
-//!                (membrane: loopback transport, stub NK answerer
-//!                on the other end, ordered mount/dirs/symlinks/
-//!                tag/token, reverse unwind); either arm failing
-//!                or established=false = no launch. Membrane:
-//!                loopback transport, stub NK answerers; actual
-//!                NK guest autologon/mount over vsock unproven,
-//!                autologon not applied in NK by this stage.
+//!                (ordered mount/dirs/symlinks/tag/token, reverse
+//!                unwind); either arm failing or
+//!                established=false = no launch. Transport is
+//!                selectable: stub default spawns the stub NK
+//!                seat on 127.0.0.1 (membrane; loopback socket,
+//!                not PC/vsock/NK guest), Tcp(addr) connects the
+//!                same length-prefixed seat frame to an external
+//!                seat address over a real TcpStream (the proven
+//!                PC seat shape), one connection for svc82 then
+//!                svc81. Actual NK guest autologon/mount over
+//!                vsock unproven, autologon not applied in NK
+//!                by this stage.
 //!   1. trigger   exe name (+ optional bin file version) seen
 //!   2. shims     SDB match + Layers merge -> fix plan
 //!   3. mediator  NK merged hive (base + virtual store); plan and
@@ -50,12 +55,10 @@ use lx_uev_bridge::registry::{Error as UevError, RegEntryValue, RegValue as UevV
 use lx_uev_bridge::{apply, capture, parse_template, Template};
 use nk_uev::{Hive, MergedHive, RegValue as NkValue};
 use rt_vmci_seat::{
-    answer_dxg_fence_with_state, answer_fence_establish_with_state,
-    answer_logon_arm_with_state, parse_dxg_fence_result, DxgFenceRequest,
-    DxgFenceState, FenceEstablishResult, FenceEstablishState, LogonArmResult,
-    LogonArmState, SeatClient, SeatStream, DXG_FENCE_SIGNAL,
-    DXG_FENCE_WAIT_CHECK, STATUS_NOT_IMPLEMENTED, SVC_FENCE_ESTABLISH,
-    SVC_LOGON_ARM,
+    answer_dxg_fence_with_state, parse_dxg_fence_result, spawn_stub_nk_tcp,
+    DxgFenceRequest, DxgFenceState, FenceEstablishResult, LogonArmResult,
+    SeatClient, DXG_FENCE_SIGNAL, DXG_FENCE_WAIT_CHECK,
+    SVC_FENCE_ESTABLISH, SVC_LOGON_ARM,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -124,6 +127,20 @@ impl RegistryBackend for MediatorBackend {
     }
 }
 
+/// How the svc82/svc81 arm calls reach the seat. Stub is the
+/// default membrane shape: stub NK seat spawned on 127.0.0.1,
+/// loopback socket in-container, not PC/vsock/NK guest.
+/// Tcp(addr) is the real socket transport: one TcpStream to an
+/// external seat address, same length-prefixed frame; the
+/// answerer on the other end is whatever listens there, its
+/// identity is not proven by connecting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SeatTransport {
+    #[default]
+    Stub,
+    Tcp(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct RopeConfig {
     pub exe_name: String,
@@ -154,6 +171,13 @@ pub struct RopeConfig {
     pub logon_secret_ref: String,
     pub logon_count: Option<u32>,
     pub logon_force: bool,
+    /// Seat transport for the svc82/svc81 arm calls (stub
+    /// default, or external seat TCP address) and its
+    /// connect/read/write deadline in milliseconds. Zero
+    /// deadline, refusal, timeout, short/corrupt frame, or
+    /// established=false all fail closed: no launch.
+    pub seat_transport: SeatTransport,
+    pub seat_timeout_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -206,12 +230,44 @@ pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
         "fence-root: plan carried pre-launch gaps={}",
         fence.gaps().len()
     ));
-    // NK logon arm call, seat svc82 over the real seat frame,
-    // BEFORE the fence is established inside the session and
-    // before launch proceeds. Membrane: loopback TCP transport
-    // (same framing as vsock), stub NK answerer on the other
-    // end answering svc82 only, everything else
-    // NOT_IMPLEMENTED. Payload carries the nk-logon plan config
+    // Seat transport selection, one connection for both arm
+    // calls (svc82 then svc81, answerer state persistent on the
+    // other end as on a real seat). Stub default: stub NK seat
+    // spawned on 127.0.0.1, membrane loopback socket, not
+    // PC/vsock/NK guest. Tcp(addr): real TcpStream to that
+    // external seat address, same length-prefixed frame; who
+    // answers there is not proven by connecting. Refusal,
+    // timeout, short/corrupt frame, or established=false on
+    // either arm = no launch.
+    let (seat_addr, transport_line) = match &cfg.seat_transport {
+        SeatTransport::Stub => {
+            let (addr, _stub) = spawn_stub_nk_tcp().map_err(|e| {
+                format!("seat stub spawn: {e:?} (launch not proceeding)")
+            })?;
+            // Detached on purpose: the stub listener thread
+            // serves this run's one connection and then blocks
+            // on accept; process exit reaps it.
+            (addr, "seat frame loopback (membrane; vsock guest unproven)"
+                .to_string())
+        }
+        SeatTransport::Tcp(addr) => (
+            addr.clone(),
+            format!(
+                "seat frame tcp {addr} (external seat; answerer identity unproven)"
+            ),
+        ),
+    };
+    if cfg.seat_timeout_ms == 0 {
+        return Err("seat: zero timeout (launch not proceeding)".into());
+    }
+    let seat_timeout = std::time::Duration::from_millis(cfg.seat_timeout_ms);
+    let mut seat = SeatClient::connect_tcp(&seat_addr, seat_timeout).map_err(|e| {
+        format!("seat connect {seat_addr}: {e:?} (launch not proceeding)")
+    })?;
+
+    // NK logon arm call, seat svc82 over the seat frame, BEFORE
+    // the fence is established inside the session and before
+    // launch proceeds. Payload carries the nk-logon plan config
     // (LSA-secret reference only, never a password); refusal or
     // established=false = no launch. Autologon is not applied
     // in any NK guest by this stage; guest merge + LSA secret
@@ -228,32 +284,10 @@ pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
     };
     let logon_payload = nk_logon::encode_arm_request(&logon_cfg)
         .ok_or("logon-arm: plan too large or bad field (launch not proceeding)")?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("logon-arm seat bind: {e} (launch not proceeding)"))?;
-    let addr = listener.local_addr()
-        .map_err(|e| format!("logon-arm seat addr: {e} (launch not proceeding)"))?
-        .to_string();
-    let answerer = std::thread::spawn(move || {
-        let (tcp, _) = listener.accept()?;
-        let mut stream = SeatStream::Tcp(tcp);
-        let mut state = LogonArmState::default();
-        rt_vmci_seat::serve_connection(&mut stream, &mut |service, p| {
-            if service == SVC_LOGON_ARM {
-                answer_logon_arm_with_state(&mut state, p)
-            } else {
-                (STATUS_NOT_IMPLEMENTED, Vec::new())
-            }
-        })
-    });
-    let mut seat = SeatClient::connect_tcp(&addr, std::time::Duration::from_secs(2))
-        .map_err(|e| format!("logon-arm seat connect: {e:?} (launch not proceeding)"))?;
     let logon_res = seat.logon_arm(&logon_payload)
         .map_err(|e| format!("logon-arm svc{SVC_LOGON_ARM}: {e:?} (launch not proceeding)"))?;
     rep.logon_arm_calls = 1;
-    drop(seat);
-    let _ = answerer.join();
-    rep.stages.push(
-        "logon-arm transport: seat frame loopback (membrane; vsock guest unproven)".into());
+    rep.stages.push(format!("logon-arm transport: {transport_line}"));
     for line in logon_res.text.lines() {
         rep.stages.push(format!("logon-arm svc{SVC_LOGON_ARM}: {line}"));
     }
@@ -266,39 +300,16 @@ pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
     }
     rep.logon_arm = Some(logon_res);
 
-    // NK arm fence call, seat svc81 over the real seat frame.
-    // Membrane: loopback TCP transport (same framing as vsock),
-    // stub NK answerer on the other end answering svc81 only,
-    // everything else NOT_IMPLEMENTED. Escape/bad plan above
-    // never reaches the wire. Actual NK guest mount unproven.
+    // NK arm fence call, seat svc81 over the same seat
+    // connection. Escape/bad plan above never reaches the wire.
+    // Actual NK guest mount unproven.
     let payload = fence_root::encode_arm_request(&fence)
         .ok_or("fence-arm: plan too large (launch not proceeding)")?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("fence-arm seat bind: {e} (launch not proceeding)"))?;
-    let addr = listener.local_addr()
-        .map_err(|e| format!("fence-arm seat addr: {e} (launch not proceeding)"))?
-        .to_string();
-    let answerer = std::thread::spawn(move || {
-        let (tcp, _) = listener.accept()?;
-        let mut stream = SeatStream::Tcp(tcp);
-        let mut state = FenceEstablishState::default();
-        rt_vmci_seat::serve_connection(&mut stream, &mut |service, p| {
-            if service == SVC_FENCE_ESTABLISH {
-                answer_fence_establish_with_state(&mut state, p)
-            } else {
-                (STATUS_NOT_IMPLEMENTED, Vec::new())
-            }
-        })
-    });
-    let mut seat = SeatClient::connect_tcp(&addr, std::time::Duration::from_secs(2))
-        .map_err(|e| format!("fence-arm seat connect: {e:?} (launch not proceeding)"))?;
     let arm_res = seat.fence_establish(&payload)
         .map_err(|e| format!("fence-arm svc{SVC_FENCE_ESTABLISH}: {e:?} (launch not proceeding)"))?;
     rep.fence_arm_calls = 1;
     drop(seat);
-    let _ = answerer.join();
-    rep.stages.push(
-        "fence-arm transport: seat frame loopback (membrane; vsock guest unproven)".into());
+    rep.stages.push(format!("fence-arm transport: {transport_line}"));
     for line in arm_res.text.lines() {
         rep.stages.push(format!("fence-arm svc{SVC_FENCE_ESTABLISH}: {line}"));
     }

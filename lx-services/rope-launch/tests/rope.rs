@@ -1,7 +1,7 @@
 //! One integration run twisting every stage; second run applies
 //! the captured package pre-launch (the UE-V/App-V knot).
 
-use rope_launch::{default_template, run_rope, RopeConfig};
+use rope_launch::{default_template, run_rope, RopeConfig, SeatTransport};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,8 @@ fn cfg(work: &PathBuf, package_in: Option<PathBuf>) -> RopeConfig {
         logon_secret_ref: "lsa:DefaultPassword".into(),
         logon_count: None,
         logon_force: false,
+        seat_transport: SeatTransport::Stub,
+        seat_timeout_ms: 2000,
     }
 }
 
@@ -137,5 +139,60 @@ fn logon_arm_refusal_fails_closed_no_launch() {
     c.logon_count = Some(0);
     let err = run_rope(&c).unwrap_err();
     assert!(err.contains("logon-arm"), "{err}");
+    assert!(!work.join("package-out").exists());
+}
+
+#[test]
+fn seat_tcp_external_round_trip_then_refusal_no_launch() {
+    // External seat: stub NK seat listening on its own socket,
+    // rope connects by address over a real TcpStream, one
+    // connection for svc82 then svc81. Membrane: loopback
+    // socket in-container, stub answerer; not PC/vsock/NK guest.
+    let (addr, _server) = rt_vmci_seat::spawn_stub_nk_tcp().unwrap();
+    let work = tmpdir("tcp-e2e");
+    let mut c = cfg(&work, None);
+    c.seat_transport = SeatTransport::Tcp(addr.clone());
+    let rep = run_rope(&c).unwrap();
+    assert_eq!(rep.logon_arm_calls, 1);
+    assert_eq!(rep.fence_arm_calls, 1);
+    assert!(rep.logon_arm.as_ref().unwrap().established);
+    assert!(rep.fence_arm.as_ref().unwrap().established);
+    let rendered = rep.render();
+    assert!(rendered.contains(&format!("logon-arm transport: seat frame tcp {addr}")), "{rendered}");
+    assert!(rendered.contains(&format!("fence-arm transport: seat frame tcp {addr}")), "{rendered}");
+    assert!(rendered.contains("rope: COMPLETE"));
+
+    // Same seat again: answerer state persisted across
+    // connections, single-session guard refuses svc82 with
+    // established=false, and launch does not proceed.
+    let work2 = tmpdir("tcp-again");
+    let mut c2 = cfg(&work2, None);
+    c2.seat_transport = SeatTransport::Tcp(addr);
+    let err = run_rope(&c2).unwrap_err();
+    assert!(err.contains("logon-arm: not established"), "{err}");
+    assert!(err.contains("launch not proceeding"), "{err}");
+    assert!(!work2.join("package-out").exists(), "no capture after refusal");
+}
+
+#[test]
+fn seat_tcp_refused_and_zero_timeout_fail_closed_no_launch() {
+    // Nothing listening: bind, take the address, drop it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let work = tmpdir("tcp-refused");
+    let mut c = cfg(&work, None);
+    c.seat_transport = SeatTransport::Tcp(addr);
+    let err = run_rope(&c).unwrap_err();
+    assert!(err.contains("seat connect"), "{err}");
+    assert!(err.contains("Refused"), "{err}");
+    assert!(err.contains("launch not proceeding"), "{err}");
+    assert!(!work.join("package-out").exists());
+
+    let work = tmpdir("tcp-zero-timeout");
+    let mut c = cfg(&work, None);
+    c.seat_timeout_ms = 0;
+    let err = run_rope(&c).unwrap_err();
+    assert!(err.contains("zero timeout"), "{err}");
     assert!(!work.join("package-out").exists());
 }

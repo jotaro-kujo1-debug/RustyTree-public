@@ -184,6 +184,21 @@ vsock port:
    then a registry query (service 1) must answer. Only then is
    this heart-backed; until then it is membrane.
 
+## TCP transport (svc81/svc82)
+
+`SeatClient::connect_tcp(addr, timeout)` is the real socket
+transport for the seat frame: length-prefixed frames over a
+TcpStream, connect/read/write bounded by the timeout, refusal
+= `SeatError::Refused`, short/corrupt/oversize frames and
+timeouts fail closed. `spawn_stub_nk_tcp()` / `serve_stub_nk_tcp()`
+run the stub NK arm seat (svc82 logon-arm + svc81
+fence-establish + svc70 ping, state persistent across
+connections) on 127.0.0.1 for container tests. Membrane exact:
+loopback socket + stub answerer is not PC, not vsock, not an
+NK guest; it proves the wire round-trip on the same framing
+shape as the proven PC TCP seat path. Tests:
+`tests/tcp_transport.rs` (6).
+
 ## Sources
 
 - Broadcom KB, vsock on Workstation Linux, vmx lines:

@@ -3,16 +3,19 @@
 //!        [--prefix dir] [--dotnet-exe f] [--work dir]
 //!        [--fence-user u] [--fence-box b] [--fence-session n]
 //!        [--logon-user u] [--logon-domain d] [--logon-count n] [--logon-force]
+//!        [--seat-tcp addr] [--seat-timeout-ms n]
+//! Seat transport: stub NK on 127.0.0.1 by default (membrane);
+//! --seat-tcp points svc82/svc81 at an external seat address
+//! over a real TcpStream, same length-prefixed frame.
 
-use rope_launch::{default_template, run_rope, RopeConfig};
+use rope_launch::{default_template, run_rope, RopeConfig, SeatTransport};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(exe) = args.first().cloned() else {
-        eprintln!("usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f] [--prefix dir] [--dotnet-exe f] [--work dir] [--fence-user u] [--fence-box b] [--fence-session n]
-//!        [--logon-user u] [--logon-domain d] [--logon-count n] [--logon-force]");
+        eprintln!("usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f] [--prefix dir] [--dotnet-exe f] [--work dir] [--fence-user u] [--fence-box b] [--fence-session n] [--logon-user u] [--logon-domain d] [--logon-count n] [--logon-force] [--seat-tcp addr] [--seat-timeout-ms n]");
         return ExitCode::from(2);
     };
     let mut cfg = RopeConfig {
@@ -36,6 +39,8 @@ fn main() -> ExitCode {
         logon_secret_ref: "lsa:DefaultPassword".into(),
         logon_count: None,
         logon_force: false,
+        seat_transport: SeatTransport::Stub,
+        seat_timeout_ms: 2000,
     };
     let mut i = 1;
     while i < args.len() {
@@ -58,6 +63,12 @@ fn main() -> ExitCode {
             "--logon-domain" => cfg.logon_domain = val.unwrap_or_default(),
             "--logon-count" => {
                 cfg.logon_count = val.and_then(|v| v.parse().ok())
+            }
+            "--seat-tcp" => {
+                cfg.seat_transport = SeatTransport::Tcp(val.unwrap_or_default())
+            }
+            "--seat-timeout-ms" => {
+                cfg.seat_timeout_ms = val.and_then(|v| v.parse().ok()).unwrap_or(0)
             }
             "--dotnet-exe" => cfg.dotnet_exe = val.map(PathBuf::from),
             "--work" => {
