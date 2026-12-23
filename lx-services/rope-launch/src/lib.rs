@@ -10,6 +10,12 @@
 //! shims matcher uses (exe name + version) is the process-start
 //! trigger key:
 //!
+//!   0. fence     fence-root plan (box folder, RegHive mount,
+//!                key/IPC roots, object dirs, symlinks, process
+//!                tag, token rule, trap list) BEFORE anything;
+//!                bad name/session/traversal fails closed and
+//!                launch does not proceed. Plan in rope only:
+//!                NK mount/tag not yet actual.
 //!   1. trigger   exe name (+ optional bin file version) seen
 //!   2. shims     SDB match + Layers merge -> fix plan
 //!   3. mediator  NK merged hive (base + virtual store); plan and
@@ -121,6 +127,11 @@ pub struct RopeConfig {
     pub dotnet_exe: Option<PathBuf>,
     pub fence_id: u32,
     pub timestamp: u64,
+    /// Fence-root identity: user/box/session for the pre-launch
+    /// fence plan. profile_root above is the boxes root.
+    pub fence_user: String,
+    pub fence_box: String,
+    pub fence_session: u32,
 }
 
 #[derive(Debug, Default)]
@@ -133,6 +144,7 @@ pub struct RopeReport {
     pub launch_exit: Option<i32>,
     pub fence_completed: u64,
     pub base_untouched: bool,
+    pub fence_plan: Option<fence_root::FencePlan>,
 }
 
 impl RopeReport {
@@ -155,6 +167,20 @@ fn version_str(v: u64) -> String {
 /// absence honestly instead of inventing output.
 pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
     let mut rep = RopeReport::default();
+
+    // 0. Fence-root pre-launch plan. Failure = no launch, ever:
+    //    a bad box/user/session/traversal never reaches trigger.
+    let profile_root = cfg.profile_root.to_string_lossy().to_string();
+    let fence = fence_root::plan(&cfg.fence_user, &cfg.fence_box, cfg.fence_session, &profile_root)
+        .map_err(|e| format!("fence-root: {e} (launch not proceeding)"))?;
+    for line in fence.render().lines() {
+        rep.stages.push(format!("fence-root: {line}"));
+    }
+    rep.stages.push(format!(
+        "fence-root: plan carried pre-launch gaps={} (NK mount/tag not yet actual)",
+        fence.gaps().len()
+    ));
+    rep.fence_plan = Some(fence);
 
     // 1. Process-start trigger: exe name + optional version,
     //    the UE-V/App-V monitoring key and the shims identity.

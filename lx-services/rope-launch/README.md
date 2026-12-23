@@ -10,7 +10,7 @@ starts normally, translates file/registry paths to the
 virtualized location. The shims matcher's identity (exe name +
 version) is that process-start trigger key here.
 
-Stages: trigger -> appcompat shims plan (SDB + Layers) -> NK
+Stages: fence-root plan pre-launch (box folder, RegHive, key/IPC roots, object dirs, symlinks, process-tag, token rule, trap list; bad name/session/traversal fails closed, launch does not proceed; plan in rope only, NK mount/tag not yet actual) -> trigger -> appcompat shims plan (SDB + Layers) -> NK
 mediator merged hive (plan in virtual store, base untouched,
 Mono RuntimePath guest path) -> UE-V apply pre-launch into the
 mediator hive -> .NET launch under host Wine/Mono -> UE-V

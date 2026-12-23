@@ -20,10 +20,17 @@
 //!
 //! RustyTree mapping: NK is the mediator/fence-keeper, so the
 //! plan below is what the arm asks NK to establish before launch.
-//! NK ledger status (donors/code/jgarzik-nk/ledger/ntoskrnl.x86_64.txt
-//! + kernel/syscall/mod.rs): ZwLoadKey/ZwUnloadKey,
-//! ZwCreateDirectoryObject, ZwCreateSymbolicLinkObject and
-//! PsSetCreateProcessNotifyRoutineEx are present/implemented;
+//! NK status verified in kernel code 2026-12-22 (discrepancy:
+//! uev-probe called ZwLoadKey/ZwUnloadKey/ZwCreateSymbolicLinkObject
+//! unresolved because they are absent from ledger x86_64.json
+//! fixture imports = UNKNOWN, not missing; kernel/syscall/mod.rs
+//! marks NtLoadKey/NtUnloadKey/NtCreateSymbolicLinkObject
+//! Implemented with registry/object syscall bodies):
+//! ZwLoadKey/ZwUnloadKey, ZwCreateSymbolicLinkObject and
+//! PsSetCreateProcessNotifyRoutineEx implemented;
+//! ZwCreateDirectoryObject Partial in syscall table + ledger
+//! fixture, SeFilterToken partial in ledger fixture (export body
+//! in kernel/security/exports/token.rs);
 //! KeServiceDescriptorTable is absent (no SSDT hooking — NK owns
 //! syscall dispatch, the arm must not hook), FltRegisterFilter is
 //! absent (no fltmgr), ZwCreateToken absent, CmRegisterCallbackEx
@@ -132,10 +139,10 @@ pub fn plan(user: &str, box_name: &str, session: u32, profile_root: &str) -> Res
                 .to_string(),
         traps: vec![
             Trap { primitive: "ZwLoadKey/ZwUnloadKey", purpose: "mount RegHive at key_root", nk_status: "implemented" },
-            Trap { primitive: "ZwCreateDirectoryObject", purpose: "create ipc object dirs", nk_status: "implemented" },
+            Trap { primitive: "ZwCreateDirectoryObject", purpose: "create ipc object dirs", nk_status: "partial" },
             Trap { primitive: "ZwCreateSymbolicLinkObject", purpose: "fence named-object aliases inside ipc_root", nk_status: "implemented" },
             Trap { primitive: "PsSetCreateProcessNotifyRoutineEx", purpose: "tag descendants with the box at creation", nk_status: "implemented" },
-            Trap { primitive: "SeFilterToken", purpose: "restrict the launch token", nk_status: "implemented" },
+            Trap { primitive: "SeFilterToken", purpose: "restrict the launch token", nk_status: "partial" },
             Trap { primitive: "CmRegisterCallbackEx", purpose: "registry write filter/redirect into hive", nk_status: "ledger-only" },
             Trap { primitive: "ObRegisterCallbacks", purpose: "handle-access filter for fenced objects", nk_status: "ledger-only" },
             Trap { primitive: "FltRegisterFilter", purpose: "file minifilter redirect into file_root", nk_status: "absent" },

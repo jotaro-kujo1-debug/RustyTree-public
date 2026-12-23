@@ -1,6 +1,7 @@
 //! rope-launch CLI: one end-to-end launch run.
 //! Usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f]
 //!        [--prefix dir] [--dotnet-exe f] [--work dir]
+//!        [--fence-user u] [--fence-box b] [--fence-session n]
 
 use rope_launch::{default_template, run_rope, RopeConfig};
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(exe) = args.first().cloned() else {
-        eprintln!("usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f] [--prefix dir] [--dotnet-exe f] [--work dir]");
+        eprintln!("usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f] [--prefix dir] [--dotnet-exe f] [--work dir] [--fence-user u] [--fence-box b] [--fence-session n]");
         return ExitCode::from(2);
     };
     let mut cfg = RopeConfig {
@@ -25,6 +26,9 @@ fn main() -> ExitCode {
         dotnet_exe: None,
         fence_id: 79,
         timestamp: 1_700_000_000,
+        fence_user: "mikal".into(),
+        fence_box: exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string(),
+        fence_session: 1,
     };
     let mut i = 1;
     while i < args.len() {
@@ -33,6 +37,11 @@ fn main() -> ExitCode {
             "--layers" => cfg.layers = val,
             "--sdb" => cfg.sdb_path = val.map(PathBuf::from),
             "--prefix" => cfg.wine_prefix = val.map(PathBuf::from),
+            "--fence-user" => cfg.fence_user = val.unwrap_or_default(),
+            "--fence-box" => cfg.fence_box = val.unwrap_or_default(),
+            "--fence-session" => {
+                cfg.fence_session = val.and_then(|v| v.parse().ok()).unwrap_or(0)
+            }
             "--dotnet-exe" => cfg.dotnet_exe = val.map(PathBuf::from),
             "--work" => {
                 if let Some(w) = val {

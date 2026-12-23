@@ -28,6 +28,9 @@ fn cfg(work: &PathBuf, package_in: Option<PathBuf>) -> RopeConfig {
         dotnet_exe: None,
         fence_id: 79,
         timestamp: 1_700_000_000,
+        fence_user: "mikal".into(),
+        fence_box: "oldgame".into(),
+        fence_session: 1,
     }
 }
 
@@ -41,6 +44,11 @@ fn rope_end_to_end_then_apply_on_next_start() {
     assert!(rep.captured_values >= 2, "plan + RuntimePath captured: {}", rep.captured_values);
     assert_eq!(rep.fence_completed, 1);
     assert!(rep.render().contains("rope: COMPLETE"));
+    let fence = rep.fence_plan.as_ref().expect("fence plan carried");
+    assert_eq!(fence.key_root, r"\REGISTRY\USER\RustyTree_mikal_oldgame");
+    assert!(rep.render().contains("fence-root: fence user=mikal box=oldgame session=1"));
+    assert!(rep.render().contains("fence-root: trap ZwLoadKey/ZwUnloadKey nk=implemented"));
+    assert!(rep.render().contains("NK mount/tag not yet actual"));
 
     // Second process-start: captured package applies pre-launch.
     let work2 = tmpdir("e2e2");
@@ -59,4 +67,24 @@ fn malformed_sdb_fails_closed() {
     let mut c = cfg(&work, None);
     c.sdb_path = Some(bad);
     assert!(run_rope(&c).is_err());
+}
+
+#[test]
+fn fence_escape_fails_closed_no_launch() {
+    for (user, bx, session) in [
+        ("../etc", "oldgame", 1),
+        ("mikal", "..", 1),
+        ("mikal", "a/b", 1),
+        ("mikal", "oldgame", 0),
+    ] {
+        let work = tmpdir("fence-bad");
+        let mut c = cfg(&work, None);
+        c.fence_user = user.into();
+        c.fence_box = bx.into();
+        c.fence_session = session;
+        let err = run_rope(&c).unwrap_err();
+        assert!(err.contains("fence-root"), "{err}");
+        assert!(err.contains("launch not proceeding"), "{err}");
+        assert!(!work.join("package-out").exists(), "no capture after fence failure");
+    }
 }

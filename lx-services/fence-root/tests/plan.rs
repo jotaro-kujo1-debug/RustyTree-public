@@ -12,7 +12,9 @@ fn box_layout_matches_sandboxie_shape() {
     assert!(r.contains("trap ZwLoadKey/ZwUnloadKey nk=implemented"));
     assert!(r.contains("trap KeServiceDescriptorTable nk=absent"));
     assert!(r.contains("trap FltRegisterFilter nk=absent"));
-    assert_eq!(p.gaps().len(), 5);
+    assert!(r.contains("trap ZwCreateDirectoryObject nk=partial"));
+    assert!(r.contains("trap SeFilterToken nk=partial"));
+    assert_eq!(p.gaps().len(), 7);
 }
 
 #[test]
