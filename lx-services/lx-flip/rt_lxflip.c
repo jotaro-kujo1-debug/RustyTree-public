@@ -153,6 +153,31 @@ void rt_lxflip_set_guest_handler(struct rt_lxflip *self,
     self->guest_ctx = ctx;
 }
 
+rt_status rt_lxflip_register_guest_handler(struct rt_lxflip *self,
+                                           rt_guest_handle_fn handle,
+                                           void *ctx)
+{
+    if (!self || !handle || self->guest_handle)
+        return RT_STATUS_INVALID_PARAMETER; /* one handler, no replace */
+    self->guest_handle = handle;
+    self->guest_ctx = ctx;
+    return RT_STATUS_SUCCESS;
+}
+
+rt_status rt_lxflip_unregister_guest_handler(struct rt_lxflip *self)
+{
+    if (!self || !self->guest_handle)
+        return RT_STATUS_INVALID_PARAMETER;
+    self->guest_handle = NULL;
+    self->guest_ctx = NULL;
+    return RT_STATUS_SUCCESS;
+}
+
+int rt_lxflip_guest_handler_registered(const struct rt_lxflip *self)
+{
+    return self && self->guest_handle ? 1 : 0;
+}
+
 /* Reverse channel seat->guest: symbiosis NT-facing half.
  * Control plane (NT query, interop create-process) and data
  * plane (window input) dispatch through separate plane counts;

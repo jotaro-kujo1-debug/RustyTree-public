@@ -5,7 +5,10 @@
  * PC/guest proof pending Mikal go-ahead. */
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <sched.h>
 #include "rt_lxflip.h"
+#include "rt_lxring.h"
 
 struct stub {
     uint32_t next_pid;
@@ -134,6 +137,32 @@ static rt_status guest_handle(void *ctx, uint32_t number,
     default:
         return RT_STATUS_NOT_IMPLEMENTED;
     }
+}
+
+/* Ring membrane endpoints: host thread serves forward frames to
+ * the labelled seat stub, guest-agent thread serves reverse frames
+ * through the flip core. Transport is the real lx-direct ring v2
+ * layout in a shared buffer; semantics at both ends stay stubs. */
+static volatile int ring_stop;
+struct host_ep { struct rt_lxring *ring; struct stub *stub; };
+struct guest_ep { struct rt_lxring *ring; struct rt_lxflip *flip; };
+static void *host_loop(void *arg)
+{
+    struct host_ep *ep = arg;
+    while (!ring_stop) {
+        if (!rt_lxring_host_serve_once(ep->ring, stub_send, ep->stub))
+            sched_yield();
+    }
+    return NULL;
+}
+static void *guest_loop(void *arg)
+{
+    struct guest_ep *ep = arg;
+    while (!ring_stop) {
+        if (!rt_lxring_guest_serve_reverse_once(ep->ring, ep->flip))
+            sched_yield();
+    }
+    return NULL;
 }
 
 static int fails;
@@ -276,6 +305,186 @@ int main(void)
               rt_lxflip_plane(0x8FF, 0) == RT_PLANE_UNKNOWN &&
               rt_lxflip_plane(RT_LX_CREATE_PROCESS, 1) == RT_PLANE_UNKNOWN,
               "planes separate control/data, direction-scoped");
+    }
+
+    /* Ring transport phase: dispatch frames over lx-direct ring v2
+     * shared buffer, forward + reverse, planes separate. */
+    {
+        static uint8_t ring_mem[RT_LXRING_SHM_SIZE];
+        struct rt_lxring ring_guest, ring_host, ring_agent, ring_bad;
+        struct stub stub2 = { .next_pid = 4242 };
+        struct guest_stub guest2 = { .next_pid = 7000 };
+        struct rt_lxflip flip2;
+        struct host_ep hep;
+        struct guest_ep gep;
+        pthread_t host_th, guest_th;
+        uint32_t build = 0, head_before;
+        struct rt_window_input ev;
+
+        memset(ring_mem, 0, sizeof(ring_mem));
+        st = rt_lxring_attach(&ring_bad, ring_mem, sizeof(ring_mem), 1000);
+        CHECK(st == RT_STATUS_INVALID_PARAMETER,
+              "ring attach zeroed buffer fails closed bad magic");
+        CHECK(rt_lxring_init_header(ring_mem, sizeof(ring_mem)) == 0 &&
+              rt_lxring_attach(&ring_guest, ring_mem, sizeof(ring_mem),
+                               5000000) == 0 &&
+              rt_lxring_attach(&ring_host, ring_mem, sizeof(ring_mem),
+                               5000000) == 0 &&
+              rt_lxring_attach(&ring_agent, ring_mem, sizeof(ring_mem),
+                               5000000) == 0 &&
+              sizeof(ring_mem) == 69632,
+              "ring v2 header init+attach 69632 magic/version/ready");
+
+        rt_lxflip_init(&flip2, rt_lxring_guest_send, &ring_guest, NULL);
+        hep.ring = &ring_host; hep.stub = &stub2;
+        gep.ring = &ring_agent; gep.flip = &flip2;
+        ring_stop = 0;
+        pthread_create(&host_th, NULL, host_loop, &hep);
+        pthread_create(&guest_th, NULL, guest_loop, &gep);
+
+        st = rt_lxflip_dispatch(&flip2, RT_LX_CREATE_PROCESS, args,
+                                (const uint8_t *)"oldgame.exe", 11,
+                                out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && result == 4242,
+              "ring fwd create-process control -> seat 5 pid");
+        st = rt_lxflip_dispatch(&flip2, RT_LX_QUERY_INSTANCE, args, NULL, 0,
+                                out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && out_len == 10 &&
+              memcmp(out, "instance-1", 10) == 0,
+              "ring fwd query-instance control -> seat 70");
+        {
+            const char *setp = "HKCU\\Software\\RustyTree\\Width";
+            uint8_t buf[128];
+            uint32_t plen = (uint32_t)strlen(setp), val = 1920;
+            memcpy(buf, setp, plen + 1);
+            memcpy(buf + plen + 1, &val, 4);
+            st = rt_lxflip_dispatch(&flip2, RT_LX_REG_SET, args, buf,
+                                    plen + 1 + 4, out, sizeof(out),
+                                    &out_len, &result);
+            CHECK(st == 0 && result == 4, "ring fwd reg-set data -> seat 2");
+            st = rt_lxflip_dispatch(&flip2, RT_LX_REG_QUERY, args,
+                                    (const uint8_t *)setp, plen + 1,
+                                    out, sizeof(out), &out_len, &result);
+            CHECK(st == 0 && out_len == 4 && memcmp(out, &val, 4) == 0,
+                  "ring fwd reg-query data round-trip 1920");
+            st = rt_lxflip_dispatch(&flip2, RT_LX_REG_ENUM, args, NULL, 0,
+                                    out, sizeof(out), &out_len, &result);
+            CHECK(st == 0 && result == 1 && out_len == plen,
+                  "ring fwd reg-enum data -> seat 80");
+        }
+        st = rt_lxflip_dispatch(&flip2, RT_LX_EVENT_SIGNAL, args,
+                                (const uint8_t *)"Global\\RtReady", 15,
+                                out, sizeof(out), &out_len, &result);
+        CHECK(st == 0, "ring fwd event-signal data -> seat 3");
+        st = rt_lxflip_dispatch(&flip2, RT_LX_EVENT_WAIT_CHECK, args,
+                                (const uint8_t *)"Global\\RtReady", 15,
+                                out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && result == 1, "ring fwd event-wait data -> seat 4");
+
+        /* Bad frames fail closed over the wire, never fake success. */
+        {
+            uint8_t frame[48] = {0};
+            st = rt_lxring_guest_send(&ring_guest, 999, frame, sizeof(frame),
+                                      out, sizeof(out), &out_len);
+            CHECK(st == RT_STATUS_NOT_IMPLEMENTED && out_len == 0,
+                  "ring unknown service 999 fails closed NOT_IMPLEMENTED");
+            head_before = rt_lxring_req_head(&ring_guest);
+            {
+                uint8_t big[RT_LXRING_DATA_MAX + 1];
+                memset(big, 1, sizeof(big));
+                st = rt_lxring_guest_send(&ring_guest, RT_SEAT_REG_SET,
+                                          big, sizeof(big),
+                                          out, sizeof(out), &out_len);
+            }
+            CHECK(st == RT_STATUS_BUFFER_TOO_SMALL &&
+                  rt_lxring_req_head(&ring_guest) == head_before,
+                  "ring oversize payload rejected, no frame published");
+        }
+
+        /* Reverse over ring: no agent handler first. */
+        st = rt_lxring_reverse_send(&ring_host, RT_REV_NT_QUERY, args,
+                                    (const uint8_t *)"build", 6,
+                                    out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_NOT_IMPLEMENTED && result == 0,
+              "ring rev no guest handler fails closed");
+        CHECK(rt_lxflip_register_guest_handler(&flip2, guest_handle,
+                                               &guest2) == 0 &&
+              rt_lxflip_guest_handler_registered(&flip2) == 1 &&
+              rt_lxflip_register_guest_handler(&flip2, guest_handle,
+                                               &guest2) ==
+                  RT_STATUS_INVALID_PARAMETER,
+              "guest handler register once, double-register rejected");
+
+        st = rt_lxring_reverse_send(&ring_host, RT_REV_NT_QUERY, args,
+                                    (const uint8_t *)"build", 6,
+                                    out, sizeof(out), &out_len, &result);
+        if (out_len == 4) memcpy(&build, out, 4);
+        CHECK(st == 0 && result == 26300 && build == 26300,
+              "ring rev NT query control -> guest build 26300");
+        st = rt_lxring_reverse_send(&ring_host, RT_REV_CREATE_PROCESS, args,
+                                    (const uint8_t *)"notepad.exe", 11,
+                                    out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && result == 7000,
+              "ring rev interop create control -> guest pid");
+        memset(&ev, 0, sizeof(ev));
+        ev.type = RT_WIN_POINTER; ev.window = 0x10002;
+        ev.x = 640; ev.y = 480; ev.code = 1; ev.state = 1;
+        st = rt_lxring_reverse_send(&ring_host, RT_REV_WINDOW_INPUT, args,
+                                    (const uint8_t *)&ev, sizeof(ev),
+                                    out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && guest2.last_x == 640 && guest2.last_y == 480,
+              "ring rev window input data -> guest pointer 640,480");
+        ev.type = 99;
+        st = rt_lxring_reverse_send(&ring_host, RT_REV_WINDOW_INPUT, args,
+                                    (const uint8_t *)&ev, sizeof(ev),
+                                    out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_INVALID_PARAMETER,
+              "ring rev bad window type rejected by guest");
+        st = rt_lxring_reverse_send(&ring_host, 0x9FF, args, NULL, 0,
+                                    out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_NOT_IMPLEMENTED && result == 0,
+              "ring rev unknown 0x9ff fails closed NOT_IMPLEMENTED");
+
+        CHECK(rt_lxflip_unregister_guest_handler(&flip2) == 0 &&
+              rt_lxflip_guest_handler_registered(&flip2) == 0 &&
+              rt_lxflip_unregister_guest_handler(&flip2) ==
+                  RT_STATUS_INVALID_PARAMETER,
+              "guest handler unregister, second unregister rejected");
+        st = rt_lxring_reverse_send(&ring_host, RT_REV_NT_QUERY, args,
+                                    (const uint8_t *)"build", 6,
+                                    out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_NOT_IMPLEMENTED,
+              "ring rev after unregister fails closed again");
+
+        ring_stop = 1;
+        pthread_join(host_th, NULL);
+        pthread_join(guest_th, NULL);
+        CHECK(rt_lxring_req_head(&ring_guest) ==
+                  rt_lxring_reply_head(&ring_guest) &&
+              rt_lxring_rev_req_head(&ring_guest) ==
+                  rt_lxring_rev_reply_head(&ring_guest) &&
+              ring_guest.sent_control == 2 && ring_guest.sent_data == 5 &&
+              ring_host.served_control == 2 &&
+              ring_host.served_data == 5 && ring_host.bad_frames == 1,
+              "ring heads drained, fwd planes control2/data5, bad1");
+        printf("ring fwd req=%u reply=%u rev req=%u reply=%u "
+               "host bad=%llu agent bad=%llu\n",
+               rt_lxring_req_head(&ring_guest),
+               rt_lxring_reply_head(&ring_guest),
+               rt_lxring_rev_req_head(&ring_guest),
+               rt_lxring_rev_reply_head(&ring_guest),
+               (unsigned long long)ring_host.bad_frames,
+               (unsigned long long)ring_agent.bad_frames);
+        printf("ring planes guest sent c=%llu d=%llu host served c=%llu "
+               "d=%llu rev sent c=%llu d=%llu agent served c=%llu d=%llu\n",
+               (unsigned long long)ring_guest.sent_control,
+               (unsigned long long)ring_guest.sent_data,
+               (unsigned long long)ring_host.served_control,
+               (unsigned long long)ring_host.served_data,
+               (unsigned long long)ring_host.sent_control,
+               (unsigned long long)ring_host.sent_data,
+               (unsigned long long)ring_agent.served_control,
+               (unsigned long long)ring_agent.served_data);
     }
 
     printf("fwd dispatches=%llu unknown=%llu control=%llu data=%llu\n",

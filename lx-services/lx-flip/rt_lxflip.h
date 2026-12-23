@@ -149,6 +149,16 @@ uint32_t rt_lxflip_plane(uint32_t number, int reverse);
 void rt_lxflip_set_guest_handler(struct rt_lxflip *self,
                                  rt_guest_handle_fn handle, void *ctx);
 
+/* Guest agent handler registration: one handler only, no silent
+ * replace. Register NULL or double-register fails closed
+ * INVALID_PARAMETER; unregister with none registered fails too.
+ * Reverse dispatch with none registered: NOT_IMPLEMENTED. */
+rt_status rt_lxflip_register_guest_handler(struct rt_lxflip *self,
+                                           rt_guest_handle_fn handle,
+                                           void *ctx);
+rt_status rt_lxflip_unregister_guest_handler(struct rt_lxflip *self);
+int rt_lxflip_guest_handler_registered(const struct rt_lxflip *self);
+
 /* Reverse dispatch seat->guest. Unknown number, or no guest
  * handler registered: fail closed NOT_IMPLEMENTED, no fake success. */
 rt_status rt_lxflip_reverse_dispatch(struct rt_lxflip *self, uint32_t number,
