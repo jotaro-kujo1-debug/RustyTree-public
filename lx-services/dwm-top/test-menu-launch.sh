@@ -33,6 +33,7 @@ cat > "$ROOT/Windows/System32/rt-settings.exe" <<'EOF'
 #!/bin/sh
 {
   echo "NT_SESSION=${NT_SESSION-unset}"
+  echo "cwd=$(pwd -P)"
   echo "__COMPAT_LAYER=${__COMPAT_LAYER-unset}"
   echo "RT_SHIM_EXE=${RT_SHIM_EXE-unset}"
   echo "RT_SHIM_LAYERS=${RT_SHIM_LAYERS-unset}"
@@ -48,6 +49,7 @@ EOF
 chmod +x "$ROOT/Windows/System32/rt-settings.exe"
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\n' > "$TMP/menu-apps.conf"
 MARKER=$ROOT/menu-marker.txt
+ROOT_P=$(cd "$ROOT" && pwd -P)
 
 start_seat() { # $1 = allowlist
   rm -f "$SHM"
@@ -112,6 +114,7 @@ stop_seat
 start_seat "rt-settings.exe"
 leg 2 0 'launched .*pid=[0-9][0-9]* exit_code=7 reaped=1 shim_tags=6' "SETTINGS launched pid+exit_code=7+reaped+shim_tags=6"
 [ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
 __COMPAT_LAYER=WINXPSP3
 RT_SHIM_EXE=rt-settings.exe
 RT_SHIM_LAYERS=WINXPSP3
@@ -152,6 +155,7 @@ SEAT_PID=$!
 sleep 0.3
 leg 2 0 'launched .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS no-tag plan launched shim_tags=0"
 [ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
 __COMPAT_LAYER=unset
 RT_SHIM_EXE=unset
 RT_SHIM_LAYERS=unset
@@ -207,6 +211,7 @@ direct() { # extra args passed to menu-launch.sh after SETTINGS
   echo "$out" | grep -E 'menu-launch|exit_code' || true
 }
 CLEAN_ENV="NT_SESSION=1
+cwd=$ROOT_P
 __COMPAT_LAYER=unset
 RT_SHIM_EXE=unset
 RT_SHIM_LAYERS=unset
@@ -309,6 +314,7 @@ printf 'SETTINGS=rt-settings.exe /x\n' > "$TMP/menu-apps.conf"
 direct SETTINGS
 [ $rc = 0 ] && echo "$out" | grep -q 'status=launched profile_args=1 .*shim_tags=6' \
   && [ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
 __COMPAT_LAYER=WINXPSP3
 RT_SHIM_EXE=rt-settings.exe
 RT_SHIM_LAYERS=WINXPSP3
@@ -318,6 +324,116 @@ RT_SHIM_VERSION_LIE=WINXPSP3
 argc=1
 argv1=/x" ]
 ok $? "shim tags + profile arg both exact (marker)"
+
+# 22+ profile cwd ("Start in"): LABEL.cwd directive forwarded
+# menu-launch -> lx-direct --cwd -> seat svc5 cwd field; real
+# child starts there (marker pwd -P exact, marker lands in the
+# cwd dir, not the root). No-tag plan first.
+"$NK" --state-dir "$STATE" launch-plan rt-settings.exe >/dev/null 2>&1
+DOCS="$ROOT/Users/Public/My Docs"
+mkdir -p "$DOCS"
+DOCS_P=$(cd "$DOCS" && pwd -P)
+DOCS_MARKER="$DOCS/menu-marker.txt"
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd="C:\\Users\\Public\\My Docs"\n' > "$TMP/menu-apps.conf"
+rm -f "$DOCS_MARKER"
+leg 2 0 'launched profile_args=0 cwd_set=1 .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS cwd directive launched cwd_set=1"
+[ "$(cat "$DOCS_MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$DOCS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+argc=0" ] && [ ! -f "$MARKER" ]
+ok $? "child cwd exact incl spaces path, marker in cwd not root (pwd -P)"
+
+# 23 nonexistent cwd: seat refuses whole, no spawn anywhere
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=C:\\Nope\\Missing\n' > "$TMP/menu-apps.conf"
+rm -f "$DOCS_MARKER"
+direct SETTINGS
+[ $rc = 6 ] && echo "$out" | grep -q 'status=cwd-refused.*seat_status=-1073741766' \
+  && [ ! -f "$MARKER" ] && [ ! -f "$DOCS_MARKER" ]
+ok $? "nonexistent cwd cwd-refused rc=6 OBJECT_PATH_NOT_FOUND no spawn"
+
+# 24 cwd is a file: same refusal, no spawn
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=C:\\Windows\\System32\\rt-settings.exe\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 6 ] && echo "$out" | grep -q 'status=cwd-refused.*seat_status=-1073741766' && [ ! -f "$MARKER" ]
+ok $? "cwd-is-a-file cwd-refused rc=6 no spawn"
+
+# 25 malformed cwd directives refused, no spawn
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=Windows\\System32\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=cwd-not-absolute' && [ ! -f "$MARKER" ]
+ok $? "relative cwd bad-mapping cwd-not-absolute rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=C:\\Users\\Public\\My Docs\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=cwd-not-single-path' && [ ! -f "$MARKER" ]
+ok $? "unquoted spaces cwd bad-mapping cwd-not-single-path rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=cwd-empty' && [ ! -f "$MARKER" ]
+ok $? "empty cwd directive bad-mapping cwd-empty rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd="C:\\Users\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=cwd-unterminated-quote' && [ ! -f "$MARKER" ]
+ok $? "unterminated cwd quote bad-mapping rc=2 no spawn"
+LONGCWD=$(printf 'a%.0s' $(seq 1 160))
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=C:\\%s\n' "$LONGCWD" > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=cwd-too-long' && [ ! -f "$MARKER" ]
+ok $? "162-byte cwd bad-mapping cwd-too-long rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=C:\\Bad\001Dir\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=cwd-control-char' && [ ! -f "$MARKER" ]
+ok $? "control char cwd bad-mapping cwd-control-char rc=2 no spawn"
+
+# 26 LOG OFF / SHUT DOWN with cwd directive still never spawn
+printf 'LOG OFF=rt-settings.exe\nLOG OFF.cwd="C:\\Users\\Public\\My Docs"\nSHUT DOWN=rt-settings.exe\nSHUT DOWN.cwd=C:\\Windows\\System32\n' > "$TMP/menu-apps.conf"
+rm -f "$DOCS_MARKER"
+direct "LOG OFF"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=intent-only.*reason=non-launch-item' \
+  && [ ! -f "$MARKER" ] && [ ! -f "$DOCS_MARKER" ]
+ok $? "LOG OFF with cwd intent-only no spawn"
+direct "SHUT DOWN"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=intent-only.*reason=non-launch-item' && [ ! -f "$MARKER" ]
+ok $? "SHUT DOWN with cwd intent-only no spawn"
+
+# 27 ring overflow with cwd+env / args+env+cwd refused exact.
+# Tag plan payload: exe+NUL=36, env block=182 (218 total, fits);
+# 24-byte cwd makes 242 (cwd marginal -> cwd-refused); 15-byte
+# C:\Users\Public cwd makes 233 and a 7-byte arg makes 241
+# (args marginal -> args-refused). Nothing spawned either way.
+"$NK" --state-dir "$STATE" launch-plan rt-settings.exe --layers '~ WINXPSP3' >/dev/null 2>&1
+printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd=C:\\Users\\Public\\12345678\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=cwd-refused.*reason=payload-242-over-ring-max-240' && [ ! -f "$MARKER" ]
+ok $? "cwd+env over 240B ring slot cwd-refused payload-242 rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe /open12\nSETTINGS.cwd=C:\\Users\\Public\n' > "$TMP/menu-apps.conf"
+rm -f "$DOCS_MARKER"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=args-refused.*reason=payload-241-over-ring-max-240' \
+  && [ ! -f "$MARKER" ] && [ ! -f "$DOCS_MARKER" ]
+ok $? "args+env+cwd over 240B ring slot args-refused payload-241 rc=2 no spawn"
+
+# 28 args + shim tags + cwd together, all exact in one leg
+USERS_P=$(cd "$ROOT/Users" && pwd -P)
+printf 'SETTINGS=rt-settings.exe /x\nSETTINGS.cwd=C:\\Users\n' > "$TMP/menu-apps.conf"
+rm -f "$ROOT/Users/menu-marker.txt"
+direct SETTINGS
+[ $rc = 0 ] && echo "$out" | grep -q 'status=launched profile_args=1 cwd_set=1 .*exit_code=7 reaped=1 shim_tags=6' \
+  && [ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=WINXPSP3
+RT_SHIM_EXE=rt-settings.exe
+RT_SHIM_LAYERS=WINXPSP3
+RT_SHIM_FIXES=layer:WINXPSP3
+RT_SHIM_ACTIONS=version-lie(WINXPSP3)
+RT_SHIM_VERSION_LIE=WINXPSP3
+argc=1
+argv1=/x" ] && [ ! -f "$MARKER" ]
+ok $? "args + shim tags + cwd all exact (marker pwd/tags/argv)"
 stop_seat
 
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"

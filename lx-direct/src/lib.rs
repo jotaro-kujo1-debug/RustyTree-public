@@ -69,6 +69,18 @@ pub const SVC_EVENT_WAIT_CHECK: u32 = 4;
 /// payload: "pid=<n>". Child stdio is piped into the stdio
 /// relay (services 40-43): stdout/stderr/exit relay back.
 ///
+/// cwd is the shortcut "Start in" directory: empty = create
+/// root (unchanged). Non-empty must be an absolute guest path
+/// (cwd_guest_ok: drive-letter shape, <=160 bytes, no control
+/// chars); relative/UNC/host paths refuse STATUS_INVALID_
+/// PARAMETER. The seat resolves it inside the create root
+/// (canonical, must stay under root, must be an existing
+/// directory) and current_dir()s the real child there;
+/// nonexistent / a file / escaping the root refuses
+/// STATUS_OBJECT_PATH_NOT_FOUND, nothing spawned. `..`
+/// components that canonicalize back inside the root are the
+/// profile author's own path, allowed; escaping is not.
+///
 /// Optional appcompat env block, immediately after cwd:
 ///   ENV_BLOCK_BEGIN NUL KEY=VAL NUL ... ENV_BLOCK_END NUL arg...
 /// KEY must be one of SHIM_ENV_KEYS (the nk-stack launch-plan
@@ -151,6 +163,27 @@ pub fn shim_env_entry_ok(key: &str, value: &str) -> bool {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || " _.,:()~+-".contains(c))
 }
+/// Create-process cwd shape, seat/client shared validation:
+/// empty (create root) or an absolute guest path `X:\...` /
+/// `X:/...`, <=160 bytes, no control chars. Relative paths,
+/// UNC (`\\server\share`), and host paths are refused: a
+/// shortcut "Start in" is absolute, and relative would make
+/// the child's directory depend on seat state. Existence /
+/// is-a-directory / stays-inside-root is the seat's resolve
+/// step (STATUS_OBJECT_PATH_NOT_FOUND), not shape.
+pub fn cwd_guest_ok(cwd: &str) -> bool {
+    if cwd.is_empty() {
+        return true;
+    }
+    let b = cwd.as_bytes();
+    cwd.len() <= 160
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+        && !cwd.chars().any(|c| c.is_control())
+}
+
 // Integration renumbering (lane 1/8), collision-free. Prototypes
 // each proposed 6+; assigned blocks: window 10-15, files 20-23,
 // gpu 30-31. Reverse 101 version, 102 input.
@@ -269,6 +302,11 @@ fn is_mutating(service: u32) -> bool {
 pub const STATUS_OK: i32 = 0;
 pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 pub const STATUS_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+/// Create-process cwd ("Start in") does not resolve to a
+/// directory inside the create root: nonexistent, a file, or
+/// escaping the root. Distinct from STATUS_NOT_FOUND (the exe
+/// itself) so callers can name the cwd refusal exactly.
+pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
 pub const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 pub const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;
@@ -785,7 +823,7 @@ impl SeatState {
             rest
         };
         let args: Vec<&str> = arg_fields.iter().copied().filter(|a| !a.is_empty()).collect();
-        if exe_guest.is_empty() || exe_guest.len() > 160 || cwd_guest.len() > 160
+        if exe_guest.is_empty() || exe_guest.len() > 160 || !cwd_guest_ok(cwd_guest)
             || args.len() > 16 || args.iter().any(|a| a.len() > 120)
         {
             return (STATUS_INVALID_PARAMETER, Vec::new());
@@ -814,9 +852,13 @@ impl SeatState {
                 None => return (STATUS_NOT_FOUND, Vec::new()),
             }
         } else {
+            // "Start in": must resolve to an existing directory
+            // inside the create root; nonexistent / a file /
+            // escaping the root refuses whole, no spawn, with a
+            // status distinct from a missing exe.
             match self.resolve_in_root(cwd_guest) {
                 Some(p) if p.is_dir() => p,
-                _ => return (STATUS_NOT_FOUND, Vec::new()),
+                _ => return (STATUS_OBJECT_PATH_NOT_FOUND, Vec::new()),
             }
         };
         let mut cmd = match &self.create_launcher {
@@ -1281,6 +1323,69 @@ mod tests {
         // Empty payload.
         let (st, _) = s.dispatch(SVC_CREATE_PROCESS, b"");
         assert_eq!(st, STATUS_INVALID_PARAMETER);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_process_cwd_start_in_exact_and_refused() {
+        let (mut s, root) = create_fixture("cwd");
+        let exe = root.join("Windows/System32/rt-hello.exe");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\n{ pwd -P; echo \"arg=$1\"; } > cwd-marker.txt\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let docs = root.join("Users/Public/My Docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let guest_exe = "C:\\Windows\\System32\\rt-hello.exe";
+        // "Start in" with spaces: real child cwd exact (pwd -P).
+        let payload = format!("{guest_exe}\0C:\\Users\\Public\\My Docs\0oliver");
+        let (st, v) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+        assert_eq!(st, STATUS_OK, "{}", String::from_utf8_lossy(&v));
+        let marker = docs.join("cwd-marker.txt");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("{}\narg=oliver\n", docs.canonicalize().unwrap().display())
+        );
+        std::fs::remove_file(&marker).unwrap();
+        // Refusals, nothing spawned: nonexistent / a file /
+        // escaping the root = OBJECT_PATH_NOT_FOUND; relative /
+        // UNC / control char / oversize shape = INVALID_PARAMETER.
+        for (cwd, want) in [
+            ("C:\\Nope\\Missing", STATUS_OBJECT_PATH_NOT_FOUND),
+            ("C:\\Windows\\System32\\rt-hello.exe", STATUS_OBJECT_PATH_NOT_FOUND),
+            ("C:\\..\\..\\etc", STATUS_OBJECT_PATH_NOT_FOUND),
+            ("Windows\\System32", STATUS_INVALID_PARAMETER),
+            ("\\\\server\\share", STATUS_INVALID_PARAMETER),
+            ("/tmp", STATUS_INVALID_PARAMETER),
+            ("C:\\Bad\u{1}Dir", STATUS_INVALID_PARAMETER),
+        ] {
+            let payload = format!("{guest_exe}\0{cwd}\0oliver");
+            let (st, v) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+            assert_eq!(st, want, "cwd {cwd:?}");
+            assert!(v.is_empty(), "cwd {cwd:?}");
+        }
+        let big_cwd = format!("C:\\{}", "a".repeat(160));
+        let payload = format!("{guest_exe}\0{big_cwd}\0oliver");
+        let (st, _) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+        assert_eq!(st, STATUS_INVALID_PARAMETER);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!marker.exists(), "refused cwd still spawned");
+        assert!(
+            !root.join("cwd-marker.txt").exists(),
+            "refused cwd spawned in root"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -43,6 +43,20 @@ out=$("$BIN" client "$SHM" create-process 'C:\Windows\System32\rt-hello.exe' 'C:
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$ROOT/Windows/System32/marker.txt" ] && break; sleep 0.2; done
 [ "$(cat "$ROOT/Windows/System32/marker.txt" 2>/dev/null)" = "1 oliver" ]; ok $? "create-process child ran in guest cwd, NT_SESSION=1, arg passed"
 
+rm -f "$ROOT/Windows/System32/marker.txt"
+out=$("$BIN" client "$SHM" create-process 'C:\Windows\System32\rt-hello.exe' --cwd 'C:\Windows\System32' -- oliver); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -qE '^status=0 payload=pid=[0-9]+ '; ok $? "create-process --cwd real pid ($out)"
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$ROOT/Windows/System32/marker.txt" ] && break; sleep 0.2; done
+[ "$(cat "$ROOT/Windows/System32/marker.txt" 2>/dev/null)" = "1 oliver" ]; ok $? "create-process --cwd child ran in guest cwd, arg passed"
+
+rm -f "$ROOT/Windows/System32/marker.txt" "$ROOT/marker.txt"
+out=$("$BIN" client "$SHM" create-process 'C:\Windows\System32\rt-hello.exe' --cwd 'Windows\System32' oliver); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'refused=cwd.*spawned=0'; ok $? "create-process relative --cwd refused rc=2 ($out)"
+out=$("$BIN" client "$SHM" create-process 'C:\Windows\System32\rt-hello.exe' --cwd 'C:\Nope\Missing' oliver); rc=$?
+[ $rc != 0 ] && echo "$out" | grep -q 'status=-1073741766'; ok $? "create-process nonexistent --cwd seat OBJECT_PATH_NOT_FOUND ($out)"
+sleep 0.2
+[ ! -f "$ROOT/Windows/System32/marker.txt" ] && [ ! -f "$ROOT/marker.txt" ]; ok $? "refused --cwd spawned nothing (no marker)"
+
 out=$("$BIN" client "$SHM" create-process 'C:\Windows\System32\evil.exe' -); rc=$?
 [ $rc != 0 ]; ok $? "create-process not allowlisted denied ($out)"
 

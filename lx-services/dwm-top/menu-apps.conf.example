@@ -26,6 +26,23 @@
 #   each <=120 bytes, exe+shim-env+args within the 240-byte
 #   ring slot) or the launch refuses whole
 #   (status=args-refused), never truncated/dropped to fit.
+# Working directory ("Start in"), separate directive line:
+#   LABEL.cwd=C:\Windows\System32
+#   LABEL.cwd="C:\Users\Public\My Docs"
+#   One token, same quoting rules as args (quote spaces;
+#   unquoted spaces = bad-mapping). Must be an absolute guest
+#   path (drive-letter shape, <=160 bytes, no control chars);
+#   relative/UNC/host paths refuse (status=bad-mapping,
+#   nothing spawned). The seat resolves it inside its create
+#   root and starts the real child there; nonexistent / a
+#   file / escaping the root refuses whole
+#   (status=cwd-refused). A cwd pushing exe+cwd(+shim-env)
+#   over the 240-byte ring slot also refuses cwd-refused,
+#   never truncated. No directive = empty cwd = create root,
+#   as before. First matching directive wins. A cwd alone
+#   (no exe mapping) launches nothing; LOG OFF / SHUT DOWN
+#   with a cwd directive never spawn.
 #SETTINGS=rt-settings.exe
 #SETTINGS=rt-settings.exe /open "C:\Program Files\settings.ini"
+#SETTINGS.cwd="C:\Users\Public\My Docs"
 #RUN=rt-run.exe

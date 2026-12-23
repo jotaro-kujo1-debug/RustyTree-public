@@ -13,6 +13,7 @@
 #   no app mapped for item   -> status=intent-only           exit 0
 #   bad mapping value        -> status=bad-mapping           exit 2
 #   profile+CLI args oversize-> status=args-refused          exit 2
+#   cwd oversize / seat cwd  -> status=cwd-refused           exit 2/6
 #   no launch-plan for exe   -> status=no-plan               exit 3
 #   plan present, no nk-stack-> status=no-validator          exit 4
 #   malformed launch-plan    -> status=malformed-plan        exit 4
@@ -48,6 +49,25 @@
 # overflow is status=args-refused, nothing spawned, never
 # truncated or dropped to fit. (Shim tags alone over the slot
 # keep the existing shim-tags-refused refusal.)
+#
+# Working directory ("Start in"): a separate directive line
+#   LABEL.cwd=C:\Windows\System32
+#   LABEL.cwd="C:\Users\Public\My Docs"
+# First matching directive wins, same as the mapping line.
+# The value is ONE token under the same quoting rules as args
+# (quote it when it carries spaces; unquoted spaces = more
+# than one token = bad-mapping). It must be an absolute guest
+# path (drive-letter shape, <=160 bytes, no control chars);
+# relative/UNC/host paths are status=bad-mapping. Forwarded
+# menu-launch -> lx-direct --cwd -> seat svc5 cwd field; the
+# seat resolves it inside its create root and the real child
+# starts there. Nonexistent / a file / escaping the root is
+# status=cwd-refused (seat STATUS_OBJECT_PATH_NOT_FOUND),
+# nothing spawned. A cwd that pushes exe+cwd(+env) over the
+# 240-byte ring slot is status=cwd-refused, never truncated.
+# No directive = empty cwd = create root, exactly as before.
+# A cwd directive alone (no exe mapping) launches nothing;
+# LOG OFF / SHUT DOWN with a cwd directive never spawn.
 #
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
@@ -106,6 +126,7 @@ elif [ -f ./menu-apps.conf ]; then
   APPS=./menu-apps.conf
 fi
 RAW=""
+RAW_CWD=""
 if [ -n "$APPS" ]; then
   [ -f "$APPS" ] || { echo "menu-launch status=bad-mapping item='$NORM' reason=apps-file-missing spawned=0"; exit 2; }
   # A NUL anywhere in the profile file is malformed config;
@@ -114,17 +135,24 @@ if [ -n "$APPS" ]; then
     echo "menu-launch status=bad-mapping item='$NORM' reason=nul-in-mapping spawned=0"; exit 2
   fi
   # Split on the FIRST = only: profile args may carry = themselves.
-  RAW=$(awk -v want="$NORM" '
-    /^[[:space:]]*#/ { next }
-    {
-      eq = index($0, "="); if (!eq) next
-      k = substr($0, 1, eq - 1)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); k = toupper(k)
-      if (k == want) {
-        v = substr($0, eq + 1)
-        gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit
-      }
-    }' "$APPS")
+  # First matching line wins. $2 is a marker prefix printed
+  # before the value so a present-but-empty directive is
+  # distinguishable from an absent one after $(...) trimming.
+  lookup() {
+    awk -v want="$1" -v mark="${2:-}" '
+      /^[[:space:]]*#/ { next }
+      {
+        eq = index($0, "="); if (!eq) next
+        k = substr($0, 1, eq - 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); k = toupper(k)
+        if (k == want) {
+          v = substr($0, eq + 1)
+          gsub(/^[ \t]+|[ \t]+$/, "", v); print mark v; exit
+        }
+      }' "$APPS"
+  }
+  RAW=$(lookup "$NORM")
+  RAW_CWD=$(lookup "$NORM.CWD" "cwd:")
 fi
 if [ -z "$RAW" ]; then
   echo "menu-launch status=intent-only item='$NORM' reason=no-app-mapped spawned=0"
@@ -137,8 +165,10 @@ fi
 # Tokenize exe + profile args (rules in header), no eval. Output:
 # exe, then one arg per line (args carry no newline: control
 # chars refused above). LC_ALL=C so length() counts bytes, the
-# unit of the seat limits. Exit codes name the refusal.
-PARSED=$(RT_RAW=$RAW LC_ALL=C awk '
+# unit of the seat limits. Exit codes name the refusal. The
+# same tokenizer parses the LABEL.cwd directive (one token).
+tokenize() {
+RT_RAW=$1 LC_ALL=C awk '
   BEGIN {
     s = ENVIRON["RT_RAW"]; n = length(s); i = 1; ntok = 0
     while (i <= n) {
@@ -170,7 +200,9 @@ PARSED=$(RT_RAW=$RAW LC_ALL=C awk '
       }
       print tok
     }
-  }')
+  }'
+}
+PARSED=$(tokenize "$RAW")
 rc=$?
 if [ $rc -ne 0 ]; then
   case $rc in
@@ -195,9 +227,51 @@ case "$EXE" in
   *) echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' reason=not-exe-basename spawned=0"; exit 2 ;;
 esac
 
+blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
+
+# "Start in" directive (header): one token, absolute guest
+# path, <=160 bytes. Shape refused here as bad-mapping;
+# existence inside the seat root is the seat's call
+# (cwd-refused). Absent directive = empty cwd = create root.
+CWD=""
+CWD_SET=0
+if [ -n "$RAW_CWD" ]; then
+  CWD_RAW=${RAW_CWD#cwd:}
+  if printf '%s' "$CWD_RAW" | tr -d '\t' | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=cwd-control-char spawned=0"; exit 2
+  fi
+  CWD_PARSED=$(tokenize "$CWD_RAW")
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    case $rc in
+      10) reason=cwd-unterminated-quote ;;
+      11) reason=cwd-empty ;;
+      *)  reason=cwd-not-single-path ;;
+    esac
+    echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=$reason spawned=0"; exit 2
+  fi
+  if [ -z "$CWD_PARSED" ]; then
+    echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=cwd-empty spawned=0"; exit 2
+  fi
+  case "$CWD_PARSED" in
+    *'
+'*)
+      echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=cwd-not-single-path spawned=0"; exit 2 ;;
+  esac
+  CWD=$CWD_PARSED
+  if [ "$(blen "$CWD")" -gt 160 ]; then
+    echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=cwd-too-long spawned=0"; exit 2
+  fi
+  case "$CWD" in
+    [A-Za-z]:\\*|[A-Za-z]:/*) ;;
+    *)
+      echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=cwd-not-absolute spawned=0"; exit 2 ;;
+  esac
+  CWD_SET=1
+fi
+
 # CLI args append after profile args; combined argv must fit the
 # seat exactly (<=16, each 1..120 bytes, no control chars).
-blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
 if [ $((PROFILE_N + $#)) -gt 16 ]; then
   echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N cli_args=$# reason=too-many-args spawned=0"; exit 2
 fi
@@ -336,28 +410,45 @@ if [ -z "$LX_DIRECT" ] || [ -z "${RT_SEAT_SHM:-}" ]; then
   exit 6
 fi
 
-# Ring-slot fit, exact: guest exe + NUL + empty cwd, env block
-# (begin marker 7B + per-tag NUL+KEY=VAL + NUL + end marker 1B),
-# per-arg NUL+arg, against DATA_MAX=240 (lx-direct lib.rs). Args
-# that push it over refuse here; tags alone over keep the
-# existing shim-tags-refused path below, unchanged.
-PAYLOAD=$((20 + $(blen "$EXE") + 1))
+# Ring-slot fit, exact: guest exe + NUL + cwd (empty unless a
+# LABEL.cwd directive set it), env block (begin marker 7B +
+# per-tag NUL+KEY=VAL + NUL + end marker 1B), per-arg NUL+arg,
+# against DATA_MAX=240 (lx-direct lib.rs). The marginal block
+# that pushes it over names the refusal: cwd (exe+cwd, or
+# exe+cwd+env where exe+env alone fit) = cwd-refused, args =
+# args-refused; tags alone over keep the existing
+# shim-tags-refused path below, unchanged. Never truncated.
+PAYLOAD_BASE=$((20 + $(blen "$EXE") + 1))
+PAYLOAD_CWD=$((PAYLOAD_BASE + $(blen "$CWD")))
+ENV_BYTES=0
 if [ "$SHIM_TAGS" -gt 0 ]; then
-  PAYLOAD=$((PAYLOAD + 1 + 7 + 1 + 1))
+  ENV_BYTES=$((1 + 7 + 1 + 1))
   OLDIFS=$IFS; IFS='
 '
   set -f
   for kv in $ENV_ARGS; do
-    [ -n "$kv" ] && PAYLOAD=$((PAYLOAD + 1 + $(blen "$kv")))
+    [ -n "$kv" ] && ENV_BYTES=$((ENV_BYTES + 1 + $(blen "$kv")))
   done
   set +f
   IFS=$OLDIFS
 fi
-PAYLOAD_NOARGS=$PAYLOAD
+PAYLOAD_NOARGS=$((PAYLOAD_CWD + ENV_BYTES))
+PAYLOAD=$PAYLOAD_NOARGS
 for a in "$@"; do PAYLOAD=$((PAYLOAD + 1 + $(blen "$a"))); done
-if [ "$PAYLOAD" -gt 240 ] && [ "$PAYLOAD_NOARGS" -le 240 ]; then
-  echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD-over-ring-max-240 spawned=0"
-  exit 2
+if [ "$PAYLOAD" -gt 240 ]; then
+  if [ "$PAYLOAD_CWD" -gt 240 ]; then
+    echo "menu-launch status=cwd-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD_CWD-over-ring-max-240 spawned=0"
+    exit 2
+  fi
+  if [ "$PAYLOAD_NOARGS" -gt 240 ] && [ "$CWD_SET" = 1 ] \
+     && [ $((PAYLOAD_BASE + ENV_BYTES)) -le 240 ]; then
+    echo "menu-launch status=cwd-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD_NOARGS-over-ring-max-240 spawned=0"
+    exit 2
+  fi
+  if [ "$PAYLOAD_NOARGS" -le 240 ]; then
+    echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD-over-ring-max-240 spawned=0"
+    exit 2
+  fi
 fi
 
 # Forward tags: --env KEY=VAL ... -- <child args>. No tags = no
@@ -373,12 +464,25 @@ if [ -n "$ENV_ARGS" ]; then
   set +f
   IFS=$OLDIFS
 fi
-OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "C:\\Windows\\System32\\$EXE" - "$@" 2>&1)
+if [ "$CWD_SET" = 1 ]; then
+  set -- --cwd "$CWD" "$@"
+  OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "C:\\Windows\\System32\\$EXE" "$@" 2>&1)
+else
+  OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "C:\\Windows\\System32\\$EXE" - "$@" 2>&1)
+fi
 case "$OUT" in
   refused=env*)
     echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
     printf '%s\n' "$OUT" | sed 's/^/  lx-direct: /' >&2
     exit 4 ;;
+  refused=cwd*)
+    echo "menu-launch status=cwd-refused item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+    printf '%s\n' "$OUT" | sed 's/^/  lx-direct: /' >&2
+    exit 2 ;;
+  refused=payload*)
+    echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS spawned=0"
+    printf '%s\n' "$OUT" | sed 's/^/  lx-direct: /' >&2
+    exit 2 ;;
 esac
 SEAT_STATUS=$(printf '%s' "$OUT" | sed -n 's/^status=\(-\?[0-9]*\).*/\1/p' | head -1)
 if [ -z "$SEAT_STATUS" ]; then
@@ -392,6 +496,14 @@ fi
 if [ "$SEAT_STATUS" = "-1073741811" ] && [ "$SHIM_TAGS" -gt 0 ]; then
   echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
   exit 4
+fi
+# STATUS_OBJECT_PATH_NOT_FOUND 0xC000003A as signed i32: the
+# seat could not resolve the "Start in" cwd to a directory
+# inside its create root (nonexistent / a file / escaping);
+# nothing spawned. Distinct from a missing exe (NOT_FOUND).
+if [ "$SEAT_STATUS" = "-1073741766" ] && [ "$CWD_SET" = 1 ]; then
+  echo "menu-launch status=cwd-refused item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
+  exit 6
 fi
 # STATUS_ACCESS_DENIED 0xC0000022 as signed i32.
 if [ "$SEAT_STATUS" = "-1073741790" ]; then
@@ -410,8 +522,8 @@ EXIT_CODE=$(printf '%s' "$DRAIN" | sed -n 's/.*exit_code=\(-\?[0-9]*\).*/\1/p' |
 REAPED=$(printf '%s' "$DRAIN" | sed -n 's/.*reaped=\([0-9]\).*/\1/p' | head -1)
 printf '%s\n' "$DRAIN" | sed 's/^/  /'
 if [ $rc -ne 0 ] || [ -z "$EXIT_CODE" ] || [ "$REAPED" != "1" ]; then
-  echo "menu-launch status=launched-unreaped profile_args=$PROFILE_N item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
+  echo "menu-launch status=launched-unreaped profile_args=$PROFILE_N cwd_set=$CWD_SET item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
   exit 7
 fi
-echo "menu-launch status=launched profile_args=$PROFILE_N item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
+echo "menu-launch status=launched profile_args=$PROFILE_N cwd_set=$CWD_SET item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
 exit 0

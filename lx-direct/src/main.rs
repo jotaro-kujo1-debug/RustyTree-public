@@ -12,7 +12,9 @@ fn usage() -> ! {
     eprintln!("  lx-direct client <shmfile> reg-set <key> <value>");
     eprintln!("  lx-direct client <shmfile> event-signal <name>");
     eprintln!("  lx-direct client <shmfile> event-wait-check <name>");
-    eprintln!("  lx-direct client <shmfile> create-process <exe> [cwd] [--env KEY=VAL]... [-- args...]");
+    eprintln!("  lx-direct client <shmfile> create-process <exe> [cwd|-] [--cwd <guest-dir>] [--env KEY=VAL]... [-- args...]");
+    eprintln!("    cwd / --cwd is the shortcut \"Start in\" directory: absolute guest");
+    eprintln!("    path (C:\\...), seat resolves it inside the create root; empty/- = root");
     eprintln!("    --env forwards one appcompat shim tag (__COMPAT_LAYER / RT_SHIM_*)");
     eprintln!("    into the seat child env; unknown/malformed tag refuses, no spawn");
     eprintln!("  lx-direct client <shmfile> stdio-drain <pid>  (poll 40 + wait 43: exit code, reap)");
@@ -63,6 +65,12 @@ fn main() {
                 "event-signal" => (SVC_EVENT_SIGNAL, args[4].clone().into_bytes()),
                 "event-wait-check" => (SVC_EVENT_WAIT_CHECK, args[4].clone().into_bytes()),
                 // exe NUL cwd NUL [env block] args... cwd "-" = empty.
+                // --cwd <guest-dir> (before args) is the "Start in"
+                // directory, same field as the legacy positional
+                // cwd; giving both, or a cwd shape the seat would
+                // refuse (relative/UNC/host/control/>160B), refuses
+                // locally, nothing sent, nothing spawned. Existence
+                // inside the create root is the seat's call.
                 // --env KEY=VAL (repeatable, before args) forwards
                 // appcompat shim tags into the seat child env;
                 // validated here and again at the seat. Unknown/
@@ -71,12 +79,36 @@ fn main() {
                 // nothing spawned. "--" ends --env parsing; plain
                 // args without --env keep the old shape exactly.
                 "create-process" => {
-                    let cwd = args.get(5).map(|c| if c == "-" { "" } else { c.as_str() }).unwrap_or("");
+                    let mut cwd: Option<String> = None;
+                    let mut i = 5;
+                    if let Some(c) = args.get(5) {
+                        if c != "--cwd" && c != "--env" && c != "--" {
+                            cwd = Some(if c == "-" { String::new() } else { c.clone() });
+                            i = 6;
+                        }
+                    }
                     let mut env: Vec<String> = Vec::new();
                     let mut child_args: Vec<&String> = Vec::new();
-                    let mut i = 6;
                     while i < args.len() {
-                        if args[i] == "--env" && child_args.is_empty() {
+                        if args[i] == "--cwd" && child_args.is_empty() {
+                            let entry = match args.get(i + 1) {
+                                Some(e) => e,
+                                None => {
+                                    println!("refused=cwd reason=missing-value spawned=0");
+                                    std::process::exit(2);
+                                }
+                            };
+                            if cwd.is_some() {
+                                println!("refused=cwd reason=duplicate spawned=0");
+                                std::process::exit(2);
+                            }
+                            cwd = Some(if entry == "-" {
+                                String::new()
+                            } else {
+                                entry.clone()
+                            });
+                            i += 2;
+                        } else if args[i] == "--env" && child_args.is_empty() {
                             let entry = match args.get(i + 1) {
                                 Some(e) => e,
                                 None => {
@@ -107,6 +139,11 @@ fn main() {
                             break;
                         }
                     }
+                    let cwd = cwd.unwrap_or_default();
+                    if !cwd_guest_ok(&cwd) {
+                        println!("refused=cwd reason=not-absolute-guest-path spawned=0");
+                        std::process::exit(2);
+                    }
                     let mut payload = format!("{}\0{}", args[4], cwd);
                     if !env.is_empty() {
                         payload.push('\0');
@@ -123,8 +160,12 @@ fn main() {
                         payload.push_str(a);
                     }
                     if payload.len() > DATA_MAX {
+                        // Name the marginal block exactly: tags
+                        // present = env refusal (unchanged), else
+                        // the cwd/args payload itself.
+                        let kind = if !env.is_empty() { "env" } else { "payload" };
                         println!(
-                            "refused=env reason=payload-{}-over-ring-max-{DATA_MAX} spawned=0",
+                            "refused={kind} reason=payload-{}-over-ring-max-{DATA_MAX} spawned=0",
                             payload.len()
                         );
                         std::process::exit(2);
