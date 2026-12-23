@@ -68,7 +68,89 @@ pub const SVC_EVENT_WAIT_CHECK: u32 = 4;
 /// be empty; bare exe with no NULs is the old driver form). Reply
 /// payload: "pid=<n>". Child stdio is piped into the stdio
 /// relay (services 40-43): stdout/stderr/exit relay back.
+///
+/// Optional appcompat env block, immediately after cwd:
+///   ENV_BLOCK_BEGIN NUL KEY=VAL NUL ... ENV_BLOCK_END NUL arg...
+/// KEY must be one of SHIM_ENV_KEYS (the nk-stack launch-plan
+/// contract: __COMPAT_LAYER + RT_SHIM_*); unknown/malformed/
+/// duplicate entries, a missing end marker, or an RT_SHIM_EXE
+/// naming a different exe refuse the launch, nothing spawned.
+/// The seat strips any inherited shim vars from the child env
+/// first, so no block = no tag vars at all (never empty-string
+/// fakes, never seat-environment leakage). Tags that do not fit
+/// the 240-byte ring slot refuse whole; never truncated/dropped.
 pub const SVC_CREATE_PROCESS: u32 = 5;
+pub const ENV_BLOCK_BEGIN: &str = "\u{1f}RTENV1";
+pub const ENV_BLOCK_END: &str = "\u{1f}";
+
+/// Shim env keys the seat will forward into a create-process
+/// child. Exactly the nk-stack launch-plan contract
+/// (lx-services/nk-stack/src/lib.rs shim_env); RT_SHIM_VERSION_LIE
+/// is the name rt_versionlie / winpriv-guest rt_launch already
+/// read. Anything else is refused, fail closed.
+pub const SHIM_ENV_KEYS: &[&str] = &[
+    "__COMPAT_LAYER",
+    "RT_SHIM_EXE",
+    "RT_SHIM_LAYERS",
+    "RT_SHIM_FIXES",
+    "RT_SHIM_ACTIONS",
+    "RT_SHIM_VERSION_LIE",
+    "RT_SHIM_VIRTUALIZE",
+    "RT_SHIM_COLOR_DEPTH",
+    "RT_SHIM_RESOLUTION",
+    "RT_SHIM_UNKNOWN_FIXES",
+    "RT_SHIM_ADMIN_SPOOF",
+    "RT_SHIM_ELEVATE",
+    "RT_SHIM_RUN_AS_INVOKER",
+    "RT_SHIM_FILE_VIRTUALIZE",
+    "RT_SHIM_REGISTRY_VIRTUALIZE",
+    "RT_SHIM_DPI_AWARE",
+    "RT_SHIM_DPI_UNAWARE",
+    "RT_SHIM_GDI_DPI_SCALING",
+    "RT_SHIM_DISABLE_FULLSCREEN_OPTIMIZATIONS",
+    "RT_SHIM_DISABLE_THEMES",
+    "RT_SHIM_DISABLE_DWM",
+    "RT_SHIM_LEGACY_COLOR_MANAGEMENT",
+    "RT_SHIM_SINGLE_PROC_AFFINITY",
+    "RT_SHIM_HEAP_EMULATION",
+    "RT_SHIM_MEMORY_STATUS_LIE",
+];
+
+/// Boolean shim tags: nk-stack emits exactly "=1" when present.
+const SHIM_ENV_BOOL_KEYS: &[&str] = &[
+    "RT_SHIM_ADMIN_SPOOF",
+    "RT_SHIM_ELEVATE",
+    "RT_SHIM_RUN_AS_INVOKER",
+    "RT_SHIM_FILE_VIRTUALIZE",
+    "RT_SHIM_REGISTRY_VIRTUALIZE",
+    "RT_SHIM_DPI_AWARE",
+    "RT_SHIM_DPI_UNAWARE",
+    "RT_SHIM_GDI_DPI_SCALING",
+    "RT_SHIM_DISABLE_FULLSCREEN_OPTIMIZATIONS",
+    "RT_SHIM_DISABLE_THEMES",
+    "RT_SHIM_DISABLE_DWM",
+    "RT_SHIM_LEGACY_COLOR_MANAGEMENT",
+    "RT_SHIM_SINGLE_PROC_AFFINITY",
+    "RT_SHIM_HEAP_EMULATION",
+    "RT_SHIM_MEMORY_STATUS_LIE",
+];
+
+/// One KEY=VAL shim entry, seat/client shared validation: known
+/// key, non-empty value (<=120), value charset limited to what
+/// nk-stack's validated plan can produce (layer/fix names, comma
+/// lists, action details like version-lie(WINXPSP3), 640x480,
+/// 8-bit), boolean tags exactly "1". False = refuse, no spawn.
+pub fn shim_env_entry_ok(key: &str, value: &str) -> bool {
+    if !SHIM_ENV_KEYS.contains(&key) || value.is_empty() || value.len() > 120 {
+        return false;
+    }
+    if SHIM_ENV_BOOL_KEYS.contains(&key) {
+        return value == "1";
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || " _.,:()~+-".contains(c))
+}
 // Integration renumbering (lane 1/8), collision-free. Prototypes
 // each proposed 6+; assigned blocks: window 10-15, files 20-23,
 // gpu 30-31. Reverse 101 version, 102 input.
@@ -669,10 +751,40 @@ impl SeatState {
             Ok(t) => t,
             Err(_) => return (STATUS_INVALID_PARAMETER, Vec::new()),
         };
-        let mut fields = text.split('\0');
-        let exe_guest = fields.next().unwrap_or("");
-        let cwd_guest = fields.next().unwrap_or("");
-        let args: Vec<&str> = fields.filter(|a| !a.is_empty()).collect();
+        let fields: Vec<&str> = text.split('\0').collect();
+        let exe_guest = fields.first().copied().unwrap_or("");
+        let cwd_guest = fields.get(1).copied().unwrap_or("");
+        let rest: &[&str] = if fields.len() > 2 { &fields[2..] } else { &[] };
+        // Optional shim env block (see SVC_CREATE_PROCESS). Any
+        // malformed/unknown/duplicate entry refuses the whole
+        // launch before allowlist/spawn; tags are never dropped
+        // silently to make a launch fit.
+        let mut shim_env: Vec<(&str, &str)> = Vec::new();
+        let arg_fields: &[&str] = if rest.first() == Some(&ENV_BLOCK_BEGIN) {
+            let end = match rest.iter().position(|f| *f == ENV_BLOCK_END) {
+                Some(i) if i > 1 => i,
+                _ => return (STATUS_INVALID_PARAMETER, Vec::new()),
+            };
+            for entry in &rest[1..end] {
+                let (k, v) = match entry.split_once('=') {
+                    Some(kv) => kv,
+                    None => return (STATUS_INVALID_PARAMETER, Vec::new()),
+                };
+                if !shim_env_entry_ok(k, v)
+                    || shim_env.iter().any(|(ek, _)| *ek == k)
+                {
+                    return (STATUS_INVALID_PARAMETER, Vec::new());
+                }
+                shim_env.push((k, v));
+            }
+            if shim_env.len() > SHIM_ENV_KEYS.len() {
+                return (STATUS_INVALID_PARAMETER, Vec::new());
+            }
+            &rest[end + 1..]
+        } else {
+            rest
+        };
+        let args: Vec<&str> = arg_fields.iter().copied().filter(|a| !a.is_empty()).collect();
         if exe_guest.is_empty() || exe_guest.len() > 160 || cwd_guest.len() > 160
             || args.len() > 16 || args.iter().any(|a| a.len() > 120)
         {
@@ -685,6 +797,12 @@ impl SeatState {
             .to_ascii_lowercase();
         if !self.create_allow.iter().any(|a| a == &base) {
             return (STATUS_ACCESS_DENIED, Vec::new());
+        }
+        // Tags recorded for a different exe never ride this launch.
+        if let Some((_, v)) = shim_env.iter().find(|(k, _)| *k == "RT_SHIM_EXE") {
+            if !v.eq_ignore_ascii_case(&base) {
+                return (STATUS_INVALID_PARAMETER, Vec::new());
+            }
         }
         let exe_host = match self.resolve_in_root(exe_guest) {
             Some(p) if p.is_file() => p,
@@ -731,6 +849,15 @@ impl SeatState {
             .stderr(std::process::Stdio::piped());
         if let Ok(id) = std::env::var("RUSTYTREE_SESSION_ID") {
             cmd.env("RUSTYTREE_SESSION_ID", id);
+        }
+        // Shim tags: strip anything inherited from the seat's own
+        // environment first (a no-tag launch must see no tag vars,
+        // not the seat's), then set exactly the forwarded block.
+        for k in SHIM_ENV_KEYS {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &shim_env {
+            cmd.env(k, v);
         }
         match cmd.spawn() {
             Ok(child) => match self.stdio.register_child(child) {
@@ -1154,6 +1281,115 @@ mod tests {
         // Empty payload.
         let (st, _) = s.dispatch(SVC_CREATE_PROCESS, b"");
         assert_eq!(st, STATUS_INVALID_PARAMETER);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn env_fixture(tag: &str) -> (SeatState, std::path::PathBuf) {
+        let (s, root) = create_fixture(tag);
+        let exe = root.join("Windows/System32/rt-hello.exe");
+        std::fs::write(
+            &exe,
+            "#!/bin/sh\n{\n\
+             echo \"NT_SESSION=${NT_SESSION-unset}\"\n\
+             echo \"__COMPAT_LAYER=${__COMPAT_LAYER-unset}\"\n\
+             echo \"RT_SHIM_EXE=${RT_SHIM_EXE-unset}\"\n\
+             echo \"RT_SHIM_VERSION_LIE=${RT_SHIM_VERSION_LIE-unset}\"\n\
+             echo \"RT_SHIM_ELEVATE=${RT_SHIM_ELEVATE-unset}\"\n\
+             echo \"arg=$1\"\n\
+             } > env-marker.txt\n",
+        )
+        .unwrap();
+        (s, root)
+    }
+
+    fn wait_marker(root: &std::path::Path) -> String {
+        let marker = root.join("env-marker.txt");
+        for _ in 0..100 {
+            if let Ok(t) = std::fs::read_to_string(&marker) {
+                if t.contains("arg=") {
+                    return t;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("env marker never written under {}", root.display());
+    }
+
+    #[test]
+    fn create_process_forwards_shim_env_exact() {
+        let (mut s, root) = env_fixture("envfwd");
+        let payload = format!(
+            "C:\\Windows\\System32\\rt-hello.exe\0\0{ENV_BLOCK_BEGIN}\0\
+             __COMPAT_LAYER=WINXPSP3\0RT_SHIM_EXE=rt-hello.exe\0\
+             RT_SHIM_VERSION_LIE=WINXPSP3\0RT_SHIM_ELEVATE=1\0\
+             {ENV_BLOCK_END}\0oliver"
+        );
+        let (st, v) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+        assert_eq!(st, STATUS_OK, "{}", String::from_utf8_lossy(&v));
+        assert_eq!(
+            wait_marker(&root),
+            "NT_SESSION=1\n__COMPAT_LAYER=WINXPSP3\n\
+             RT_SHIM_EXE=rt-hello.exe\nRT_SHIM_VERSION_LIE=WINXPSP3\n\
+             RT_SHIM_ELEVATE=1\narg=oliver\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_process_no_env_block_child_env_clean() {
+        let (mut s, root) = env_fixture("envclean");
+        let (st, _) = s.dispatch(
+            SVC_CREATE_PROCESS,
+            b"C:\\Windows\\System32\\rt-hello.exe\0\0oliver",
+        );
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(
+            wait_marker(&root),
+            "NT_SESSION=1\n__COMPAT_LAYER=unset\nRT_SHIM_EXE=unset\n\
+             RT_SHIM_VERSION_LIE=unset\nRT_SHIM_ELEVATE=unset\narg=oliver\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_process_bad_shim_env_refused_no_spawn() {
+        let (mut s, root) = env_fixture("envdeny");
+        let exe = "C:\\Windows\\System32\\rt-hello.exe";
+        for block in [
+            // Unknown tag key.
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_BOGUS=1\0{ENV_BLOCK_END}"),
+            // Non-shim key (env injection attempt).
+            format!("{ENV_BLOCK_BEGIN}\0LD_PRELOAD=/tmp/x.so\0{ENV_BLOCK_END}"),
+            // Malformed entry, no '='.
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_ELEVATE\0{ENV_BLOCK_END}"),
+            // Empty value (empty-string fake).
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_VERSION_LIE=\0{ENV_BLOCK_END}"),
+            // Boolean tag not exactly 1.
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_ELEVATE=yes\0{ENV_BLOCK_END}"),
+            // Duplicate key.
+            format!(
+                "{ENV_BLOCK_BEGIN}\0RT_SHIM_VERSION_LIE=WIN95\0\
+                 RT_SHIM_VERSION_LIE=WINXPSP3\0{ENV_BLOCK_END}"
+            ),
+            // Tags recorded for a different exe.
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_EXE=other.exe\0{ENV_BLOCK_END}"),
+            // Missing end marker.
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_ELEVATE=1"),
+            // Empty block.
+            format!("{ENV_BLOCK_BEGIN}\0{ENV_BLOCK_END}"),
+            // Value charset outside the plan contract.
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHIM_VERSION_LIE=$(id)\0{ENV_BLOCK_END}"),
+        ] {
+            let payload = format!("{exe}\0\0{block}\0oliver");
+            let (st, v) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+            assert_eq!(st, STATUS_INVALID_PARAMETER, "block {block:?}");
+            assert!(v.is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !root.join("env-marker.txt").exists(),
+            "refused shim env still spawned"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1,0 +1,276 @@
+#!/bin/sh
+# menu-launch: start-menu item intent -> fenced launch path.
+# One path, called by the dwm-top harness (scripted intent) and by
+# run-dwm.sh --menu-item. Own code; donor/presenter untouched.
+#
+# Usage: menu-launch.sh <ITEM LABEL> [-- args...]
+#   ITEM LABEL is one of the dwm_top.c menu labels (case-insensitive):
+#   PROGRAMS DOCUMENTS SETTINGS SEARCH HELP RUN LOG OFF SHUT DOWN
+#
+# Flow, fail closed at every gate, nothing spawned unless all pass:
+#   unknown label            -> status=unknown-item          exit 2
+#   LOG OFF / SHUT DOWN      -> status=intent-only           exit 0
+#   no app mapped for item   -> status=intent-only           exit 0
+#   bad mapping value        -> status=bad-mapping           exit 2
+#   no launch-plan for exe   -> status=no-plan               exit 3
+#   plan present, no nk-stack-> status=no-validator          exit 4
+#   malformed launch-plan    -> status=malformed-plan        exit 4
+#   seat unreachable         -> status=no-seat               exit 6
+#   shim tags refused        -> status=shim-tags-refused     exit 4
+#   seat default-deny        -> status=denied-not-allowlisted exit 5
+#   seat other refusal       -> status=seat-refused          exit 6
+#   spawned, reaped          -> status=launched pid=N exit_code=N exit 0
+#   spawned, drain failed    -> status=launched-unreaped     exit 7
+#
+# App mapping (which item names a launchable app) is profile config,
+# never hardcoded invention: $RT_MENU_APPS, else
+# $RT_STATE_DIR/menu-apps.conf, else ./menu-apps.conf beside this
+# script. Lines: LABEL=exe-basename  (# comments). No file = no
+# item launches; the menu stays intent-only, as before.
+# LOG OFF / SHUT DOWN never spawn even if mapped.
+#
+# Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
+# else $RT_STATE_DIR/launch-plan.json, else
+# /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
+# a menu launch requires a plan recorded FOR this exe by
+# `nk-stack launch-plan <exe>` and validated by nk-stack
+# (launch --dry-run; malformed = refuse). No plan / other-exe plan
+# = no-plan, nothing spawned. Shim env tags (__COMPAT_LAYER +
+# RT_SHIM_*, incl. RT_SHIM_VERSION_LIE) are read from nk-stack
+# --print-env and forwarded into the seat child environment via
+# the svc5 env block (lx-direct create-process --env); unknown/
+# malformed tags, or tags that do not fit the ring slot, refuse
+# the launch (status=shim-tags-refused), nothing spawned. A plan
+# with no tags forwards nothing and the seat strips inherited
+# shim vars, so the child env is clean, never empty-string fakes.
+# In-process shim application is still not done -- named limit,
+# not faked.
+#
+# Spawn: seat create-process svc5 via lx-direct client
+# ($RT_SEAT_SHM shm path; $LX_DIRECT_BIN, else
+# ../../lx-direct/target/{release,debug}/lx-direct, else PATH).
+# Seat default-deny: root + allowlist configured on the seat
+# (RT_LX_CREATE_ROOT / RT_LX_CREATE_ALLOW) decide; this helper
+# cannot widen them. Guest exe shape C:\Windows\System32\<exe>,
+# same as nk-stack/run-dwm argv. Real pid from the seat, then
+# stdio-drain (svc40 poll + svc43 wait) records the real exit
+# code and proves reaping.
+# Membrane: container/scripted input, not PC, not fully built.
+set -u
+cd "$(dirname "$0")"
+
+LABEL=${1:-}
+if [ $# -gt 0 ]; then shift; fi
+if [ "${1:-}" = "--" ]; then shift; fi
+# Remaining "$@" are child args, passed through seat svc5.
+
+# Normalize: uppercase, squeeze whitespace, trim.
+NORM=$(printf '%s' "$LABEL" | tr 'a-z' 'A-Z' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
+case "$NORM" in
+  PROGRAMS|DOCUMENTS|SETTINGS|SEARCH|HELP|RUN|"LOG OFF"|"SHUT DOWN") ;;
+  *) echo "menu-launch status=unknown-item item='$LABEL' spawned=0"; exit 2 ;;
+esac
+
+case "$NORM" in
+  "LOG OFF"|"SHUT DOWN")
+    echo "menu-launch status=intent-only item='$NORM' reason=non-launch-item spawned=0"
+    exit 0 ;;
+esac
+
+APPS=""
+if [ -n "${RT_MENU_APPS:-}" ]; then
+  APPS=$RT_MENU_APPS
+elif [ -n "${RT_STATE_DIR:-}" ] && [ -f "$RT_STATE_DIR/menu-apps.conf" ]; then
+  APPS=$RT_STATE_DIR/menu-apps.conf
+elif [ -f ./menu-apps.conf ]; then
+  APPS=./menu-apps.conf
+fi
+EXE=""
+if [ -n "$APPS" ]; then
+  [ -f "$APPS" ] || { echo "menu-launch status=bad-mapping item='$NORM' reason=apps-file-missing spawned=0"; exit 2; }
+  EXE=$(awk -F= -v want="$NORM" '
+    /^[[:space:]]*#/ { next }
+    NF >= 2 {
+      k=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); k=toupper(k)
+      if (k == want) { v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v; exit }
+    }' "$APPS")
+fi
+if [ -z "$EXE" ]; then
+  echo "menu-launch status=intent-only item='$NORM' reason=no-app-mapped spawned=0"
+  exit 0
+fi
+case "$EXE" in
+  *[/\\\ ]*|.*|"")
+    echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' spawned=0"; exit 2 ;;
+esac
+case "$EXE" in
+  *.exe|*.EXE) ;;
+  *) echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' reason=not-exe-basename spawned=0"; exit 2 ;;
+esac
+
+# --- launch-plan: required, recorded for this exe, validated ----
+PLAN=""
+if [ -n "${RT_LAUNCH_PLAN:-}" ]; then
+  [ -f "$RT_LAUNCH_PLAN" ] || {
+    echo "menu-launch status=no-plan item='$NORM' exe=$EXE reason=explicit-plan-missing spawned=0"
+    exit 3; }
+  PLAN=$RT_LAUNCH_PLAN
+elif [ -n "${RT_STATE_DIR:-}" ] && [ -f "$RT_STATE_DIR/launch-plan.json" ]; then
+  PLAN=$RT_STATE_DIR/launch-plan.json
+elif [ -f /var/lib/nk-stack/launch-plan.json ]; then
+  PLAN=/var/lib/nk-stack/launch-plan.json
+fi
+[ -n "$PLAN" ] || {
+  echo "menu-launch status=no-plan item='$NORM' exe=$EXE spawned=0"; exit 3; }
+
+NK_STACK=${NK_STACK_BIN:-}
+if [ -z "$NK_STACK" ]; then
+  for cand in ../nk-stack/target/release/nk-stack ../nk-stack/target/debug/nk-stack; do
+    if [ -x "$cand" ]; then NK_STACK=$cand; break; fi
+  done
+fi
+if [ -z "$NK_STACK" ] && command -v nk-stack >/dev/null 2>&1; then
+  NK_STACK=nk-stack
+fi
+[ -n "$NK_STACK" ] || {
+  echo "menu-launch status=no-validator item='$NORM' exe=$EXE plan=$PLAN spawned=0"; exit 4; }
+
+REPORT=$("$NK_STACK" launch "$EXE" --dry-run --plan "$PLAN" 2>&1)
+rc=$?
+if [ $rc -ne 0 ]; then
+  echo "menu-launch status=malformed-plan item='$NORM' exe=$EXE plan=$PLAN spawned=0"
+  printf '%s\n' "$REPORT" | sed 's/^/  nk-stack: /' >&2
+  exit 4
+fi
+case "$REPORT" in
+  *"launch-plan: applies to "*)
+    ;;
+  *"launch-plan: recorded for "*|*"launch-plan: none recorded"*)
+    echo "menu-launch status=no-plan item='$NORM' exe=$EXE plan=$PLAN reason=plan-not-for-exe spawned=0"
+    exit 3 ;;
+  *)
+    echo "menu-launch status=malformed-plan item='$NORM' exe=$EXE plan=$PLAN reason=unrecognized-validator-report spawned=0"
+    exit 4 ;;
+esac
+# Shim tags from the validated plan, forwarded into the seat
+# child env. nk-stack --print-env emits shell-quoted
+# export KEY='VAL' lines; parse them, never eval. A line that is
+# not exactly that shape, or a key outside the __COMPAT_LAYER /
+# RT_SHIM_* contract, refuses the launch here; lx-direct and the
+# seat validate again (unknown/malformed/oversize = no spawn).
+ENV_LINES=$("$NK_STACK" launch "$EXE" --plan "$PLAN" --print-env 2>/dev/null)
+rc=$?
+if [ $rc -ne 0 ]; then
+  echo "menu-launch status=malformed-plan item='$NORM' exe=$EXE plan=$PLAN reason=print-env-failed spawned=0"
+  exit 4
+fi
+# Build --env KEY=VAL pairs in "$@"-safe form via a temp arg list:
+# ENV_ARGS is newline-joined KEY=VAL (values carry no newline:
+# plan validation rejects control chars), split with IFS below.
+ENV_ARGS=""
+SHIM_TAGS=0
+if [ -n "$ENV_LINES" ]; then
+  OLDIFS=$IFS; IFS='
+'
+  set -f
+  for line in $ENV_LINES; do
+    case "$line" in
+      "export __COMPAT_LAYER='"*|"export RT_SHIM_"*"='"*) ;;
+      *)
+        echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE reason=bad-env-line spawned=0"
+        exit 4 ;;
+    esac
+    kv=${line#export }
+    key=${kv%%=*}
+    val=${kv#*=\'}
+    val=${val%\'}
+    # Undo nk-stack single-quote escaping ('\'' -> ').
+    val=$(printf '%s' "$val" | sed "s/'\\\\''/'/g")
+    case "$key" in
+      __COMPAT_LAYER|RT_SHIM_*) ;;
+      *)
+        echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE reason=unknown-tag-$key spawned=0"
+        exit 4 ;;
+    esac
+    if [ -z "$val" ]; then
+      echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE reason=empty-tag-$key spawned=0"
+      exit 4
+    fi
+    ENV_ARGS="$ENV_ARGS
+$key=$val"
+    SHIM_TAGS=$((SHIM_TAGS+1))
+  done
+  set +f
+  IFS=$OLDIFS
+fi
+
+# --- seat create-process svc5, default-deny on the seat ---------
+LX_DIRECT=${LX_DIRECT_BIN:-}
+if [ -z "$LX_DIRECT" ]; then
+  for cand in ../../lx-direct/target/release/lx-direct ../../lx-direct/target/debug/lx-direct; do
+    if [ -x "$cand" ]; then LX_DIRECT=$cand; break; fi
+  done
+fi
+if [ -z "$LX_DIRECT" ] && command -v lx-direct >/dev/null 2>&1; then
+  LX_DIRECT=lx-direct
+fi
+if [ -z "$LX_DIRECT" ] || [ -z "${RT_SEAT_SHM:-}" ]; then
+  echo "menu-launch status=no-seat item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+  exit 6
+fi
+
+# Forward tags: --env KEY=VAL ... -- <child args>. No tags = no
+# --env pairs; the seat strips inherited shim vars either way.
+set -- -- "$@"
+if [ -n "$ENV_ARGS" ]; then
+  OLDIFS=$IFS; IFS='
+'
+  set -f
+  for kv in $ENV_ARGS; do
+    [ -n "$kv" ] && set -- --env "$kv" "$@"
+  done
+  set +f
+  IFS=$OLDIFS
+fi
+OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "C:\\Windows\\System32\\$EXE" - "$@" 2>&1)
+case "$OUT" in
+  refused=env*)
+    echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+    printf '%s\n' "$OUT" | sed 's/^/  lx-direct: /' >&2
+    exit 4 ;;
+esac
+SEAT_STATUS=$(printf '%s' "$OUT" | sed -n 's/^status=\(-\?[0-9]*\).*/\1/p' | head -1)
+if [ -z "$SEAT_STATUS" ]; then
+  echo "menu-launch status=no-seat item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+  printf '%s\n' "$OUT" | sed 's/^/  lx-direct: /' >&2
+  exit 6
+fi
+# STATUS_INVALID_PARAMETER 0xC000000D as signed i32: with tags
+# sent, the seat refused the env block (unknown/malformed/
+# other-exe tags); nothing spawned either way.
+if [ "$SEAT_STATUS" = "-1073741811" ] && [ "$SHIM_TAGS" -gt 0 ]; then
+  echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
+  exit 4
+fi
+# STATUS_ACCESS_DENIED 0xC0000022 as signed i32.
+if [ "$SEAT_STATUS" = "-1073741790" ]; then
+  echo "menu-launch status=denied-not-allowlisted item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
+  exit 5
+fi
+PID=$(printf '%s' "$OUT" | sed -n 's/.*payload=pid=\([0-9][0-9]*\).*/\1/p' | head -1)
+if [ "$SEAT_STATUS" != "0" ] || [ -z "$PID" ]; then
+  echo "menu-launch status=seat-refused item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
+  exit 6
+fi
+
+DRAIN=$("$LX_DIRECT" client "$RT_SEAT_SHM" stdio-drain "$PID" 2>&1)
+rc=$?
+EXIT_CODE=$(printf '%s' "$DRAIN" | sed -n 's/.*exit_code=\(-\?[0-9]*\).*/\1/p' | head -1)
+REAPED=$(printf '%s' "$DRAIN" | sed -n 's/.*reaped=\([0-9]\).*/\1/p' | head -1)
+printf '%s\n' "$DRAIN" | sed 's/^/  /'
+if [ $rc -ne 0 ] || [ -z "$EXIT_CODE" ] || [ "$REAPED" != "1" ]; then
+  echo "menu-launch status=launched-unreaped item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
+  exit 7
+fi
+echo "menu-launch status=launched item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
+exit 0

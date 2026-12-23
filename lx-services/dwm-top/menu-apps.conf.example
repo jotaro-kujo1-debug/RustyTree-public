@@ -1,0 +1,10 @@
+# Start-menu app mapping for menu-launch.sh (profile config).
+# Copy to $RT_STATE_DIR/menu-apps.conf or ./menu-apps.conf and
+# point items at real exe basenames under the seat create root
+# (guest shape C:\Windows\System32\<exe>). No mapping = item
+# stays intent-only. LOG OFF / SHUT DOWN never spawn, mapped or not.
+# A mapped exe still needs a recorded launch-plan
+# (nk-stack launch-plan <exe>) and a seat allowlist entry
+# (RT_LX_CREATE_ALLOW) before anything spawns.
+#SETTINGS=rt-settings.exe
+#RUN=rt-run.exe

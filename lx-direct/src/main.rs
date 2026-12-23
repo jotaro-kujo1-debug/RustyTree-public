@@ -12,7 +12,10 @@ fn usage() -> ! {
     eprintln!("  lx-direct client <shmfile> reg-set <key> <value>");
     eprintln!("  lx-direct client <shmfile> event-signal <name>");
     eprintln!("  lx-direct client <shmfile> event-wait-check <name>");
-    eprintln!("  lx-direct client <shmfile> create-process <exe> [cwd] [args...]");
+    eprintln!("  lx-direct client <shmfile> create-process <exe> [cwd] [--env KEY=VAL]... [-- args...]");
+    eprintln!("    --env forwards one appcompat shim tag (__COMPAT_LAYER / RT_SHIM_*)");
+    eprintln!("    into the seat child env; unknown/malformed tag refuses, no spawn");
+    eprintln!("  lx-direct client <shmfile> stdio-drain <pid>  (poll 40 + wait 43: exit code, reap)");
     eprintln!("  lx-direct client <shmfile> gpu-adapter|gpu-capsets");
     eprintln!("  lx-direct client <shmfile> win-register <class> | win-create <atom> <title>");
     eprintln!("  lx-direct client <shmfile> file-write <guestpath> <text> | file-read <guestpath>");
@@ -59,13 +62,72 @@ fn main() {
                 }
                 "event-signal" => (SVC_EVENT_SIGNAL, args[4].clone().into_bytes()),
                 "event-wait-check" => (SVC_EVENT_WAIT_CHECK, args[4].clone().into_bytes()),
-                // exe NUL cwd NUL args... cwd "-" means empty.
+                // exe NUL cwd NUL [env block] args... cwd "-" = empty.
+                // --env KEY=VAL (repeatable, before args) forwards
+                // appcompat shim tags into the seat child env;
+                // validated here and again at the seat. Unknown/
+                // malformed/duplicate tag, or tags that do not fit
+                // the ring slot: refused locally, nothing sent,
+                // nothing spawned. "--" ends --env parsing; plain
+                // args without --env keep the old shape exactly.
                 "create-process" => {
                     let cwd = args.get(5).map(|c| if c == "-" { "" } else { c.as_str() }).unwrap_or("");
+                    let mut env: Vec<String> = Vec::new();
+                    let mut child_args: Vec<&String> = Vec::new();
+                    let mut i = 6;
+                    while i < args.len() {
+                        if args[i] == "--env" && child_args.is_empty() {
+                            let entry = match args.get(i + 1) {
+                                Some(e) => e,
+                                None => {
+                                    println!("refused=env reason=missing-value spawned=0");
+                                    std::process::exit(2);
+                                }
+                            };
+                            let ok = entry
+                                .split_once('=')
+                                .map(|(k, v)| {
+                                    shim_env_entry_ok(k, v)
+                                        && !env.iter().any(|e: &String| {
+                                            e.split('=').next() == Some(k)
+                                        })
+                                })
+                                .unwrap_or(false);
+                            if !ok {
+                                println!("refused=env entry={entry} spawned=0");
+                                std::process::exit(2);
+                            }
+                            env.push(entry.clone());
+                            i += 2;
+                        } else if args[i] == "--" && child_args.is_empty() {
+                            child_args.extend(args.iter().skip(i + 1));
+                            break;
+                        } else {
+                            child_args.extend(args.iter().skip(i));
+                            break;
+                        }
+                    }
                     let mut payload = format!("{}\0{}", args[4], cwd);
-                    for a in args.iter().skip(6) {
+                    if !env.is_empty() {
+                        payload.push('\0');
+                        payload.push_str(ENV_BLOCK_BEGIN);
+                        for e in &env {
+                            payload.push('\0');
+                            payload.push_str(e);
+                        }
+                        payload.push('\0');
+                        payload.push_str(ENV_BLOCK_END);
+                    }
+                    for a in child_args {
                         payload.push('\0');
                         payload.push_str(a);
+                    }
+                    if payload.len() > DATA_MAX {
+                        println!(
+                            "refused=env reason=payload-{}-over-ring-max-{DATA_MAX} spawned=0",
+                            payload.len()
+                        );
+                        std::process::exit(2);
                     }
                     (SVC_CREATE_PROCESS, payload.into_bytes())
                 }
@@ -90,7 +152,7 @@ fn main() {
                     (SVC_WIN_CREATE, p)
                 }
                 // Handled multi-call below; placeholder never sent.
-                "file-write" | "file-read" => (SVC_FILE_OPEN, Vec::new()),
+                "file-write" | "file-read" | "stdio-drain" => (SVC_FILE_OPEN, Vec::new()),
                 other => {
                     eprintln!("ERR unknown service {other}");
                     std::process::exit(2);
@@ -134,6 +196,79 @@ fn main() {
                 let _ = call(&shm, SVC_FILE_CLOSE, &handle.to_le_bytes(), Duration::from_secs(2));
                 println!("status={st} payload={}", String::from_utf8_lossy(&payload));
                 std::process::exit(if st == STATUS_OK { 0 } else { 1 });
+            }
+            // Stdio drain: poll both streams (svc40) until EOF +
+            // EXITED, then wait (svc43) reaps; a second wait must
+            // answer NOT_FOUND, proving the pid is gone from the
+            // relay. Bounded rounds, never spins forever; timeout
+            // or unknown pid fails closed with the seat status.
+            if args[3] == "stdio-drain" {
+                let pid: u32 = args[4].parse().unwrap_or_else(|_| usage());
+                let mut out: Vec<u8> = Vec::new();
+                let mut err: Vec<u8> = Vec::new();
+                let mut eof = [false; 3];
+                let mut exit_code: Option<i32> = None;
+                for _ in 0..2000 {
+                    for stream in [1u8, 2u8] {
+                        if eof[stream as usize] {
+                            continue;
+                        }
+                        let mut req = pid.to_le_bytes().to_vec();
+                        req.push(stream);
+                        let (st, reply) = call(&shm, SVC_STDIO_POLL, &req, Duration::from_secs(2))
+                            .unwrap_or_else(|e| { eprintln!("ERR {e}"); std::process::exit(1) });
+                        if st != STATUS_OK || reply.len() < 9 {
+                            println!("status={st} pid={pid} reaped=0");
+                            std::process::exit(1);
+                        }
+                        if reply[0] & 1 != 0 {
+                            eof[stream as usize] = true;
+                        }
+                        if reply[0] & 2 != 0 {
+                            exit_code =
+                                Some(i32::from_le_bytes(reply[5..9].try_into().unwrap()));
+                        }
+                        if stream == 1 {
+                            out.extend_from_slice(&reply[9..]);
+                        } else {
+                            err.extend_from_slice(&reply[9..]);
+                        }
+                    }
+                    if eof[1] && eof[2] && exit_code.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let exit_code = match exit_code {
+                    Some(c) if eof[1] && eof[2] => c,
+                    _ => {
+                        println!("status={WAIT_TIMEOUT} pid={pid} reaped=0");
+                        std::process::exit(1);
+                    }
+                };
+                let (st, reply) = call(&shm, SVC_STDIO_WAIT, &pid.to_le_bytes(), Duration::from_secs(2))
+                    .unwrap_or_else(|e| { eprintln!("ERR {e}"); std::process::exit(1) });
+                if st != STATUS_OK || reply.len() != 5 || reply[0] & 2 == 0
+                    || i32::from_le_bytes(reply[1..5].try_into().unwrap()) != exit_code
+                {
+                    println!("status={st} pid={pid} exit_code={exit_code} reaped=0");
+                    std::process::exit(1);
+                }
+                let (st2, _) = call(&shm, SVC_STDIO_WAIT, &pid.to_le_bytes(), Duration::from_secs(2))
+                    .unwrap_or_else(|e| { eprintln!("ERR {e}"); std::process::exit(1) });
+                let reaped = if st2 == STATUS_NOT_FOUND { 1 } else { 0 };
+                println!(
+                    "status=0 pid={pid} exit_code={exit_code} reaped={reaped} stdout_bytes={} stderr_bytes={}",
+                    out.len(),
+                    err.len()
+                );
+                for line in String::from_utf8_lossy(&out).lines() {
+                    println!("stdout: {line}");
+                }
+                for line in String::from_utf8_lossy(&err).lines() {
+                    println!("stderr: {line}");
+                }
+                std::process::exit(if reaped == 1 { 0 } else { 1 });
             }
             match call(&shm, service, &data, Duration::from_secs(2)) {
                 Ok((status, payload)) => {

@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 
 #define W 640
@@ -48,10 +49,18 @@ static atomic_int writer_done;
  * Pointer hit-test on the green start button toggles a classic
  * two-column Olive menu overlay (dark olive, no white flash).
  * Second start click, click outside, item select, or Esc closes.
- * Selecting an item only records intent (fail-closed: no spawn).
- * Out-of-bounds input is rejected with no state change.
- * Input here is a deterministic scripted sequence in the harness:
- * scripted-input membrane, no real Wayland input claim. */
+ * Selecting an item records intent; the harness itself spawns
+ * nothing. If RT_MENU_LAUNCH_HELPER is set, the recorded intent
+ * label is handed to that own-code helper (menu-launch.sh) after
+ * the present loop: launch-plan validation + seat create-process
+ * default-deny decide, fail closed, exact status line. Helper
+ * set without RT_MENU_LAUNCH_EXPECT_RC fails the harness.
+ * RT_MENU_INTENT_ITEM (0-7, default 2 SETTINGS) picks which item
+ * the scripted click selects, so each launch status is a harness
+ * leg with the same pixel checks. Out-of-bounds input is
+ * rejected with no state change. Input here is a deterministic
+ * scripted sequence in the harness: scripted-input membrane, no
+ * real Wayland input claim. */
 #define MENU_W 380
 #define MENU_H 320
 #define MENU_X 0
@@ -63,6 +72,7 @@ static const char *item_label[ITEMS] = {
 };
 static atomic_int menu_open;
 static int intent_item = -1, intent_count = 0;
+static int script_item = 2; /* SETTINGS; RT_MENU_INTENT_ITEM overrides */
 static int opens = 0, closes = 0, oob_rejected = 0;
 static unsigned char gen_menu[NFRAMES + 1]; /* menu state per published seq */
 
@@ -208,8 +218,10 @@ static void *writer(void *arg)
         case 130: shell_pointer(45, H - 20); break;
         case 170: shell_pointer(600, 100); break;
         case 200: shell_pointer(45, H - 20); break;
-        case 215: shell_pointer(MENU_X + 40,
-                      MENU_Y + 40 + 2 * ((MENU_H - 40) / 4) + 10); break;
+        case 215: shell_pointer(
+                      MENU_X + (script_item / 4) * (MENU_W / 2) + 40,
+                      MENU_Y + 40 + (script_item % 4) * ((MENU_H - 40) / 4) + 10);
+                  break;
         case 225: shell_pointer(45, H - 20); break;
         case 235: shell_key(27); break;
         }
@@ -267,6 +279,15 @@ int main(int argc, char **argv)
     if (ehz && atof(ehz) > 0)
         hz = atof(ehz);
     int64_t period = (int64_t)(1e9 / hz);
+    const char *eitem = getenv("RT_MENU_INTENT_ITEM");
+    if (eitem) {
+        script_item = atoi(eitem);
+        if (script_item < 0 || script_item >= ITEMS) {
+            fprintf(stderr, "RT_MENU_INTENT_ITEM %s out of range 0-%d\n",
+                    eitem, ITEMS - 1);
+            return 1;
+        }
+    }
 
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
@@ -373,13 +394,41 @@ int main(int argc, char **argv)
            intent_item >= 0 ? item_label[intent_item] : "none",
            intent_count, oob_rejected, menu_px, menu_diff_px,
            restored_diff_px);
-    int menu_ok = opens == 4 && closes == 4 && intent_item == 2 &&
+    int menu_ok = opens == 4 && closes == 4 &&
+                  intent_item == script_item &&
                   intent_count == 1 && oob_rejected == 1 &&
                   menu_px > 100000 && menu_diff_px > 50000 &&
                   restored_diff_px == 0 && !atomic_load(&menu_open);
     printf("%s\n", menu_ok ? "PASS start-menu scripted input"
                             : "FAIL start-menu");
+    /* Intent -> launch seam: recorded label to the own-code helper
+     * (menu-launch.sh), which owns plan validation + seat spawn.
+     * Label comes from the constant table, no quoting hazard.
+     * Unset helper = intent-only, exactly the previous behavior. */
+    int launch_ok = 1;
+    const char *helper = getenv("RT_MENU_LAUNCH_HELPER");
+    if (helper && *helper) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect || intent_item < 0) {
+            printf("menu-launch helper set but %s; refusing to guess\n",
+                   eexpect ? "no intent recorded"
+                           : "RT_MENU_LAUNCH_EXPECT_RC unset");
+            launch_ok = 0;
+        } else {
+            char cmd[1024];
+            snprintf(cmd, sizeof cmd, "'%s' '%s'", helper,
+                     item_label[intent_item]);
+            int rc = system(cmd);
+            int helper_rc = (rc == -1 || !WIFEXITED(rc))
+                                ? -1 : WEXITSTATUS(rc);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d item=%s\n",
+                   helper_rc, expect, item_label[intent_item]);
+            launch_ok = helper_rc == expect;
+        }
+    }
     int ok = torn == 0 && presented > 0 && last_gen == NFRAMES && menu_ok &&
+             launch_ok &&
              nz > 50000 && distinct > 4 &&
              front[(H - 20) * W + 300] == 0x6b7c3f &&
              front[(H - 20) * W + 45] == 0x4a8f2a;

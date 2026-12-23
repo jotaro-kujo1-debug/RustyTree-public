@@ -4,6 +4,10 @@
 # kept wired so Mikal can be first to prove it on bare metal.
 # Usage: ./run-dwm.sh [--dry-run] [exe-name] [-- extra-args...]
 #        (default exe dwm.exe, from sysroot System32)
+#        ./run-dwm.sh --menu-item <LABEL> [-- args...]
+#        start-menu item through menu-launch.sh (launch-plan
+#        validated, seat create-process default-deny; one path
+#        shared with the dwm-top harness, see menu-launch.sh)
 # Needs: donors/code/nekont built (./build.sh there: ntlayer + sysroot).
 #
 # AppCompat shim plan consumption (glue tags only; in-process shim
@@ -25,6 +29,10 @@
 # ntlayer/sysroot/ntview-wl, but a present plan is still validated.
 set -eu
 cd "$(dirname "$0")"
+if [ "${1:-}" = "--menu-item" ]; then
+  shift
+  exec ./menu-launch.sh "$@"
+fi
 DRY_RUN=0
 if [ "${1:-}" = "--dry-run" ]; then
   DRY_RUN=1
