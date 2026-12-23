@@ -4104,22 +4104,46 @@ leg 7 0 'launched .*exit_code=7 reaped=1' "SEARCH conf-mapped intent unchanged w
 
 # 265 combined Programs + Desktop + taskbar pinned +
 # Start pinned + Recent + Documents + Pictures + Music
-# + Videos + Downloads + Settings + Search + Run + tray
-# clock: all thirteen rendered, all thirteen selections
-# launch through the fenced path (Settings via
-# rundll32.exe per-exe plan + seat allowlist, Search
-# query shared programs Shared, Run scripted absolute
-# .exe command). Documents selection closes
+# + Videos + Downloads + Settings + Search + Help +
+# Run + tray clock: all fourteen rendered, all
+# fourteen selections launch through the fenced path
+# (Settings via rundll32.exe per-exe plan + seat
+# allowlist, Search query shared programs Shared,
+# Help via hh.exe per-exe plan + seat allowlist, Run
+# scripted absolute .exe command). Documents selection closes
 # the menu, Pictures click reopens it, Pictures
 # selection closes it, Music click reopens it, Music
 # selection closes it, Videos click reopens it, Videos
 # selection closes it, Downloads click reopens it,
 # Downloads selection closes it, Settings click reopens
 # it, Settings selection closes it, Search click
-# reopens it, Search selection closes it, Run click
+# reopens it, Search selection closes it, Help click
+# reopens it, Help selection closes it, Run click
 # reopens it, Run selection closes it, Recent click
 # reopens it, Recent selection closes it, Start-pinned
-# click reopens it: opens=13 closes=13.
+# click reopens it: opens=14 closes=14.
+# Help fixture (used again by legs 281+): .chm topics
+# flat in guest Windows\Help, hh.exe marker fixture in
+# System32, per-exe launch-plan for hh.exe, seat
+# allowlist gains hh.exe.
+HLP="$ROOT/Windows/Help"
+mkdir -p "$HLP/SubFolder"
+cp "$SYS/rt-settings.exe" "$SYS/hh.exe"
+chmod +x "$SYS/hh.exe"
+for n in alpha beta delta gamma omega; do : > "$HLP/$n.chm"; done
+: > "$HLP/SubFolder/Inner.chm"
+: > "$HLP/readme.txt"
+ln -s "$TMP/outside.chm" "$HLP/Escape.chm"
+mkfifo "$HLP/Fifo.chm"
+: > "$HLP/Bad
+Name.chm"
+: > "$HLP/Back\\Slash.chm"
+: > "$HLP/$LONGNAME.chm"
+mkdir -p "$TMP/hh-state"
+"$NK" --state-dir "$TMP/hh-state" launch-plan hh.exe >/dev/null 2>&1
+cp "$TMP/hh-state/launch-plan.json" "$STATE/launch-plan-hh.exe.json"
+stop_seat
+start_seat "rt-settings.exe,rundll32.exe,hh.exe"
 rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
 out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
@@ -4133,6 +4157,7 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DOWNLOADS=1 RT_DOWNLOADS_INDEX=3 \
       RT_SETTINGS=1 RT_SETTINGS_INDEX=4 \
       RT_SEARCH=1 RT_SEARCH_QUERY=shared RT_SEARCH_INDEX=0 \
+      RT_HELP=1 RT_HELP_INDEX=4 \
       RT_RUN=1 RT_RUN_COMMAND='C:\Windows\System32\rt-settings.exe /runcombined' \
       RT_TRAY_CLOCK=23:59 \
       RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
@@ -4143,8 +4168,8 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_LX_CREATE_ROOT="$ROOT" \
       NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
-echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|run|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q 'opens=13 closes=13 intent=none intent_count=13' \
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|help|run|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=14 closes=14 intent=none intent_count=14' \
   && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
   && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
   && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
@@ -4157,6 +4182,7 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "downloads state=listed count=5 .*dwn_opens=1 .*selected='Shared'" \
   && echo "$out" | grep -q "settings state=listed count=5 .*cfg_opens=1 .*selected='sysdm'" \
   && echo "$out" | grep -q "search state=listed count=10 skipped=60 .*srch_opens=1 .*selected='Shared' selected_source='programs'" \
+  && echo "$out" | grep -q "help state=listed count=5 skipped=5 .*hlp_opens=1 .*selected='omega'" \
   && printf '%s\n' "$out" | grep -qF "run state=listed count=1 reason=none command='C:\\Windows\\System32\\rt-settings.exe /runcombined' clipped=1 run_opens=1" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
   && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
@@ -4171,14 +4197,15 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "status=launched downloads='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched settings='sysdm' .*exe=rundll32.exe .*exit_code=7" \
   && echo "$out" | grep -q "status=launched search='Shared' source='programs' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched help='omega' .*exe=hh.exe .*exit_code=7" \
   && printf '%s\n' "$out" | grep -q "status=launched run='C:.*rt-settings.exe' profile_args=1 .*exit_code=7" \
   && echo "$out" | grep -q 'torn=0' \
   && echo "$out" | grep -q 'restored_diff_px=0' \
   && echo "$out" | grep -q 'PASS start-menu scripted input'
-ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+run+trayclock intent_count=13 torn=0"
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+help+run+trayclock intent_count=14 torn=0"
 grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt" \
   && grep -q '^argv1=/runcombined$' "$MARKER"
-ok $? "combined final children search programs Shared + run command (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/run)"
+ok $? "combined final children search programs Shared + run command (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/help/run)"
 
 # 266 regressions after search legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
@@ -4199,8 +4226,8 @@ leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite ma
 # without it the shell cannot launch anything not already
 # a discovered shortcut. Absolute guest .exe path only,
 # forwarded as-is like a .lnk target; plan + allowlist
-# by basename, seat root confinement decides. HELP (item
-# 8) stays unwired; LOG OFF/SHUT DOWN never spawn.
+# by basename, seat root confinement decides. LOG
+# OFF/SHUT DOWN never spawn.
 
 # 267 list-run validation only: valid count=1, empty/
 # whitespace count=0, relative refused, argv shape exact,
@@ -4329,7 +4356,7 @@ prog --run-item 'C:\Windows\System32\rt-settings.exe'
 [ $rc = 5 ] && echo "$out" | grep -q 'status=denied-not-allowlisted .*exe=rt-settings.exe' && [ ! -f "$MARKER" ]
 ok $? "run-item denied-not-allowlisted rc=5 no spawn (seat default-deny)"
 stop_seat
-start_seat "rt-settings.exe,rundll32.exe"
+start_seat "rt-settings.exe,rundll32.exe,hh.exe"
 
 # 273+ RUN panel in the presenter: dwm_top queries the
 # real --list-run validation, the scripted RUN row click
@@ -4411,10 +4438,10 @@ ok $? "RT_RUN=2 refuses rc=1"
 
 # 279 without RT_RUN the RUN row keeps conf-mapped intent
 # behavior unchanged (item 9); HELP (item 8) unmapped
-# stays intent-only, unwired, spawns nothing
+# without RT_HELP stays intent-only, spawns nothing
 printf 'RUN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
 leg 9 0 'launched .*exit_code=7 reaped=1' "RUN conf-mapped intent unchanged without RT_RUN"
-leg 8 0 'intent-only.*reason=no-app-mapped' "HELP unmapped intent-only, unwired (run regression)"
+leg 8 0 'intent-only.*reason=no-app-mapped' "HELP unmapped intent-only without RT_HELP (run regression)"
 [ ! -f "$MARKER" ]; ok $? "HELP spawned nothing (no marker)"
 
 # 280 regressions after run legs: LOG OFF / SHUT DOWN
@@ -4424,6 +4451,273 @@ leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapp
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after run legs (no marker)"
 leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (run regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after run legs (no marker)"
+
+
+# 281+ Help items discovery: Help topics flat in guest
+# Windows\Help (*.chm, system source, no profile
+# source) discovered name-sorted, rendered as a HELP
+# submenu beside the Olive start menu when the HELP
+# row is clicked, selected row launches hh.exe with
+# the guest topic path C:\Windows\Help\<name>.chm as
+# one argv through launch-plan (hh.exe) + seat svc5
+# default-deny, no menu-apps.conf consulted, never a
+# direct exec of the .chm, never a host binary. LIMIT
+# exact: topics elsewhere and other formats are not
+# merged (no registry/association reader here), never
+# faked. Relevance: UE-V + NK arms + Wine Mono +
+# fences, one root/session/shell/profile; a real
+# Windows Start Menu Help entry opens Help topics,
+# and without it the shell cannot reach guest help
+# like Windows. Fixture created before leg 265.
+
+# 281 flat list exact name-sorted: symlink/non-regular/
+# control/backslash/long .chm excluded skipped=5
+# exact; subfolder .chm and readme.txt are system
+# structure, ignored not counted
+rm -f "$MARKER"
+out=$(RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-help 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "alpha
+beta
+delta
+gamma
+omega
+menu-launch status=help-listed count=5 skipped=5 spawned=0" ]
+ok $? "list-help flat exact name-sorted count=5 skipped=5 (symlink/non-regular/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-help spawned nothing (no marker)"
+
+# 282 fenced gates for hh.exe exact: no per-exe plan =
+# no-plan; malformed per-exe plan refuses whole; then
+# a recorded per-exe plan + seat allowlist without
+# hh.exe = denied-not-allowlisted. Nothing spawns.
+rm -f "$STATE/launch-plan-hh.exe.json"
+prog --help-item omega
+[ $rc = 3 ] && echo "$out" | grep -q "status=no-plan .*exe=hh.exe .*reason=plan-not-for-exe" && [ ! -f "$MARKER" ]
+ok $? "help-item omega no-plan (plan not for hh.exe) rc=3 no spawn"
+echo '{garbage' > "$STATE/launch-plan-hh.exe.json"
+prog --help-item omega
+[ $rc = 4 ] && echo "$out" | grep -q 'status=malformed-plan .*exe=hh.exe' && [ ! -f "$MARKER" ]
+ok $? "help-item omega malformed per-exe plan rc=4 no spawn"
+cp "$TMP/hh-state/launch-plan.json" "$STATE/launch-plan-hh.exe.json"
+stop_seat
+start_seat "rt-settings.exe,rundll32.exe"
+prog --help-item omega
+[ $rc = 5 ] && echo "$out" | grep -q "status=denied-not-allowlisted .*exe=hh.exe" && [ ! -f "$MARKER" ]
+ok $? "help-item omega denied-not-allowlisted (seat default-deny) rc=5 no spawn"
+stop_seat
+start_seat "rt-settings.exe,rundll32.exe,hh.exe"
+
+# 283 discovered omega launches hh.exe with exact guest
+# topic path argv, exit 7 reaped, no conf, never a
+# direct exec of the .chm
+prog --help-item omega
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched help='omega' profile_args=1 cwd_set=0 lnk_set=0 show=none .*exe=hh.exe .*exit_code=7 reaped=1"
+ok $? "help-item omega launched hh.exe profile_args=1 exit_code=7 reaped=1"
+[ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=unset
+argc=1
+argv1=C:\Windows\Help\omega.chm" ]
+ok $? "help-item omega child exact: argv C:\\Windows\\Help\\omega.chm (marker)"
+
+# 284 case + .chm suffix normalize; CLI args append
+# after the topic path exact
+prog --help-item 'OMEGA.CHM' -- @3
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched help='omega'" \
+  && grep -q '^argc=2$' "$MARKER" \
+  && grep -qF 'argv1=C:\Windows\Help\omega.chm' "$MARKER" \
+  && grep -q '^argv2=@3$' "$MARKER"
+ok $? "help-item OMEGA.CHM normalized, CLI @3 appended exact (marker)"
+
+# 285 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder
+# excluded, non-topic Help file not openable
+prog --help-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-help-item help='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown help item unknown-help-item rc=2 no spawn"
+prog --help-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-help-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator help name bad-help-name bad-component rc=2 no spawn"
+prog --help-item '../omega'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-help-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot help name bad-help-name escapes-root rc=2 no spawn"
+prog --help-item 'C:\omega'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-help-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive help name bad-help-name absolute rc=2 no spawn"
+prog --help-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-help-item help='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .chm help item unknown-help-item rc=2 no spawn (never followed)"
+prog --help-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-help-item help='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .chm help item unknown-help-item rc=2 no spawn (flat, not descended)"
+prog --help-item readme
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-help-item help='readme'" && [ ! -f "$MARKER" ]
+ok $? "non-topic readme.txt unknown-help-item rc=2 no spawn (not faked)"
+
+# 286 system source exact: bad/unset RT_PROFILE_USER
+# changes nothing (profile not consulted); no create
+# root refuses whole
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-help 2>&1); rc=$?
+echo "$out"
+out2=$(env -u RT_PROFILE_USER -u RT_LX_CREATE_ROOT ./menu-launch.sh --list-help 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=help-listed count=5 skipped=5' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=help-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER ignored (system source), no root help-refused rc=2"
+
+# 287 entry cap exact: 5 candidates + 257 = 262 > 256
+# refuses whole, no entries printed, never truncation
+i=1; while [ $i -le 257 ]; do : > "$HLP/Cap$i.chm"; i=$((i+1)); done
+out=$(RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-help 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=help-refused reason=too-many-entries limit=256 discovered=262 skipped=5 spawned=0" ]
+ok $? "help cap help-refused too-many-entries discovered=262 no entries rc=2"
+rm -f "$HLP"/Cap*.chm
+
+# 288+ HELP submenu in the presenter: dwm_top queries
+# the real --list-help discovery, the scripted HELP
+# row click opens the submenu (pixel-checked vs
+# submenu-suppressed compose, torn=0, opens=4/
+# closes=4 unchanged), scripted row selection
+# launches that exact entry via --help-item ->
+# fenced hh.exe path.
+hlpleg() { # $1 scripted rendered-row index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_HELP=1 RT_HELP_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER=mikal \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${HLP_ROOT-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'help|menu-launch|presenter|PASS|FAIL'
+}
+
+# 288 rendered omega row (index 4, name order)
+# launches exact; 5 entries all rendered on page 1
+hlpleg 4
+[ $rc = 0 ] && echo "$out" | grep -q "help state=listed count=5 skipped=5 .*index=4 page=1 pages=1 rendered=5 clipped=0 hlp_opens=1 hlp_px=[1-9][0-9]* hlp_diff_px=[1-9][0-9]* hlp_text_px=[1-9][0-9]* selected='omega'" \
+  && echo "$out" | grep -q "status=launched help='omega' profile_args=1 cwd_set=0 lnk_set=0 show=none .*exe=hh.exe .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "help submenu rendered count=5, HELP row opened it, omega row launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=unset
+argc=1
+argv1=C:\Windows\Help\omega.chm" ]
+ok $? "help omega row child exact: argv C:\\Windows\\Help\\omega.chm (marker)"
+
+# 289 first row is alpha (name order rendered), launches
+hlpleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "selected='alpha'" \
+  && grep -qF 'argv1=C:\Windows\Help\alpha.chm' "$MARKER"
+ok $? "help row 0 is alpha (name order), launched (marker)"
+
+# 290 empty discovery renders NO HELP submenu
+# (diff/text nonzero), spawns nothing
+HLP_ROOT="$TMP/empty-root" hlpleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "help state=listed count=0 .*rendered=0 .*hlp_diff_px=[1-9][0-9]* hlp_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'help_launch_skipped reason=help-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "help empty discovery renders NO HELP, launch_skipped, no spawn"
+
+# 291 refused discovery renders REFUSED + reason, no spawn
+HLP_ROOT= hlpleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "help state=refused count=0 .*reason=no-create-root .*hlp_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'help_launch_skipped reason=help-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "help refused discovery rendered no-create-root, no spawn"
+
+# 292 scripted index past the rendered rows spawns nothing
+hlpleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "help state=listed count=5 .*index=99 .*rendered=5 .*selected='none'" \
+  && echo "$out" | grep -q 'help_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "help index 99 out-of-range rendered rows, no spawn"
+
+# 293 paging: 12 entries, page follows scripted index
+# 11 (page 2, 2 rendered), last row launches exact
+for n in 06 07 08 09 10 11 12; do : > "$HLP/Hlp$n.chm"; done
+hlpleg 11
+[ $rc = 0 ] && echo "$out" | grep -q "help state=listed count=12 .*index=11 page=2 pages=2 rendered=2 .*selected='omega'" \
+  && grep -qF 'argv1=C:\Windows\Help\omega.chm' "$MARKER"
+ok $? "help paging page=2/2 rendered=2, index 11 omega launched (marker)"
+rm -f "$HLP"/Hlp*.chm
+
+# 294 long label clips on the row (counted) but
+# launches whole; name order puts it at row 0
+: > "$HLP/A Very Long Help Topic Name Here.chm"
+hlpleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=6 .*rendered=6 clipped=1 .*selected='A Very Long Help Topic Name Here'" \
+  && grep -qF 'argv1=C:\Windows\Help\A Very Long Help Topic Name Here.chm' "$MARKER"
+ok $? "help long label clipped=1 rendered, full name launched (marker)"
+rm -f "$HLP/A Very Long Help Topic Name Here.chm"
+
+# 295 quote/dollar name is one inert argv, never
+# shell-evaluated; name order puts it at row 4
+: > "$HLP/O'Brien \$(touch pwn).chm"
+hlpleg 4
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -qF "argv1=C:\\Windows\\Help\\O'Brien \$(touch pwn).chm" "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "help quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$HLP/O'Brien \$(touch pwn).chm"
+
+# 296 malformed discovery output renders REFUSED, no spawn
+out=$(RT_HELP=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'help|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "help state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'help_launch_skipped reason=help-refused spawned=0'
+ok $? "help malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 297 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$HLP/Cap$i.chm"; i=$((i+1)); done
+hlpleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "help state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'help_launch_skipped reason=help-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "help too-many-entries rendered REFUSED, no spawn"
+rm -f "$HLP"/Cap*.chm
+
+# 298 help mode without helper / bad flag refuses
+out=$(RT_HELP=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_HELP=1 without helper refuses rc=1"
+out=$(RT_HELP=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_HELP 2 not 1'
+ok $? "RT_HELP=2 refuses rc=1"
+
+# 299 without RT_HELP the HELP row keeps conf-mapped
+# intent behavior unchanged (item 8)
+printf 'HELP=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 8 0 'launched .*exit_code=7 reaped=1' "HELP conf-mapped intent unchanged without RT_HELP"
+
+# 300 regressions after help legs: LOG OFF / SHUT DOWN
+# intent-only despite mapping, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (help regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after help legs (no marker)"
+leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (help regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after help legs (no marker)"
 
 
 stop_seat

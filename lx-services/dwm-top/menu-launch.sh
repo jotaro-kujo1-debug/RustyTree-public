@@ -28,11 +28,13 @@
 #        menu-launch.sh --downloads-item '<name>' [-- args...]
 #        menu-launch.sh --list-settings
 #        menu-launch.sh --settings-item '<name>' [-- args...]
+#        menu-launch.sh --list-help
+#        menu-launch.sh --help-item '<name>' [-- args...]
 #        menu-launch.sh --list-search '<query>'
 #        menu-launch.sh --search-item '<query>' '<source>' '<name>' [-- args...]
 #        menu-launch.sh --list-run '<command>'
 #        menu-launch.sh --run-item '<command>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Search/Run
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Help/Search/Run
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -786,6 +788,70 @@
 # no shell). Without RT_SETTINGS=1 the SETTINGS row
 # keeps its conf-mapped intent behavior unchanged.
 #
+# Help discovery: relevance -- UE-V + NK arms + Wine
+# Mono + fences, one root/session/shell/profile; a
+# real Windows Start Menu Help entry opens Help
+# topics, and without it the shell cannot reach guest
+# help like Windows, so wiring Help discovery+render+
+# select through the same fenced path moves RustyTree
+# toward running Windows apps natively on Linux.
+#   --list-help prints one discovered entry per line
+#   (display name, topic basename minus .chm; flat),
+#   deterministic ASCII case-insensitive sort, then:
+#     menu-launch status=help-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and loads no topic.
+#   --help-item '<name>' launches that discovered
+#   topic exactly as the Windows .chm association
+#   does: exe hh.exe (the guest HTML Help executable)
+#   with argv "C:\Windows\Help\<name>.chm" (exact
+#   discovered casing, one argv field), through
+#   launch-plan (recorded for hh.exe) + seat svc5
+#   default-deny unchanged; CLI args append after the
+#   topic path (caller's exact argv, never invented
+#   here); no menu-apps.conf consulted, never a direct
+#   exec of the .chm, never a host binary. Name
+#   matching is ASCII case-insensitive, trailing .chm
+#   optional; a name carrying a path separator is
+#   bad-help-name.
+# Source, inside $RT_LX_CREATE_ROOT only (no root =
+# status=help-refused reason=no-create-root, exit 2),
+# single system source, no profile source (Help
+# topics are system-wide; $RT_PROFILE_USER is neither
+# needed nor consulted):
+#   Windows\Help\*.chm (flat)
+# LIMIT exact: only .chm files flat in Windows\Help
+# are discovered. Help topics elsewhere (app folders,
+# Windows\Help subfolders, other formats .hlp/.mht/
+# .url) are NOT merged -- this helper has no registry
+# or association reader beyond the hh.exe .chm shape
+# above, so they are neither listed nor faked.
+# Non-topic Help files and subfolders are system
+# structure, ignored and not counted; a .chm in a
+# subfolder is not discovered. Fail-closed exclusions
+# counted in skipped=M, never silent: symlinked .chm
+# never followed, non-regular .chm, control-char/
+# backslash names, display names over 100 bytes (the
+# guest topic path must fit the 120-byte seat argv
+# limit), a Help root resolving outside the create
+# root (counts once, contributes nothing); a missing
+# Help folder contributes nothing. More than 256
+# candidate topics refuses whole with no entries
+# printed (help-refused reason=too-many-entries),
+# never truncated. An empty/absolute/drive/dotdot/
+# control/separator name refuses
+# status=bad-help-name; a clean name with no
+# discovered entry (including an excluded topic or a
+# non-topic Help file) refuses
+# status=unknown-help-item; both exit 2, nothing
+# spawned.
+# Presenter submenu: dwm_top (RT_HELP=1) renders this
+# list in a HELP submenu panel beside the Olive start
+# menu when the HELP row is clicked (empty renders
+# NO HELP) and launches the selected row via
+# --help-item (fork/exec argv, no shell). Without
+# RT_HELP=1 the HELP row keeps its conf-mapped intent
+# behavior unchanged.
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
 # /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm.
@@ -872,8 +938,9 @@
 # recent, documents, pictures, music, videos, downloads
 # (each with its own merging/shadowing/order/exclusions;
 # skipped=M is the exact sum over all ten). LIMIT exact:
-# Settings .cpl applets are a system source, not profile
-# shortcuts, and are not merged into search; regular
+# Settings .cpl applets and Help .chm topics are system
+# sources, not profile shortcuts, and are not merged
+# into search; regular
 # files have no fenced association opener and stay
 # counted skipped by their source, never opened or
 # faked. No dedup across sources: the same name in two
@@ -913,8 +980,8 @@
 # Clicking the RUN row (menu item 9, second column fourth
 # row; menu two columns of six rows full, indices
 # unchanged) opens a RUN panel in the Programs/Documents/
-# Pictures/Music/Videos/Downloads/Settings/Search geometry
-# (all nine mutually exclusive) rendering the scripted
+# Pictures/Music/Videos/Downloads/Settings/Search/Help
+# geometry (all ten mutually exclusive) rendering the scripted
 # command text clipped over 26 chars with a '>' marker
 # counted, the full command still launches; empty renders
 # NO RUN COMMAND, refused/malformed renders REFUSED +
@@ -926,10 +993,11 @@
 # combine with every other mode (all selections launch; a
 # Run selection closes the menu, so the scripted Recent /
 # Start-pinned clicks reopen it first, and a Documents/
-# Pictures/Music/Videos/Downloads/Settings/Search
+# Pictures/Music/Videos/Downloads/Settings/Search/Help
 # selection reopens it for the Run click -- opens/closes
-# each +1 exactly per such reopen). HELP stays unwired.
-# LOG OFF/SHUT DOWN unchanged, never spawn.
+# each +1 exactly per such reopen; a Help selection
+# likewise reopens it for the Run click). LOG OFF/
+# SHUT DOWN unchanged, never spawn.
 #
 # Run command semantics exact, fail closed: the command is
 # tokenized with the same quoting rules as conf args above
@@ -1014,6 +1082,12 @@ walk_programs() {
         case "$name" in
           *.[Cc][Pp][Ll]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;;
         esac
+      elif [ "$DISC_KIND" = help ]; then
+        # Help: only a symlinked topic counts; other
+        # Help symlinks are system structure, ignored.
+        case "$name" in
+          *.[Cc][Hh][Mm]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;;
+        esac
       elif [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
         # Documents/Pictures/Music/Videos/Downloads: any symlink is an
         # unopenable entry, counted, never followed
@@ -1028,10 +1102,10 @@ walk_programs() {
       continue
     fi
     if [ -d "$p" ]; then
-      # Settings: System32 subfolders are system structure,
-      # ignored and not counted; a .cpl inside one is not
-      # discovered (flat, header limit).
-      if [ "$DISC_KIND" = settings ]; then continue; fi
+      # Settings/Help: System32/Help subfolders are system
+      # structure, ignored and not counted; a .cpl/.chm
+      # inside one is not discovered (flat, header limit).
+      if [ "$DISC_KIND" = settings ] || [ "$DISC_KIND" = help ]; then continue; fi
       # Desktop is flat: a subfolder is a folder icon (out
       # of scope), never descended, counted once in skipped.
       if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
@@ -1048,6 +1122,8 @@ walk_programs() {
         PROG_SKIPPED=$((PROG_SKIPPED+1))
       elif [ "$DISC_KIND" = settings ]; then
         case "$name" in *.[Cc][Pp][Ll]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
+      elif [ "$DISC_KIND" = help ]; then
+        case "$name" in *.[Cc][Hh][Mm]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
       else
         case "$name" in *.[Ll][Nn][Kk]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
       fi
@@ -1056,6 +1132,8 @@ walk_programs() {
     ext_ok=0
     if [ "$DISC_KIND" = settings ]; then
       case "$name" in *.[Cc][Pp][Ll]) ext_ok=1 ;; esac
+    elif [ "$DISC_KIND" = help ]; then
+      case "$name" in *.[Cc][Hh][Mm]) ext_ok=1 ;; esac
     else
       case "$name" in *.[Ll][Nn][Kk]) ext_ok=1 ;; esac
     fi
@@ -1081,6 +1159,14 @@ walk_programs() {
       # counted, never truncated to fit. The record's
       # guest field carries the exact applet filename.
       if [ "$(blen "$rel")" -gt 116 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+      guest=$name
+    elif [ "$DISC_KIND" = help ]; then
+      # Guest topic path C:\Windows\Help\<name>.chm is
+      # one seat argv field (<=120 bytes), so a display
+      # name over 100 is excluded counted, never
+      # truncated to fit. The record's guest field
+      # carries the exact topic filename.
+      if [ "$(blen "$rel")" -gt 100 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
       guest=$name
     else
       guest="$5\\$(printf '%s' "$2$name" | tr '/' '\\')"
@@ -1137,6 +1223,10 @@ discover_entries() {
     scan_programs_source \
       "$PROG_ROOT_P/Windows/System32" \
       'C:\Windows\System32' 1
+  elif [ "$DISC_KIND" = help ]; then
+    scan_programs_source \
+      "$PROG_ROOT_P/Windows/Help" \
+      'C:\Windows\Help' 1
   elif [ "${RT_PROFILE_USER+x}" = x ]; then
     u=$RT_PROFILE_USER
     bad_user=0
@@ -1198,8 +1288,8 @@ discover_entries() {
     scan_programs_source \
       "$PROG_ROOT_P/Users/Public/Desktop" \
       'C:\Users\Public\Desktop' 2
-  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ] || [ "$DISC_KIND" = settings ]; then
-    : # per-user/system only; no all-users/Public pinned/recent/documents/pictures/music/videos/downloads/settings source
+  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ] || [ "$DISC_KIND" = settings ] || [ "$DISC_KIND" = help ]; then
+    : # per-user/system only; no all-users/Public pinned/recent/documents/pictures/music/videos/downloads/settings/help source
   else
     scan_programs_source \
       "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
@@ -1261,7 +1351,7 @@ SEARCH_MODE=0
 RUN_SET=0
 RUN_COMMAND=""
 case "${1:-}" in
---list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads|--list-settings)
+--list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads|--list-settings|--list-help)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
   [ "$1" = --list-pinned ] && DISC_KIND=pinned
   [ "$1" = --list-start-pinned ] && DISC_KIND=start-pinned
@@ -1272,6 +1362,7 @@ case "${1:-}" in
   [ "$1" = --list-videos ] && DISC_KIND=videos
   [ "$1" = --list-downloads ] && DISC_KIND=downloads
   [ "$1" = --list-settings ] && DISC_KIND=settings
+  [ "$1" = --list-help ] && DISC_KIND=help
   if [ $# -ne 1 ]; then
     echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
   fi
@@ -1317,7 +1408,7 @@ case "${1:-}" in
   if [ -n "$SEARCH_ENTRIES" ]; then printf '%s' "$SEARCH_ENTRIES"; fi
   echo "menu-launch status=search-listed count=$SEARCH_COUNT skipped=$SEARCH_SKIPPED spawned=0"
   exit 0 ;;
---program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item|--settings-item|--search-item)
+--program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item|--settings-item|--help-item|--search-item)
   MODE=program
   [ "$1" = --desktop-item ] && DISC_KIND=desktop
   [ "$1" = --pinned-item ] && DISC_KIND=pinned
@@ -1329,6 +1420,7 @@ case "${1:-}" in
   [ "$1" = --videos-item ] && DISC_KIND=videos
   [ "$1" = --downloads-item ] && DISC_KIND=downloads
   [ "$1" = --settings-item ] && DISC_KIND=settings
+  [ "$1" = --help-item ] && DISC_KIND=help
   if [ "$1" = --search-item ]; then
     # --search-item '<query>' '<source>' '<name>' [-- args]
     # Query/source validated exact here; the name then goes
@@ -1376,6 +1468,8 @@ case "${1:-}" in
       echo "menu-launch status=downloads-refused reason=missing-downloads-name spawned=0"
     elif [ "$DISC_KIND" = settings ]; then
       echo "menu-launch status=settings-refused reason=missing-settings-name spawned=0"
+    elif [ "$DISC_KIND" = help ]; then
+      echo "menu-launch status=help-refused reason=missing-help-name spawned=0"
     else
       echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"
     fi
@@ -1392,6 +1486,8 @@ case "${1:-}" in
   PROG_REL=$(printf '%s' "$PROG_INPUT" | tr '\\' '/')
   if [ "$DISC_KIND" = settings ]; then
     case "$PROG_REL" in *.[Cc][Pp][Ll]) PROG_REL=${PROG_REL%????} ;; esac
+  elif [ "$DISC_KIND" = help ]; then
+    case "$PROG_REL" in *.[Cc][Hh][Mm]) PROG_REL=${PROG_REL%????} ;; esac
   else
     case "$PROG_REL" in *.[Ll][Nn][Kk]) PROG_REL=${PROG_REL%????} ;; esac
   fi
@@ -1411,8 +1507,8 @@ case "${1:-}" in
     esac
     if [ -z "$prog_bad" ]; then
       slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
-      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ] || [ "$DISC_KIND" = settings ]; then
-        # Flat: any separator is a path, not a desktop/pinned/recent/documents/pictures/music/videos/downloads/settings name.
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ] || [ "$DISC_KIND" = settings ] || [ "$DISC_KIND" = help ]; then
+        # Flat: any separator is a path, not a desktop/pinned/recent/documents/pictures/music/videos/downloads/settings/help name.
         [ "$slashes" -gt 0 ] && prog_bad=bad-component
       else
         [ "$slashes" -gt 4 ] && prog_bad=too-deep
@@ -1442,6 +1538,8 @@ case "${1:-}" in
       echo "menu-launch status=bad-downloads-name reason=$prog_bad spawned=0"
     elif [ "$DISC_KIND" = settings ]; then
       echo "menu-launch status=bad-settings-name reason=$prog_bad spawned=0"
+    elif [ "$DISC_KIND" = help ]; then
+      echo "menu-launch status=bad-help-name reason=$prog_bad spawned=0"
     else
       echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"
     fi
@@ -1484,6 +1582,8 @@ case "${1:-}" in
       echo "menu-launch status=unknown-downloads-item downloads='$PROG_REL' spawned=0"
     elif [ "$DISC_KIND" = settings ]; then
       echo "menu-launch status=unknown-settings-item settings='$PROG_REL' spawned=0"
+    elif [ "$DISC_KIND" = help ]; then
+      echo "menu-launch status=unknown-help-item help='$PROG_REL' spawned=0"
     else
       echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"
     fi
@@ -1524,6 +1624,9 @@ case "${1:-}" in
   elif [ "$DISC_KIND" = settings ]; then
     PROG_FIELD=" settings='$PROG_DISPLAY'"
     NORM=SETTINGS
+  elif [ "$DISC_KIND" = help ]; then
+    PROG_FIELD=" help='$PROG_DISPLAY'"
+    NORM=HELP
   else
     PROG_FIELD=" program='$PROG_DISPLAY'"
     NORM=PROGRAMS
@@ -1539,6 +1642,15 @@ case "${1:-}" in
 $EXE"
     PROFILE_N=2
     EXE=rundll32.exe
+  elif [ "$DISC_KIND" = help ]; then
+    # $EXE currently carries the exact discovered topic
+    # filename (record guest field). Windows .chm
+    # association shape (header): hh.exe with the guest
+    # topic path as one exact argv field, CLI args
+    # append after it in the shared path below.
+    PROFILE_ARGS="C:\\Windows\\Help\\$EXE"
+    PROFILE_N=1
+    EXE=hh.exe
   else
     PROFILE_ARGS=""; PROFILE_N=0
   fi
