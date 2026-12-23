@@ -40,7 +40,7 @@
 
 #define W 640
 #define H 480
-#define NFRAMES 258 /* writer publishes at ~2x refresh: mailbox must coalesce */
+#define NFRAMES 264 /* writer publishes at ~2x refresh: mailbox must coalesce */
 
 static unsigned shared_fb[W * H];   /* the memfd-shaped scan-out buffer */
 static atomic_uint seq;             /* seqlock: odd = writer inside */
@@ -383,6 +383,50 @@ static atomic_int writer_done;
  * Recent / Start-pinned clicks reopen it first, and a
  * Documents/Pictures/Music/Videos selection reopens it for
  * the Downloads click -- opens/closes each +1 exactly per such
+ * reopen). LOG OFF/SHUT DOWN unchanged.
+ *
+ * Settings submenu (RT_SETTINGS=1, helper required):
+ * relevance -- UE-V + NK arms + Wine Mono + fences,
+ * one root/session/shell/profile; a real Windows Start
+ * Menu Settings entry opens Control Panel applets, and
+ * without it the shell cannot reach system settings
+ * like Windows. The presenter queries real Settings
+ * discovery (helper --list-settings, fork/exec, no
+ * shell; flat .cpl applets in the guest
+ * Windows\System32 only -- registry-registered CPLs
+ * and namespace .exe items are not merged, no registry
+ * reader here, never faked) before the present loop.
+ * Clicking the SETTINGS row (menu item 6, first row of
+ * the second column; the menu is two columns of six
+ * rows, both columns full) opens a SETTINGS submenu
+ * panel beside the Olive start menu in the same
+ * geometry as the Programs/Documents/Pictures/Music/
+ * Videos/Downloads submenus (all seven mutually
+ * exclusive; Start-pinned and Recent geometry never
+ * move), 10 rows per page, page follows the scripted
+ * RT_SETTINGS_INDEX, names over 26 chars clip with a
+ * '>' marker counted, the full name still launches.
+ * Clicking a rendered row records that exact entry
+ * and, after the loop, launches it via helper
+ * --settings-item '<name>' (fork/exec argv, quotes/
+ * $() inert) through the fenced rundll32.exe
+ * shell32.dll,Control_RunDLL <applet>.cpl argv +
+ * launch-plan/seat svc5 default-deny path, never a
+ * direct exec of the .cpl. Empty discovery renders
+ * NO SETTINGS; refused/malformed renders REFUSED +
+ * reason; either, or a scripted index with no rendered
+ * row, selects nothing and spawns nothing. Without
+ * RT_SETTINGS=1 the SETTINGS row keeps its conf-mapped
+ * intent behavior unchanged. May combine with
+ * RT_MENU_PROGRAMS=1, RT_DESKTOP_ICONS=1,
+ * RT_TASKBAR_PINNED=1, RT_START_PINNED=1, RT_RECENT=1,
+ * RT_DOCUMENTS=1, RT_PICTURES=1, RT_MUSIC=1,
+ * RT_VIDEOS=1, and RT_DOWNLOADS=1 (all selections
+ * launch; a Settings selection closes the menu, so the
+ * scripted Recent / Start-pinned clicks reopen it
+ * first, and a Documents/Pictures/Music/Videos/
+ * Downloads selection reopens it for the Settings
+ * click -- opens/closes each +1 exactly per such
  * reopen). LOG OFF/SHUT DOWN unchanged.
  *
  * Taskbar tray clock (always drawn): relevance -- UE-V +
@@ -833,6 +877,50 @@ static int dwn_clipped(void)
     return n;
 }
 
+/* Settings submenu state: filled from helper
+ * --list-settings before the writer thread starts,
+ * read-only afterwards. Same panel geometry as the
+ * Programs/Documents/Pictures/Music/Videos/Downloads
+ * submenus (SUB_*), mutually exclusive with all six;
+ * helper order is name-sorted, rows render in that
+ * exact order, never re-sorted. */
+static int cfg_mode = 0;
+static int cfg_state = 0; /* 0 listed, 1 refused */
+static char cfg_entries[PROG_MAX][161];
+static int cfg_count = 0, cfg_skipped = 0;
+static char cfg_reason[64] = "";
+static int script_cfg_index = 0;
+static atomic_int cfg_open;
+static int cfg_opens = 0, intent_cfg = -1;
+static unsigned char gen_cfg[NFRAMES + 1];
+
+static int cfg_page(void)
+{
+    if (cfg_state == 0 && script_cfg_index < cfg_count)
+        return script_cfg_index / SUB_ROWS;
+    return 0;
+}
+static int cfg_pages(void)
+{
+    return cfg_count ? (cfg_count + SUB_ROWS - 1) / SUB_ROWS : 1;
+}
+static int cfg_rendered(void)
+{
+    int left;
+    if (cfg_state != 0)
+        return 0;
+    left = cfg_count - cfg_page() * SUB_ROWS;
+    return left > SUB_ROWS ? SUB_ROWS : (left > 0 ? left : 0);
+}
+static int cfg_clipped(void)
+{
+    int n = 0, base = cfg_page() * SUB_ROWS;
+    for (int i = 0; i < cfg_rendered(); i++)
+        if ((int)strlen(cfg_entries[base + i]) > SUB_CLIP)
+            n++;
+    return n;
+}
+
 /* Tray clock state: override parsed in main before the
  * writer starts; the writer samples per published frame
  * and records the label per seq for the tear check. */
@@ -933,7 +1021,8 @@ static void set_menu(int open)
            atomic_store(&pic_open, 0);
            atomic_store(&mus_open, 0);
            atomic_store(&vid_open, 0);
-           atomic_store(&dwn_open, 0); }
+           atomic_store(&dwn_open, 0);
+           atomic_store(&cfg_open, 0); }
 }
 static int icon_at(int x, int y)
 {
@@ -1087,6 +1176,22 @@ static int shell_pointer(int x, int y)
             }
             return 0;
         }
+        if (atomic_load(&cfg_open) &&
+            in_rect(x, y, SUB_X, SUB_Y, SUB_W, SUB_H)) {
+            /* Rendered SETTINGS row selects that exact
+             * discovered entry; empty/refused/blank rows
+             * select nothing, spawn nothing, submenu
+             * stays open for Esc/outside. */
+            int row = (y - SUB_Y - SUB_HEADER) / SUB_ROW_H;
+            int idx = cfg_page() * SUB_ROWS + row;
+            if (y >= SUB_Y + SUB_HEADER && row < cfg_rendered() &&
+                idx < cfg_count) {
+                intent_cfg = idx; intent_count++;
+                set_menu(0);
+                return 2;
+            }
+            return 0;
+        }
         if (atomic_load(&submenu_open) &&
             in_rect(x, y, SUB_X, SUB_Y, SUB_W, SUB_H)) {
             /* Rendered row selects that exact discovered entry;
@@ -1111,6 +1216,7 @@ static int shell_pointer(int x, int y)
                 atomic_store(&mus_open, 0);
                 atomic_store(&vid_open, 0);
                 atomic_store(&dwn_open, 0);
+                atomic_store(&cfg_open, 0);
                 submenu_opens++;
             }
             return 3;
@@ -1123,6 +1229,7 @@ static int shell_pointer(int x, int y)
                 atomic_store(&mus_open, 0);
                 atomic_store(&vid_open, 0);
                 atomic_store(&dwn_open, 0);
+                atomic_store(&cfg_open, 0);
                 doc_opens++;
             }
             return 3;
@@ -1135,6 +1242,7 @@ static int shell_pointer(int x, int y)
                 atomic_store(&mus_open, 0);
                 atomic_store(&vid_open, 0);
                 atomic_store(&dwn_open, 0);
+                atomic_store(&cfg_open, 0);
                 pic_opens++;
             }
             return 3;
@@ -1147,6 +1255,7 @@ static int shell_pointer(int x, int y)
                 atomic_store(&pic_open, 0);
                 atomic_store(&vid_open, 0);
                 atomic_store(&dwn_open, 0);
+                atomic_store(&cfg_open, 0);
                 mus_opens++;
             }
             return 3;
@@ -1159,6 +1268,7 @@ static int shell_pointer(int x, int y)
                 atomic_store(&pic_open, 0);
                 atomic_store(&mus_open, 0);
                 atomic_store(&dwn_open, 0);
+                atomic_store(&cfg_open, 0);
                 vid_opens++;
             }
             return 3;
@@ -1171,7 +1281,21 @@ static int shell_pointer(int x, int y)
                 atomic_store(&pic_open, 0);
                 atomic_store(&mus_open, 0);
                 atomic_store(&vid_open, 0);
+                atomic_store(&cfg_open, 0);
                 dwn_opens++;
+            }
+            return 3;
+        }
+        if (it == 6 && cfg_mode) { /* SETTINGS opens submenu */
+            if (!atomic_load(&cfg_open)) {
+                atomic_store(&cfg_open, 1);
+                atomic_store(&submenu_open, 0); /* mutually exclusive */
+                atomic_store(&doc_open, 0);
+                atomic_store(&pic_open, 0);
+                atomic_store(&mus_open, 0);
+                atomic_store(&vid_open, 0);
+                atomic_store(&dwn_open, 0);
+                cfg_opens++;
             }
             return 3;
         }
@@ -1315,6 +1439,7 @@ static void draw_label_clip(unsigned *fb, int x, int y, const char *t,
 static void compose(unsigned *fb, unsigned s, int menu, int submenu,
                     int docsubmenu, int picsubmenu, int mussubmenu,
                     int vidsubmenu, int dwnsubmenu,
+                    int cfgsubmenu,
                     int suppress,
                     const char *clock_label)
 {
@@ -1657,6 +1782,43 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
             }
         }
     }
+    if (menu && cfgsubmenu) { /* Settings submenu, dark Olive,
+                               * Programs-submenu geometry */
+        rect(fb, SUB_X, SUB_Y, SUB_W, SUB_H, 0x35451f);
+        rect(fb, SUB_X, SUB_Y, SUB_W, SUB_HEADER, 0x3f5526);
+        rect(fb, SUB_X, SUB_Y, SUB_W, 2, 0x6b7c3f);
+        rect(fb, SUB_X, SUB_Y + SUB_H - 2, SUB_W, 2, 0x6b7c3f);
+        rect(fb, SUB_X + SUB_W - 2, SUB_Y, 2, SUB_H, 0x6b7c3f);
+        draw_label(fb, SUB_X + 12, SUB_Y + 11, "SETTINGS",
+                   0xd8e6c0);
+        if (cfg_state != 0) {
+            draw_label(fb, SUB_X + 12, SUB_Y + SUB_HEADER + 8,
+                       "REFUSED", 0xd8e6c0);
+            draw_label_clip(fb, SUB_X + 12,
+                            SUB_Y + SUB_HEADER + SUB_ROW_H + 8,
+                            cfg_reason, SUB_CLIP, 0xd8e6c0);
+        } else if (cfg_count == 0) {
+            draw_label(fb, SUB_X + 12, SUB_Y + SUB_HEADER + 8,
+                       "NO SETTINGS", 0xd8e6c0);
+        } else {
+            int base = cfg_page() * SUB_ROWS;
+            for (int i = 0; i < cfg_rendered(); i++) {
+                int ry = SUB_Y + SUB_HEADER + i * SUB_ROW_H;
+                if (i & 1)
+                    rect(fb, SUB_X, ry, SUB_W, SUB_ROW_H, 0x2e3a1e);
+                draw_label_clip(fb, SUB_X + 12, ry + 8,
+                                cfg_entries[base + i], SUB_CLIP,
+                                0xd8e6c0);
+            }
+            if (cfg_pages() > 1) {
+                char pg[32];
+                snprintf(pg, sizeof pg, "PAGE %d/%d",
+                         cfg_page() + 1, cfg_pages());
+                draw_label(fb, SUB_X + 12, SUB_Y + SUB_H - 16, pg,
+                           0xd8e6c0);
+            }
+        }
+    }
     rect(fb, 0, H - 40, W, 40, 0x6b7c3f);    /* Luna Olive taskbar */
     rect(fb, 0, H - 40, 90, 40, 0x4a8f2a);   /* green start */
     if (pin_mode && !(suppress & SUPPRESS_PIN)) {
@@ -1754,7 +1916,7 @@ static void *writer(void *arg)
                       }
                   } else if (desk_mode || pin_mode || sp_mode || rec_mode ||
                            doc_mode || pic_mode || mus_mode ||
-                           vid_mode || dwn_mode)
+                           vid_mode || dwn_mode || cfg_mode)
                       shell_pointer(630, 200); /* close: desktop/pinned next, outside RECENT panel */
                   else
                       shell_pointer(
@@ -1984,8 +2146,44 @@ static void *writer(void *arg)
                       }
                   }
                   break;
-        case 256: if (rec_mode) {
-                      /* A Documents/Pictures/Music/Videos/Downloads selection
+        /* Settings submenu stays open frames 256-260
+         * (like Downloads 250-254) so the presenter
+         * mailbox cannot coalesce every cfg-open frame
+         * away before the pixel check samples one. */
+        case 256: if (cfg_mode) {
+                      /* A Documents/Pictures/Music/Videos/Downloads selection just
+                       * closed the menu; reopen it so the
+                       * SETTINGS row click below is a menu-open
+                       * click, exactly as without them. SETTINGS
+                       * is item 6: second column, first row. */
+                      if (!atomic_load(&menu_open))
+                          shell_pointer(45, H - 20);
+                      shell_pointer(MENU_X + MENU_W / 2 + 40,
+                                    MENU_Y + 40 + 10);
+                  }
+                  break;
+        case 261: if (cfg_mode) {
+                      /* Click the rendered row for the scripted
+                       * index; empty/refused click its label
+                       * row, out-of-range clicks below the
+                       * rendered rows: neither selects nor
+                       * spawns. A selected row closes the
+                       * menu. */
+                      if (cfg_state == 0 && cfg_count > 0 &&
+                          script_cfg_index >= cfg_count)
+                          shell_pointer(SUB_X + 40, SUB_Y + SUB_H - 8);
+                      else {
+                          int row = (cfg_state == 0 && cfg_count > 0)
+                                        ? script_cfg_index % SUB_ROWS
+                                        : 0;
+                          shell_pointer(SUB_X + 40,
+                                        SUB_Y + SUB_HEADER +
+                                            row * SUB_ROW_H + 10);
+                      }
+                  }
+                  break;
+        case 262: if (rec_mode) {
+                      /* A Documents/Pictures/Music/Videos/Downloads/Settings selection
                        * just closed the menu; reopen it so
                        * the Recent click below is a menu-open
                        * click, exactly as without them. */
@@ -2012,8 +2210,8 @@ static void *writer(void *arg)
                                         REC_Y + REC_HEADER + 12);
                   }
                   break;
-        case 257: if (sp_mode) {
-                      /* A Documents/Pictures/Music/Videos/Downloads/Recent selection
+        case 263: if (sp_mode) {
+                      /* A Documents/Pictures/Music/Videos/Downloads/Settings/Recent selection
                        * closed the menu; reopen it so the
                        * Start-pinned
                        * click below is a menu-open click,
@@ -2039,7 +2237,7 @@ static void *writer(void *arg)
                                         SP_Y + SP_HEADER + 12);
                   }
                   break;
-        case 258: shell_key(27); break;
+        case 264: shell_key(27); break;
         }
         gen_menu[s] = (unsigned char)atomic_load(&menu_open);
         gen_submenu[s] = (unsigned char)atomic_load(&submenu_open);
@@ -2048,13 +2246,14 @@ static void *writer(void *arg)
         gen_mus[s] = (unsigned char)atomic_load(&mus_open);
         gen_vid[s] = (unsigned char)atomic_load(&vid_open);
         gen_dwn[s] = (unsigned char)atomic_load(&dwn_open);
+        gen_cfg[s] = (unsigned char)atomic_load(&cfg_open);
         /* sample the tray clock for this exact seq; the
          * presenter recomposes this recorded label */
         sample_clock(gen_clock[s], sizeof gen_clock[s],
                      &gen_clock_hour[s], &gen_clock_min[s]);
         compose(back, s, gen_menu[s], gen_submenu[s], gen_doc[s],
-                gen_pic[s], gen_mus[s], gen_vid[s], gen_dwn[s], 0,
-                gen_clock[s]);
+                gen_pic[s], gen_mus[s], gen_vid[s], gen_dwn[s],
+                gen_cfg[s], 0, gen_clock[s]);
         atomic_fetch_add_explicit(&seq, 1, memory_order_acq_rel); /* odd */
         memcpy(shared_fb, back, sizeof shared_fb);
         atomic_fetch_add_explicit(&seq, 1, memory_order_release); /* even */
@@ -2102,7 +2301,8 @@ static int64_t now_ns(void)
 /* Query real discovery: fork/exec helper --list-programs /
  * --list-desktop / --list-pinned / --list-start-pinned /
  * --list-recent / --list-documents / --list-pictures /
- * --list-music / --list-videos / --list-downloads
+ * --list-music / --list-videos / --list-downloads /
+ * --list-settings
  * (no shell), parse exact
  * status line. Any
  * malformation is a refused list (rendered REFUSED
@@ -2188,7 +2388,8 @@ static void load_list(const char *helper, const char *flag,
                           strcmp(kind, "pictures") == 0 ||
                           strcmp(kind, "music") == 0 ||
                           strcmp(kind, "videos") == 0 ||
-                          strcmp(kind, "downloads") == 0) &&
+                          strcmp(kind, "downloads") == 0 ||
+                          strcmp(kind, "settings") == 0) &&
                          ch == '/'))
                         return;
                 }
@@ -2561,6 +2762,33 @@ int main(int argc, char **argv)
                   &dwn_state, dwn_reason);
     }
 
+    const char *ecfg = getenv("RT_SETTINGS");
+    if (ecfg) {
+        if (strcmp(ecfg, "1") != 0) {
+            fprintf(stderr, "RT_SETTINGS %s not 1\n", ecfg);
+            return 1;
+        }
+        if (!helper || !*helper) {
+            fprintf(stderr, "RT_SETTINGS=1 but "
+                            "RT_MENU_LAUNCH_HELPER unset; refusing\n");
+            return 1;
+        }
+        cfg_mode = 1;
+        const char *eidx = getenv("RT_SETTINGS_INDEX");
+        if (eidx) {
+            char *end = NULL;
+            long v = strtol(eidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_SETTINGS_INDEX %s bad\n", eidx);
+                return 1;
+            }
+            script_cfg_index = (int)v;
+        }
+        load_list(helper, "--list-settings", "settings",
+                  cfg_entries, &cfg_count, &cfg_skipped,
+                  &cfg_state, cfg_reason);
+    }
+
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
         perror("pthread_create");
@@ -2581,6 +2809,7 @@ int main(int argc, char **argv)
     long mus_px = -1, mus_diff_px = -1, mus_text_px = -1;
     long vid_px = -1, vid_diff_px = -1, vid_text_px = -1;
     long dwn_px = -1, dwn_diff_px = -1, dwn_text_px = -1;
+    long cfg_px = -1, cfg_diff_px = -1, cfg_text_px = -1;
     long rec_restored_diff_px = -1;
     long clock_px = -1, clock_diff_px = -1, clock_text_px = -1;
     unsigned last_gen = 0;
@@ -2615,7 +2844,8 @@ int main(int argc, char **argv)
         /* tear check: presented pixels must be exactly one published seq */
         compose(expect, gen, gen_menu[gen], gen_submenu[gen],
                 gen_doc[gen], gen_pic[gen], gen_mus[gen],
-                gen_vid[gen], gen_dwn[gen], 0, gen_clock[gen]);
+                gen_vid[gen], gen_dwn[gen], gen_cfg[gen], 0,
+                gen_clock[gen]);
         if (checksum(front) != checksum(expect))
             torn++;
         if (gen == NFRAMES && clock_px < 0) {
@@ -2625,8 +2855,8 @@ int main(int argc, char **argv)
             static unsigned noclock[W * H];
             compose(noclock, gen, gen_menu[gen],
                     gen_submenu[gen], gen_doc[gen], gen_pic[gen],
-                    gen_mus[gen], gen_vid[gen], gen_dwn[gen], 0,
-                    NULL);
+                    gen_mus[gen], gen_vid[gen], gen_dwn[gen],
+                    gen_cfg[gen], 0, NULL);
             clock_px = clock_diff_px = clock_text_px = 0;
             for (int j = H - 40; j < H; j++)
                 for (int i = TRAY_X; i < W; i++) {
@@ -2644,7 +2874,8 @@ int main(int argc, char **argv)
             /* submenu panel non-black, distinct from same seq
              * menu-only, entry/label text pixels in row area */
             static unsigned nosub[W * H];
-            compose(nosub, gen, 1, 0, 0, 0, 0, 0, 0, 0, gen_clock[gen]);
+            compose(nosub, gen, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+                    gen_clock[gen]);
             submenu_px = submenu_diff_px = entry_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -2663,7 +2894,8 @@ int main(int argc, char **argv)
              * from the same seq with icons suppressed; empty
              * discovery must diff exactly 0 */
             static unsigned noicon[W * H];
-            compose(noicon, gen, 0, 0, 0, 0, 0, 0, 0, SUPPRESS_DESK,
+            compose(noicon, gen, 0, 0, 0, 0, 0, 0, 0, 0,
+                    SUPPRESS_DESK,
                     gen_clock[gen]);
             icon_px = icon_diff_px = icon_text_px = 0;
             for (int j = 0; j < H - 40; j++)
@@ -2683,7 +2915,8 @@ int main(int argc, char **argv)
              * the same seq with pinned suppressed; empty
              * discovery must diff exactly 0 */
             static unsigned nopin[W * H];
-            compose(nopin, gen, 0, 0, 0, 0, 0, 0, 0, SUPPRESS_PIN,
+            compose(nopin, gen, 0, 0, 0, 0, 0, 0, 0, 0,
+                    SUPPRESS_PIN,
                     gen_clock[gen]);
             pinned_px = pinned_diff_px = pinned_text_px = 0;
             for (int j = H - 40; j < H; j++)
@@ -2704,7 +2937,8 @@ int main(int argc, char **argv)
             static unsigned nosp[W * H];
             compose(nosp, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], gen_pic[gen], gen_mus[gen],
-                    gen_vid[gen], gen_dwn[gen], SUPPRESS_SP,
+                    gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
+                    SUPPRESS_SP,
                     gen_clock[gen]);
             sp_px = sp_diff_px = sp_text_px = 0;
             for (int j = SP_Y; j < SP_Y + SP_H; j++)
@@ -2726,7 +2960,8 @@ int main(int argc, char **argv)
             static unsigned norec[W * H];
             compose(norec, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], gen_pic[gen], gen_mus[gen],
-                    gen_vid[gen], gen_dwn[gen], SUPPRESS_REC,
+                    gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
+                    SUPPRESS_REC,
                     gen_clock[gen]);
             rec_px = rec_diff_px = rec_text_px = 0;
             for (int j = REC_Y; j < REC_Y + REC_H; j++)
@@ -2748,7 +2983,7 @@ int main(int argc, char **argv)
             static unsigned nodoc[W * H];
             compose(nodoc, gen, gen_menu[gen], gen_submenu[gen],
                     0, gen_pic[gen], gen_mus[gen],
-                    gen_vid[gen], gen_dwn[gen], 0,
+                    gen_vid[gen], gen_dwn[gen], gen_cfg[gen], 0,
                     gen_clock[gen]);
             doc_px = doc_diff_px = doc_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
@@ -2773,7 +3008,7 @@ int main(int argc, char **argv)
             static unsigned nopic[W * H];
             compose(nopic, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], 0, gen_mus[gen],
-                    gen_vid[gen], gen_dwn[gen], 0,
+                    gen_vid[gen], gen_dwn[gen], gen_cfg[gen], 0,
                     gen_clock[gen]);
             pic_px = pic_diff_px = pic_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
@@ -2798,7 +3033,7 @@ int main(int argc, char **argv)
             static unsigned nomus[W * H];
             compose(nomus, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], gen_pic[gen], 0,
-                    gen_vid[gen], gen_dwn[gen], 0,
+                    gen_vid[gen], gen_dwn[gen], gen_cfg[gen], 0,
                     gen_clock[gen]);
             mus_px = mus_diff_px = mus_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
@@ -2823,8 +3058,8 @@ int main(int argc, char **argv)
             static unsigned novid[W * H];
             compose(novid, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], gen_pic[gen],
-                    gen_mus[gen], 0, gen_dwn[gen], 0,
-                    gen_clock[gen]);
+                    gen_mus[gen], 0, gen_dwn[gen], gen_cfg[gen],
+                    0, gen_clock[gen]);
             vid_px = vid_diff_px = vid_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -2848,8 +3083,8 @@ int main(int argc, char **argv)
             static unsigned nodwn[W * H];
             compose(nodwn, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], gen_pic[gen],
-                    gen_mus[gen], gen_vid[gen], 0, 0,
-                    gen_clock[gen]);
+                    gen_mus[gen], gen_vid[gen], 0, gen_cfg[gen],
+                    0, gen_clock[gen]);
             dwn_px = dwn_diff_px = dwn_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -2865,10 +3100,36 @@ int main(int argc, char **argv)
                     }
                 }
         }
+        if (cfg_mode && cfg_px < 0 && gen_cfg[gen]) {
+            /* SETTINGS submenu (rows / NO SETTINGS /
+             * REFUSED) distinct from the same seq with
+             * the submenu suppressed; empty renders
+             * NO SETTINGS, so its diff is nonzero too */
+            static unsigned nocfg[W * H];
+            compose(nocfg, gen, gen_menu[gen], gen_submenu[gen],
+                    gen_doc[gen], gen_pic[gen],
+                    gen_mus[gen], gen_vid[gen], gen_dwn[gen], 0,
+                    0, gen_clock[gen]);
+            cfg_px = cfg_diff_px = cfg_text_px = 0;
+            for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
+                for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
+                    if (front[j * W + i] != nocfg[j * W + i]) {
+                        cfg_diff_px++;
+                        if (front[j * W + i])
+                            cfg_px++;
+                        if (j >= SUB_Y + SUB_HEADER &&
+                            j < SUB_Y + SUB_HEADER +
+                                    SUB_ROWS * SUB_ROW_H &&
+                            front[j * W + i] == 0xd8e6c0)
+                            cfg_text_px++;
+                    }
+                }
+        }
         if (gen_menu[gen] && menu_px < 0) {
             /* menu region non-black + distinct from same seq closed */
             static unsigned closed[W * H];
-            compose(closed, gen, 0, 0, 0, 0, 0, 0, 0, 0, gen_clock[gen]);
+            compose(closed, gen, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    gen_clock[gen]);
             menu_px = menu_diff_px = 0;
             for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
                 for (int i = MENU_X; i < MENU_X + MENU_W; i++) {
@@ -2879,7 +3140,8 @@ int main(int argc, char **argv)
         }
         if (!gen_menu[gen] && gen > 253 && restored_diff_px < 0) {
             static unsigned closed[W * H];
-            compose(closed, gen, 0, 0, 0, 0, 0, 0, 0, 0, gen_clock[gen]);
+            compose(closed, gen, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    gen_clock[gen]);
             restored_diff_px = 0;
             for (int j = MENU_Y; j < H; j++)
                 for (int i = MENU_X;
@@ -2887,7 +3149,8 @@ int main(int argc, char **argv)
                                    : MENU_X + MENU_W +
                                          ((prog_mode || doc_mode ||
                                            pic_mode || mus_mode ||
-                                           vid_mode || dwn_mode)
+                                           vid_mode || dwn_mode ||
+                                           cfg_mode)
                                               ? SUB_W : 0));
                      i++)
                     if (front[j * W + i] != closed[j * W + i])
@@ -3061,6 +3324,17 @@ int main(int argc, char **argv)
                dwn_rendered(), dwn_clipped(), dwn_opens,
                dwn_px, dwn_diff_px, dwn_text_px,
                intent_dwn >= 0 ? dwn_entries[intent_dwn] : "none");
+    if (cfg_mode)
+        printf("settings state=%s count=%d skipped=%d reason=%s "
+               "index=%d page=%d pages=%d rendered=%d clipped=%d "
+               "cfg_opens=%d cfg_px=%ld cfg_diff_px=%ld "
+               "cfg_text_px=%ld selected='%s'\n",
+               cfg_state ? "refused" : "listed", cfg_count,
+               cfg_skipped, cfg_state ? cfg_reason : "none",
+               script_cfg_index, cfg_page() + 1, cfg_pages(),
+               cfg_rendered(), cfg_clipped(), cfg_opens,
+               cfg_px, cfg_diff_px, cfg_text_px,
+               intent_cfg >= 0 ? cfg_entries[intent_cfg] : "none");
     printf("trayclock state=%s source=%s label='%s' hour24=%d "
            "minute=%d tray_clicks=%d clock_px=%ld "
            "clock_diff_px=%ld clock_text_px=%ld\n",
@@ -3072,7 +3346,7 @@ int main(int argc, char **argv)
     int menu_ok;
     if (prog_mode || desk_mode || pin_mode || sp_mode ||
         rec_mode || doc_mode || pic_mode || mus_mode ||
-        vid_mode || dwn_mode) {
+        vid_mode || dwn_mode || cfg_mode) {
         int want_prog = prog_mode && prog_state == 0 &&
                         prog_count > 0 &&
                         script_prog_index < prog_count;
@@ -3103,23 +3377,31 @@ int main(int argc, char **argv)
         int want_dwn = dwn_mode && dwn_state == 0 &&
                        dwn_count > 0 &&
                        script_dwn_index < dwn_count;
+        int want_cfg = cfg_mode && cfg_state == 0 &&
+                       cfg_count > 0 &&
+                       script_cfg_index < cfg_count;
         /* A selection closes the menu and the next scripted
          * menu-open click reopens it: +1 open/close exactly
          * per such reopen (Documents->Pictures/Music/Videos/
-         * Downloads/Recent/Start-pinned, Pictures->Music/Videos/
-         * Downloads/Recent/Start-pinned, Music->Videos/Downloads/
-         * Recent/Start-pinned, Videos->Downloads/Recent/
-         * Start-pinned, Downloads->Recent/Start-pinned,
+         * Downloads/Settings/Recent/Start-pinned,
+         * Pictures->Music/Videos/Downloads/Settings/Recent/
+         * Start-pinned, Music->Videos/Downloads/Settings/
+         * Recent/Start-pinned, Videos->Downloads/Settings/
+         * Recent/Start-pinned, Downloads->Settings/Recent/
+         * Start-pinned, Settings->Recent/Start-pinned,
          * Recent->Start-pinned) */
         int extra_oc =
             ((want_doc && (pic_mode || mus_mode || vid_mode ||
-                           dwn_mode || rec_mode || sp_mode)) ? 1 : 0) +
-            ((want_pic && (mus_mode || vid_mode || dwn_mode ||
-                           rec_mode || sp_mode)) ? 1 : 0) +
-            ((want_mus && (vid_mode || dwn_mode || rec_mode ||
+                           dwn_mode || cfg_mode || rec_mode ||
                            sp_mode)) ? 1 : 0) +
-            ((want_vid && (dwn_mode || rec_mode || sp_mode)) ? 1 : 0) +
-            ((want_dwn && (rec_mode || sp_mode)) ? 1 : 0) +
+            ((want_pic && (mus_mode || vid_mode || dwn_mode ||
+                           cfg_mode || rec_mode || sp_mode)) ? 1 : 0) +
+            ((want_mus && (vid_mode || dwn_mode || cfg_mode ||
+                           rec_mode || sp_mode)) ? 1 : 0) +
+            ((want_vid && (dwn_mode || cfg_mode || rec_mode ||
+                           sp_mode)) ? 1 : 0) +
+            ((want_dwn && (cfg_mode || rec_mode || sp_mode)) ? 1 : 0) +
+            ((want_cfg && (rec_mode || sp_mode)) ? 1 : 0) +
             ((want_rec && sp_mode) ? 1 : 0);
         menu_ok = opens == 4 + extra_oc &&
                   closes == 4 + extra_oc && oob_rejected == 1 &&
@@ -3130,7 +3412,8 @@ int main(int argc, char **argv)
                   !atomic_load(&pic_open) &&
                   !atomic_load(&mus_open) &&
                   !atomic_load(&vid_open) &&
-                  !atomic_load(&dwn_open) && intent_item == -1 &&
+                  !atomic_load(&dwn_open) &&
+                  !atomic_load(&cfg_open) && intent_item == -1 &&
                   intent_count == (want_prog ? 1 : 0) +
                                       (want_desk ? 1 : 0) +
                                       (want_pin ? 1 : 0) +
@@ -3140,7 +3423,8 @@ int main(int argc, char **argv)
                                       (want_pic ? 1 : 0) +
                                       (want_mus ? 1 : 0) +
                                       (want_vid ? 1 : 0) +
-                                      (want_dwn ? 1 : 0) &&
+                                      (want_dwn ? 1 : 0) +
+                                      (want_cfg ? 1 : 0) &&
                   intent_prog == (want_prog ? script_prog_index : -1) &&
                   intent_desk == (want_desk ? script_desk_index : -1) &&
                   intent_pin == (want_pin ? script_pin_index : -1) &&
@@ -3151,6 +3435,7 @@ int main(int argc, char **argv)
                   intent_mus == (want_mus ? script_mus_index : -1) &&
                   intent_vid == (want_vid ? script_vid_index : -1) &&
                   intent_dwn == (want_dwn ? script_dwn_index : -1) &&
+                  intent_cfg == (want_cfg ? script_cfg_index : -1) &&
                   pin_blocked ==
                       (pin_mode && pin_rendered() > 0 ? 1 : 0);
         if (prog_mode)
@@ -3214,6 +3499,13 @@ int main(int argc, char **argv)
             menu_ok = menu_ok && dwn_opens == 1 &&
                       dwn_px > 50000 && dwn_diff_px > 50000 &&
                       dwn_text_px > 0;
+        }
+        if (cfg_mode) {
+            /* empty renders NO SETTINGS: diff/text
+             * nonzero, submenu opened exactly once */
+            menu_ok = menu_ok && cfg_opens == 1 &&
+                      cfg_px > 50000 && cfg_diff_px > 50000 &&
+                      cfg_text_px > 0;
         }
         if (rec_mode) {
             /* empty renders NO RECENT: diff/text nonzero,
@@ -3551,9 +3843,39 @@ int main(int argc, char **argv)
             launch_ok = launch_ok && helper_rc == expect;
         }
     }
+    if (cfg_mode && intent_cfg < 0) {
+        printf("menu-launch settings_launch_skipped reason=%s "
+               "spawned=0\n",
+               cfg_state ? "settings-refused"
+                         : (cfg_count == 0 ? "settings-empty"
+                                           : "index-out-of-range"));
+    } else if (cfg_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--settings-item",
+                      cfg_entries[intent_cfg], (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "settings='%s'\n",
+                   helper_rc, expect, cfg_entries[intent_cfg]);
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
     if (!prog_mode && !desk_mode && !pin_mode && !sp_mode &&
         !rec_mode && !doc_mode && !pic_mode && !mus_mode &&
-        !vid_mode && !dwn_mode &&
+        !vid_mode && !dwn_mode && !cfg_mode &&
         helper && *helper) {
         const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
         if (!eexpect || intent_item < 0) {

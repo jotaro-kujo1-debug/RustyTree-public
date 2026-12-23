@@ -26,7 +26,9 @@
 #        menu-launch.sh --videos-item '<name>' [-- args...]
 #        menu-launch.sh --list-downloads
 #        menu-launch.sh --downloads-item '<name>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads
+#        menu-launch.sh --list-settings
+#        menu-launch.sh --settings-item '<name>' [-- args...]
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -712,9 +714,88 @@
 # selected row via --downloads-item (fork/exec argv,
 # no shell).
 #
+# Settings discovery: relevance -- UE-V + NK arms +
+# Wine Mono + fences, one root/session/shell/profile; a
+# real Windows Start Menu Settings entry opens Control
+# Panel applets, and without it the shell cannot reach
+# system settings like Windows, so wiring Settings
+# discovery+render+select through the same fenced path
+# moves RustyTree toward running Windows apps natively
+# on Linux.
+#   --list-settings prints one discovered entry per
+#   line (display name, applet basename minus .cpl;
+#   flat), deterministic ASCII case-insensitive sort,
+#   then:
+#     menu-launch status=settings-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and loads no applet.
+#   --settings-item '<name>' launches that discovered
+#   applet exactly as Windows does (Microsoft Learn,
+#   rundll32 Control Panel commands): exe rundll32.exe
+#   with argv "shell32.dll,Control_RunDLL" then the
+#   applet filename "<name>.cpl" (exact discovered
+#   casing), through launch-plan (recorded for
+#   rundll32.exe) + seat svc5 default-deny unchanged;
+#   CLI args append after the applet filename (e.g. an
+#   "@1" applet index / tab selector, caller's exact
+#   argv, never invented here); no menu-apps.conf
+#   consulted, never a direct exec of the .cpl. Name
+#   matching is ASCII case-insensitive, trailing .cpl
+#   optional; a name carrying a path separator is
+#   bad-settings-name.
+# Source, inside $RT_LX_CREATE_ROOT only (no root =
+# status=settings-refused reason=no-create-root, exit
+# 2), single system source, no profile source (Control
+# Panel applets are system-wide; $RT_PROFILE_USER is
+# neither needed nor consulted):
+#   Windows\System32\*.cpl (flat)
+# LIMIT exact: only .cpl files flat in System32 are
+# discovered. Applets registered only in the registry
+# (HKLM/HKCU Software\Microsoft\Windows\
+# CurrentVersion\Control Panel\CPLs, per Microsoft
+# Learn) or as Control Panel namespace .exe items are
+# NOT merged -- this helper has no registry reader, so
+# they are neither listed nor faked. Non-applet
+# System32 files (.exe/.dll/...) and subfolders are
+# system structure, ignored and not counted; a .cpl
+# in a subfolder is not discovered. Fail-closed
+# exclusions counted in skipped=M, never silent:
+# symlinked .cpl never followed, non-regular .cpl,
+# control-char/backslash names, display names over
+# 116 bytes (applet filename must fit the 120-byte
+# seat argv limit), a System32 root resolving outside
+# the create root (counts once, contributes nothing);
+# a missing System32 contributes nothing. More than
+# 256 candidate applets refuses whole with no entries
+# printed (settings-refused
+# reason=too-many-entries), never truncated. An
+# empty/absolute/drive/dotdot/control/separator name
+# refuses status=bad-settings-name; a clean name with
+# no discovered entry (including an excluded applet
+# or a non-applet System32 file) refuses
+# status=unknown-settings-item; both exit 2, nothing
+# spawned.
+# Presenter submenu: dwm_top (RT_SETTINGS=1) renders
+# this list in a SETTINGS submenu panel beside the
+# Olive start menu when the SETTINGS row is clicked
+# (empty renders NO SETTINGS) and launches the
+# selected row via --settings-item (fork/exec argv,
+# no shell). Without RT_SETTINGS=1 the SETTINGS row
+# keeps its conf-mapped intent behavior unchanged.
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
-# /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
+# /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm.
+# One state dir holds one primary plan, but a shell launches
+# more than one exe (e.g. a shortcut target and rundll32.exe
+# for Settings): when the primary plan is recorded for a
+# different exe (or none is recorded) and a per-exe plan
+# $RT_STATE_DIR/launch-plan-<exe>.json exists (record with
+# `nk-stack launch-plan <exe>` in a scratch state dir, then
+# copy its launch-plan.json to that name), that plan is
+# validated and used instead, same fail-closed rules. A
+# malformed primary plan still refuses whole (never falls
+# back past it), and an explicit $RT_LAUNCH_PLAN is exact,
+# no fallback:
 # a menu launch requires a plan recorded FOR this exe by
 # `nk-stack launch-plan <exe>` and validated by nk-stack
 # (launch --dry-run; malformed = refuse). No plan / other-exe plan
@@ -776,7 +857,13 @@ walk_programs() {
     if [ -L "$p" ]; then
       # Symlinked .lnk / directory: never followed out of (or
       # within) the root; counted, never silent.
-      if [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
+      if [ "$DISC_KIND" = settings ]; then
+        # Settings: only a symlinked applet counts; other
+        # System32 symlinks are system structure, ignored.
+        case "$name" in
+          *.[Cc][Pp][Ll]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;;
+        esac
+      elif [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
         # Documents/Pictures/Music/Videos/Downloads: any symlink is an
         # unopenable entry, counted, never followed
         # (header limit).
@@ -790,6 +877,10 @@ walk_programs() {
       continue
     fi
     if [ -d "$p" ]; then
+      # Settings: System32 subfolders are system structure,
+      # ignored and not counted; a .cpl inside one is not
+      # discovered (flat, header limit).
+      if [ "$DISC_KIND" = settings ]; then continue; fi
       # Desktop is flat: a subfolder is a folder icon (out
       # of scope), never descended, counted once in skipped.
       if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
@@ -804,22 +895,28 @@ walk_programs() {
     if [ ! -f "$p" ]; then
       if [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
         PROG_SKIPPED=$((PROG_SKIPPED+1))
+      elif [ "$DISC_KIND" = settings ]; then
+        case "$name" in *.[Cc][Pp][Ll]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
       else
         case "$name" in *.[Ll][Nn][Kk]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
       fi
       continue
     fi
-    case "$name" in
-      *.[Ll][Nn][Kk]) ;;
-      *)
+    ext_ok=0
+    if [ "$DISC_KIND" = settings ]; then
+      case "$name" in *.[Cc][Pp][Ll]) ext_ok=1 ;; esac
+    else
+      case "$name" in *.[Ll][Nn][Kk]) ext_ok=1 ;; esac
+    fi
+    if [ "$ext_ok" = 0 ]; then
         # Documents/Pictures/Music/Videos/Downloads: a regular
         # document/picture/music/video/downloaded file has no fenced association
         # opener yet; counted in skipped, never opened
         # or faked (header limit). Other kinds ignore
         # non-shortcut files as before.
         { [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; } && PROG_SKIPPED=$((PROG_SKIPPED+1))
-        continue ;;
-    esac
+        continue
+    fi
     base=${name%????}
     rel=$2$base
     if [ -z "$base" ] || has_control "$rel"; then
@@ -827,8 +924,17 @@ walk_programs() {
     fi
     case "$rel" in *\\*) PROG_SKIPPED=$((PROG_SKIPPED+1)); continue ;; esac
     if [ "$(blen "$rel")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
-    guest="$5\\$(printf '%s' "$2$name" | tr '/' '\\')"
-    if [ "$(blen "$guest")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+    if [ "$DISC_KIND" = settings ]; then
+      # Applet filename is one seat argv field (<=120
+      # bytes), so a display name over 116 is excluded
+      # counted, never truncated to fit. The record's
+      # guest field carries the exact applet filename.
+      if [ "$(blen "$rel")" -gt 116 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+      guest=$name
+    else
+      guest="$5\\$(printf '%s' "$2$name" | tr '/' '\\')"
+      if [ "$(blen "$guest")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+    fi
     # Recent order is .lnk mtime descending (header); an
     # unreadable/non-numeric mtime excludes the entry
     # counted in skipped, never a guessed position.
@@ -867,7 +973,11 @@ discover_entries() {
   if [ -z "$PROG_ROOT_P" ]; then
     echo "menu-launch status=$DISC_KIND-refused reason=no-create-root spawned=0"; exit 2
   fi
-  if [ "${RT_PROFILE_USER+x}" = x ]; then
+  if [ "$DISC_KIND" = settings ]; then
+    scan_programs_source \
+      "$PROG_ROOT_P/Windows/System32" \
+      'C:\Windows\System32' 1
+  elif [ "${RT_PROFILE_USER+x}" = x ]; then
     u=$RT_PROFILE_USER
     bad_user=0
     if [ -z "$u" ] || [ "$(blen "$u")" -gt 64 ] || has_control "$u"; then bad_user=1; fi
@@ -928,8 +1038,8 @@ discover_entries() {
     scan_programs_source \
       "$PROG_ROOT_P/Users/Public/Desktop" \
       'C:\Users\Public\Desktop' 2
-  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
-    : # per-user only; no all-users/Public pinned/recent/documents/pictures/music/videos/downloads source
+  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ] || [ "$DISC_KIND" = settings ]; then
+    : # per-user/system only; no all-users/Public pinned/recent/documents/pictures/music/videos/downloads/settings source
   else
     scan_programs_source \
       "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
@@ -965,7 +1075,7 @@ discover_entries() {
 MODE=item
 PROG_FIELD=""
 case "${1:-}" in
---list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads)
+--list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads|--list-settings)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
   [ "$1" = --list-pinned ] && DISC_KIND=pinned
   [ "$1" = --list-start-pinned ] && DISC_KIND=start-pinned
@@ -975,6 +1085,7 @@ case "${1:-}" in
   [ "$1" = --list-music ] && DISC_KIND=music
   [ "$1" = --list-videos ] && DISC_KIND=videos
   [ "$1" = --list-downloads ] && DISC_KIND=downloads
+  [ "$1" = --list-settings ] && DISC_KIND=settings
   if [ $# -ne 1 ]; then
     echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
   fi
@@ -982,7 +1093,7 @@ case "${1:-}" in
   if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
   echo "menu-launch status=$DISC_KIND-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
   exit 0 ;;
---program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item)
+--program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item|--settings-item)
   MODE=program
   [ "$1" = --desktop-item ] && DISC_KIND=desktop
   [ "$1" = --pinned-item ] && DISC_KIND=pinned
@@ -993,6 +1104,7 @@ case "${1:-}" in
   [ "$1" = --music-item ] && DISC_KIND=music
   [ "$1" = --videos-item ] && DISC_KIND=videos
   [ "$1" = --downloads-item ] && DISC_KIND=downloads
+  [ "$1" = --settings-item ] && DISC_KIND=settings
   if [ $# -lt 2 ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=desktop-refused reason=missing-desktop-name spawned=0"
@@ -1012,6 +1124,8 @@ case "${1:-}" in
       echo "menu-launch status=videos-refused reason=missing-videos-name spawned=0"
     elif [ "$DISC_KIND" = downloads ]; then
       echo "menu-launch status=downloads-refused reason=missing-downloads-name spawned=0"
+    elif [ "$DISC_KIND" = settings ]; then
+      echo "menu-launch status=settings-refused reason=missing-settings-name spawned=0"
     else
       echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"
     fi
@@ -1026,7 +1140,11 @@ case "${1:-}" in
   # Remaining "$@" are child args, appended after the
   # shortcut arguments by the shared launch path below.
   PROG_REL=$(printf '%s' "$PROG_INPUT" | tr '\\' '/')
-  case "$PROG_REL" in *.[Ll][Nn][Kk]) PROG_REL=${PROG_REL%????} ;; esac
+  if [ "$DISC_KIND" = settings ]; then
+    case "$PROG_REL" in *.[Cc][Pp][Ll]) PROG_REL=${PROG_REL%????} ;; esac
+  else
+    case "$PROG_REL" in *.[Ll][Nn][Kk]) PROG_REL=${PROG_REL%????} ;; esac
+  fi
   prog_bad=""
   if has_control "$PROG_INPUT"; then prog_bad=control-char
   elif [ -z "$PROG_REL" ]; then prog_bad=empty
@@ -1043,8 +1161,8 @@ case "${1:-}" in
     esac
     if [ -z "$prog_bad" ]; then
       slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
-      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
-        # Flat: any separator is a path, not a desktop/pinned/recent/documents/pictures/music/videos/downloads name.
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ] || [ "$DISC_KIND" = settings ]; then
+        # Flat: any separator is a path, not a desktop/pinned/recent/documents/pictures/music/videos/downloads/settings name.
         [ "$slashes" -gt 0 ] && prog_bad=bad-component
       else
         [ "$slashes" -gt 4 ] && prog_bad=too-deep
@@ -1070,6 +1188,8 @@ case "${1:-}" in
       echo "menu-launch status=bad-videos-name reason=$prog_bad spawned=0"
     elif [ "$DISC_KIND" = downloads ]; then
       echo "menu-launch status=bad-downloads-name reason=$prog_bad spawned=0"
+    elif [ "$DISC_KIND" = settings ]; then
+      echo "menu-launch status=bad-settings-name reason=$prog_bad spawned=0"
     else
       echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"
     fi
@@ -1098,6 +1218,8 @@ case "${1:-}" in
       echo "menu-launch status=unknown-videos-item videos='$PROG_REL' spawned=0"
     elif [ "$DISC_KIND" = downloads ]; then
       echo "menu-launch status=unknown-downloads-item downloads='$PROG_REL' spawned=0"
+    elif [ "$DISC_KIND" = settings ]; then
+      echo "menu-launch status=unknown-settings-item settings='$PROG_REL' spawned=0"
     else
       echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"
     fi
@@ -1132,11 +1254,27 @@ case "${1:-}" in
   elif [ "$DISC_KIND" = downloads ]; then
     PROG_FIELD=" downloads='$PROG_DISPLAY'"
     NORM=DOWNLOADS
+  elif [ "$DISC_KIND" = settings ]; then
+    PROG_FIELD=" settings='$PROG_DISPLAY'"
+    NORM=SETTINGS
   else
     PROG_FIELD=" program='$PROG_DISPLAY'"
     NORM=PROGRAMS
   fi
-  PROFILE_ARGS=""; PROFILE_N=0; RAW_CWD=""
+  RAW_CWD=""
+  if [ "$DISC_KIND" = settings ]; then
+    # $EXE currently carries the exact discovered applet
+    # filename (record guest field). Windows launch shape
+    # (header): rundll32.exe shell32.dll,Control_RunDLL
+    # <applet>.cpl -- two exact argv fields, CLI args
+    # append after them in the shared path below.
+    PROFILE_ARGS="shell32.dll,Control_RunDLL
+$EXE"
+    PROFILE_N=2
+    EXE=rundll32.exe
+  else
+    PROFILE_ARGS=""; PROFILE_N=0
+  fi
   ;;
 *)
   LABEL=${1:-}
@@ -1496,6 +1634,8 @@ fi
 [ -n "$NK_STACK" ] || {
   echo "menu-launch status=no-validator item='$NORM' exe=$EXE plan=$PLAN spawned=0"; exit 4; }
 
+PLAN_TRIED_PER_EXE=0
+while :; do
 REPORT=$("$NK_STACK" launch "$EXE" --dry-run --plan "$PLAN" 2>&1)
 rc=$?
 if [ $rc -ne 0 ]; then
@@ -1505,14 +1645,25 @@ if [ $rc -ne 0 ]; then
 fi
 case "$REPORT" in
   *"launch-plan: applies to "*)
-    ;;
+    break ;;
   *"launch-plan: recorded for "*|*"launch-plan: none recorded"*)
+    # Per-exe fallback (header): primary plan is for a
+    # different exe; a launch-plan-<exe>.json in the state
+    # dir is validated the same way. Explicit plan exact.
+    if [ "$PLAN_TRIED_PER_EXE" = 0 ] && [ -z "${RT_LAUNCH_PLAN:-}" ] \
+       && [ -n "${RT_STATE_DIR:-}" ] \
+       && [ -f "$RT_STATE_DIR/launch-plan-$EXE.json" ]; then
+      PLAN_TRIED_PER_EXE=1
+      PLAN=$RT_STATE_DIR/launch-plan-$EXE.json
+      continue
+    fi
     echo "menu-launch status=no-plan item='$NORM' exe=$EXE plan=$PLAN reason=plan-not-for-exe spawned=0"
     exit 3 ;;
   *)
     echo "menu-launch status=malformed-plan item='$NORM' exe=$EXE plan=$PLAN reason=unrecognized-validator-report spawned=0"
     exit 4 ;;
 esac
+done
 # Shim tags from the validated plan, forwarded into the seat
 # child env. nk-stack --print-env emits shell-quoted
 # export KEY='VAL' lines; parse them, never eval. A line that is

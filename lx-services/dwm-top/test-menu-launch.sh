@@ -3571,17 +3571,290 @@ echo "$out"
 [ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
 ok $? "RT_DOWNLOADS=1 without helper refuses rc=1"
 
-# 225 combined Programs + Desktop + taskbar pinned +
+
+# 227+ Settings items discovery: Control Panel applets
+# flat in guest Windows\System32 (*.cpl, system source,
+# no profile source) discovered name-sorted, rendered
+# as a SETTINGS submenu beside the Olive start menu
+# when the SETTINGS row is clicked, selected row
+# launches rundll32.exe shell32.dll,Control_RunDLL
+# <applet>.cpl through launch-plan (rundll32.exe) +
+# seat svc5 default-deny, no menu-apps.conf consulted,
+# never a direct exec of the .cpl. LIMIT exact:
+# registry-registered CPLs (HKLM/HKCU ...\Control
+# Panel\CPLs) and namespace .exe items are not merged
+# (no registry reader here), never faked. Relevance:
+# UE-V + NK arms + Wine Mono + fences, one root/
+# session/shell/profile; a real Windows Start Menu
+# Settings entry opens Control Panel applets, and
+# without it the shell cannot reach system settings
+# like Windows.
+SYS="$ROOT/Windows/System32"
+cp "$SYS/rt-settings.exe" "$SYS/rundll32.exe"
+chmod +x "$SYS/rundll32.exe"
+mkdir -p "$SYS/SubFolder"
+for n in appwiz desk main ncpa sysdm; do : > "$SYS/$n.cpl"; done
+: > "$SYS/SubFolder/Inner.cpl"
+: > "$SYS/shell32.dll"
+: > "$SYS/control.exe"
+ln -s "$TMP/outside.cpl" "$SYS/Escape.cpl"
+mkfifo "$SYS/Fifo.cpl"
+: > "$SYS/Bad
+Name.cpl"
+: > "$SYS/Back\\Slash.cpl"
+: > "$SYS/$LONGNAME.cpl"
+
+# 227 flat list exact name-sorted: symlink/non-regular/
+# control/backslash/long .cpl excluded skipped=5 exact;
+# subfolder .cpl, shell32.dll, control.exe and the .exe
+# fixtures are system structure, ignored not counted
+rm -f "$MARKER"
+out=$(RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-settings 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "appwiz
+desk
+main
+ncpa
+sysdm
+menu-launch status=settings-listed count=5 skipped=5 spawned=0" ]
+ok $? "list-settings flat exact name-sorted count=5 skipped=5 (symlink/non-regular/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-settings spawned nothing (no marker)"
+
+# 228 fenced gates for rundll32.exe exact: primary plan
+# is for rt-settings.exe and no per-exe plan yet =
+# no-plan; malformed per-exe plan refuses whole; then a
+# recorded per-exe plan + seat allowlist without
+# rundll32.exe = denied-not-allowlisted. Nothing spawns.
+rm -f "$STATE/launch-plan-rundll32.exe.json"
+prog --settings-item sysdm
+[ $rc = 3 ] && echo "$out" | grep -q "status=no-plan .*exe=rundll32.exe .*reason=plan-not-for-exe" && [ ! -f "$MARKER" ]
+ok $? "settings-item sysdm no-plan (plan not for rundll32.exe) rc=3 no spawn"
+echo '{garbage' > "$STATE/launch-plan-rundll32.exe.json"
+prog --settings-item sysdm
+[ $rc = 4 ] && echo "$out" | grep -q 'status=malformed-plan .*exe=rundll32.exe' && [ ! -f "$MARKER" ]
+ok $? "settings-item sysdm malformed per-exe plan rc=4 no spawn"
+mkdir -p "$TMP/rundll-state"
+"$NK" --state-dir "$TMP/rundll-state" launch-plan rundll32.exe >/dev/null 2>&1
+cp "$TMP/rundll-state/launch-plan.json" "$STATE/launch-plan-rundll32.exe.json"
+prog --settings-item sysdm
+[ $rc = 5 ] && echo "$out" | grep -q "status=denied-not-allowlisted .*exe=rundll32.exe" && [ ! -f "$MARKER" ]
+ok $? "settings-item sysdm denied-not-allowlisted (seat default-deny) rc=5 no spawn"
+stop_seat
+start_seat "rt-settings.exe,rundll32.exe"
+
+# 229 discovered sysdm launches rundll32.exe with exact
+# Control_RunDLL argv, exit 7 reaped, no conf, never a
+# direct exec of the .cpl
+prog --settings-item sysdm
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched settings='sysdm' profile_args=2 cwd_set=0 lnk_set=0 show=none .*exe=rundll32.exe .*exit_code=7 reaped=1"
+ok $? "settings-item sysdm launched rundll32.exe profile_args=2 exit_code=7 reaped=1"
+[ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=unset
+argc=2
+argv1=shell32.dll,Control_RunDLL
+argv2=sysdm.cpl" ]
+ok $? "settings-item sysdm child exact: argv shell32.dll,Control_RunDLL + sysdm.cpl (marker)"
+
+# 230 case + .cpl suffix normalize; CLI args append
+# after the applet filename exact
+prog --settings-item 'SYSDM.CPL' -- @3
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched settings='sysdm'" \
+  && grep -q '^argc=3$' "$MARKER" \
+  && grep -q '^argv2=sysdm.cpl$' "$MARKER" \
+  && grep -q '^argv3=@3$' "$MARKER"
+ok $? "settings-item SYSDM.CPL normalized, CLI @3 appended exact (marker)"
+
+# 231 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder
+# excluded, non-applet System32 files not openable
+prog --settings-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-settings-item settings='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown settings item unknown-settings-item rc=2 no spawn"
+prog --settings-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-settings-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator settings name bad-settings-name bad-component rc=2 no spawn"
+prog --settings-item '../sysdm'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-settings-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot settings name bad-settings-name escapes-root rc=2 no spawn"
+prog --settings-item 'C:\sysdm'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-settings-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive settings name bad-settings-name absolute rc=2 no spawn"
+prog --settings-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-settings-item settings='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .cpl settings item unknown-settings-item rc=2 no spawn (never followed)"
+prog --settings-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-settings-item settings='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .cpl settings item unknown-settings-item rc=2 no spawn (flat, not descended)"
+prog --settings-item shell32
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-settings-item settings='shell32'" && [ ! -f "$MARKER" ]
+ok $? "non-applet shell32.dll unknown-settings-item rc=2 no spawn (not faked)"
+
+# 232 system source exact: bad/unset RT_PROFILE_USER
+# changes nothing (profile not consulted); no create
+# root refuses whole
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-settings 2>&1); rc=$?
+echo "$out"
+out2=$(env -u RT_PROFILE_USER -u RT_LX_CREATE_ROOT ./menu-launch.sh --list-settings 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=settings-listed count=5 skipped=5' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=settings-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER ignored (system source), no root settings-refused rc=2"
+
+# 233 entry cap exact: 5 candidates + 257 = 262 > 256
+# refuses whole, no entries printed, never truncation
+i=1; while [ $i -le 257 ]; do : > "$SYS/Cap$i.cpl"; i=$((i+1)); done
+out=$(RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-settings 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=settings-refused reason=too-many-entries limit=256 discovered=262 skipped=5 spawned=0" ]
+ok $? "settings cap settings-refused too-many-entries discovered=262 no entries rc=2"
+rm -f "$SYS"/Cap*.cpl
+
+# 234+ SETTINGS submenu in the presenter: dwm_top
+# queries the real --list-settings discovery, the
+# scripted SETTINGS row click opens the submenu
+# (pixel-checked vs submenu-suppressed compose,
+# torn=0, opens=4/closes=4 unchanged), scripted row
+# selection launches that exact entry via
+# --settings-item -> fenced rundll32 path.
+cfgleg() { # $1 scripted rendered-row index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_SETTINGS=1 RT_SETTINGS_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER=mikal \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${CFG_ROOT-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'settings|menu-launch|presenter|PASS|FAIL'
+}
+
+# 234 rendered sysdm row (index 4, name order) launches
+# exact; 5 entries all rendered on page 1
+cfgleg 4
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=listed count=5 skipped=5 .*index=4 page=1 pages=1 rendered=5 clipped=0 cfg_opens=1 cfg_px=[1-9][0-9]* cfg_diff_px=[1-9][0-9]* cfg_text_px=[1-9][0-9]* selected='sysdm'" \
+  && echo "$out" | grep -q "status=launched settings='sysdm' profile_args=2 cwd_set=0 lnk_set=0 show=none .*exe=rundll32.exe .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "settings submenu rendered count=5, SETTINGS row opened it, sysdm row launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+cwd=$ROOT_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=unset
+argc=2
+argv1=shell32.dll,Control_RunDLL
+argv2=sysdm.cpl" ]
+ok $? "settings sysdm row child exact: argv shell32.dll,Control_RunDLL + sysdm.cpl (marker)"
+
+# 235 first row is appwiz (name order rendered), launches
+cfgleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "selected='appwiz'" \
+  && grep -q '^argv2=appwiz.cpl$' "$MARKER"
+ok $? "settings row 0 is appwiz (name order), launched (marker)"
+
+# 236 empty discovery renders NO SETTINGS submenu
+# (diff/text nonzero), spawns nothing
+CFG_ROOT="$TMP/empty-root" cfgleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=listed count=0 .*rendered=0 .*cfg_diff_px=[1-9][0-9]* cfg_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'settings_launch_skipped reason=settings-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "settings empty discovery renders NO SETTINGS, launch_skipped, no spawn"
+
+# 237 refused discovery renders REFUSED + reason, no spawn
+CFG_ROOT= cfgleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=refused count=0 .*reason=no-create-root .*cfg_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'settings_launch_skipped reason=settings-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "settings refused discovery rendered no-create-root, no spawn"
+
+# 238 scripted index past the rendered rows spawns nothing
+cfgleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=listed count=5 .*index=99 .*rendered=5 .*selected='none'" \
+  && echo "$out" | grep -q 'settings_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "settings index 99 out-of-range rendered rows, no spawn"
+
+# 239 paging: 12 entries, page follows scripted index
+# 11 (page 2, 2 rendered), last row launches exact
+for n in 06 07 08 09 10 11 12; do : > "$SYS/Cfg$n.cpl"; done
+cfgleg 11
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=listed count=12 .*index=11 page=2 pages=2 rendered=2 .*selected='sysdm'" \
+  && grep -q '^argv2=sysdm.cpl$' "$MARKER"
+ok $? "settings paging page=2/2 rendered=2, index 11 sysdm launched (marker)"
+rm -f "$SYS"/Cfg*.cpl
+
+# 240 long label clips on the row (counted) but launches
+# whole; name order puts it at row 0
+: > "$SYS/A Very Long Settings Name Here.cpl"
+cfgleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=6 .*rendered=6 clipped=1 .*selected='A Very Long Settings Name Here'" \
+  && grep -qF 'argv2=A Very Long Settings Name Here.cpl' "$MARKER"
+ok $? "settings long label clipped=1 rendered, full name launched (marker)"
+rm -f "$SYS/A Very Long Settings Name Here.cpl"
+
+# 241 quote/dollar name is one inert argv, never
+# shell-evaluated; name order puts it at row 4
+: > "$SYS/O'Brien \$(touch pwn).cpl"
+cfgleg 4
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -qF "argv2=O'Brien \$(touch pwn).cpl" "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "settings quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$SYS/O'Brien \$(touch pwn).cpl"
+
+# 242 malformed discovery output renders REFUSED, no spawn
+out=$(RT_SETTINGS=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'settings|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'settings_launch_skipped reason=settings-refused spawned=0'
+ok $? "settings malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 243 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$SYS/Cap$i.cpl"; i=$((i+1)); done
+cfgleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "settings state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'settings_launch_skipped reason=settings-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "settings too-many-entries rendered REFUSED, no spawn"
+rm -f "$SYS"/Cap*.cpl
+
+# 244 settings mode without helper refuses to guess a list
+out=$(RT_SETTINGS=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_SETTINGS=1 without helper refuses rc=1"
+
+
+# 245 combined Programs + Desktop + taskbar pinned +
 # Start pinned + Recent + Documents + Pictures + Music
-# + Videos + Downloads + tray clock: all ten rendered, all ten
-# selections launch through the fenced path. Documents
-# selection closes the menu, Pictures click reopens it,
-# Pictures selection closes it, Music click reopens it,
-# Music selection closes it, Videos click reopens it,
-# Videos selection closes it, Downloads click reopens it,
-# Downloads selection closes it, Recent click reopens it,
-# Recent selection closes it, Start-pinned click
-# reopens it: opens=10 closes=10.
+# + Videos + Downloads + Settings + tray clock: all
+# eleven rendered, all eleven selections launch through
+# the fenced path (Settings via rundll32.exe per-exe
+# plan + seat allowlist). Documents selection closes
+# the menu, Pictures click reopens it, Pictures
+# selection closes it, Music click reopens it, Music
+# selection closes it, Videos click reopens it, Videos
+# selection closes it, Downloads click reopens it,
+# Downloads selection closes it, Settings click reopens
+# it, Settings selection closes it, Recent click
+# reopens it, Recent selection closes it, Start-pinned
+# click reopens it: opens=11 closes=11.
 rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
 out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
@@ -3593,6 +3866,7 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_MUSIC=1 RT_MUSIC_INDEX=3 \
       RT_VIDEOS=1 RT_VIDEOS_INDEX=3 \
       RT_DOWNLOADS=1 RT_DOWNLOADS_INDEX=3 \
+      RT_SETTINGS=1 RT_SETTINGS_INDEX=4 \
       RT_TRAY_CLOCK=23:59 \
       RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
       RT_MENU_LAUNCH_EXPECT_RC=0 \
@@ -3602,8 +3876,8 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_LX_CREATE_ROOT="$ROOT" \
       NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
-echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q 'opens=10 closes=10 intent=none intent_count=10' \
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=11 closes=11 intent=none intent_count=11' \
   && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
   && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
   && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
@@ -3614,6 +3888,7 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "music state=listed count=5 .*mus_opens=1 .*selected='Shared'" \
   && echo "$out" | grep -q "videos state=listed count=5 .*vid_opens=1 .*selected='Shared'" \
   && echo "$out" | grep -q "downloads state=listed count=5 .*dwn_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "settings state=listed count=5 .*cfg_opens=1 .*selected='sysdm'" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
   && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
@@ -3625,20 +3900,21 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "status=launched music='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched videos='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched downloads='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched settings='sysdm' .*exe=rundll32.exe .*exit_code=7" \
   && echo "$out" | grep -q 'torn=0' \
   && echo "$out" | grep -q 'restored_diff_px=0' \
   && echo "$out" | grep -q 'PASS start-menu scripted input'
-ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+trayclock intent_count=10 torn=0"
-grep -q '^argv1=/dwn-user$' "$ROOT/Users/menu-marker.txt"
-ok $? "combined final child is downloads Shared (marker, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads)"
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+trayclock intent_count=11 torn=0"
+grep -q '^argv2=sysdm.cpl$' "$MARKER"
+ok $? "combined final child is settings sysdm (marker, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings)"
 
-# 226 regressions after downloads legs: LOG OFF / SHUT
+# 246 regressions after settings legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (downloads regression)"
-[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after downloads legs (no marker)"
-leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (downloads regression)"
-[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after downloads legs (no marker)"
+leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (settings regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after settings legs (no marker)"
+leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (settings regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after settings legs (no marker)"
 
 
 stop_seat
