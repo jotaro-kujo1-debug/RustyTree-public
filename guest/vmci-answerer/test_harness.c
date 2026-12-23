@@ -6,9 +6,12 @@
 #define _GNU_SOURCE
 #include "seat_core.h"
 #include "clip_listener.h"
+#include "clip_source.h"
 
 #include <stdio.h>
 #include <string.h>
+
+#define STATUS_UNSUCCESSFUL ((int32_t)0xC0000001u)
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
@@ -76,6 +79,89 @@ static void fake_clip_push(struct fake_clip_source *f,
     if (csv)
         snprintf(ev->formats_csv, sizeof(ev->formats_csv),
                  "%s", csv);
+}
+
+/* ---- fake Windows clipboard ops for the real change
+ * source core (clip_source.c): sequence number, dirty
+ * flag, examine/read modes. No real clipboard. ---- */
+struct fake_clip_ops {
+    uint32_t seq;
+    int dirty;
+    int start_fails, started, examine_calls, read_calls;
+    int examine_fails; /* next examines return -1 this many */
+    int read_mode;     /* 0 ok, 1 no-text, 2 open error */
+    int has_text;
+    uint16_t units[64];
+    size_t units_len;
+    size_t big_units; /* when set, read reports this total */
+};
+static int fake_ops_start(void *ctx)
+{
+    struct fake_clip_ops *f = ctx;
+    if (f->start_fails)
+        return -1;
+    f->started = 1;
+    return 0;
+}
+static void fake_ops_stop(void *ctx)
+{
+    ((struct fake_clip_ops *)ctx)->started = 0;
+}
+static int fake_ops_pump(void *ctx)
+{
+    struct fake_clip_ops *f = ctx;
+    int d = f->dirty;
+    f->dirty = 0;
+    return d ? 1 : 0;
+}
+static uint32_t fake_ops_sequence(void *ctx)
+{
+    return ((struct fake_clip_ops *)ctx)->seq;
+}
+static int fake_ops_examine(void *ctx, uint32_t *seq_out,
+                            int *has_text_out)
+{
+    struct fake_clip_ops *f = ctx;
+    f->examine_calls++;
+    if (f->examine_fails > 0) {
+        f->examine_fails--;
+        return -1; /* OpenClipboard held by another window */
+    }
+    *seq_out = f->seq;
+    *has_text_out = f->has_text;
+    return 0;
+}
+static int fake_ops_read(void *ctx, uint16_t *units,
+                         size_t cap, size_t *units_out,
+                         uint32_t *seq_out)
+{
+    struct fake_clip_ops *f = ctx;
+    size_t total, copy;
+    f->read_calls++;
+    *seq_out = f->seq;
+    if (f->read_mode == 2)
+        return CLIP_READ_ERROR;
+    if (f->read_mode == 1 || !f->has_text)
+        return CLIP_READ_NO_TEXT;
+    total = f->big_units ? f->big_units : f->units_len;
+    *units_out = total;
+    copy = total < cap ? total : cap;
+    if (copy > f->units_len)
+        copy = f->units_len;
+    memcpy(units, f->units, copy * sizeof(uint16_t));
+    return total > cap ? CLIP_READ_TOO_SMALL : CLIP_READ_OK;
+}
+static const struct clip_source_ops fake_clip_ops_vt = {
+    fake_ops_start, fake_ops_stop, fake_ops_pump,
+    fake_ops_sequence, fake_ops_examine, fake_ops_read
+};
+static void fake_ops_set_text(struct fake_clip_ops *f,
+                              const uint16_t *units, size_t n)
+{
+    memcpy(f->units, units, n * sizeof(uint16_t));
+    f->units_len = n;
+    f->has_text = 1;
+    f->big_units = 0;
 }
 
 /* ---- fake registry: static hits + writable store for set ---- */
@@ -2627,6 +2713,239 @@ int main(void)
                   "clip listener final clear idle "
                   "established=false");
             clip_listener_stop(&lst);
+        }
+        /* Real guest clipboard change source core
+         * (clip_source.c) over fake Windows ops, then
+         * wired through the listener into the svc85 state
+         * above (armed session=1 user=mikal, generation=
+         * 10, cleared, tickets 1-8 issued). Sequence +
+         * dirty coalescing, fail-closed examine/render,
+         * UTF-16->UTF-8 exactness, restart dedupe.
+         * established=false throughout. */
+        {
+            struct fake_clip_ops ops;
+            struct clip_source src2;
+            struct clip_change_event ev;
+            struct clip_listener lst2;
+            struct clip_listener_outcome o;
+            struct seat_clipboard_snapshot snap;
+            uint8_t out[128];
+            size_t out_len = 0;
+            static const uint16_t hi16[] = { 'h', 'i', 0 };
+            static const uint16_t mix16[] = {
+                'a', 0x00e9, 0x20ac, 0xd83d, 0xde00, 0,
+                'b', 0xd800, 'c', 0xdc00, 0 };
+            static const uint8_t mix8[] = {
+                'a', 0xc3, 0xa9, 0xe2, 0x82, 0xac,
+                0xf0, 0x9f, 0x98, 0x80, 0x00, 'b',
+                0xef, 0xbf, 0xbd, 'c', 0xef, 0xbf, 0xbd };
+            memset(&ops, 0, sizeof(ops));
+            ops.seq = 500;
+            fake_ops_set_text(&ops, hi16, 3);
+            clip_source_init(&src2, &fake_clip_ops_vt, &ops);
+            CHECK(clip_source_poll(&src2, &ev) == -1 &&
+                  clip_source_render(&src2, "cf-unicodetext",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_UNSUCCESSFUL,
+                  "clip source poll/render before start "
+                  "fail closed");
+            ops.start_fails = 1;
+            CHECK(clip_source_start(&src2) == -1 &&
+                  !src2.started && !ops.started,
+                  "clip source ops start failure fail closed");
+            ops.start_fails = 0;
+            CHECK(clip_source_start(&src2) == 0 &&
+                  clip_source_start(&src2) == -1,
+                  "clip source start once restart refused");
+            CHECK(clip_source_poll(&src2, &ev) == 1 &&
+                  ev.kind == CLIP_CHANGE_CHANGED &&
+                  ev.seq == 500 &&
+                  strcmp(ev.formats_csv,
+                         "cf-unicodetext") == 0 &&
+                  clip_source_poll(&src2, &ev) == 0,
+                  "clip source first poll emits current text "
+                  "once seq=500");
+            ops.dirty = 1;
+            CHECK(clip_source_poll(&src2, &ev) == 0 &&
+                  clip_source_poll(&src2, &ev) == 0,
+                  "clip source dirty same seq no retrigger");
+            ops.seq = 501;
+            ops.dirty = 1;
+            CHECK(clip_source_poll(&src2, &ev) == 1 &&
+                  ev.seq == 501 &&
+                  clip_source_poll(&src2, &ev) == 0,
+                  "clip source dirty+seq change coalesce "
+                  "one event seq=501");
+            ops.seq = 502; /* no dirty: sequence fallback */
+            CHECK(clip_source_poll(&src2, &ev) == 1 &&
+                  ev.seq == 502,
+                  "clip source sequence poll fallback "
+                  "seq=502");
+            ops.seq = 503;
+            ops.dirty = 1;
+            ops.examine_fails = 1;
+            CHECK(clip_source_poll(&src2, &ev) == -1 &&
+                  clip_source_poll(&src2, &ev) == 1 &&
+                  ev.seq == 503,
+                  "clip source OpenClipboard fail closed "
+                  "seq not consumed retry emits");
+            ops.seq = 0; /* no WINSTA_ACCESSCLIPBOARD */
+            CHECK(clip_source_poll(&src2, &ev) == -1,
+                  "clip source sequence zero fail closed");
+            ops.seq = 504;
+            ops.has_text = 0; /* image/files only */
+            CHECK(clip_source_poll(&src2, &ev) == 1 &&
+                  ev.kind == CLIP_CHANGE_CLEARED &&
+                  ev.seq == 504,
+                  "clip source non-text after text cleared "
+                  "once");
+            ops.seq = 505;
+            CHECK(clip_source_poll(&src2, &ev) == 0,
+                  "clip source repeat non-text suppressed "
+                  "no churn");
+            CHECK(clip_source_render(&src2, "cf-unicodetext",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_OBJECT_NAME_NOT_FOUND &&
+                  out_len == 0 &&
+                  clip_source_render(&src2, "cf-hdrop",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_NOT_IMPLEMENTED,
+                  "clip source non-text render no supply "
+                  "hdrop deferred");
+            fake_ops_set_text(&ops, mix16,
+                              sizeof(mix16) / sizeof(mix16[0]));
+            ops.seq = 506;
+            CHECK(clip_source_poll(&src2, &ev) == 1 &&
+                  clip_source_render(&src2, "cf-unicodetext",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_OK &&
+                  out_len == sizeof(mix8) &&
+                  memcmp(out, mix8, sizeof(mix8)) == 0,
+                  "clip source utf16 surrogate embedded NUL "
+                  "terminator exact utf8");
+            memset(out, 0xaa, sizeof(out));
+            CHECK(clip_utf16_to_utf8(mix16,
+                      sizeof(mix16) / sizeof(mix16[0]),
+                      out, sizeof(mix8) - 1, &out_len) ==
+                      STATUS_BUFFER_TOO_SMALL &&
+                  out_len == 0 && out[0] == 0 &&
+                  out[sizeof(mix8) - 2] == 0,
+                  "clip source utf8 oversize refused whole "
+                  "wiped");
+            ops.big_units = SEAT_MAX_FRAME / 2 + 1;
+            CHECK(clip_source_render(&src2, "cf-unicodetext",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_BUFFER_TOO_SMALL && out_len == 0,
+                  "clip source oversize text refused whole");
+            ops.big_units = 0;
+            ops.seq = 507; /* moved since advertisement */
+            CHECK(clip_source_render(&src2, "cf-unicodetext",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_UNSUCCESSFUL && out_len == 0 &&
+                  clip_source_poll(&src2, &ev) == 1 &&
+                  ev.seq == 507,
+                  "clip source stale generation render "
+                  "refused next poll advertises");
+            ops.read_mode = 2; /* OpenClipboard failure */
+            CHECK(clip_source_render(&src2, "cf-unicodetext",
+                      out, sizeof(out), &out_len) ==
+                      STATUS_UNSUCCESSFUL && out_len == 0,
+                  "clip source render open failure no supply");
+            ops.read_mode = 0;
+            clip_source_note_own_change(&src2, 508);
+            ops.seq = 508;
+            ops.dirty = 1;
+            CHECK(clip_source_poll(&src2, &ev) == 0,
+                  "clip source own-change echo suppressed");
+            clip_source_stop(&src2);
+            CHECK(!ops.started &&
+                  clip_source_poll(&src2, &ev) == -1 &&
+                  clip_source_start(&src2) == 0 &&
+                  clip_source_poll(&src2, &ev) == 0,
+                  "clip source restart same seq dedupe "
+                  "survives");
+            ops.seq = 509; /* changed while running again */
+            clip_source_stop(&src2);
+            ops.seq = 510; /* and while stopped */
+            CHECK(clip_source_start(&src2) == 0 &&
+                  clip_source_poll(&src2, &ev) == 1 &&
+                  ev.seq == 510 &&
+                  clip_source_poll(&src2, &ev) == 0,
+                  "clip source change while stopped emits "
+                  "once after restart");
+            /* Through the listener into svc85: generation
+             * 10 cleared above; seq=511 text advertises
+             * generation=11, host ticket=9 supplies the
+             * UTF-8 bytes, seq=512 advertise 12, render
+             * open failure empty-supplies ticket=10,
+             * seq=513 non-text clears generation=13. */
+            clip_listener_init(&lst2);
+            CHECK(clip_listener_start(&lst2, 1, "mikal",
+                      clip_source_poll, clip_source_render,
+                      &src2) == 0 &&
+                  clip_listener_poll(&lst2, &o) ==
+                      CLIP_LISTENER_IDLE &&
+                  o.generation == 10 && o.established == 0,
+                  "clip source listener idle deduped "
+                  "generation=10");
+            ops.seq = 511;
+            ops.dirty = 1;
+            fake_ops_set_text(&ops, hi16, 3);
+            CHECK(clip_listener_poll(&lst2, &o) ==
+                      CLIP_LISTENER_ADVERTISED &&
+                  o.generation == 11 && o.established == 0 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 1 &&
+                  snap.established == 0,
+                  "clip source listener advertises "
+                  "generation=11");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-unicodetext\ngeneration=11\n",
+                       1, 11, 1,
+                       "clipboard verb=request ticket=9 "
+                       "format=cf-unicodetext generation=11\n",
+                       "clip source host request ticket=9");
+            CHECK(clip_listener_poll(&lst2, &o) ==
+                      CLIP_LISTENER_SUPPLIED &&
+                  o.ticket == 9 && o.bytes == 2 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  !snap.pending && snap.rendered_count == 1 &&
+                  snap.rendered[0].bytes == 2 &&
+                  snap.established == 0,
+                  "clip source listener supplies utf8 "
+                  "bytes=2");
+            ops.seq = 512;
+            CHECK(clip_listener_poll(&lst2, &o) ==
+                      CLIP_LISTENER_ADVERTISED &&
+                  o.generation == 12,
+                  "clip source listener re-advertise "
+                  "generation=12");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-unicodetext\ngeneration=12\n",
+                       1, 12, 1,
+                       "clipboard verb=request ticket=10 "
+                       "format=cf-unicodetext generation=12\n",
+                       "clip source host request ticket=10");
+            ops.read_mode = 2;
+            CHECK(clip_listener_poll(&lst2, &o) ==
+                      CLIP_LISTENER_REFUSED &&
+                  o.ticket == 10 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  !snap.pending && snap.rendered_count == 0 &&
+                  snap.generation == 12 &&
+                  snap.established == 0,
+                  "clip source render failure empty supply "
+                  "ticket consumed unchanged");
+            ops.read_mode = 0;
+            ops.seq = 513;
+            ops.has_text = 0;
+            CHECK(clip_listener_poll(&lst2, &o) ==
+                      CLIP_LISTENER_CLEARED &&
+                  o.generation == 13 && o.established == 0,
+                  "clip source listener clear generation=13 "
+                  "established=false");
+            clip_listener_stop(&lst2);
+            clip_source_stop(&src2);
         }
         #undef CLIP_CHECK
         #undef END_CHECK

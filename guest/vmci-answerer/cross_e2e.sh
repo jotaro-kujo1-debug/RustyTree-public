@@ -313,7 +313,8 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
         "$HERE/main_win.c" "$HERE/reg_win.c" "$HERE/win_list.c" \
         "$HERE/spawn_win.c" "$HERE/event_win.c" "$HERE/input_win.c" \
         "$HERE/file_win.c" "$HERE/state_win.c" "$HERE/seat_core.c" \
-        "$HERE/clip_listener.c" \
+        "$HERE/clip_listener.c" "$HERE/clip_source.c" \
+        "$HERE/clip_source_win.c" \
         -lws2_32 -ladvapi32 -luser32
     # Pre-create the prefix: first-run prefix creation inside
     # the server invocation aborts in some containers

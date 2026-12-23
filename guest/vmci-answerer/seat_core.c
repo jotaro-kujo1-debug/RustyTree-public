@@ -529,8 +529,9 @@ static int text_append_u64(char *buf, size_t cap, size_t *len,
  * no real Wayland/X11/Windows clipboard is read or written,
  * established=false always. The guest agent clipboard
  * listener membrane (clip_listener.c) drives these verbs
- * from an injected change source; no real clipboard source
- * is wired yet. A reply that cannot fit the frame rolls the whole
+ * from an injected change source; the real Windows source
+ * (clip_source_win.c) is wired in main_win.c behind the
+ * RT_CLIP_LISTEN opt-in, guest run unproven. A reply that cannot fit the frame rolls the whole
  * call back (snapshot/restore), state untouched, fail
  * closed: never a truncated render the host could mistake
  * for the record. */

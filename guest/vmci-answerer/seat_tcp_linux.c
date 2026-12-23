@@ -15,7 +15,8 @@
  * clipboard state only, no real clipboard touched). The
  * guest clipboard listener membrane (clip_listener.c) is
  * polled from this same accept loop between connections;
- * no change source or owner is wired here, so it stays
+ * the real change source is Windows-only (clip_source_win.c
+ * in main_win.c, RT_CLIP_LISTEN opt-in), so here it stays
  * stopped and fail-closed, established=false.
  *
  * Usage: seat_tcp_linux --tcp <port> [--once]
@@ -112,8 +113,8 @@ int main(int argc, char **argv)
            "seat_core.c, no Windows layer)\n",
            ntohs(addr.sin_port));
     clip_listener_init(&clip_lst);
-    printf("clipboard listener membrane: no change source "
-           "or owner wired yet, established=false\n");
+    printf("clipboard listener membrane: Windows source "
+           "not linked here, stopped, established=false\n");
     fflush(stdout);
 
     for (;;) {
@@ -132,9 +133,8 @@ int main(int argc, char **argv)
         fflush(stdout);
         close(conn);
         /* Same loop, one listener step between connections:
-         * stopped here (no source/owner wired), so this
-         * consumes nothing and changes no state until a
-         * real change source is wired in. */
+         * stopped here (Windows source not linked), so
+         * this consumes nothing and changes no state. */
         (void)clip_listener_poll(&clip_lst, NULL);
         if (once)
             break;

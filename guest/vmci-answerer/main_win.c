@@ -16,6 +16,8 @@
  */
 #include "seat_core.h"
 #include "clip_listener.h"
+#include "clip_source.h"
+#include "clip_source_win.h"
 #include "reg_win.h"
 #include "win_list.h"
 #include "spawn_win.h"
@@ -267,6 +269,103 @@ static SOCKET make_tcp_listener(unsigned short port)
     return s;
 }
 
+/* Real guest clipboard change source wiring (membrane).
+ * Relevance plain: Windows apps native-like on Linux
+ * under one root/session/shell/profile share one
+ * clipboard truth, so the guest agent watches the real
+ * Windows clipboard (clip_source_win.c message-only
+ * format-listener window + sequence poll) and speaks
+ * svc85 through clip_listener.c. Opt-in only:
+ * RT_CLIP_LISTEN=1 starts it; unset, the listener stays
+ * stopped exactly as before and the seat serves alone.
+ * Owner identity defaults to the real guest session
+ * (ProcessIdToSessionId) and user (GetUserNameA);
+ * RT_CLIP_SESSION / RT_CLIP_USER override to match the
+ * svc82-armed logical session+user. Session 0, a bad
+ * override, window/listener/arm failure all fail closed:
+ * clipboard listener stopped, established=false, seat
+ * unaffected. Payload bytes are never printed. */
+static struct clip_source_win clip_win;
+static struct clip_source clip_src;
+
+static int start_clipboard(struct clip_listener *lst)
+{
+    const char *env = getenv("RT_CLIP_LISTEN");
+    const char *sess_env, *user_env;
+    char user[129];
+    DWORD user_len = sizeof(user), session = 0;
+    char *end = NULL;
+    long parsed;
+
+    clip_listener_init(lst);
+    if (!env || strcmp(env, "1") != 0) {
+        printf("clipboard listener: RT_CLIP_LISTEN unset, "
+               "stopped, established=false\n");
+        fflush(stdout);
+        return 0;
+    }
+    sess_env = getenv("RT_CLIP_SESSION");
+    if (sess_env) {
+        parsed = strtol(sess_env, &end, 10);
+        if (!end || *end != '\0' || parsed <= 0 ||
+            parsed > 0x7fffffffL) {
+            fprintf(stderr, "clipboard listener: bad "
+                            "RT_CLIP_SESSION, stopped, "
+                            "established=false\n");
+            return 0;
+        }
+        session = (DWORD)parsed;
+    } else if (!ProcessIdToSessionId(GetCurrentProcessId(),
+                                     &session) || session == 0) {
+        fprintf(stderr, "clipboard listener: no nonzero "
+                        "guest session, stopped, "
+                        "established=false\n");
+        return 0;
+    }
+    user_env = getenv("RT_CLIP_USER");
+    if (user_env) {
+        if (strlen(user_env) >= sizeof(user)) {
+            fprintf(stderr, "clipboard listener: "
+                            "RT_CLIP_USER too long, "
+                            "stopped, established=false\n");
+            return 0;
+        }
+        strcpy(user, user_env);
+    } else if (!GetUserNameA(user, &user_len)) {
+        fprintf(stderr, "clipboard listener: GetUserName "
+                        "failed %lu, stopped, "
+                        "established=false\n", GetLastError());
+        return 0;
+    }
+    clip_source_win_init(&clip_win);
+    clip_source_init(&clip_src, &clip_source_win_ops,
+                     &clip_win);
+    if (clip_source_start(&clip_src) != 0) {
+        fprintf(stderr, "clipboard source start refused, "
+                        "listener stopped, "
+                        "established=false\n");
+        return 0;
+    }
+    if (clip_listener_start(lst, (uint32_t)session, user,
+                            clip_source_poll,
+                            clip_source_render,
+                            &clip_src) != 0) {
+        fprintf(stderr, "clipboard listener arm refused "
+                        "(session %lu), stopped, "
+                        "established=false\n",
+                (unsigned long)session);
+        clip_source_stop(&clip_src);
+        return 0;
+    }
+    printf("clipboard listener: real guest source running "
+           "session %lu, established=false\n",
+           (unsigned long)session);
+    fflush(stdout);
+    /* Advertise the clipboard the guest already holds. */
+    (void)clip_listener_poll(lst, NULL);
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wsa;
@@ -319,15 +418,15 @@ int main(int argc, char **argv)
         WSACleanup();
         return 1;
     }
-    /* Clipboard listener membrane: polled from this same
-     * accept loop between connections. No change source
-     * or session owner is wired yet, so it stays stopped
-     * and fail-closed; established=false, no real Windows
-     * clipboard touched. */
-    clip_listener_init(&clip_lst);
-    printf("clipboard listener membrane: no change source "
-           "or owner wired yet, established=false\n");
-    fflush(stdout);
+    /* Clipboard listener: real guest change source
+     * (clip_source_win.c) behind the RT_CLIP_LISTEN
+     * opt-in, polled from this same accept loop between
+     * connections; a change is noticed at the next poll,
+     * coalesced by sequence number. Unset or refused =
+     * stopped, fail-closed, established=false. Connect
+     * mode above does not start it (single connection,
+     * no poll boundary to answer tickets from). */
+    (void)start_clipboard(&clip_lst);
 
     for (;;) {
         SOCKET conn = accept(listener, NULL, NULL);
@@ -353,6 +452,8 @@ int main(int argc, char **argv)
         if (once)
             break;
     }
+    clip_listener_stop(&clip_lst);
+    clip_source_stop(&clip_src);
     closesocket(listener);
     WSACleanup();
     return 0;

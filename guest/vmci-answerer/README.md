@@ -199,7 +199,7 @@ the header. vsock/VMCI port **27351**.
   24-byte header + render text shape (83/84 header:
   logged_off/shut_down, steps, established=0). Membrane
   exact: `established=false` always, 83/84 end no NK guest
-  session and power nothing off. Proof: harness (178 legs: 149 through svc85, 29 clipboard listener)
+  session and power nothing off. Proof: harness (206 legs: 149 through svc85, 29 clipboard listener, 28 clipboard source)
   + mingw build + cross-implementation E2E (`cross_e2e.sh`:
   host Rust rope-launch `--seat-tcp` refuses launch at
   svc82, seat-arm-probe sends svc82 then svc81 on one
@@ -262,15 +262,110 @@ the header. vsock/VMCI port **27351**.
   recorded, rendered records unchanged; duplicate
   sequence numbers deduped; stop consumes/clears/
   disarms nothing, restart re-arms same owner and dedupe
-  survives. Both mains poll it between connections with
-  no source/owner wired yet, so it stays stopped.
-  Membrane exact: `established=false` always, fake source
-  in the harness only, no real Windows clipboard API, no
-  Wayland/X11 clipboard touched. Next seam: real guest
-  change source (clipboard-format listener window +
-  sequence poll in the guest session), then host Wayland
-  data-control, then CF_HDROP <-> text/uri-list. PC guest
-  run unproven, not fully built, no driver-ready claim.
+  survives. Both mains poll it between connections; the
+  real change source below is wired in `main_win.c`
+  behind the `RT_CLIP_LISTEN=1` opt-in, and the Linux
+  portable wrapper stays stopped (no Windows clipboard).
+  Membrane exact: `established=false` always, no
+  Wayland/X11 clipboard touched. PC guest run unproven,
+  not fully built, no driver-ready claim.
+- Real guest clipboard change source (`clip_source.c` +
+  `clip_source_win.c`): relevance plain — this moves
+  RustyTree toward Windows apps running native-like on
+  Linux under one root/session/shell/profile, because
+  the guest clipboard must report real changes through
+  the seat (svc85) instead of a fake injected source, so
+  host and guest share one clipboard truth. Message-only
+  window (`HWND_MESSAGE` parent) registered with
+  `AddClipboardFormatListener`; `WM_CLIPBOARDUPDATE`
+  sets a dirty flag pumped (`PeekMessage`) inside the
+  existing accept-loop poll (no new thread; start/poll/
+  render/stop on the accept-loop thread), and
+  `GetClipboardSequenceNumber` is polled as fallback and
+  dedupe truth, so a change is noticed at the next poll
+  coalesced to the latest sequence, never lost or
+  duplicated. Examination opens the clipboard and
+  captures the sequence while held; text available
+  advertises `cf-unicodetext` only (CF_HDROP deferred,
+  never advertised, render refused), no text after text
+  clears once, repeat non-text/empty updates the
+  sequence silently. Delayed render reads
+  `CF_UNICODETEXT` under `OpenClipboard`/`GlobalLock`,
+  copies out before close (handle system-owned, never
+  freed), converts UTF-16LE to UTF-8 supply bytes (one
+  terminator stripped, embedded NUL kept as 0x00, valid
+  surrogate pair to codepoint, lone surrogate to
+  U+FFFD), oversize for one frame refused whole.
+  Fail closed: sequence 0 (no WINSTA_ACCESSCLIPBOARD),
+  OpenClipboard held by another window, lock failure,
+  vanished text, or sequence moved since advertisement
+  (stale generation) = no event / empty supply per
+  listener semantics, sequence never consumed on
+  examination failure, ticket consumed exactly once on
+  render failure; payload never logged/echoed;
+  `established=false` always. Own-change echo: the
+  source is read-only (never `SetClipboardData`; svc85
+  supply writes only the seat record), so supply cannot
+  retrigger `WM_CLIPBOARDUPDATE`;
+  `clip_source_note_own_change` is the seam for a future
+  host->guest write. Stop unregisters/destroys the
+  window; sequence dedupe survives restart, a change
+  while stopped emits once after restart. Wiring:
+  `RT_CLIP_LISTEN=1` opt-in in `main_win.c` accept loop
+  (connect mode does not start it); owner defaults to
+  the real guest session/user, `RT_CLIP_SESSION` /
+  `RT_CLIP_USER` override to match the svc82-armed
+  logical owner; session 0/bad override/arm refusal =
+  listener stopped, seat unaffected. Research
+  (2026-12-23, Tavily `tvly` absent in container, web
+  search + Microsoft Learn primary pages; confidence
+  high on API contracts, unresolved: whether
+  `IsClipboardFormatAvailable(CF_UNICODETEXT)` reports
+  system-synthesized text in every owner shape, delayed-
+  render sequence timing in a real guest, message-only
+  listener behavior in session 0 / locked desktop):
+  AddClipboardFormatListener posts WM_CLIPBOARDUPDATE
+  on change, RemoveClipboardFormatListener ends it
+  (https://learn.microsoft.com/en-us/windows/desktop/api/Winuser/nf-winuser-addclipboardformatlistener,
+  https://learn.microsoft.com/en-us/windows/desktop/api/Winuser/nf-winuser-removeclipboardformatlistener,
+  https://learn.microsoft.com/en-us/windows/win32/dataxchg/wm-clipboardupdate);
+  sequence increments per change/emptying, delayed
+  render increments only when rendered, 0 = no
+  WINSTA_ACCESSCLIPBOARD access
+  (https://learn.microsoft.com/nl-nl/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber);
+  OpenClipboard fails while another window holds it,
+  close after every open
+  (https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openclipboard);
+  GetClipboardData needs the clipboard open, handle is
+  system-owned, copy immediately, data untrusted,
+  implicit format conversion applies
+  (https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getclipboarddata);
+  message-only windows receive only messages posted to
+  them, never visible/enumerated/broadcast
+  (https://devblogs.microsoft.com/oldnewthing/20171218-00/?p=97595/);
+  listener-vs-sequence-poll shape
+  (http://devblogs.microsoft.com/oldnewthing/20110919-00/?p=9613/).
+  Decisions taken from research: dirty flag only wakes
+  the sequence check (posted message, pump required);
+  sequence captured while clipboard held; equality-only
+  sequence compare (DWORD wrap); copy-under-lock before
+  close. Proof: harness 28 source legs (sequence once/
+  no-retrigger, dirty coalesce, poll fallback,
+  OpenClipboard fail+retry, sequence 0, non-text clear/
+  suppress/no-supply, surrogate/NUL/terminator exact,
+  oversize whole, stale-generation render refused,
+  own-change echo, restart dedupe, listener integration
+  advertise/supply/empty-supply/clear) + mingw PE32+
+  build + Wine membrane round-trip 2026-12-23
+  (`RT_CLIP_LISTEN=1 RT_CLIP_SESSION=1
+  RT_CLIP_USER=mikal`, scratch setter put real text on
+  the Wine clipboard: advertise generation=1, ticket=1,
+  supply rendered bytes=7 UTF-8, ticket=2,
+  established=false). Membrane exact: Wine/container
+  only, never run in a Windows guest or on Mikal's PC,
+  no real Wayland clipboard yet. Next seam: host Wayland
+  data-control, then CF_HDROP <-> text/uri-list. Not
+  driver-ready, not fully built.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -282,6 +377,13 @@ the header. vsock/VMCI port **27351**.
 - `clip_listener.h/.c` — guest agent clipboard listener
   membrane: injected change source, svc85 verbs for every
   state change, polled from the existing accept loop.
+- `clip_source.h/.c` — real change source core: sequence
+  dedupe/coalescing, fail-closed examine/render,
+  UTF-16LE -> UTF-8, over injected clipboard ops.
+- `clip_source_win.h/.c` — Windows ops: message-only
+  format-listener window, sequence number, OpenClipboard
+  CF_UNICODETEXT read. Wired in `main_win.c` behind
+  `RT_CLIP_LISTEN=1`.
 - `win_list.c` — real window lister (service 71) + surface lister (72).
 - `spawn_win.c` — real process spawner (service 5).
 - `event_win.c` — real named manual-reset events (services 3/4).

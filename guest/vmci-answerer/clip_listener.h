@@ -17,11 +17,14 @@
  * No real Windows clipboard API is called here, no
  * Wayland/X11 clipboard is read or written, and
  * established=false in every outcome. The harness drives a
- * fake source; a real source (clipboard-format listener
- * window + sequence-number poll in the guest session) is
- * the next seam, then host Wayland data-control, then
- * CF_HDROP <-> text/uri-list. Nothing here has run in a
- * guest or on a PC/VM.
+ * fake source and the real source core over fake ops; the
+ * real source (clip_source.c + clip_source_win.c:
+ * message-only clipboard-format listener window +
+ * sequence-number poll in the guest session) is wired
+ * into main_win.c behind the RT_CLIP_LISTEN opt-in. Next
+ * seams: host Wayland data-control, then CF_HDROP <->
+ * text/uri-list. Nothing here has run in a guest or on a
+ * PC/VM.
  *
  * Shape: the agent loop that already serves seat
  * connections calls clip_listener_poll() between
