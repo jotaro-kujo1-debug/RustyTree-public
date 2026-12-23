@@ -9,12 +9,14 @@
  * registering PsPicoRegisterProvider, no INF/test-signing in the
  * subsystem tree; that gate is stock Windows only, not a LiberNT
  * gap. Remaining: BAR2 mapping in the LiberNT guest, pico
- * registration, guest agent exe, Mikal go-ahead PC run.
+ * registration, Mikal go-ahead PC run. Guest agent exe
+ * (rt_lxagent.c) now speaks the mailbox; still never run.
  */
 #define RT_LXFLIP_KERNEL 1
 #include <ntddk.h>
 #include "rt_lxflip.h"
 #include "rt_lxring.h"
+#include "rt_lxmailbox.h"
 
 /* IOCTLs: function codes 0x800/0x802 from spec, METHOD_BUFFERED. */
 #define RT_IOCTL_LX_CREATE_PROCESS \
@@ -32,26 +34,19 @@
 #define RT_IOCTL_LX_REVERSE_DISPATCH \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RT_IOCTL_LX_REGISTER_AGENT \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_UNKNOWN, RT_LX_FN_REGISTER_AGENT, \
+             METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RT_IOCTL_LX_GET_PENDING \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_UNKNOWN, RT_LX_FN_GET_PENDING, \
+             METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RT_IOCTL_LX_COMPLETE_PENDING \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_UNKNOWN, RT_LX_FN_COMPLETE_PENDING, \
+             METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RT_IOCTL_LX_UNREGISTER_AGENT \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
-
-struct rt_dispatch_req {
-    uint32_t number;
-    uint32_t in_len;
-    uint64_t args[6];
-    uint8_t payload[512];
-};
-struct rt_dispatch_resp {
-    int32_t status;
-    int64_t result;
-    uint32_t out_len;
-    uint8_t payload[512];
-};
+    CTL_CODE(FILE_DEVICE_UNKNOWN, RT_LX_FN_UNREGISTER_AGENT, \
+             METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* rt_dispatch_req/resp wire structs: rt_lxmailbox.h, shared
+ * verbatim with guest agent exe rt_lxagent.c. */
 
 static struct rt_lxflip g_flip;
 static struct rt_provider_routines g_routines;
