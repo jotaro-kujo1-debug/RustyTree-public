@@ -21,6 +21,7 @@ on:
       - lx-services/rope-launch/**
       - lx-services/fence-root/**
       - lx-services/dwm-top/**
+      - lx-services/lx-flip/**
 
 permissions:
   contents: read
@@ -60,6 +61,20 @@ jobs:
           sh build.sh 2>&1 | tee /tmp/dwm.log
           grep -E 'torn=0' /tmp/dwm.log
           grep -E 'PASS tear-free' /tmp/dwm.log
+
+  lx-flip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc gcc-mingw-w64-x86-64
+      - name: lx-flip dispatch core + driver skeleton compile
+        run: |
+          cd lx-services/lx-flip
+          sh build.sh 2>&1 | tee /tmp/lxflip.log
+          grep -E 'PASS lx-flip' /tmp/lxflip.log
+          grep -E 'mingw driver skeleton compile ok' /tmp/lxflip.log
 
   skips-labelled:
     runs-on: ubuntu-latest
