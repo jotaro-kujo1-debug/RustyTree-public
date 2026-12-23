@@ -141,6 +141,28 @@ rejects header/text lies. Membrane loopback transport only;
 NOT in the seat-listen-tcp ledger yet because no guest
 answerer speaks 82. Autologon is not applied in any NK guest
 by this service; LSA secret not stored.
+Service 83 logoff: request version u32=1 + nk-logon logoff
+key=value request (session/user/force, <=4096), session+user
+bound to the one session svc82 armed (same LogonArmState,
+one lifecycle on one seat; no armed session, wrong session,
+wrong user, or session 0 refuses whole and changes nothing;
+no session-0 fallback). A plaintext password field is
+refused un-echoed as STATUS_INVALID_PARAMETER. Response
+24-byte header (version, logged_off, steps_ok, steps_total,
+established=0, text_len) + logoff render text, same shape
+as 82; established is always 0 in the membrane -- logged_off
+is the stub-acceptance signal (accepted + disarmed, next
+logon arm may create the session again; Winlogon values and
+LSA-secret reference persist across logoff), never a claim a
+real NK guest session ended. Host `client.logoff(payload)`,
+answerer `answer_logoff_with_state`; parser rejects
+header/text lies including established=1. `seat-session`
+bin is the shell-facing client (logon-arm / logoff /
+serve-stub; exit 0 accepted, 2 refused, 6 no-seat) that
+dwm-top menu-launch.sh --logoff drives. Membrane loopback
+transport only; NOT in the seat-listen-tcp ledger because no
+guest answerer speaks 83 yet (unknown service there fails
+closed, never a fake logoff).
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:
@@ -184,20 +206,20 @@ vsock port:
    then a registry query (service 1) must answer. Only then is
    this heart-backed; until then it is membrane.
 
-## TCP transport (svc81/svc82)
+## TCP transport (svc81/svc82/svc83)
 
 `SeatClient::connect_tcp(addr, timeout)` is the real socket
 transport for the seat frame: length-prefixed frames over a
 TcpStream, connect/read/write bounded by the timeout, refusal
 = `SeatError::Refused`, short/corrupt/oversize frames and
 timeouts fail closed. `spawn_stub_nk_tcp()` / `serve_stub_nk_tcp()`
-run the stub NK arm seat (svc82 logon-arm + svc81
-fence-establish + svc70 ping, state persistent across
+run the stub NK arm seat (svc82 logon-arm + svc83 logoff +
+svc81 fence-establish + svc70 ping, state persistent across
 connections) on 127.0.0.1 for container tests. Membrane exact:
 loopback socket + stub answerer is not PC, not vsock, not an
 NK guest; it proves the wire round-trip on the same framing
 shape as the proven PC TCP seat path. Tests:
-`tests/tcp_transport.rs` (6).
+`tests/tcp_transport.rs` (8).
 
 ## Sources
 

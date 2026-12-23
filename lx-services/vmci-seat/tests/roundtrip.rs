@@ -56,6 +56,8 @@ fn fake_guest() -> String {
                 answer_fence_establish_with_state(&mut fence_establish_state, payload),
             SVC_LOGON_ARM =>
                 answer_logon_arm_with_state(&mut logon_arm_state, payload),
+            SVC_LOGOFF =>
+                answer_logoff_with_state(&mut logon_arm_state, payload),
             SVC_SURFACE_LIST => {
                 if payload.is_empty() {
                     (STATUS_OK, b"12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n".to_vec())
@@ -876,4 +878,76 @@ fn logon_arm_round_trip() {
     let mut lie2 = good.clone(); lie2[4..8].copy_from_slice(&0u32.to_le_bytes());
     assert!(parse_logon_arm_result(&lie2).is_none());
     assert!(parse_logon_arm_result(&good[..good.len() - 1]).is_none());
+}
+
+fn logoff_payload(session: u32, user: &str, force: u32) -> Vec<u8> {
+    // Literal wire text: the seat test pins the wire.
+    let text = format!("session={session}\nuser={user}\nforce={force}\n");
+    let mut v = 1u32.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+#[test]
+fn logoff_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Logoff before any arm: refused, logged_off=0, established
+    // stays false, refusal record travels back.
+    let r = client.logoff(&logoff_payload(1, "mikal", 0)).unwrap();
+    assert!(!r.logged_off && !r.established);
+    assert_eq!((r.steps_ok, r.steps_total), (0, 1));
+    assert!(r.text.contains("no interactive session is armed"));
+    // Arm the session (svc82), then logoff naming a wrong
+    // session / wrong user refuses and changes nothing.
+    assert!(client.logon_arm(&logon_plan_payload()).unwrap().established);
+    let r = client.logoff(&logoff_payload(2, "mikal", 0)).unwrap();
+    assert!(!r.logged_off);
+    assert!(r.text.contains("armed interactive session is 1"));
+    let r = client.logoff(&logoff_payload(1, "other", 0)).unwrap();
+    assert!(!r.logged_off);
+    assert!(r.text.contains("different user"));
+    let r = client.logoff(&logoff_payload(0, "mikal", 0)).unwrap();
+    assert!(!r.logged_off);
+    assert!(r.text.contains("session 0 is services-only"));
+    // Exact session+user: stub accepts, disarms, established
+    // still false (membrane, no NK guest session ended).
+    let r = client.logoff(&logoff_payload(1, "mikal", 0)).unwrap();
+    assert!(r.logged_off && !r.established);
+    assert_eq!((r.steps_ok, r.steps_total), (3, 3));
+    assert!(r.text.contains("logoff step logoff-session ok"));
+    assert!(r.text.contains("no NK guest session was logged off"));
+    // Second logoff refused; re-arm + force logoff lifecycle.
+    assert!(!client.logoff(&logoff_payload(1, "mikal", 0)).unwrap().logged_off);
+    assert!(client.logon_arm(&logon_plan_payload()).unwrap().established);
+    let r = client.logoff(&logoff_payload(1, "mikal", 1)).unwrap();
+    assert!(r.logged_off && r.text.contains("force=1"));
+    // Plaintext password field: invalid parameter, un-echoed.
+    let evil = {
+        let t = "session=1\npassword=hunter2\nforce=0\n";
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(t.as_bytes()); v
+    };
+    assert_eq!(client.logoff(&evil).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    let (st, data) = answer_logoff(&evil);
+    assert_eq!(st, STATUS_INVALID_PARAMETER);
+    assert!(!String::from_utf8_lossy(&data).contains("hunter2"));
+    // Bad version never reaches the wire client-side.
+    let mut bad = logoff_payload(1, "mikal", 0); bad[0] = 9;
+    assert_eq!(client.logoff(&bad).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(answer_logoff(&bad).0, STATUS_INVALID_PARAMETER);
+    // Parser rejects lying headers: established=1, logged_off
+    // with a failed step, truncated text.
+    let mut st = LogonArmState::default();
+    let _ = answer_logon_arm_with_state(&mut st, &logon_plan_payload());
+    let (_, good) = answer_logoff_with_state(
+        &mut st, &logoff_payload(1, "mikal", 0));
+    assert!(parse_logoff_result(&good).unwrap().logged_off);
+    let mut lie = good.clone(); lie[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(parse_logoff_result(&lie).is_none());
+    let mut lie2 = good.clone(); lie2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert!(parse_logoff_result(&lie2).is_none());
+    assert!(parse_logoff_result(&good[..good.len() - 1]).is_none());
 }

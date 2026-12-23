@@ -34,7 +34,9 @@
 #        menu-launch.sh --search-item '<query>' '<source>' '<name>' [-- args...]
 #        menu-launch.sh --list-run '<command>'
 #        menu-launch.sh --run-item '<command>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Help/Search/Run
+#        menu-launch.sh --list-logoff
+#        menu-launch.sh --logoff
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Help/Search/Run/Logoff
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -1036,6 +1038,62 @@
 # status=denied-not-allowlisted exit 5, exactly as every
 # other fenced launch; the fence actually decides.
 #
+# Log Off (RT_LOGOFF=1 in the presenter, helper required):
+# relevance -- UE-V + NK arms + Wine Mono + fences, one
+# root/session/shell/profile; a real Windows Start Menu Log
+# Off ends the user's session through the logon authority
+# (winlogon), it does not spawn a program, so wiring LOG OFF
+# to the nk-logon arm instead of a dead intent-only row moves
+# RustyTree toward one real session lifecycle on Linux. The
+# presenter queries helper --list-logoff (fork/exec argv, no
+# shell) before the present loop: config validation only,
+# spawns nothing, prints status=logoff-listed count=1
+# skipped=0 spawned=0, or status=logoff-refused
+# reason=<exact> spawned=0 exit 2. Clicking the LOG OFF row
+# (menu item 10, second column fifth row; indices unchanged)
+# opens a LOG OFF confirm panel in the Programs/Documents/
+# Pictures/Music/Videos/Downloads/Settings/Search/Help/Run
+# geometry (all eleven mutually exclusive) rendering
+# 'LOG OFF <user> SESSION <n>' clipped over 26 chars with a
+# '>' marker counted, the full request still sent; refused/
+# malformed renders REFUSED + reason and selects/spawns
+# nothing. Clicking the rendered confirm row requests the
+# logoff via helper --logoff (fork/exec argv) after the loop.
+# Without RT_LOGOFF=1 the LOG OFF row keeps its intent-only
+# behavior unchanged (never spawns even if conf-mapped);
+# SHUT DOWN is unchanged, never spawn, in every mode.
+#
+# Logoff semantics exact, fail closed, spawns nothing on the
+# host in every outcome: the request is session+user bound --
+# user from $RT_PROFILE_USER (required; unset/empty =
+# logoff-refused reason=no-profile-user, set-but-bad --
+# over 64 bytes, control char, backslash, quote, leading/
+# trailing space -- = bad-profile-user), session from
+# $RT_LOGOFF_SESSION (default 1; non-numeric/over 9999 =
+# bad-session, 0 = session-zero: session 0 is services-only,
+# no session-0 fallback, ever), force from $RT_LOGOFF_FORCE
+# (unset/0 = 0, 1 = 1, anything else = bad-force; force is
+# ExitWindowsEx EWX_FORCE shape, opt-in only, never widens
+# who may log off). No menu-apps.conf mapping is consulted;
+# --logoff takes no arguments (any = logoff-refused
+# reason=unexpected-args exit 2). Confirm sends the request
+# to the logon authority over seat svc83 via the seat-session
+# client ($SEAT_SESSION_BIN, else
+# ../vmci-seat/target/{release,debug}/seat-session, else
+# PATH) at $RT_NK_SEAT_TCP: the answerer (nk-logon stub arm,
+# same state svc82 armed) accepts only the exact armed
+# session+user. Accepted = status=logoff-requested
+# session=N user='<u>' force=F established=0 spawned=0 exit
+# 0 -- established stays 0, membrane exact: the stub accepted
+# and disarmed, no NK guest session was ended. Answerer
+# refusal = status=logoff-refused reason=no-session-armed /
+# wrong-session / wrong-user / session-zero / no-user /
+# bad-user / seat-refused, exit 2, session still up, nothing
+# spawned. No seat address, no client, unreachable seat, or
+# a malformed reply = status=no-seat exit 6, nothing spawned,
+# never a fake logoff. The guest C answerer does not speak
+# svc83 yet (unknown service there fails closed).
+#
 # stdio-drain (svc40 poll + svc43 wait) records the real exit
 # code and proves reaping.
 # Membrane: container/scripted input, not PC, not fully built.
@@ -1680,6 +1738,20 @@ $EXE"
   # Remaining "$@" are child args, appended after the
   # command arguments by the shared launch path below.
   ;;
+--list-logoff)
+  if [ $# -gt 1 ]; then
+    echo "menu-launch status=logoff-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  MODE=list-logoff
+  set --
+  ;;
+--logoff)
+  if [ $# -gt 1 ]; then
+    echo "menu-launch status=logoff-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  MODE=logoff
+  set --
+  ;;
 *)
   LABEL=${1:-}
   if [ $# -gt 0 ]; then shift; fi
@@ -1868,6 +1940,94 @@ if [ "$MODE" = list-run ]; then
   fi
   echo "menu-launch status=run-refused reason=$RUN_REASON spawned=0"
   exit 2
+fi
+# Logoff config validation exact (header): session+user
+# bound, spawns nothing. Sets LOFF_USER / LOFF_SESSION /
+# LOFF_FORCE on success, LOFF_REASON on refusal.
+LOFF_USER=""; LOFF_SESSION=1; LOFF_FORCE=0; LOFF_REASON=""
+validate_logoff_config() {
+  LOFF_USER=""; LOFF_SESSION=1; LOFF_FORCE=0; LOFF_REASON=""
+  LOFF_USER=${RT_PROFILE_USER:-}
+  if [ -z "$LOFF_USER" ]; then LOFF_REASON=no-profile-user; return 1; fi
+  if [ "$(blen "$LOFF_USER")" -gt 64 ] || has_control "$LOFF_USER"; then
+    LOFF_REASON=bad-profile-user; return 1
+  fi
+  case "$LOFF_USER" in
+    *\\*|*'"'*|' '*|*' ') LOFF_REASON=bad-profile-user; return 1 ;;
+  esac
+  case "${RT_LOGOFF_SESSION:-1}" in
+    ''|*[!0-9]*) LOFF_REASON=bad-session; return 1 ;;
+  esac
+  # Leading zeros are still the same session number; bound
+  # the digit count first so arithmetic cannot overflow.
+  if [ "$(blen "${RT_LOGOFF_SESSION:-1}")" -gt 4 ]; then
+    LOFF_REASON=bad-session; return 1
+  fi
+  LOFF_SESSION=$(printf '%s' "${RT_LOGOFF_SESSION:-1}" | sed 's/^0*//')
+  [ -n "$LOFF_SESSION" ] || LOFF_SESSION=0
+  if [ "$LOFF_SESSION" = 0 ]; then LOFF_REASON=session-zero; return 1; fi
+  if [ "$LOFF_SESSION" -gt 9999 ]; then LOFF_REASON=bad-session; return 1; fi
+  case "${RT_LOGOFF_FORCE:-0}" in
+    0) LOFF_FORCE=0 ;;
+    1) LOFF_FORCE=1 ;;
+    *) LOFF_REASON=bad-force; return 1 ;;
+  esac
+  return 0
+}
+find_seat_session() {
+  if [ -n "${SEAT_SESSION_BIN:-}" ]; then printf '%s' "$SEAT_SESSION_BIN"; return; fi
+  for cand in ../vmci-seat/target/release/seat-session ../vmci-seat/target/debug/seat-session; do
+    if [ -x "$cand" ]; then printf '%s' "$cand"; return; fi
+  done
+  command -v seat-session 2>/dev/null || true
+}
+if [ "$MODE" = list-logoff ]; then
+  if validate_logoff_config; then
+    echo "menu-launch status=logoff-listed count=1 skipped=0 spawned=0"
+    exit 0
+  fi
+  echo "menu-launch status=logoff-refused reason=$LOFF_REASON spawned=0"
+  exit 2
+fi
+if [ "$MODE" = logoff ]; then
+  if ! validate_logoff_config; then
+    echo "menu-launch status=logoff-refused reason=$LOFF_REASON spawned=0"
+    exit 2
+  fi
+  SEAT_SESSION=$(find_seat_session)
+  if [ -z "$SEAT_SESSION" ] || [ -z "${RT_NK_SEAT_TCP:-}" ]; then
+    echo "menu-launch status=no-seat item='LOG OFF' session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE spawned=0"
+    exit 6
+  fi
+  if [ "$LOFF_FORCE" = 1 ]; then
+    OUT=$("$SEAT_SESSION" logoff "$RT_NK_SEAT_TCP" \
+      --session "$LOFF_SESSION" --user "$LOFF_USER" --force 2>&1); rc=$?
+  else
+    OUT=$("$SEAT_SESSION" logoff "$RT_NK_SEAT_TCP" \
+      --session "$LOFF_SESSION" --user "$LOFF_USER" 2>&1); rc=$?
+  fi
+  printf '%s\n' "$OUT" | sed 's/^/  /'
+  # Exact summary line from the client, never guessed: the
+  # session/user/force it reports must be the ones requested.
+  SUMMARY=$(printf '%s\n' "$OUT" | head -1)
+  case "$SUMMARY" in
+    "seat-session svc83 logged_off=1 established=0 "*" session=$LOFF_SESSION user=$LOFF_USER force=$LOFF_FORCE reason=none")
+      [ $rc = 0 ] || { echo "menu-launch status=no-seat item='LOG OFF' session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE spawned=0"; exit 6; }
+      echo "menu-launch status=logoff-requested session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE established=0 spawned=0"
+      exit 0 ;;
+    "seat-session svc83 logged_off=0 established=0 "*" session=$LOFF_SESSION user=$LOFF_USER force=$LOFF_FORCE reason="*)
+      [ $rc = 2 ] || { echo "menu-launch status=no-seat item='LOG OFF' session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE spawned=0"; exit 6; }
+      reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
+      case "$reason" in
+        no-session-armed|wrong-session|wrong-user|session-zero|no-user|bad-user|seat-refused) ;;
+        *) reason=seat-refused ;;
+      esac
+      echo "menu-launch status=logoff-refused reason=$reason session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE spawned=0"
+      exit 2 ;;
+    *)
+      echo "menu-launch status=no-seat item='LOG OFF' session=$LOFF_SESSION user='$LOFF_USER' force=$LOFF_FORCE spawned=0"
+      exit 6 ;;
+  esac
 fi
 if [ "$MODE" = run ]; then
   if ! validate_run_command; then

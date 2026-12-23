@@ -2,7 +2,10 @@
 //! one interactive session. Never accepts a password: a
 //! `--password` flag is refused without echoing its value.
 
-use nk_logon::{plan, write_hive_fragment, Error, LogonConfig, Target};
+use nk_logon::{
+    encode_logoff_request, plan, write_hive_fragment, Error, LogoffConfig,
+    LogonConfig, Target,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,13 +19,25 @@ nk-logon plan --user <name> --domain <domain-or-computer-name> \\
 Membrane only: emits plan + optional manifest/REGF SOFTWARE-hive
 fragment. Guest-side owed: merge fragment into guest SOFTWARE
 hive and store LSA secret DefaultPassword via LsaStorePrivateData
-before first winlogon start. No password is ever accepted here.";
+before first winlogon start. No password is ever accepted here.
+
+nk-logon logoff --session <n>=1 --user <name> [--force]
+
+Membrane only: validates the session-bound logoff request shape
+(session >= 1, no session-0 fallback, user required) and renders
+it exact. It sends nothing and ends no session: the request
+travels to the logon authority over seat svc83 (vmci-seat
+seat-session logoff), established=false until a real NK guest
+session is logged off.";
 
 fn run(args: &[String]) -> Result<String, String> {
     // Refuse plaintext before anything can echo it. The value is
     // never read into an error, log, or plan.
     if args.iter().any(|a| a == "--password" || a.starts_with("--password=")) {
         return Err(Error::PlaintextPasswordRefused.to_string());
+    }
+    if args.first().map(|s| s.as_str()) == Some("logoff") {
+        return logoff_request(&args[1..]);
     }
     if args.first().map(|s| s.as_str()) != Some("plan") {
         return Err(USAGE.into());
@@ -110,4 +125,51 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Logoff request validation/render only (membrane): exact
+/// shape check, nothing sent, no session ended. The seat
+/// svc83 call itself is vmci-seat's seat-session client.
+fn logoff_request(args: &[String]) -> Result<String, String> {
+    let mut cfg = LogoffConfig { session: 0, user: String::new(), force: false };
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let val = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--session" => {
+                cfg.session = val(&mut i)?
+                    .parse()
+                    .map_err(|_| "--session needs a number".to_string())?
+            }
+            "--user" => cfg.user = val(&mut i)?,
+            "--force" => cfg.force = true,
+            other => return Err(format!("unknown arg {other:?}\n{USAGE}")),
+        }
+        i += 1;
+    }
+    if cfg.session == 0 {
+        return Err(Error::BadSession(0).to_string());
+    }
+    if cfg.user.is_empty() {
+        return Err(Error::MissingUser.to_string());
+    }
+    if cfg.user.contains(['\\', '"']) || cfg.user.chars().any(|c| c.is_control())
+        || cfg.user.trim() != cfg.user
+    {
+        return Err(Error::BadUser(cfg.user.clone()).to_string());
+    }
+    let payload = encode_logoff_request(&cfg)
+        .ok_or_else(|| "logoff request does not encode (fail closed)".to_string())?;
+    Ok(format!(
+        "nk-logon logoff request (membrane; not sent, no session ended)\n\
+         session={} user={} force={} wire-bytes={}\n\
+         send over seat svc83 to the logon authority; established=false \
+         until a real NK guest session is logged off\n",
+        cfg.session, cfg.user, cfg.force as u32, payload.len()))
 }

@@ -15,7 +15,7 @@ TMP=$(mktemp -d /tmp/menu-launch-test.XXXXXX)
 PASS=0; FAIL=0
 ok() { if [ "$1" = 0 ]; then PASS=$((PASS+1)); echo "PASS $2";
        else FAIL=$((FAIL+1)); echo "FAIL $2"; fi; }
-cleanup() { [ -n "${SEAT_PID:-}" ] && kill "$SEAT_PID" 2>/dev/null; rm -rf "$TMP"; }
+cleanup() { [ -n "${SEAT_PID:-}" ] && kill "$SEAT_PID" 2>/dev/null; [ -n "${NKSEAT_PID:-}" ] && kill "$NKSEAT_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 gcc -O2 -Wall -o "$TMP/dwm_top" dwm_top.c -lpthread
@@ -24,8 +24,11 @@ ok $? "gcc dwm_top harness"
 ok $? "cargo nk-stack"
 (cd ../../lx-direct && "$CARGO" build --offline -q)
 ok $? "cargo lx-direct"
+(cd ../vmci-seat && "$CARGO" build --offline -q --bin seat-session)
+ok $? "cargo vmci-seat seat-session"
 NK=$REPO/lx-services/nk-stack/target/debug/nk-stack
 LX=$REPO/lx-direct/target/debug/lx-direct
+SEAT_SESSION=$REPO/lx-services/vmci-seat/target/debug/seat-session
 
 ROOT=$TMP/root; STATE=$TMP/state; SHM=$TMP/seat.shm
 mkdir -p "$ROOT/Windows/System32" "$STATE"
@@ -60,6 +63,20 @@ start_seat() { # $1 = allowlist
   sleep 0.3
 }
 stop_seat() { kill "$SEAT_PID" 2>/dev/null; wait "$SEAT_PID" 2>/dev/null; SEAT_PID=""; }
+
+# Stub NK arm seat (svc82 logon-arm / svc83 logoff) on
+# loopback, membrane: state persists across connections.
+start_nkseat() {
+  "$SEAT_SESSION" serve-stub 127.0.0.1:0 > "$TMP/nkseat.log" 2>&1 &
+  NKSEAT_PID=$!
+  sleep 0.3
+  NKSEAT_ADDR=$(sed -n 's/.*listening //p' "$TMP/nkseat.log")
+}
+stop_nkseat() { kill "$NKSEAT_PID" 2>/dev/null; wait "$NKSEAT_PID" 2>/dev/null; NKSEAT_PID=""; }
+arm_session() { # $1 user
+  "$SEAT_SESSION" logon-arm "$NKSEAT_ADDR" --user "$1" \
+    --domain RUSTYTREE --secret-ref lsa:DefaultPassword
+}
 
 # dwm_top leg: $1 item index, $2 expect helper rc, $3 status grep, $4 name
 leg() {
@@ -4105,8 +4122,10 @@ leg 7 0 'launched .*exit_code=7 reaped=1' "SEARCH conf-mapped intent unchanged w
 # 265 combined Programs + Desktop + taskbar pinned +
 # Start pinned + Recent + Documents + Pictures + Music
 # + Videos + Downloads + Settings + Search + Help +
-# Run + tray clock: all fourteen rendered, all
-# fourteen selections launch through the fenced path
+# Run + Log Off + tray clock: all fifteen rendered, all
+# fifteen selections act through the fenced path (Log Off
+# requests the session logoff over seat svc83, spawns
+# nothing)
 # (Settings via rundll32.exe per-exe plan + seat
 # allowlist, Search query shared programs Shared,
 # Help via hh.exe per-exe plan + seat allowlist, Run
@@ -4119,9 +4138,10 @@ leg 7 0 'launched .*exit_code=7 reaped=1' "SEARCH conf-mapped intent unchanged w
 # it, Settings selection closes it, Search click
 # reopens it, Search selection closes it, Help click
 # reopens it, Help selection closes it, Run click
-# reopens it, Run selection closes it, Recent click
+# reopens it, Run selection closes it, Log Off click
+# reopens it, Log Off confirm closes it, Recent click
 # reopens it, Recent selection closes it, Start-pinned
-# click reopens it: opens=14 closes=14.
+# click reopens it: opens=15 closes=15.
 # Help fixture (used again by legs 281+): .chm topics
 # flat in guest Windows\Help, hh.exe marker fixture in
 # System32, per-exe launch-plan for hh.exe, seat
@@ -4144,6 +4164,8 @@ mkdir -p "$TMP/hh-state"
 cp "$TMP/hh-state/launch-plan.json" "$STATE/launch-plan-hh.exe.json"
 stop_seat
 start_seat "rt-settings.exe,rundll32.exe,hh.exe"
+start_nkseat
+arm_session mikal > "$TMP/arm.log" 2>&1
 rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
 out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
@@ -4159,6 +4181,8 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_SEARCH=1 RT_SEARCH_QUERY=shared RT_SEARCH_INDEX=0 \
       RT_HELP=1 RT_HELP_INDEX=4 \
       RT_RUN=1 RT_RUN_COMMAND='C:\Windows\System32\rt-settings.exe /runcombined' \
+      RT_LOGOFF=1 RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      SEAT_SESSION_BIN="$SEAT_SESSION" \
       RT_TRAY_CLOCK=23:59 \
       RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
       RT_MENU_LAUNCH_EXPECT_RC=0 \
@@ -4168,8 +4192,8 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_LX_CREATE_ROOT="$ROOT" \
       NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
-echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|help|run|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q 'opens=14 closes=14 intent=none intent_count=14' \
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|help|run|logoff|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=15 closes=15 intent=none intent_count=15' \
   && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
   && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
   && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
@@ -4184,6 +4208,7 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "search state=listed count=10 skipped=60 .*srch_opens=1 .*selected='Shared' selected_source='programs'" \
   && echo "$out" | grep -q "help state=listed count=5 skipped=5 .*hlp_opens=1 .*selected='omega'" \
   && printf '%s\n' "$out" | grep -qF "run state=listed count=1 reason=none command='C:\\Windows\\System32\\rt-settings.exe /runcombined' clipped=1 run_opens=1" \
+  && echo "$out" | grep -q "logoff state=listed count=1 reason=none label='LOG OFF mikal SESSION 1' clipped=0 loff_opens=1 .*selected='LOG OFF mikal SESSION 1'" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
   && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
@@ -4199,13 +4224,14 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "status=launched search='Shared' source='programs' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched help='omega' .*exe=hh.exe .*exit_code=7" \
   && printf '%s\n' "$out" | grep -q "status=launched run='C:.*rt-settings.exe' profile_args=1 .*exit_code=7" \
+  && echo "$out" | grep -q "status=logoff-requested session=1 user='mikal' force=0 established=0 spawned=0" \
   && echo "$out" | grep -q 'torn=0' \
   && echo "$out" | grep -q 'restored_diff_px=0' \
   && echo "$out" | grep -q 'PASS start-menu scripted input'
-ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+help+run+trayclock intent_count=14 torn=0"
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+help+run+logoff+trayclock intent_count=15 torn=0"
 grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt" \
   && grep -q '^argv1=/runcombined$' "$MARKER"
-ok $? "combined final children search programs Shared + run command (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/help/run)"
+ok $? "combined final children search programs Shared + run command, logoff spawned nothing (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/help/run/logoff)"
 
 # 266 regressions after search legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
@@ -4718,6 +4744,182 @@ leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapp
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after help legs (no marker)"
 leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (help regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after help legs (no marker)"
+
+
+# 301+ Log Off wired to the nk-logon arm: LOG OFF row
+# opens a confirm panel (RT_LOGOFF=1), confirm requests
+# the session logoff over seat svc83 via seat-session,
+# session+user bound to the session svc82 armed, spawns
+# nothing on the host in every outcome, established=0
+# membrane exact. SHUT DOWN unchanged, never spawn.
+# Relevance: UE-V + NK arms + Wine Mono + fences, one
+# root/session/shell/profile; a real Windows Start Menu
+# Log Off ends the user's session through the logon
+# authority, and wiring it to the nk-logon arm instead of
+# a dead intent-only row moves RustyTree toward one real
+# session lifecycle on Linux. Stub NK seat from leg 265
+# is still up, session disarmed by the combined logoff.
+loff() { # extra env assignments passed as VAR=val args
+  rm -f "$MARKER"
+  out=$(env RT_PROFILE_USER=mikal RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+        SEAT_SESSION_BIN="$SEAT_SESSION" "$@" \
+        ./menu-launch.sh --logoff 2>&1); rc=$?
+  echo "$out" | grep -E 'menu-launch|svc83' || true
+}
+
+# 301 list-logoff config validation exact, spawns nothing
+out=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=logoff-listed count=1 skipped=0 spawned=0" ]
+ok $? "list-logoff valid config count=1 spawned=0"
+out=$(env -u RT_PROFILE_USER ./menu-launch.sh --list-logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=no-profile-user'
+ok $? "list-logoff no user logoff-refused no-profile-user rc=2"
+out=$(RT_PROFILE_USER='bad\user' ./menu-launch.sh --list-logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=bad-profile-user'
+ok $? "list-logoff backslash user logoff-refused bad-profile-user rc=2"
+out=$(RT_PROFILE_USER=mikal RT_LOGOFF_SESSION=0 ./menu-launch.sh --list-logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=session-zero'
+ok $? "list-logoff session 0 logoff-refused session-zero rc=2 (no session-0 fallback)"
+out=$(RT_PROFILE_USER=mikal RT_LOGOFF_SESSION=abc ./menu-launch.sh --list-logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=bad-session'
+ok $? "list-logoff non-numeric session logoff-refused bad-session rc=2"
+out=$(RT_PROFILE_USER=mikal RT_LOGOFF_FORCE=2 ./menu-launch.sh --list-logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=bad-force'
+ok $? "list-logoff force=2 logoff-refused bad-force rc=2"
+
+# 302 argv shape + no seat address refuse exact, no spawn
+out=$(RT_PROFILE_USER=mikal ./menu-launch.sh --logoff extra 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=unexpected-args'
+ok $? "logoff with args logoff-refused unexpected-args rc=2"
+out=$(env -u RT_NK_SEAT_TCP RT_PROFILE_USER=mikal \
+      SEAT_SESSION_BIN="$SEAT_SESSION" ./menu-launch.sh --logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 6 ] && echo "$out" | grep -q "status=no-seat item='LOG OFF' session=1 user='mikal'"
+ok $? "logoff no seat address no-seat rc=6"
+
+# 303 logoff with nothing armed refused, spawns nothing
+loff
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=no-session-armed' && [ ! -f "$MARKER" ]
+ok $? "logoff nothing armed logoff-refused no-session-armed rc=2 no spawn"
+
+# 304 arm the session over svc82, wrong user/session
+# logoffs refuse and change nothing, exact logoff is
+# requested established=0, second logoff refused
+out=$(arm_session mikal 2>&1); rc=$?
+echo "$out" | head -1
+[ $rc = 0 ] && echo "$out" | grep -q 'svc82 established=1 steps_ok=6 steps_total=6'
+ok $? "seat-session logon-arm svc82 established=1 (stub)"
+loff RT_PROFILE_USER=other
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=wrong-user' && [ ! -f "$MARKER" ]
+ok $? "logoff wrong user logoff-refused wrong-user rc=2 no spawn"
+loff RT_LOGOFF_SESSION=2
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=wrong-session' && [ ! -f "$MARKER" ]
+ok $? "logoff wrong session logoff-refused wrong-session rc=2 no spawn"
+loff
+[ $rc = 0 ] && echo "$out" | grep -q "status=logoff-requested session=1 user='mikal' force=0 established=0 spawned=0" && [ ! -f "$MARKER" ]
+ok $? "logoff exact session+user logoff-requested established=0 rc=0 no spawn"
+loff
+[ $rc = 2 ] && echo "$out" | grep -q 'status=logoff-refused reason=no-session-armed'
+ok $? "second logoff logoff-refused no-session-armed rc=2"
+
+# 305 force logoff labeled exact; unreachable seat is
+# no-seat rc=6, never a fake logoff
+arm_session mikal > /dev/null 2>&1
+loff RT_LOGOFF_FORCE=1
+[ $rc = 0 ] && echo "$out" | grep -q "status=logoff-requested session=1 user='mikal' force=1 established=0"
+ok $? "force logoff logoff-requested force=1 established=0 rc=0"
+stop_nkseat
+out=$(RT_PROFILE_USER=mikal RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      SEAT_SESSION_BIN="$SEAT_SESSION" ./menu-launch.sh --logoff 2>&1); rc=$?
+echo "$out"
+[ $rc = 6 ] && echo "$out" | grep -q 'status=no-seat'
+ok $? "logoff unreachable seat no-seat rc=6 (never fake)"
+start_nkseat
+
+# 306 LOG OFF confirm panel in the presenter: dwm_top
+# queries --list-logoff, scripted LOG OFF row click
+# opens the panel (pixel-checked vs panel-suppressed
+# compose, torn=0, opens=4/closes=4), confirm click
+# requests the logoff via --logoff -> svc83.
+loffleg() { # extra env assignments passed as VAR=val args
+  rm -f "$MARKER"
+  out=$(env RT_LOGOFF=1 RT_PROFILE_USER=mikal \
+        RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+        SEAT_SESSION_BIN="$SEAT_SESSION" \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 "$@" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'logoff|startmenu|menu-launch|PASS|FAIL'
+}
+arm_session mikal > /dev/null 2>&1
+loffleg
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=4 closes=4 intent=none intent_count=1' \
+  && echo "$out" | grep -q "logoff state=listed count=1 reason=none label='LOG OFF mikal SESSION 1' clipped=0 loff_opens=1 .*selected='LOG OFF mikal SESSION 1'" \
+  && echo "$out" | grep -q "status=logoff-requested session=1 user='mikal' force=0 established=0 spawned=0" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input' \
+  && [ ! -f "$MARKER" ]
+ok $? "logoff panel rendered, LOG OFF row opened it, confirm requested svc83 logoff torn=0 restored exact no spawn"
+
+# 307 refused config renders REFUSED + reason, selects
+# and spawns nothing (no user, then session-zero)
+out=$(env -u RT_PROFILE_USER RT_LOGOFF=1 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'logoff|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "logoff state=refused count=0 reason=no-profile-user .*selected='none'" \
+  && echo "$out" | grep -q 'logoff_launch_skipped reason=logoff-refused spawned=0' \
+  && echo "$out" | grep -q 'intent_count=0'
+ok $? "logoff no user rendered REFUSED no-profile-user, no select/spawn"
+loffleg RT_LOGOFF_SESSION=0
+[ $rc = 0 ] && echo "$out" | grep -q "logoff state=refused count=0 reason=session-zero .*selected='none'" \
+  && echo "$out" | grep -q 'logoff_launch_skipped reason=logoff-refused spawned=0'
+ok $? "logoff session-zero rendered REFUSED session-zero, no select/spawn"
+
+# 308 malformed list output renders REFUSED, no spawn
+out=$(RT_LOGOFF=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'logoff|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "logoff state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'logoff_launch_skipped reason=logoff-refused spawned=0'
+ok $? "logoff malformed list rendered REFUSED malformed-list, no spawn"
+
+# 309 long user label clips on the panel (counted) but
+# the full exact user still logs off
+arm_session 'a-very-long-profile-user-name' > /dev/null 2>&1
+loffleg RT_PROFILE_USER='a-very-long-profile-user-name'
+[ $rc = 0 ] && echo "$out" | grep -q "label='LOG OFF a-very-long-profile-user-name SESSION 1' clipped=1" \
+  && echo "$out" | grep -q "status=logoff-requested session=1 user='a-very-long-profile-user-name'"
+ok $? "logoff long label clipped=1 rendered, full user logged off exact"
+
+# 310 logoff mode without helper / bad flag refuses
+out=$(RT_LOGOFF=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_LOGOFF=1 without helper refuses rc=1"
+out=$(RT_LOGOFF=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_LOGOFF 2 not 1'
+ok $? "RT_LOGOFF=2 refuses rc=1"
+
+# 311 regressions after logoff legs: without RT_LOGOFF
+# LOG OFF stays intent-only despite mapping; SHUT DOWN
+# intent-only always, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (logoff regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after logoff legs (no marker)"
+leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (logoff regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after logoff legs (no marker)"
+
+stop_nkseat
 
 
 stop_seat

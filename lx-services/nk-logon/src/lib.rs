@@ -633,6 +633,14 @@ const LOGON_STEPS: [(&str, &str); LOGON_ARM_STEPS] = [
 #[derive(Default)]
 pub struct StubNkLogonArm {
     pub armed_session: Option<u32>,
+    /// User the armed session belongs to (logoff is
+    /// session+user bound; a logoff naming anyone else is
+    /// refused, never applied to the armed session).
+    pub armed_user: Option<String>,
+    /// ForceAutoLogon was armed: a logoff immediately
+    /// re-logons (rendered as a warning on the logoff
+    /// result, exactly as the plan labels it).
+    pub armed_force_auto: bool,
     pub applied_values: Vec<(String, String)>,
     pub secret_ref: Option<String>,
     pub fragment_bytes: usize,
@@ -676,24 +684,32 @@ impl StubNkLogonArm {
                     Err(_) => true,
                 },
                 "merge-software-hive" => {
-                    if self.applied_values.is_empty() {
-                        self.applied_values = plan.values.iter()
-                            .map(|v| (v.name.to_string(), v.data.clone())).collect();
-                        false
-                    } else { true }
+                    // Winlogon values persist across logoff and
+                    // re-merging is the normal lifecycle: same
+                    // values idempotent, a new user overwrites
+                    // DefaultUserName exactly as re-provisioning
+                    // autologon on Windows does. Duplicate arm
+                    // while a session is armed is already
+                    // refused at validate (single-session
+                    // guard), so merge never widens anything.
+                    self.applied_values = plan.values.iter()
+                        .map(|v| (v.name.to_string(), v.data.clone())).collect();
+                    false
                 }
                 // Reference only: the secret itself is stored
                 // guest-side via LsaStorePrivateData, never here.
+                // Same lifecycle as merge: persists across
+                // logoff, re-arm overwrites the reference.
                 "lsa-secret-ref" => {
-                    if self.secret_ref.is_none() {
-                        self.secret_ref = Some(cfg.secret_ref.clone());
-                        false
-                    } else { true }
+                    self.secret_ref = Some(cfg.secret_ref.clone());
+                    false
                 }
                 "delete-defaultpassword" => { self.defaultpassword_deleted = true; false }
                 _ => { // session-arm
                     if self.armed_session.is_none() {
                         self.armed_session = Some(cfg.target_session);
+                        self.armed_user = Some(cfg.user.clone());
+                        self.armed_force_auto = cfg.force_auto_logon;
                         false
                     } else { true }
                 }
@@ -713,7 +729,11 @@ impl StubNkLogonArm {
                             "merge-software-hive" => self.applied_values.clear(),
                             "lsa-secret-ref" => self.secret_ref = None,
                             "delete-defaultpassword" => self.defaultpassword_deleted = false,
-                            _ => self.armed_session = None,
+                            _ => {
+                                self.armed_session = None;
+                                self.armed_user = None;
+                                self.armed_force_auto = false;
+                            }
                         }
                         res.unwound.push(undo);
                     }
@@ -723,6 +743,209 @@ impl StubNkLogonArm {
             res.steps.push(LogonArmStep { name, ok: true });
         }
         res.established = true;
+        Ok(res)
+    }
+}
+
+
+// ---- NK arm logoff call (seat service 83, membrane) ----
+// Relevance, plain: UE-V + NK arms + Wine Mono + fences, one
+// root/session/shell/profile. A real Windows Start Menu Log
+// Off ends the user's session through the logon authority
+// (winlogon), it does not spawn a program; wiring the shell's
+// LOG OFF row to this arm instead of a dead intent-only row
+// moves RustyTree toward one real session lifecycle on Linux.
+// Arm off NK; NK upstream untouched.
+//
+// Request payload: version u32 LE =1, then key=value lines
+// session/user/force exactly. Session-bound and user-bound:
+// the request must name the one armed interactive session
+// (>= 1, no session-0 fallback, ever) and the user that
+// session was armed for; no armed session, a different
+// session, or a different user refuses whole and changes
+// nothing. There is no password field: a `password=` /
+// `defaultpassword=` line on the wire is refused un-echoed,
+// unknown/duplicate/missing keys fail closed, exactly as
+// svc82. `force` is ExitWindowsEx EWX_FORCE shape: opt-in
+// only, labeled on the result; it never widens who may log
+// off. Ordered steps validate -> logoff-session ->
+// disarm-session. A successful stub logoff disarms the
+// session (the next logon arm may create the session again);
+// the Winlogon autologon values and the LSA-secret reference
+// persist across logoff, exactly as on Windows, and when
+// ForceAutoLogon was armed the result warns that logoff
+// immediately re-logons. Membrane stub NK side in-process:
+// no NK guest session is ended here and `established` stays
+// false even when the stub accepts -- the honest signal is
+// `logged_off` (stub accepted + disarmed), never a claim a
+// real session ended.
+pub const LOGOFF_ARM_VERSION: u32 = 1;
+pub const LOGOFF_ARM_MAX: usize = 4096;
+pub const LOGOFF_ARM_STEPS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoffConfig {
+    /// Interactive session to end. Must be >= 1 and must be
+    /// the armed session; session 0 is services-only.
+    pub session: u32,
+    /// User the session belongs to; must match the armed user.
+    pub user: String,
+    /// EWX_FORCE shape: explicit opt-in only, default false.
+    pub force: bool,
+}
+
+pub fn encode_logoff_request(cfg: &LogoffConfig) -> Option<Vec<u8>> {
+    if cfg.user.contains(['\n', '\r']) { return None; }
+    let text = format!(
+        "session={}\nuser={}\nforce={}\n",
+        cfg.session, cfg.user, cfg.force as u32,
+    );
+    if text.len() + 4 > LOGOFF_ARM_MAX { return None; }
+    let mut v = LOGOFF_ARM_VERSION.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    Some(v)
+}
+
+pub fn decode_logoff_request(payload: &[u8]) -> Result<LogoffConfig> {
+    if payload.len() < 5 || payload.len() > LOGOFF_ARM_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap()) != LOGOFF_ARM_VERSION
+    { return Err(Error::Wire("bad version or length".into())); }
+    let text = std::str::from_utf8(&payload[4..])
+        .map_err(|_| Error::Wire("payload not utf8".into()))?;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut get: std::collections::HashMap<&str, &str> = Default::default();
+    for line in text.lines() {
+        let (k, v) = line.split_once('=')
+            .ok_or_else(|| Error::Wire("line without key=value".into()))?;
+        if k.eq_ignore_ascii_case("password")
+            || k.eq_ignore_ascii_case("defaultpassword")
+        { return Err(Error::PlaintextPasswordRefused); }
+        const KEYS: [&str; 3] = ["session", "user", "force"];
+        if !KEYS.contains(&k) {
+            return Err(Error::Wire(format!("unknown key {k:?}")));
+        }
+        if seen.contains(&k) {
+            return Err(Error::Wire(format!("duplicate key {k:?}")));
+        }
+        seen.push(k);
+        get.insert(k, v);
+    }
+    if seen.len() != 3 {
+        return Err(Error::Wire("missing key(s)".into()));
+    }
+    Ok(LogoffConfig {
+        session: get["session"].parse::<u32>()
+            .map_err(|_| Error::Wire("bad number for session".into()))?,
+        user: get["user"].into(),
+        force: match get["force"] {
+            "0" => false, "1" => true,
+            _ => return Err(Error::Wire("force must be 0 or 1".into())),
+        },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoffResult {
+    pub steps: Vec<LogonArmStep>,
+    /// Stub accepted the logoff and disarmed the session.
+    /// NOT proof a real NK guest session ended.
+    pub logged_off: bool,
+    /// Always false in the membrane: no NK guest session was
+    /// logged off by this stub, ever claimed otherwise.
+    pub established: bool,
+    pub refusal: Option<String>,
+    pub session: u32,
+    pub user: String,
+    pub force: bool,
+    /// ForceAutoLogon was armed for the ended session.
+    pub force_auto_relogon: bool,
+}
+impl LogoffResult {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        for st in &self.steps {
+            s.push_str(&format!("logoff step {} {}\n",
+                st.name, if st.ok { "ok" } else { "FAILED" }));
+        }
+        if let Some(r) = &self.refusal {
+            s.push_str(&format!("logoff refusal {r}\n"));
+        }
+        if self.logged_off {
+            s.push_str(&format!(
+                "logoff session={} user={} force={} logged_off=true\n",
+                self.session, self.user, self.force as u32));
+            if self.force_auto_relogon {
+                s.push_str("WARNING ForceAutoLogon=1 was armed: this logoff immediately re-logons; Shift-key bypass remains the escape hatch\n");
+            }
+        }
+        s.push_str(&format!(
+            "logoff established={} (membrane stub NK; no NK guest session was logged off)\n",
+            self.established));
+        s
+    }
+}
+
+impl StubNkLogonArm {
+    /// Logoff verb on the same stub state svc82 arms: ends
+    /// the one armed session iff the request names that exact
+    /// session and user. Every refusal changes nothing.
+    pub fn logoff(&mut self, payload: &[u8]) -> Result<LogoffResult> {
+        self.calls += 1;
+        let cfg = decode_logoff_request(payload)?;
+        let mut res = LogoffResult {
+            steps: vec![], logged_off: false, established: false,
+            refusal: None, session: cfg.session,
+            user: cfg.user.clone(), force: cfg.force,
+            force_auto_relogon: false,
+        };
+        let refuse = |res: &mut LogoffResult, why: String| {
+            res.steps.push(LogonArmStep { name: "validate", ok: false });
+            res.refusal = Some(why);
+        };
+        if cfg.session == 0 {
+            refuse(&mut res, Error::BadSession(0).to_string());
+            return Ok(res);
+        }
+        if cfg.user.is_empty() {
+            refuse(&mut res, Error::MissingUser.to_string());
+            return Ok(res);
+        }
+        if check_name("user", &cfg.user).is_err() {
+            refuse(&mut res, Error::BadUser(cfg.user.clone()).to_string());
+            return Ok(res);
+        }
+        match self.armed_session {
+            None => {
+                refuse(&mut res, format!(
+                    "no interactive session is armed; refusing logoff of session {}: there is no session to end and no session-0 fallback (fail closed)",
+                    cfg.session));
+                return Ok(res);
+            }
+            Some(armed) if armed != cfg.session => {
+                refuse(&mut res, format!(
+                    "armed interactive session is {armed}, logoff names session {}; refusing: one root/session/shell/profile, logoff ends the armed session or none (fail closed)",
+                    cfg.session));
+                return Ok(res);
+            }
+            _ => {}
+        }
+        if self.armed_user.as_deref() != Some(cfg.user.as_str()) {
+            refuse(&mut res, format!(
+                "session {} belongs to a different user; refusing logoff for {:?} (fail closed)",
+                cfg.session, cfg.user));
+            return Ok(res);
+        }
+        res.steps.push(LogonArmStep { name: "validate", ok: true });
+        res.force_auto_relogon = self.armed_force_auto;
+        // logoff-session: the stub session ends. Winlogon
+        // autologon values + LSA-secret reference persist
+        // across logoff, exactly as on Windows.
+        res.steps.push(LogonArmStep { name: "logoff-session", ok: true });
+        self.armed_session = None;
+        self.armed_user = None;
+        self.armed_force_auto = false;
+        res.steps.push(LogonArmStep { name: "disarm-session", ok: true });
+        res.logged_off = true;
         Ok(res)
     }
 }
@@ -904,5 +1127,113 @@ mod tests {
             && !arm.defaultpassword_deleted);
         arm.fail_at = None;
         assert!(arm.apply(&payload).unwrap().established);
+    }
+    fn armed() -> StubNkLogonArm {
+        let mut arm = StubNkLogonArm::default();
+        let r = arm.apply(&encode_arm_request(&good()).unwrap()).unwrap();
+        assert!(r.established);
+        arm
+    }
+    fn logoff_cfg() -> LogoffConfig {
+        LogoffConfig { session: 1, user: "mikal".into(), force: false }
+    }
+
+    #[test]
+    fn logoff_wire_roundtrip_plaintext_refused_un_echoed() {
+        let cfg = logoff_cfg();
+        let payload = encode_logoff_request(&cfg).unwrap();
+        assert_eq!(decode_logoff_request(&payload).unwrap(), cfg);
+        let text = String::from_utf8(payload[4..].to_vec()).unwrap();
+        assert_eq!(text, "session=1\nuser=mikal\nforce=0\n");
+        let mut evil = LOGOFF_ARM_VERSION.to_le_bytes().to_vec();
+        evil.extend_from_slice(text.replace(
+            "user=mikal", "password=hunter2").as_bytes());
+        let err = decode_logoff_request(&evil).unwrap_err();
+        assert_eq!(err, Error::PlaintextPasswordRefused);
+        assert!(!err.to_string().contains("hunter2"));
+        let mut unk = payload.clone();
+        unk.extend_from_slice(b"bogus=1\n");
+        assert!(matches!(decode_logoff_request(&unk), Err(Error::Wire(_))));
+        let mut dup = payload.clone();
+        dup.extend_from_slice(b"session=1\n");
+        assert!(matches!(decode_logoff_request(&dup), Err(Error::Wire(_))));
+    }
+
+    #[test]
+    fn logoff_ends_armed_session_then_rearm_and_second_logoff_refused() {
+        let mut arm = armed();
+        assert_eq!(arm.armed_user.as_deref(), Some("mikal"));
+        let r = arm.logoff(&encode_logoff_request(&logoff_cfg()).unwrap()).unwrap();
+        assert!(r.logged_off);
+        // Membrane honesty: stub acceptance is not established.
+        assert!(!r.established);
+        assert_eq!(r.steps.len(), LOGOFF_ARM_STEPS);
+        assert!(r.steps.iter().all(|s| s.ok));
+        assert!(r.render().contains("logoff established=false (membrane stub NK"));
+        assert!(r.render().contains("logged_off=true"));
+        assert!(arm.armed_session.is_none() && arm.armed_user.is_none());
+        // Autologon values + secret reference persist (Windows).
+        assert!(!arm.applied_values.is_empty());
+        assert_eq!(arm.secret_ref.as_deref(), Some("lsa:DefaultPassword"));
+        // Second logoff: nothing armed, refused, nothing changes.
+        let r2 = arm.logoff(&encode_logoff_request(&logoff_cfg()).unwrap()).unwrap();
+        assert!(!r2.logged_off && !r2.established);
+        assert!(r2.refusal.as_deref().unwrap().contains("no interactive session is armed"));
+        // Next logon arm creates the session again (values +
+        // secret reference persisted, re-merge idempotent),
+        // and it can be logged off again: full lifecycle.
+        let r3 = arm.apply(&encode_arm_request(&good()).unwrap()).unwrap();
+        assert!(r3.established, "{}", r3.render());
+        assert_eq!(arm.armed_session, Some(1));
+        let r4 = arm.logoff(&encode_logoff_request(&logoff_cfg()).unwrap()).unwrap();
+        assert!(r4.logged_off);
+        assert!(arm.armed_session.is_none());
+        // Re-provisioning for a different user after logoff
+        // overwrites DefaultUserName and arms that user.
+        let mut c2 = good();
+        c2.user = "other".into();
+        assert!(arm.apply(&encode_arm_request(&c2).unwrap()).unwrap().established);
+        assert_eq!(arm.armed_user.as_deref(), Some("other"));
+        assert!(arm.applied_values.iter()
+            .any(|(n, v)| n == "DefaultUserName" && v == "other"));
+        let r5 = arm.logoff(&encode_logoff_request(
+            &LogoffConfig { user: "other".into(), ..logoff_cfg() })
+            .unwrap()).unwrap();
+        assert!(r5.logged_off);
+    }
+
+    #[test]
+    fn logoff_wrong_session_user_and_session_zero_refused_unchanged() {
+        let mut arm = armed();
+        for (cfg, want) in [
+            (LogoffConfig { session: 0, ..logoff_cfg() }, "session 0"),
+            (LogoffConfig { session: 2, ..logoff_cfg() }, "armed interactive session is 1"),
+            (LogoffConfig { user: "other".into(), ..logoff_cfg() }, "different user"),
+            (LogoffConfig { user: String::new(), ..logoff_cfg() }, "no user"),
+        ] {
+            let r = arm.logoff(&encode_logoff_request(&cfg).unwrap()).unwrap();
+            assert!(!r.logged_off, "{cfg:?}");
+            assert!(r.refusal.as_deref().unwrap().contains(want),
+                "{cfg:?} -> {:?}", r.refusal);
+            // Refusal changes nothing: session still armed.
+            assert_eq!(arm.armed_session, Some(1));
+            assert_eq!(arm.armed_user.as_deref(), Some("mikal"));
+        }
+        // Force is labeled, never widens who may log off.
+        let r = arm.logoff(&encode_logoff_request(
+            &LogoffConfig { force: true, ..logoff_cfg() }).unwrap()).unwrap();
+        assert!(r.logged_off && r.force);
+        assert!(r.render().contains("force=1"));
+    }
+
+    #[test]
+    fn logoff_force_auto_warns_relogon() {
+        let mut c = good();
+        c.force_auto_logon = true;
+        let mut arm = StubNkLogonArm::default();
+        assert!(arm.apply(&encode_arm_request(&c).unwrap()).unwrap().established);
+        let r = arm.logoff(&encode_logoff_request(&logoff_cfg()).unwrap()).unwrap();
+        assert!(r.logged_off && r.force_auto_relogon);
+        assert!(r.render().contains("WARNING ForceAutoLogon=1 was armed"));
     }
 }

@@ -19,8 +19,8 @@
 //! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
 //! 4 event wait-check, 5 create-process, window 10-15, files
 //! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
-//! 60-63, reverse 101-103, seat block 70-82 (80 reg-enum, 81 fence-establish,
-//! 82 logon-arm).
+//! 60-63, reverse 101-103, seat block 70-83 (80 reg-enum, 81 fence-establish,
+//! 82 logon-arm, 83 logoff).
 //! This crate adds SVC_SEAT_PING=70
 //! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
 //! for host composition) in the free 70-99 block.
@@ -461,6 +461,99 @@ pub fn answer_logon_arm_with_state(
 }
 pub fn answer_logon_arm(payload: &[u8]) -> (i32, Vec<u8>) {
     answer_logon_arm_with_state(&mut LogonArmState::default(), payload)
+}
+
+/// Logoff (NK arm): payload version u32=1 + nk-logon logoff
+/// key=value request (session/user/force); session+user bound
+/// to the one session svc82 armed, no session-0 fallback, a
+/// plaintext password field on the wire is refused un-echoed.
+/// Free id in seat block 70-99 after 82. Membrane stub NK side
+/// in nk-logon crate, same LogonArmState as svc82 so arm ->
+/// logoff is one lifecycle on one seat; no NK guest session
+/// is ended by this service and `established` is always 0 --
+/// `logged_off` is the stub-acceptance signal, never a claim
+/// a real session ended.
+pub const SVC_LOGOFF: u32 = 83;
+/// Request bounded exactly as nk-logon's logoff arm (4096).
+/// Response: 24-byte header (version, logged_off 0/1,
+/// steps_ok, steps_total, established 0, text_len) + LogoffResult
+/// render text, same shape as svc82. A refused logoff travels
+/// as STATUS_OK with logged_off=0 so the refusal record is not
+/// lost; the caller must treat logged_off=0 as session still
+/// up. Malformed request (bad version/size, unknown/
+/// duplicate/missing key, plaintext password field) =
+/// STATUS_INVALID_PARAMETER, no state touched, password value
+/// never echoed. Membrane: loopback seat transport + stub NK
+/// answerer; actual NK guest logoff over vsock unproven, and
+/// the guest C answerer does not speak 83 yet (unknown
+/// service there fails closed, never a fake logoff).
+pub const LOGOFF_MAX: usize = 4096;
+pub const LOGOFF_HDR_SIZE: usize = 24;
+pub const LOGOFF_STEPS: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoffResult {
+    pub logged_off: bool,
+    pub steps_ok: u32,
+    pub steps_total: u32,
+    /// Always false in the membrane (header field pinned 0).
+    pub established: bool,
+    pub text: String,
+}
+
+pub fn parse_logoff_result(d: &[u8]) -> Option<LogoffResult> {
+    if d.len() < LOGOFF_HDR_SIZE { return None; }
+    let f = |i: usize| u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != nk_logon::LOGOFF_ARM_VERSION || f(1) > 1 || f(4) != 0
+    { return None; }
+    let (logged_off, steps_ok, steps_total) = (f(1) == 1, f(2), f(3));
+    if steps_total == 0 || steps_total > LOGOFF_STEPS
+        || steps_ok > steps_total
+        || d.len() != LOGOFF_HDR_SIZE + f(5) as usize
+    { return None; }
+    // Honesty: logged_off means every step ok; a refusal means
+    // a step failed. established=true is a lie in the membrane.
+    if logged_off && (steps_ok != LOGOFF_STEPS
+        || steps_total != LOGOFF_STEPS)
+    { return None; }
+    if !logged_off && steps_ok == steps_total { return None; }
+    let text = std::str::from_utf8(&d[LOGOFF_HDR_SIZE..]).ok()?.to_string();
+    if !text.contains("logoff established=false")
+        || !text.contains("membrane stub NK")
+        || !text.contains("no NK guest session was logged off")
+        || text.matches(" ok\n").count() != steps_ok as usize
+    { return None; }
+    if logged_off && !text.contains("logged_off=true") { return None; }
+    if !logged_off && !text.contains("logoff refusal") { return None; }
+    Some(LogoffResult {
+        logged_off, steps_ok, steps_total, established: false, text,
+    })
+}
+
+pub fn answer_logoff_with_state(
+    st: &mut LogonArmState, payload: &[u8],
+) -> (i32, Vec<u8>) {
+    if payload.len() < 5 || payload.len() > LOGOFF_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap())
+            != nk_logon::LOGOFF_ARM_VERSION
+    { return (STATUS_INVALID_PARAMETER, Vec::new()); }
+    match st.arm.logoff(payload) {
+        Err(_) => (STATUS_INVALID_PARAMETER, Vec::new()),
+        Ok(r) => {
+            let text = r.render();
+            let mut o = Vec::with_capacity(LOGOFF_HDR_SIZE + text.len());
+            for v in [nk_logon::LOGOFF_ARM_VERSION, r.logged_off as u32,
+                      r.steps.iter().filter(|s| s.ok).count() as u32,
+                      r.steps.len() as u32, r.established as u32,
+                      text.len() as u32]
+            { o.extend_from_slice(&v.to_le_bytes()); }
+            o.extend_from_slice(text.as_bytes());
+            (STATUS_OK, o)
+        }
+    }
+}
+pub fn answer_logoff(payload: &[u8]) -> (i32, Vec<u8>) {
+    answer_logoff_with_state(&mut LogonArmState::default(), payload)
 }
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
@@ -2235,6 +2328,25 @@ impl SeatClient {
         parse_logon_arm_result(&data).ok_or(SeatError::Truncated)
     }
 
+    /// Service 83: logoff over the seat frame. Payload is
+    /// nk_logon::encode_logoff_request output (version +
+    /// session/user/force, session+user bound to the armed
+    /// session); bad version/size fails client-side, malformed
+    /// or lying reply fails closed. logged_off=false is a real
+    /// answer (refusal record in text), not a transport error:
+    /// caller must treat the session as still up.
+    /// established is always false in the membrane.
+    pub fn logoff(&mut self, payload: &[u8])
+        -> Result<LogoffResult, SeatError>
+    {
+        if payload.len() < 5 || payload.len() > LOGOFF_MAX
+            || u32::from_le_bytes(payload[..4].try_into().unwrap())
+                != nk_logon::LOGOFF_ARM_VERSION
+        { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
+        let data = self.call(SVC_LOGOFF, payload)?;
+        parse_logoff_result(&data).ok_or(SeatError::Truncated)
+    }
+
     pub fn ping(&mut self) -> Result<(), SeatError> {
         let data = self.call(SVC_SEAT_PING, b"rt-seat")?;
         if data == b"rt-seat" {
@@ -2268,8 +2380,9 @@ pub fn serve_connection(
     }
 }
 
-/// Stub NK seat answerer for the arm services: svc82 logon-arm
-/// and svc81 fence-establish (plus svc70 ping echo), everything
+/// Stub NK seat answerer for the arm services: svc82 logon-arm,
+/// svc83 logoff (same logon state, one session lifecycle), and
+/// svc81 fence-establish (plus svc70 ping echo), everything
 /// else STATUS_NOT_IMPLEMENTED. State persists across calls and
 /// across connections, so a second logon arm hits the
 /// single-session guard and any second fence-establish (same
@@ -2288,6 +2401,7 @@ impl StubNkSeat {
         match service {
             SVC_SEAT_PING => (STATUS_OK, payload.to_vec()),
             SVC_LOGON_ARM => answer_logon_arm_with_state(&mut self.logon, payload),
+            SVC_LOGOFF => answer_logoff_with_state(&mut self.logon, payload),
             SVC_FENCE_ESTABLISH => {
                 answer_fence_establish_with_state(&mut self.fence, payload)
             }

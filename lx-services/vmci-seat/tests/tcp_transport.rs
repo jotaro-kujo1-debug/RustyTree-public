@@ -220,3 +220,29 @@ fn second_fence_root_refused_over_tcp() {
     assert!(!r.established);
     assert_eq!((r.steps_ok, r.steps_total, r.unwound), (0, 1, 0));
 }
+
+#[test]
+fn svc82_arm_then_svc83_logoff_one_tcp_seat() {
+    // Full session lifecycle over real TCP: arm, wrong-user
+    // logoff refused (session stays up), exact logoff accepted
+    // with established=false, second logoff refused, re-arm.
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let logoff = |session: u32, user: &str| {
+        let text = format!("session={session}\nuser={user}\nforce=0\n");
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(text.as_bytes());
+        v
+    };
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert!(!client.logoff(&logoff(1, "mikal")).unwrap().logged_off);
+    assert!(client.logon_arm(&logon_payload()).unwrap().established);
+    assert!(!client.logoff(&logoff(1, "other")).unwrap().logged_off);
+    // State persists across connections, same seat.
+    drop(client);
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.logoff(&logoff(1, "mikal")).unwrap();
+    assert!(r.logged_off && !r.established);
+    assert_eq!((r.steps_ok, r.steps_total), (3, 3));
+    assert!(!client.logoff(&logoff(1, "mikal")).unwrap().logged_off);
+    assert!(client.logon_arm(&logon_payload()).unwrap().established);
+}
