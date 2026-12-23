@@ -248,7 +248,80 @@ static int win_read_text(void *ctx, uint16_t *units,
                              : CLIP_READ_OK;
 }
 
+/* Host->guest write: real SetClipboardData caller.
+ * Microsoft Learn (checked 2026-12-23, URLs in README):
+ * the window must be the current clipboard owner and
+ * OpenClipboard must have been called; EmptyClipboard
+ * assigns ownership to the OpenClipboard window (a NULL
+ * owner makes SetClipboardData fail, so the message-only
+ * listener window is the owner); the memory object must
+ * be GMEM_MOVEABLE; on SetClipboardData success the
+ * system owns the global (never write/free it after),
+ * on failure the caller still owns and frees it.
+ * Order here is fail-closed: allocate+copy every global
+ * first (failure changes nothing), then open (failure
+ * changes nothing), empty, set each format, capture the
+ * new sequence while open, close. A set failure after
+ * empty reports CLIP_WRITE_CLEARED exact: Win32 has no
+ * clipboard transaction and the old contents are gone. */
+static int win_write_formats(void *ctx,
+                             const struct clip_write_block *blocks,
+                             size_t count, uint32_t *seq_out)
+{
+    struct clip_source_win *w = ctx;
+    HGLOBAL globals[3] = { NULL, NULL, NULL };
+    size_t i;
+    int cleared = 0;
+
+    *seq_out = 0;
+    if (!w || !w->hwnd || !blocks || count == 0 || count > 3)
+        return CLIP_WRITE_REFUSED;
+    for (i = 0; i < count; i++) {
+        void *locked;
+        globals[i] = GlobalAlloc(GMEM_MOVEABLE, blocks[i].len);
+        if (!globals[i])
+            goto refused;
+        locked = GlobalLock(globals[i]);
+        if (!locked)
+            goto refused;
+        memcpy(locked, blocks[i].bytes, blocks[i].len);
+        GlobalUnlock(globals[i]);
+    }
+    if (!OpenClipboard((HWND)w->hwnd))
+        goto refused; /* another window holds it */
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        goto refused;
+    }
+    cleared = 1;
+    for (i = 0; i < count; i++) {
+        if (!SetClipboardData(blocks[i].format, globals[i])) {
+            fprintf(stderr, "SetClipboardData format %lu "
+                            "failed: %lu\n",
+                    (unsigned long)blocks[i].format,
+                    GetLastError());
+            /* Still ours: free it and any not yet set.
+             * Already-set globals are system-owned. */
+            for (; i < count; i++)
+                GlobalFree(globals[i]);
+            CloseClipboard();
+            return CLIP_WRITE_CLEARED;
+        }
+        globals[i] = NULL; /* system owns it now */
+    }
+    *seq_out = (uint32_t)GetClipboardSequenceNumber();
+    CloseClipboard();
+    (void)cleared;
+    return CLIP_WRITE_OK;
+refused:
+    for (i = 0; i < count; i++)
+        if (globals[i])
+            GlobalFree(globals[i]);
+    return CLIP_WRITE_REFUSED;
+}
+
 const struct clip_source_ops clip_source_win_ops = {
     win_start, win_stop, win_pump_dirty, win_sequence,
-    win_examine, win_read_text, win_read_hdrop
+    win_examine, win_read_text, win_read_hdrop,
+    win_write_formats
 };

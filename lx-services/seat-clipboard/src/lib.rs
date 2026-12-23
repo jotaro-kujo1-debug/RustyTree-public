@@ -63,8 +63,8 @@
 //! paths, one per LF-terminated line (see parse_file_list);
 //! guest DROPFILES and host text/uri-list convert at the
 //! edges, paths carried verbatim, no drive<->POSIX mapping
-//! claimed. Next seam: shared-root drive<->POSIX path
-//! mapping + host->guest clipboard write, virtual-file
+//! claimed. Shared-root mapping + host->guest
+//! write done 2026-12-23 (membrane); next virtual-file
 //! FileContents streaming on demand.
 
 use std::fmt;
@@ -287,15 +287,15 @@ impl fmt::Display for Error {
             ),
             Error::EmptyPayload => write!(
                 f,
-                "empty render payload refused; ticket consumed, re-request to retry (fail closed)"
+                "empty render payload refused whole (fail closed)"
             ),
             Error::OversizePayload { len, cap } => write!(
                 f,
-                "render payload {len} bytes over cap {cap}; refused whole, ticket consumed, re-request to retry (fail closed)"
+                "render payload {len} bytes over cap {cap}; refused whole (fail closed)"
             ),
             Error::BadFileList => write!(
                 f,
-                "bad CF_HDROP file-list payload refused whole: canonical seat form is UTF-8 absolute paths, one per LF-terminated line; ticket consumed, re-request to retry (fail closed)"
+                "bad CF_HDROP file-list payload refused whole: canonical seat form is UTF-8 absolute paths, one per LF-terminated line (fail closed)"
             ),
             Error::Wire(m) => write!(f, "wire: {m} (fail closed)"),
         }
@@ -584,6 +584,67 @@ impl SeatClipboard {
         Ok(payload)
     }
 
+    /// Host-origin supply without a delayed-render ticket
+    /// (host->guest write seam): the host advertised the
+    /// format set and now supplies bytes for one advertised
+    /// format at the current generation, for the guest
+    /// agent to write into the real Windows clipboard.
+    /// A ticket would be answered by the guest listener
+    /// rendering the guest clipboard, so host supply must
+    /// not ride one. Refused whole, nothing recorded:
+    /// wrong binding, nothing advertised, stale
+    /// generation, unadvertised format, a ticket already
+    /// outstanding, empty/oversize bytes, bad CF_HDROP
+    /// canonical list. Same recorded-payload shape as
+    /// supply_render.
+    pub fn host_supply(
+        &mut self,
+        session: u32,
+        user: &str,
+        format: Format,
+        generation: u64,
+        bytes: &[u8],
+    ) -> Result<RenderedPayload> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        if self.formats.is_empty() {
+            return Err(Error::NothingAdvertised);
+        }
+        if generation != self.generation {
+            return Err(Error::StaleGeneration {
+                current: self.generation,
+                named: generation,
+            });
+        }
+        if !self.formats.contains(&format) {
+            return Err(Error::FormatNotAdvertised(format));
+        }
+        if self.pending.is_some() {
+            return Err(Error::RenderAlreadyPending);
+        }
+        if bytes.is_empty() {
+            return Err(Error::EmptyPayload);
+        }
+        if bytes.len() > MAX_RENDER_BYTES {
+            return Err(Error::OversizePayload {
+                len: bytes.len(),
+                cap: MAX_RENDER_BYTES,
+            });
+        }
+        if format == Format::Hdrop && parse_file_list(bytes).is_err() {
+            return Err(Error::BadFileList);
+        }
+        let payload = RenderedPayload {
+            generation: self.generation,
+            format,
+            bytes: bytes.to_vec(),
+        };
+        self.rendered
+            .retain(|p| !(p.format == payload.format && p.generation == payload.generation));
+        self.rendered.push(payload.clone());
+        Ok(payload)
+    }
+
     /// State summary text. Payload bytes are never rendered,
     /// only lengths; established is always false.
     pub fn render_state(&self) -> String {
@@ -626,6 +687,9 @@ impl SeatClipboard {
     //   clear:     verb, session, user
     //   request:   verb, session, user, format, generation
     //   supply:    verb, session, user, ticket, data-hex
+    //   host-supply: verb, session, user, format,
+    //                generation, data-hex (no ticket:
+    //                host-origin bytes for guest write)
     // Unknown/duplicate/missing key, bad number, bad hex,
     // unknown verb/format, oversize, or non-UTF8 garbage is
     // refused un-echoed with no state change. Semantic
@@ -683,6 +747,25 @@ impl SeatClipboard {
                     self.supply_render(req.session, &req.user, req.ticket, &bytes)?;
                 Ok(format!(
                     "clipboard verb=supply format={} generation={} bytes={}\n{}",
+                    payload.format.token(),
+                    payload.generation,
+                    payload.bytes.len(),
+                    self.render_state()
+                ))
+            }
+            "host-supply" => {
+                let format =
+                    Format::from_token(&req.format).ok_or(Error::UnknownFormat)?;
+                let bytes = decode_hex(&req.data_hex)?;
+                let payload = self.host_supply(
+                    req.session,
+                    &req.user,
+                    format,
+                    req.generation,
+                    &bytes,
+                )?;
+                Ok(format!(
+                    "clipboard verb=host-supply format={} generation={} bytes={}\n{}",
                     payload.format.token(),
                     payload.generation,
                     payload.bytes.len(),
@@ -779,6 +862,323 @@ pub fn encode_file_list(paths: &[&str]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Shared-root drive<->POSIX mapping (2026-12-23).
+/// Relevance, plain: UE-V + NK arms + Wine Mono + fences,
+/// one root/session/shell/profile -- file copy/paste
+/// through the one seat clipboard so guest Windows apps
+/// and host Linux apps feel like one machine under one
+/// shared root. The seat payload stays verbatim (guest
+/// drive/UNC form from the guest, POSIX form from an
+/// unconfigured host); translation happens only at the
+/// edges and only through an explicitly configured root
+/// pair (guest drive/UNC prefix <-> host POSIX prefix).
+/// No path is hardcoded. Only paths under the configured
+/// root translate: outside-root, relative, dot-segment,
+/// control, empty-component, trailing-dot/space,
+/// Win32-invalid-character, or case-colliding paths
+/// refuse whole with the exact reason, never guessed.
+/// Guest prefix matching is ASCII case-insensitive
+/// (Windows shape; non-ASCII must match byte-exact, no
+/// Unicode case folding guessed); the remainder is
+/// carried verbatim with separators converted. A single
+/// trailing separator is preserved. Root config itself
+/// is validated the same way, so a bad root can never
+/// silently widen what translates.
+pub const MAX_SHARED_ROOT_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError {
+    /// Root config malformed (not a guest drive/UNC prefix
+    /// + host POSIX prefix, or ambiguous components).
+    BadRoot,
+    /// Path is well-formed but not under the configured
+    /// root on its side; refused whole, never guessed.
+    OutsideRoot,
+    /// Path shape is ambiguous across the fence (relative,
+    /// dot/empty component, control, trailing dot/space,
+    /// Win32-invalid character, backslash in a POSIX
+    /// component, or a case-colliding list entry).
+    Ambiguous,
+}
+
+impl fmt::Display for MapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MapError::BadRoot => write!(
+                f,
+                "bad shared-root config refused: guest prefix must be a drive/UNC absolute prefix and host prefix a POSIX absolute prefix, no dot/empty/ambiguous components (fail closed)"
+            ),
+            MapError::OutsideRoot => write!(
+                f,
+                "path outside the configured shared root refused whole: only paths under the one shared root translate, no mapping guessed (fail closed)"
+            ),
+            MapError::Ambiguous => write!(
+                f,
+                "ambiguous path refused whole for shared-root translation: relative/dot/empty component, control, trailing dot/space, or case-colliding entry (fail closed)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MapError {}
+
+/// One configured shared root. `guest` is normalized to
+/// backslash separators with no trailing separator (drive
+/// root `Z:\` keeps its separator); `host` has no trailing
+/// `/` (host root `/` keeps it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedRoot {
+    guest: String,
+    host: String,
+}
+
+/// Component check shared by both sides: non-empty, not
+/// `.`/`..`, no control, no trailing dot/space (Windows
+/// strips those, so they are ambiguous across the fence),
+/// no Win32-invalid `<>:"|?*`.
+fn map_component_ok(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && !part.ends_with(['.', ' '])
+        && !part.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
+}
+
+/// Split a guest drive/UNC path into normalized components
+/// (drive `Z:` or UNC `\\server\share` kept as the first
+/// component text). None = ambiguous shape.
+fn guest_components(path: &str) -> Option<Vec<String>> {
+    if path.is_empty() || path.len() > MAX_FILE_LIST_PATH_BYTES {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let (head, rest) = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        (format!("{}:", (bytes[0] as char).to_ascii_uppercase()), &path[3..])
+    } else if path.starts_with("\\\\") {
+        // UNC: server + share are part of the head so a
+        // root can never split inside them.
+        let mut it = path[2..].split(['\\', '/']);
+        let server = it.next()?;
+        let share = it.next()?;
+        if !map_component_ok(server) || !map_component_ok(share) {
+            return None;
+        }
+        let consumed = 2 + server.len() + 1 + share.len();
+        let rest = if consumed == path.len() {
+            ""
+        } else if path.as_bytes()[consumed] == b'\\'
+            || path.as_bytes()[consumed] == b'/'
+        {
+            &path[consumed + 1..]
+        } else {
+            return None;
+        };
+        (format!("\\\\{server}\\{share}"), rest)
+    } else {
+        return None;
+    };
+    let mut comps = vec![head];
+    if !rest.is_empty() {
+        // One trailing separator is preserved by callers;
+        // here it yields a final empty piece, dropped.
+        let body = rest.strip_suffix(['\\', '/']).unwrap_or(rest);
+        if body.is_empty() {
+            return None; // doubled trailing separator
+        }
+        for part in body.split(['\\', '/']) {
+            if !map_component_ok(part) {
+                return None;
+            }
+            comps.push(part.to_string());
+        }
+    }
+    Some(comps)
+}
+
+/// Split a host POSIX path into components. Backslash in a
+/// component is ambiguous (separator on the guest side).
+fn host_components(path: &str) -> Option<Vec<String>> {
+    if path.is_empty()
+        || path.len() > MAX_FILE_LIST_PATH_BYTES
+        || !path.starts_with('/')
+        || path.starts_with("//")
+    {
+        return None;
+    }
+    let rest = &path[1..];
+    let mut comps = Vec::new();
+    if !rest.is_empty() {
+        let body = rest.strip_suffix('/').unwrap_or(rest);
+        if body.is_empty() {
+            return None;
+        }
+        for part in body.split('/') {
+            if !map_component_ok(part) || part.contains('\\') {
+                return None;
+            }
+            comps.push(part.to_string());
+        }
+    }
+    Some(comps)
+}
+
+fn ascii_fold(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii() { c.to_ascii_lowercase() } else { c })
+        .collect()
+}
+
+impl SharedRoot {
+    /// Validate + normalize an explicit root pair. Nothing
+    /// is defaulted and no machine path is hardcoded.
+    pub fn new(guest: &str, host: &str) -> std::result::Result<Self, MapError> {
+        if guest.len() > MAX_SHARED_ROOT_BYTES
+            || host.len() > MAX_SHARED_ROOT_BYTES
+            || guest.ends_with(['\\', '/']) && guest.len() > 3
+            || host.ends_with('/') && host.len() > 1
+        {
+            return Err(MapError::BadRoot);
+        }
+        let g = guest_components(guest).ok_or(MapError::BadRoot)?;
+        let h = host_components(host).ok_or(MapError::BadRoot)?;
+        let guest_norm = if g.len() == 1 && g[0].len() == 2 {
+            format!("{}\\", g[0]) // drive root Z:\
+        } else {
+            g.join("\\")
+        };
+        let host_norm = if h.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", h.join("/"))
+        };
+        Ok(SharedRoot {
+            guest: guest_norm,
+            host: host_norm,
+        })
+    }
+
+    pub fn guest_prefix(&self) -> &str {
+        &self.guest
+    }
+
+    pub fn host_prefix(&self) -> &str {
+        &self.host
+    }
+
+    /// Guest drive/UNC path under the guest root -> host
+    /// POSIX path under the host root.
+    pub fn guest_to_host(&self, path: &str) -> std::result::Result<String, MapError> {
+        let root = guest_components(&self.guest).ok_or(MapError::BadRoot)?;
+        let comps = guest_components(path).ok_or(MapError::Ambiguous)?;
+        if comps.len() < root.len()
+            || !root
+                .iter()
+                .zip(&comps)
+                .all(|(r, c)| ascii_fold(r) == ascii_fold(c))
+        {
+            return Err(MapError::OutsideRoot);
+        }
+        let mut out = self.host.clone();
+        for part in &comps[root.len()..] {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(part);
+        }
+        if path.ends_with(['\\', '/']) && comps.len() > root.len() {
+            out.push('/');
+        }
+        if out.len() > MAX_FILE_LIST_PATH_BYTES {
+            return Err(MapError::Ambiguous);
+        }
+        Ok(out)
+    }
+
+    /// Host POSIX path under the host root -> guest
+    /// drive/UNC path under the guest root. Host prefix
+    /// matching is byte-exact (POSIX is case-sensitive).
+    pub fn host_to_guest(&self, path: &str) -> std::result::Result<String, MapError> {
+        let root = host_components(&self.host).ok_or(MapError::BadRoot)?;
+        let comps = host_components(path).ok_or(MapError::Ambiguous)?;
+        if comps.len() < root.len() || comps[..root.len()] != root[..] {
+            return Err(MapError::OutsideRoot);
+        }
+        let mut out = self.guest.clone();
+        for part in &comps[root.len()..] {
+            if !out.ends_with('\\') {
+                out.push('\\');
+            }
+            out.push_str(part);
+        }
+        if path.ends_with('/') && comps.len() > root.len() {
+            out.push('\\');
+        }
+        if out.len() > MAX_FILE_LIST_PATH_BYTES {
+            return Err(MapError::Ambiguous);
+        }
+        Ok(out)
+    }
+
+    /// Canonical seat file list of guest paths -> canonical
+    /// list of host POSIX paths. Refused whole on the
+    /// first outside/ambiguous path or on two entries
+    /// whose host forms collide under ASCII case folding
+    /// (one guest file, two host names: never guessed).
+    pub fn guest_list_to_host_list(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<Vec<u8>, MapError> {
+        let paths = parse_file_list(bytes).map_err(|_| MapError::Ambiguous)?;
+        let mut out: Vec<String> = Vec::with_capacity(paths.len());
+        for p in &paths {
+            out.push(self.guest_to_host(p)?);
+        }
+        check_case_collisions(&out)?;
+        let refs: Vec<&str> = out.iter().map(|p| p.as_str()).collect();
+        encode_file_list(&refs).map_err(|_| MapError::Ambiguous)
+    }
+
+    /// Canonical seat file list of host POSIX paths ->
+    /// canonical list of guest paths, same refuse-whole
+    /// rules (case collision judged on the guest forms).
+    pub fn host_list_to_guest_list(
+        &self,
+        bytes: &[u8],
+    ) -> std::result::Result<Vec<u8>, MapError> {
+        let paths = parse_file_list(bytes).map_err(|_| MapError::Ambiguous)?;
+        let mut out: Vec<String> = Vec::with_capacity(paths.len());
+        for p in &paths {
+            out.push(self.host_to_guest(p)?);
+        }
+        check_case_collisions(&out)?;
+        let refs: Vec<&str> = out.iter().map(|p| p.as_str()).collect();
+        encode_file_list(&refs).map_err(|_| MapError::Ambiguous)
+    }
+}
+
+/// Two distinct paths that differ only by ASCII case
+/// collide across the fence (one guest file, two host
+/// names, or the reverse): refused whole, never guessed.
+/// Exact duplicates are not a collision.
+pub fn check_case_collisions(paths: &[String]) -> std::result::Result<(), MapError> {
+    for i in 0..paths.len() {
+        for j in i + 1..paths.len() {
+            if paths[i] != paths[j]
+                && ascii_fold(&paths[i]) == ascii_fold(&paths[j])
+            {
+                return Err(MapError::Ambiguous);
+            }
+        }
+    }
+    Ok(())
+}
+
 struct WireRequest {
     verb: String,
     session: u32,
@@ -822,6 +1222,9 @@ fn decode_wire_request(payload: &[u8]) -> Result<WireRequest> {
         "advertise" => &["verb", "session", "user", "formats"],
         "request" => &["verb", "session", "user", "format", "generation"],
         "supply" => &["verb", "session", "user", "ticket", "data-hex"],
+        "host-supply" => &[
+            "verb", "session", "user", "format", "generation", "data-hex",
+        ],
         _ => return Err(Error::Wire("unknown verb")),
     };
     if get.len() != want.len() || !want.iter().all(|k| get.contains_key(k)) {
@@ -1461,6 +1864,214 @@ mod tests {
         assert_eq!(err, Error::BadSession(0));
         // Encode-side injection refused, no wire produced.
         assert_eq!(encode_wire_request("arm", 1, "mikal\nverb=clear", &[]), None);
+    }
+
+    #[test]
+    fn shared_root_drive_and_unc_both_directions() {
+        let root = SharedRoot::new(r"Z:\share", "/srv/share").unwrap();
+        assert_eq!(root.guest_prefix(), r"Z:\share");
+        assert_eq!(root.host_prefix(), "/srv/share");
+        // Root itself, nested, mixed separators, guest
+        // prefix case-insensitive, remainder verbatim,
+        // trailing separator preserved below the root.
+        assert_eq!(root.guest_to_host(r"Z:\share").unwrap(), "/srv/share");
+        assert_eq!(
+            root.guest_to_host(r"z:\SHARE\Docs\a b.txt").unwrap(),
+            "/srv/share/Docs/a b.txt"
+        );
+        assert_eq!(
+            root.guest_to_host("Z:/share/dir/").unwrap(),
+            "/srv/share/dir/"
+        );
+        assert_eq!(
+            root.host_to_guest("/srv/share/Docs/a b.txt").unwrap(),
+            r"Z:\share\Docs\a b.txt"
+        );
+        assert_eq!(root.host_to_guest("/srv/share").unwrap(), r"Z:\share");
+        assert_eq!(
+            root.host_to_guest("/srv/share/dir/").unwrap(),
+            "Z:\\share\\dir\\"
+        );
+        // UNC guest root, server/share case-insensitive.
+        let unc = SharedRoot::new(r"\\fileserver\team\root", "/mnt/team").unwrap();
+        assert_eq!(
+            unc.guest_to_host(r"\\FILESERVER\TEAM\root\x.txt").unwrap(),
+            "/mnt/team/x.txt"
+        );
+        assert_eq!(
+            unc.host_to_guest("/mnt/team/x.txt").unwrap(),
+            r"\\fileserver\team\root\x.txt"
+        );
+        // Drive-root and host-root edges.
+        let drive = SharedRoot::new("Z:\\", "/srv").unwrap();
+        assert_eq!(drive.guest_to_host(r"Z:\a.txt").unwrap(), "/srv/a.txt");
+        assert_eq!(drive.host_to_guest("/srv").unwrap(), "Z:\\");
+        // Round-trip is identity on the guest form.
+        let p = r"Z:\share\café #1.txt";
+        assert_eq!(
+            root.host_to_guest(&root.guest_to_host(p).unwrap()).unwrap(),
+            p
+        );
+    }
+
+    #[test]
+    fn shared_root_refusals_exact() {
+        let root = SharedRoot::new(r"Z:\share", "/srv/share").unwrap();
+        // Outside root: sibling prefix, other drive, UNC
+        // not under a drive root, host sibling/other tree.
+        for p in [r"Z:\share2\a.txt", r"C:\share\a.txt", r"\\srv\share\a.txt"] {
+            assert_eq!(root.guest_to_host(p), Err(MapError::OutsideRoot), "{p}");
+        }
+        for p in ["/srv/share2/a.txt", "/home/mikal/a.txt", "/srv"] {
+            assert_eq!(root.host_to_guest(p), Err(MapError::OutsideRoot), "{p}");
+        }
+        // Ambiguous: relative, dot components, empty
+        // component, control, trailing dot/space,
+        // Win32-invalid char, backslash in POSIX part,
+        // POSIX path offered as guest and vice versa.
+        for p in [
+            r"share\a.txt",
+            r"Z:\share\..\secret",
+            r"Z:\share\.\a.txt",
+            "Z:\\share\\\\a.txt",
+            "Z:\\share\\a\x01.txt",
+            r"Z:\share\a.txt ",
+            r"Z:\share\a|b.txt",
+            "/srv/share/a.txt",
+        ] {
+            assert_eq!(root.guest_to_host(p), Err(MapError::Ambiguous), "{p:?}");
+        }
+        for p in [
+            "srv/share/a.txt",
+            "/srv/share/../secret",
+            "/srv//share/a.txt",
+            "/srv/share/a\\b.txt",
+            "/srv/share/a.txt.",
+            r"Z:\share\a.txt",
+        ] {
+            assert_eq!(root.host_to_guest(p), Err(MapError::Ambiguous), "{p:?}");
+        }
+        // Bad root config refused, never widened.
+        for (g, h) in [
+            (r"share", "/srv/share"),
+            (r"Z:\share", "srv/share"),
+            (r"Z:\share\", "/srv/share"),
+            (r"Z:\share", "/srv/share/"),
+            (r"Z:\..\share", "/srv/share"),
+            (r"\\server", "/srv/share"),
+            ("", "/srv/share"),
+            (r"Z:\share", ""),
+        ] {
+            assert_eq!(SharedRoot::new(g, h), Err(MapError::BadRoot), "{g} {h}");
+        }
+        // Exact reason text, no path echoed.
+        let e = root.guest_to_host(r"C:\secret\a.txt").unwrap_err();
+        assert!(e.to_string().contains("outside the configured shared root"));
+        assert!(!e.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn shared_root_list_translation_and_case_collision() {
+        let root = SharedRoot::new(r"Z:\share", "/srv/share").unwrap();
+        let guest = encode_file_list(&[r"Z:\share\a.txt", r"Z:\share\B\c.txt"]).unwrap();
+        let host = root.guest_list_to_host_list(&guest).unwrap();
+        assert_eq!(host, b"/srv/share/a.txt\n/srv/share/B/c.txt\n");
+        assert_eq!(root.host_list_to_guest_list(&host).unwrap(), guest);
+        // One outside entry refuses the whole list.
+        let mixed = encode_file_list(&[r"Z:\share\a.txt", r"C:\a.txt"]).unwrap();
+        assert_eq!(
+            root.guest_list_to_host_list(&mixed),
+            Err(MapError::OutsideRoot)
+        );
+        // Case-colliding entries refuse whole both ways:
+        // one guest file must not become two host names,
+        // two host files must not become one guest name.
+        let collide_g =
+            encode_file_list(&[r"Z:\share\A.txt", r"Z:\share\a.txt"]).unwrap();
+        assert_eq!(
+            root.guest_list_to_host_list(&collide_g),
+            Err(MapError::Ambiguous)
+        );
+        let collide_h =
+            encode_file_list(&["/srv/share/A.txt", "/srv/share/a.txt"]).unwrap();
+        assert_eq!(
+            root.host_list_to_guest_list(&collide_h),
+            Err(MapError::Ambiguous)
+        );
+        // Exact duplicates are not a collision.
+        let dup = encode_file_list(&[r"Z:\share\a.txt", r"Z:\share\a.txt"]).unwrap();
+        assert!(root.guest_list_to_host_list(&dup).is_ok());
+    }
+
+    #[test]
+    fn host_supply_no_ticket_refusals_exact() {
+        let mut c = armed();
+        // Nothing advertised yet.
+        assert_eq!(
+            c.host_supply(1, "mikal", Format::UnicodeText, 0, b"x"),
+            Err(Error::NothingAdvertised)
+        );
+        let g = c
+            .advertise(1, "mikal", &[Format::UnicodeText, Format::Hdrop])
+            .unwrap();
+        // Stale, unadvertised, empty, bad file list: whole
+        // refusal, nothing recorded, no ticket involved.
+        assert_eq!(
+            c.host_supply(1, "mikal", Format::UnicodeText, g - 1, b"x"),
+            Err(Error::StaleGeneration {
+                current: g,
+                named: g - 1
+            })
+        );
+        assert_eq!(
+            c.host_supply(1, "mikal", Format::Png, g, b"x"),
+            Err(Error::FormatNotAdvertised(Format::Png))
+        );
+        assert_eq!(
+            c.host_supply(1, "mikal", Format::UnicodeText, g, b""),
+            Err(Error::EmptyPayload)
+        );
+        assert_eq!(
+            c.host_supply(1, "mikal", Format::Hdrop, g, b"relative\n"),
+            Err(Error::BadFileList)
+        );
+        assert_eq!(c.rendered(Format::UnicodeText), None);
+        // Outstanding guest ticket blocks host supply.
+        let t = c
+            .request_render(1, "mikal", Format::UnicodeText, g)
+            .unwrap();
+        assert_eq!(
+            c.host_supply(1, "mikal", Format::UnicodeText, g, b"x"),
+            Err(Error::RenderAlreadyPending)
+        );
+        c.supply_render(1, "mikal", t.id, &utf16le("guest"))
+            .unwrap();
+        // Happy path + wire verb, payload never echoed.
+        let bytes = utf16le("host");
+        let p = c
+            .host_supply(1, "mikal", Format::UnicodeText, g, &bytes)
+            .unwrap();
+        assert_eq!(p.bytes, bytes);
+        let hex = supply_data_hex(b"/srv/share/a.txt\n");
+        let reply = c
+            .apply_wire(
+                &encode_wire_request(
+                    "host-supply",
+                    1,
+                    "mikal",
+                    &[
+                        ("format", "cf-hdrop"),
+                        ("generation", &g.to_string()),
+                        ("data-hex", &hex),
+                    ],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(reply.contains("verb=host-supply"));
+        assert!(!reply.contains(&hex));
+        assert!(c.rendered(Format::Hdrop).is_some());
+        assert!(!c.established());
     }
 
     #[test]

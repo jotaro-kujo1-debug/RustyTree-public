@@ -1298,3 +1298,59 @@ fn svc85_host_uri_list_and_bad_file_list_same_state() {
     assert!(st.clipboard.rendered(
         seat_clipboard::Format::Hdrop).is_none());
 }
+
+#[test]
+fn svc85_shared_root_file_copy_both_ways_same_state() {
+    // Shared-root mapping through the one svc85 state:
+    // host file copy under the root lands in the seat as
+    // guest drive paths (guest edge can DROPFILES them);
+    // guest drive copy under the root pastes to the host
+    // as file:// URIs; outside-root refuses whole both
+    // ways, established stays false.
+    let mut st = ClipboardState::default();
+    st.set_shared_root(Some(
+        seat_clipboard::SharedRoot::new(r"Z:\share", "/srv/share")
+            .unwrap()));
+    let _ = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("arm", 1, "mikal", ""));
+    let out = st.host_selection_changed(
+        1, "mikal", 30, &["text/uri-list"]).unwrap();
+    assert_eq!(format!("{out:?}"), "Advertised { generation: 1 }");
+    let (status, _) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("request", 1, "mikal",
+            "format=cf-hdrop\ngeneration=1\n"));
+    assert_eq!(status, STATUS_OK);
+    // Outside-root host copy refused whole, ticket kept.
+    assert!(st.host_supply(1, "mikal",
+        b"file:///home/mikal/a.txt\r\n").is_err());
+    assert!(st.clipboard.pending_ticket().is_some());
+    st.host_supply(1, "mikal",
+        b"file:///srv/share/a%20b.txt\r\n").unwrap();
+    assert_eq!(
+        st.clipboard.rendered(seat_clipboard::Format::Hdrop)
+            .unwrap().bytes,
+        b"Z:\\share\\a b.txt\n");
+    // Guest copy under the root offered to host as URI.
+    let _ = answer_clipboard_with_state(&mut st, &clipboard_payload(
+        "advertise", 1, "mikal", "formats=cf-hdrop\n"));
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("request", 1, "mikal",
+            "format=cf-hdrop\ngeneration=2\n"));
+    assert_eq!(status, STATUS_OK);
+    let r = parse_clipboard_result(&data).unwrap();
+    assert!(r.accepted && r.text.contains("ticket=2"));
+    let hex: String = b"Z:\\share\\a b.txt\n".iter()
+        .map(|b| format!("{b:02x}")).collect();
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("supply", 1, "mikal",
+            &format!("ticket=2\ndata-hex={hex}\n")));
+    assert_eq!(status, STATUS_OK);
+    let r = parse_clipboard_result(&data).unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!(
+        st.answer_host_send(1, "mikal", "text/uri-list").unwrap(),
+        seat_clipboard_wayland::HostSend::Bytes(
+            b"file:///srv/share/a%20b.txt\r\n".to_vec()));
+    assert!(!st.host.established());
+    assert!(!st.clipboard.established());
+}

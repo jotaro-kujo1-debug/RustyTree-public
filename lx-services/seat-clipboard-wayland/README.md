@@ -69,8 +69,8 @@ in-tree.
 ## Run
 
 ```text
-cargo test --offline                      # core, 13/13
-cargo test --offline --features wayland   # core + arm, 14/14
+cargo test --offline                      # core, 15/15
+cargo test --offline --features wayland   # core + arm, 16/16
 ```
 
 ## Honest state: membrane, container only
@@ -101,12 +101,21 @@ refused at uri-list conversion until shared-root
 mapping exists. Research sources in seat-clipboard
 README (Microsoft Learn DROPFILES/CF_HDROP, RFC 2483).
 
+Shared-root edge translation done 2026-12-23 (membrane):
+`set_shared_root(Option<SharedRoot>)` explicit config;
+with a root, host uri-list paths under the host root land
+in the seat as guest drive/UNC paths and guest drive/UNC
+paths under the guest root paste to the host as file://
+URIs (percent round-trip exact); outside-root either way
+refuses whole with exact SharedRoot reason, ticket kept
+on host supply. No root = previous verbatim-only
+behavior. Core 15/15, arm 16/16.
+
 NOT proven / not done: no real compositor round-trip (no
 compositor in container; a host offer carrying MIME types
 outside the allow-list is refused whole until the list
 grows), no host clipboard read or written on a real
 session, nothing on a PC/VM, `established=false` even after
-a successful bind. Next seam: shared-root drive<->POSIX
-path mapping + host->guest clipboard write. No driver is
-ready to test from this lane; RustyTree is not fully
-built.
+a successful bind. Next seam: real compositor + guest/PC
+clipboard proof. No driver is ready to test from this
+lane; RustyTree is not fully built.

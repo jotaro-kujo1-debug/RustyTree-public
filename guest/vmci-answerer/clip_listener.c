@@ -3,6 +3,7 @@
  * injected change source, svc85 wire for every state
  * change, established=false always, no real clipboard. */
 #include "clip_listener.h"
+#include "clip_source.h"
 
 #include <string.h>
 
@@ -205,6 +206,8 @@ int clip_listener_start(struct clip_listener *l,
          * this owner's first notification. */
         l->have_seq = 0;
         l->last_seq = 0;
+        l->have_supplied = 0;
+        l->have_attempted = 0;
     }
     l->session = session;
     memcpy(l->user, user, strlen(user) + 1);
@@ -276,6 +279,8 @@ static int poll_supply(struct clip_listener *l,
                    &accepted) == STATUS_OK && accepted) {
         o->kind = CLIP_LISTENER_SUPPLIED;
         o->bytes = dlen;
+        l->have_supplied = 1;
+        l->supplied_generation = snap->generation;
     } else if (rst == STATUS_OK && dlen >= 1 && dlen <= cap) {
         /* Supply itself refused (binding): svc85 kept the
          * ticket and changed nothing. */
@@ -292,6 +297,101 @@ static int poll_supply(struct clip_listener *l,
     memset(clip_data, 0, sizeof(clip_data));
     refresh_generation(l, o);
     return o->kind;
+}
+
+int clip_listener_set_writer(struct clip_listener *l,
+                             clip_write_fn write, void *ctx)
+{
+    if (!l || !write)
+        return -1;
+    l->write = write;
+    l->write_ctx = ctx;
+    return 0;
+}
+
+/* Host-origin rendered supply -> guest clipboard, once
+ * per generation. Payload bytes are taken in-process via
+ * seat_clipboard_rendered_payload (session + current
+ * generation checked there), wiped after the write, and
+ * never logged. Returns 1 when this poll step handled a
+ * write attempt (outcome set), 0 when there is nothing
+ * to write and the caller should poll the source. */
+static uint8_t clip_write_data[3][SEAT_MAX_FRAME / 2];
+
+static int poll_write(struct clip_listener *l,
+                      const struct seat_clipboard_snapshot *snap,
+                      struct clip_listener_outcome *o)
+{
+    struct clip_write_entry entries[3];
+    const char *tokens[3];
+    size_t i, count = 0, total = 0;
+    int mask = 0;
+    int32_t st;
+
+    if (!l->write || snap->rendered_count == 0 ||
+        !snap->armed || snap->session != l->session)
+        return 0;
+    if (l->have_supplied &&
+        l->supplied_generation == snap->generation)
+        return 0; /* guest-origin: never echo back */
+    /* Pass 1: writable format set at this generation. */
+    for (i = 0; i < snap->rendered_count; i++) {
+        const char *token = snap->rendered[i].format;
+        int bit;
+        if (snap->rendered[i].generation != snap->generation)
+            continue;
+        bit = strcmp(token, "cf-unicodetext") == 0 ? 1
+            : strcmp(token, "cf-text") == 0 ? 2
+            : strcmp(token, "cf-hdrop") == 0 ? 4 : 0;
+        if (!bit || (mask & bit))
+            continue; /* not writable yet (dib/png/...) */
+        if (count >= 3)
+            break;
+        tokens[count++] = token;
+        mask |= bit;
+    }
+    if (l->have_attempted &&
+        l->attempted_generation == snap->generation &&
+        l->attempted_mask == mask)
+        return 0; /* same set already attempted */
+    l->have_attempted = 1;
+    l->attempted_generation = snap->generation;
+    l->attempted_mask = mask;
+    if (count == 0) {
+        /* Rendered, but nothing writable: exact refusal,
+         * attempted once, no retry loop. */
+        o->kind = CLIP_LISTENER_REFUSED;
+        return 1;
+    }
+    /* Pass 2: take payloads in-process, write all formats
+     * in one atomic set (a later format at the same
+     * generation rewrites the whole set, so EmptyClipboard
+     * never drops an earlier format). */
+    for (i = 0; i < count; i++) {
+        size_t len = 0;
+        if (seat_clipboard_rendered_payload(
+                l->session, tokens[i], snap->generation,
+                clip_write_data[i],
+                sizeof(clip_write_data[i]), &len) != 0) {
+            memset(clip_write_data, 0, sizeof(clip_write_data));
+            o->kind = CLIP_LISTENER_REFUSED;
+            return 1;
+        }
+        entries[i].token = tokens[i];
+        entries[i].bytes = clip_write_data[i];
+        entries[i].len = len;
+        total += len;
+    }
+    st = l->write(l->write_ctx, entries, count);
+    memset(clip_write_data, 0, sizeof(clip_write_data));
+    if (st == STATUS_OK) {
+        o->kind = CLIP_LISTENER_WRITTEN;
+        o->bytes = total;
+    } else {
+        o->kind = CLIP_LISTENER_REFUSED;
+    }
+    refresh_generation(l, o);
+    return 1;
 }
 
 int clip_listener_poll(struct clip_listener *l,
@@ -326,6 +426,11 @@ int clip_listener_poll(struct clip_listener *l,
         if (outcome)
             *outcome = o;
         return rc;
+    }
+    if (poll_write(l, &snap, &o)) {
+        if (outcome)
+            *outcome = o;
+        return o.kind;
     }
     rc = l->poll(l->ctx, &ev);
     if (rc == 0) {

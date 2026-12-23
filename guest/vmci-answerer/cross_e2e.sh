@@ -73,7 +73,7 @@ trap cleanup EXIT
 echo "== build guest C core (portable Linux TCP wrapper) =="
 gcc -O2 -Wall -Wextra -std=c11 -o "$TMP/seat_tcp_linux" \
     "$HERE/seat_tcp_linux.c" "$HERE/seat_core.c" \
-    "$HERE/clip_listener.c"
+    "$HERE/clip_listener.c" "$HERE/clip_source.c"
 
 echo "== build host Rust (rope-launch + seat-arm-probe + seat-session) =="
 (cd "$ROOT/lx-services/rope-launch" && cargo build --quiet)
@@ -285,6 +285,17 @@ check_clipboard() {
     session_leg 0 "svc85: clipboard verb=supply format=cf-hdrop generation=1 bytes=21" \
         clipboard "$ADDR" --verb supply --session 1 --user mikal \
         --ticket 3 --data-hex 433a5c55736572735c6d696b616c5c612e7478740a
+    # Host-supply (no ticket, host-origin bytes for the
+    # guest write): stale generation refuses exact, current
+    # generation records; payload never echoed.
+    session_leg 2 "verb=host-supply accepted=0 established=0 generation=1 formats=2 session=1 user=mikal reason=stale-generation" \
+        clipboard "$ADDR" --verb host-supply --session 1 --user mikal \
+        --format cf-hdrop --generation 99 \
+        --data-hex 2f7372762f73686172652f612e7478740a
+    session_leg 0 "svc85: clipboard verb=host-supply format=cf-hdrop generation=1 bytes=17" \
+        clipboard "$ADDR" --verb host-supply --session 1 --user mikal \
+        --format cf-hdrop --generation 1 \
+        --data-hex 2f7372762f73686172652f612e7478740a
     # Plaintext password field: INVALID, value un-echoed,
     # generation unchanged (clear below lands at 2).
     rc=0

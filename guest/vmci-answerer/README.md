@@ -211,7 +211,8 @@ the header. vsock/VMCI port **27351**.
   unproven, not fully built, no driver-ready claim.
 - Service **85** clipboard: version 1 + seat-clipboard
   key=value request (verb arm/advertise/clear/request/
-  supply, exact key set per verb, supply bytes hex).
+  supply/host-supply, exact key set per verb, supply
+  bytes hex).
   Relevance plain: UE-V + NK arms + Wine Mono + fences, one
   root/session/shell/profile; the guest clipboard service
   must speak the same svc85 wire as the host seat so one
@@ -378,9 +379,38 @@ the header. vsock/VMCI port **27351**.
   portable + Wine PASS, mingw PE32+ clean. Research:
   Microsoft Learn DROPFILES + Shell Clipboard Formats,
   RFC 2483 (URLs in seat-clipboard README), tvly absent.
-  Next seam: shared-root drive<->POSIX mapping +
-  host->guest SetClipboardData write. Not
-  driver-ready, not fully built.
+  Shared-root mapping + host->guest write done
+  2026-12-23 (membrane): relevance plain -- UE-V + NK
+  arms + Wine Mono + fences, one root/session/shell/
+  profile; file copy/paste and host->guest writes
+  through the one seat clipboard so guest and host feel
+  like one machine under one shared root. C mapping
+  mirrors seat-clipboard SharedRoot (same accept/refuse:
+  outside-root OBJECT_NAME_NOT_FOUND, ambiguous
+  INVALID_PARAMETER, case-colliding refused whole);
+  config `RT_CLIP_SHARED_GUEST` + `RT_CLIP_SHARED_HOST`
+  env pair, both or neither, bad pair stops listener.
+  svc85 `host-supply` verb (no ticket) records host
+  bytes; listener writes each generation/format-set
+  once via `clip_source_write` (validate/build all
+  blocks first, sequence guard, DROPFILES from canonical
+  list with POSIX-under-root translated) and the real
+  `SetClipboardData` caller in clip_source_win.c
+  (globals allocated GMEM_MOVEABLE before
+  OpenClipboard(message-only owner)/EmptyClipboard,
+  system owns on success, freed on failure,
+  set-failure-after-empty = cleared exact, own-change
+  sequence noted). Harness 238 legs, cross_e2e portable
+  + Wine PASS, mingw PE32+ scratch clean. Wine/Xvfb
+  proof: host text written by real exe, read back
+  `text=host` second process; CF_HDROP set accepted but
+  Wine X11 driver does not enumerate it (13/16/1/7
+  only) -- Wine limit, guest Explorer paste unproven.
+  Research: Microsoft Learn SetClipboardData
+  (https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata),
+  tvly absent. Next seam: real guest/PC clipboard proof
+  (Mikal exact go-ahead). Not driver-ready, not fully
+  built.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.

@@ -31,7 +31,8 @@ static int ops_valid(const struct clip_source_ops *ops)
 {
     return ops && ops->start && ops->stop &&
            ops->pump_dirty && ops->sequence &&
-           ops->examine && ops->read_text && ops->read_hdrop;
+           ops->examine && ops->read_text && ops->read_hdrop &&
+           ops->write_formats;
 }
 
 void clip_source_init(struct clip_source *s,
@@ -538,4 +539,563 @@ int32_t clip_source_render(void *ctx, const char *format_token,
                             out_len);
     memset(clip_units, 0, sizeof(clip_units));
     return st;
+}
+
+/* ---- shared-root mapping (mirror seat-clipboard
+ * SharedRoot; same accept/refuse decisions) ---- */
+
+struct clip_comp {
+    const uint8_t *p;
+    size_t len;
+};
+#define CLIP_MAX_COMPS 512
+static struct clip_comp clip_comps_a[CLIP_MAX_COMPS];
+static struct clip_comp clip_comps_b[CLIP_MAX_COMPS];
+static uint8_t clip_head_a[CLIP_SHARED_ROOT_MAX + 8];
+static uint8_t clip_head_b[CLIP_SHARED_ROOT_MAX + 8];
+
+/* Component check, mirror Rust map_component_ok. */
+static int clip_map_comp_ok(const uint8_t *p, size_t len)
+{
+    size_t i;
+    if (len == 0 || (len == 1 && p[0] == '.') ||
+        (len == 2 && p[0] == '.' && p[1] == '.') ||
+        p[len - 1] == '.' || p[len - 1] == ' ')
+        return 0;
+    for (i = 0; i < len; i++) {
+        uint8_t c = p[i];
+        if (c < 0x20 || c == 0x7f ||
+            (c == 0xc2 && i + 1 < len &&
+             p[i + 1] >= 0x80 && p[i + 1] <= 0x9f) ||
+            c == '<' || c == '>' || c == ':' || c == '"' ||
+            c == '|' || c == '?' || c == '*')
+            return 0;
+    }
+    return 1;
+}
+
+/* Split guest drive/UNC path into components; comps[0]
+ * is the head (drive "Z:" uppercased, or UNC
+ * "\\server\share") staged in head[]. One trailing
+ * separator yields no extra component (callers preserve
+ * it). Returns count, or 0 ambiguous. */
+static size_t clip_split_guest(const uint8_t *p, size_t len,
+                               struct clip_comp *comps,
+                               uint8_t *head, size_t head_cap)
+{
+    size_t n = 0, pos;
+    if (len == 0 || len > 4096)
+        return 0;
+    if (len >= 3 &&
+        ((p[0] >= 'A' && p[0] <= 'Z') ||
+         (p[0] >= 'a' && p[0] <= 'z')) &&
+        p[1] == ':' && (p[2] == '\\' || p[2] == '/')) {
+        if (head_cap < 3)
+            return 0;
+        head[0] = (uint8_t)(p[0] >= 'a' ? p[0] - 32 : p[0]);
+        head[1] = ':';
+        comps[n].p = head;
+        comps[n].len = 2;
+        n++;
+        pos = 3;
+    } else if (len >= 2 && p[0] == '\\' && p[1] == '\\') {
+        size_t a = 2, b, c, hlen;
+        while (a < len && p[a] != '\\' && p[a] != '/') a++;
+        if (a == 2 || a >= len ||
+            !clip_map_comp_ok(p + 2, a - 2))
+            return 0;
+        b = a + 1;
+        c = b;
+        while (c < len && p[c] != '\\' && p[c] != '/') c++;
+        if (c == b || !clip_map_comp_ok(p + b, c - b))
+            return 0;
+        hlen = 2 + (a - 2) + 1 + (c - b);
+        if (hlen > head_cap)
+            return 0;
+        head[0] = '\\';
+        head[1] = '\\';
+        memcpy(head + 2, p + 2, a - 2);
+        head[2 + (a - 2)] = '\\';
+        memcpy(head + 2 + (a - 2) + 1, p + b, c - b);
+        comps[n].p = head;
+        comps[n].len = hlen;
+        n++;
+        pos = c < len ? c + 1 : len;
+    } else {
+        return 0;
+    }
+    if (pos < len) {
+        size_t end = len;
+        if (p[end - 1] == '\\' || p[end - 1] == '/')
+            end--;
+        if (end <= pos)
+            return 0; /* doubled trailing separator */
+        while (pos < end) {
+            size_t j = pos;
+            while (j < end && p[j] != '\\' && p[j] != '/')
+                j++;
+            if (n >= CLIP_MAX_COMPS ||
+                !clip_map_comp_ok(p + pos, j - pos))
+                return 0;
+            comps[n].p = p + pos;
+            comps[n].len = j - pos;
+            n++;
+            pos = j + 1;
+            if (j < end && pos > end)
+                return 0;
+        }
+        if (pos == end + 1 && end < len) {
+            /* ended exactly at the trailing separator */
+        } else if (pos != end && !(pos == end + 1))
+            return 0;
+    }
+    return n;
+}
+
+/* Split host POSIX path into components (root "/" = 0
+ * components). Backslash in a component is ambiguous. */
+static size_t clip_split_host(const uint8_t *p, size_t len,
+                              struct clip_comp *comps,
+                              int *ok)
+{
+    size_t n = 0, pos = 1, end = len;
+    *ok = 0;
+    if (len == 0 || len > 4096 || p[0] != '/' ||
+        (len > 1 && p[1] == '/'))
+        return 0;
+    if (len == 1) {
+        *ok = 1;
+        return 0;
+    }
+    if (p[end - 1] == '/')
+        end--;
+    if (end <= pos)
+        return 0;
+    while (pos < end) {
+        size_t j = pos, i;
+        while (j < end && p[j] != '/')
+            j++;
+        for (i = pos; i < j; i++)
+            if (p[i] == '\\')
+                return 0;
+        if (n >= CLIP_MAX_COMPS ||
+            !clip_map_comp_ok(p + pos, j - pos))
+            return 0;
+        comps[n].p = p + pos;
+        comps[n].len = j - pos;
+        n++;
+        pos = j + 1;
+    }
+    if (pos != end && pos != end + 1)
+        return 0;
+    *ok = 1;
+    return n;
+}
+
+static int clip_comp_fold_eq(const struct clip_comp *a,
+                             const struct clip_comp *b)
+{
+    size_t i;
+    if (a->len != b->len)
+        return 0;
+    for (i = 0; i < a->len; i++) {
+        uint8_t x = a->p[i], y = b->p[i];
+        if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (uint8_t)(y + 32);
+        if (x != y)
+            return 0;
+    }
+    return 1;
+}
+
+int clip_shared_root_init(struct clip_shared_root *root,
+                          const char *guest, const char *host)
+{
+    size_t glen, hlen, n, i, pos;
+    int ok;
+    if (!root)
+        return -1;
+    memset(root, 0, sizeof(*root));
+    if (!guest || !host)
+        return -1;
+    glen = strlen(guest);
+    hlen = strlen(host);
+    if (glen == 0 || hlen == 0 ||
+        glen > CLIP_SHARED_ROOT_MAX ||
+        hlen > CLIP_SHARED_ROOT_MAX ||
+        (glen > 3 && (guest[glen - 1] == '\\' ||
+                      guest[glen - 1] == '/')) ||
+        (hlen > 1 && host[hlen - 1] == '/'))
+        return -1;
+    n = clip_split_guest((const uint8_t *)guest, glen,
+                         clip_comps_a, clip_head_a,
+                         sizeof(clip_head_a));
+    if (n == 0)
+        return -1;
+    pos = 0;
+    for (i = 0; i < n; i++) {
+        if (i > 0)
+            root->guest[pos++] = '\\';
+        memcpy(root->guest + pos, clip_comps_a[i].p,
+               clip_comps_a[i].len);
+        pos += clip_comps_a[i].len;
+    }
+    if (n == 1 && clip_comps_a[0].len == 2)
+        root->guest[pos++] = '\\'; /* drive root Z:\ */
+    root->guest[pos] = '\0';
+    n = clip_split_host((const uint8_t *)host, hlen,
+                        clip_comps_a, &ok);
+    if (!ok)
+        goto bad;
+    pos = 0;
+    root->host[pos++] = '/';
+    for (i = 0; i < n; i++) {
+        if (i > 0)
+            root->host[pos++] = '/';
+        memcpy(root->host + pos, clip_comps_a[i].p,
+               clip_comps_a[i].len);
+        pos += clip_comps_a[i].len;
+    }
+    root->host[pos] = '\0';
+    root->configured = 1;
+    return 0;
+bad:
+    memset(root, 0, sizeof(*root));
+    return -1;
+}
+
+static int32_t clip_map_out(uint8_t *out, size_t cap,
+                            size_t *out_len,
+                            const uint8_t *prefix,
+                            size_t prefix_len, char sep,
+                            const struct clip_comp *rest,
+                            size_t rest_count, int trailing)
+{
+    size_t total = prefix_len, i;
+    for (i = 0; i < rest_count; i++) {
+        if (total == 0 ||
+            (i == 0 && prefix_len > 0 &&
+             prefix[prefix_len - 1] != (uint8_t)sep) ||
+            i > 0)
+            total += 1;
+        total += rest[i].len;
+    }
+    if (trailing && rest_count > 0)
+        total += 1;
+    if (total > 4096)
+        return STATUS_INVALID_PARAMETER;
+    if (total > cap) {
+        if (out && cap > 0)
+            memset(out, 0, cap);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    memcpy(out, prefix, prefix_len);
+    total = prefix_len;
+    for (i = 0; i < rest_count; i++) {
+        if (total == 0 || out[total - 1] != (uint8_t)sep)
+            out[total++] = (uint8_t)sep;
+        memcpy(out + total, rest[i].p, rest[i].len);
+        total += rest[i].len;
+    }
+    if (trailing && rest_count > 0)
+        out[total++] = (uint8_t)sep;
+    *out_len = total;
+    return STATUS_OK;
+}
+
+int32_t clip_guest_to_host(const struct clip_shared_root *root,
+                           const uint8_t *path, size_t len,
+                           uint8_t *out, size_t cap,
+                           size_t *out_len)
+{
+    size_t rn, pn, i;
+    int trailing;
+    if (!out_len || (cap > 0 && !out) || !path)
+        return STATUS_INVALID_PARAMETER;
+    *out_len = 0;
+    if (!root || !root->configured)
+        return STATUS_INVALID_PARAMETER;
+    rn = clip_split_guest((const uint8_t *)root->guest,
+                          strlen(root->guest), clip_comps_a,
+                          clip_head_a, sizeof(clip_head_a));
+    pn = clip_split_guest(path, len, clip_comps_b,
+                          clip_head_b, sizeof(clip_head_b));
+    if (rn == 0 || pn == 0) {
+        if (out && cap > 0)
+            memset(out, 0, cap);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pn < rn)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    for (i = 0; i < rn; i++)
+        if (!clip_comp_fold_eq(&clip_comps_a[i],
+                               &clip_comps_b[i]))
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+    trailing = len > 0 &&
+               (path[len - 1] == '\\' || path[len - 1] == '/');
+    return clip_map_out(out, cap, out_len,
+                        (const uint8_t *)root->host,
+                        strlen(root->host), '/',
+                        clip_comps_b + rn, pn - rn, trailing);
+}
+
+int32_t clip_host_to_guest(const struct clip_shared_root *root,
+                           const uint8_t *path, size_t len,
+                           uint8_t *out, size_t cap,
+                           size_t *out_len)
+{
+    size_t rn, pn, i;
+    int ok_r, ok_p, trailing;
+    if (!out_len || (cap > 0 && !out) || !path)
+        return STATUS_INVALID_PARAMETER;
+    *out_len = 0;
+    if (!root || !root->configured)
+        return STATUS_INVALID_PARAMETER;
+    rn = clip_split_host((const uint8_t *)root->host,
+                         strlen(root->host), clip_comps_a,
+                         &ok_r);
+    pn = clip_split_host(path, len, clip_comps_b, &ok_p);
+    if (!ok_r || !ok_p) {
+        if (out && cap > 0)
+            memset(out, 0, cap);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pn < rn)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    for (i = 0; i < rn; i++)
+        if (clip_comps_a[i].len != clip_comps_b[i].len ||
+            memcmp(clip_comps_a[i].p, clip_comps_b[i].p,
+                   clip_comps_a[i].len) != 0)
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+    trailing = len > 1 && path[len - 1] == '/';
+    return clip_map_out(out, cap, out_len,
+                        (const uint8_t *)root->guest,
+                        strlen(root->guest), '\\',
+                        clip_comps_b + rn, pn - rn, trailing);
+}
+
+int clip_source_set_shared_root(struct clip_source *s,
+                                const char *guest,
+                                const char *host)
+{
+    struct clip_shared_root root;
+    if (!s)
+        return -1;
+    if (!guest && !host) {
+        memset(&s->root, 0, sizeof(s->root));
+        return 0;
+    }
+    if (clip_shared_root_init(&root, guest, host) != 0)
+        return -1; /* previous root unchanged */
+    s->root = root;
+    return 0;
+}
+
+/* ---- host->guest write ---- */
+
+static uint8_t clip_write_blocks[3][SEAT_MAX_FRAME];
+static uint8_t clip_write_list[SEAT_MAX_FRAME / 2];
+
+/* Canonical seat list -> guest-form canonical list:
+ * POSIX entries translate through the root (no root =
+ * NOT_IMPLEMENTED, no fake mapping), drive/UNC entries
+ * verbatim after component validation, outside-root /
+ * ambiguous / case-colliding refused whole. */
+static int32_t clip_list_to_guest(struct clip_source *s,
+                                  const uint8_t *bytes,
+                                  size_t len, uint8_t *out,
+                                  size_t cap, size_t *out_len)
+{
+    size_t pos = 0, total = 0, count = 0;
+    static uint8_t seen[256][4097];
+    static size_t seen_len[256];
+    *out_len = 0;
+    if (!bytes || len == 0 || bytes[len - 1] != '\n')
+        return STATUS_INVALID_PARAMETER;
+    while (pos < len) {
+        size_t start = pos, plen, glen = 0, i;
+        uint8_t guest[4097];
+        int32_t st;
+        while (pos < len && bytes[pos] != '\n')
+            pos++;
+        if (pos >= len || pos == start || ++count > 256)
+            goto invalid;
+        plen = pos - start;
+        if (bytes[start] == '/') {
+            if (!s->root.configured)
+                return STATUS_NOT_IMPLEMENTED;
+            st = clip_host_to_guest(&s->root, bytes + start,
+                                    plen, guest,
+                                    sizeof(guest) - 1, &glen);
+            if (st != STATUS_OK)
+                return st;
+        } else {
+            size_t n = clip_split_guest(bytes + start, plen,
+                                        clip_comps_a,
+                                        clip_head_a,
+                                        sizeof(clip_head_a));
+            if (n == 0 || plen > sizeof(guest) - 1)
+                goto invalid;
+            memcpy(guest, bytes + start, plen);
+            glen = plen;
+        }
+        /* Case-collision across the list (ASCII fold). */
+        for (i = 0; i + 1 < count; i++) {
+            size_t j;
+            if (seen_len[i] != glen ||
+                memcmp(seen[i], guest, glen) == 0)
+                continue;
+            for (j = 0; j < glen; j++) {
+                uint8_t x = seen[i][j], y = guest[j];
+                if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32);
+                if (y >= 'A' && y <= 'Z') y = (uint8_t)(y + 32);
+                if (x != y)
+                    break;
+            }
+            if (j == glen)
+                goto invalid;
+        }
+        if (glen <= sizeof(seen[0])) {
+            memcpy(seen[count - 1], guest, glen);
+            seen_len[count - 1] = glen;
+        } else {
+            seen_len[count - 1] = 0;
+        }
+        if (total + glen + 1 > cap) {
+            if (out && cap > 0)
+                memset(out, 0, cap);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        memcpy(out + total, guest, glen);
+        total += glen;
+        out[total++] = '\n';
+        pos++;
+    }
+    if (count == 0)
+        goto invalid;
+    *out_len = total;
+    return STATUS_OK;
+invalid:
+    if (out && cap > 0)
+        memset(out, 0, cap);
+    *out_len = 0;
+    return STATUS_INVALID_PARAMETER;
+}
+
+int32_t clip_source_write(void *ctx,
+                          const struct clip_write_entry *entries,
+                          size_t count)
+{
+    struct clip_source *s = ctx;
+    struct clip_write_block blocks[3];
+    int bits = 0;
+    size_t i;
+    uint32_t seq, new_seq = 0;
+    int rc;
+
+    if (!s || !entries || count == 0 || count > 3)
+        return STATUS_INVALID_PARAMETER;
+    if (!s->started || !ops_valid(s->ops))
+        return STATUS_UNSUCCESSFUL;
+    /* Sequence guard: an unseen guest change (or no
+     * clipboard access) is never clobbered by a host
+     * write; the next poll advertises the guest state. */
+    seq = s->ops->sequence(s->ctx);
+    if (seq == 0 || !s->have_seq || seq != s->last_seq)
+        return STATUS_UNSUCCESSFUL;
+    /* Validate + build every block before touching the
+     * clipboard: any refusal changes nothing. */
+    for (i = 0; i < count; i++) {
+        const struct clip_write_entry *e = &entries[i];
+        size_t blen = 0;
+        int32_t st;
+        if (!e->token || !e->bytes || e->len == 0)
+            return STATUS_INVALID_PARAMETER;
+        if (strcmp(e->token, "cf-unicodetext") == 0) {
+            size_t j;
+            if (bits & 1)
+                return STATUS_INVALID_PARAMETER;
+            bits |= 1;
+            if (e->len < 2 || (e->len & 1) ||
+                e->len > sizeof(clip_write_blocks[0]))
+                return STATUS_INVALID_PARAMETER;
+            for (j = 0; j + 2 <= e->len; j += 2) {
+                uint16_t u = (uint16_t)(e->bytes[j] |
+                             (e->bytes[j + 1] << 8));
+                if (j + 2 == e->len) {
+                    if (u != 0)
+                        return STATUS_INVALID_PARAMETER;
+                } else if (u == 0) {
+                    return STATUS_INVALID_PARAMETER;
+                } else if (u >= 0xd800 && u <= 0xdbff) {
+                    uint16_t v;
+                    if (j + 4 > e->len)
+                        return STATUS_INVALID_PARAMETER;
+                    v = (uint16_t)(e->bytes[j + 2] |
+                         (e->bytes[j + 3] << 8));
+                    if (v < 0xdc00 || v > 0xdfff)
+                        return STATUS_INVALID_PARAMETER;
+                    j += 2;
+                } else if (u >= 0xdc00 && u <= 0xdfff) {
+                    return STATUS_INVALID_PARAMETER;
+                }
+            }
+            memcpy(clip_write_blocks[i], e->bytes, e->len);
+            blen = e->len;
+            blocks[i].format = 13; /* CF_UNICODETEXT */
+        } else if (strcmp(e->token, "cf-text") == 0) {
+            size_t j;
+            if (bits & 1)
+                return STATUS_INVALID_PARAMETER;
+            bits |= 1;
+            if (e->len < 2 ||
+                e->len > sizeof(clip_write_blocks[0]) ||
+                e->bytes[e->len - 1] != 0)
+                return STATUS_INVALID_PARAMETER;
+            for (j = 0; j + 1 < e->len; j++)
+                if (e->bytes[j] == 0 || e->bytes[j] >= 0x80)
+                    return STATUS_INVALID_PARAMETER;
+            memcpy(clip_write_blocks[i], e->bytes, e->len);
+            blen = e->len;
+            blocks[i].format = 1; /* CF_TEXT */
+        } else if (strcmp(e->token, "cf-hdrop") == 0) {
+            size_t glen = 0;
+            if (bits & 2)
+                return STATUS_INVALID_PARAMETER;
+            bits |= 2;
+            st = clip_list_to_guest(s, e->bytes, e->len,
+                                    clip_write_list,
+                                    sizeof(clip_write_list),
+                                    &glen);
+            if (st != STATUS_OK)
+                return st;
+            st = clip_file_list_to_dropfiles(
+                clip_write_list, glen, clip_write_blocks[i],
+                sizeof(clip_write_blocks[0]), &blen);
+            memset(clip_write_list, 0, sizeof(clip_write_list));
+            if (st != STATUS_OK)
+                return st;
+            blocks[i].format = 15; /* CF_HDROP */
+        } else {
+            return STATUS_NOT_IMPLEMENTED;
+        }
+        blocks[i].bytes = clip_write_blocks[i];
+        blocks[i].len = blen;
+    }
+    rc = s->ops->write_formats(s->ctx, blocks, count,
+                               &new_seq);
+    for (i = 0; i < count; i++)
+        memset(clip_write_blocks[i], 0,
+               sizeof(clip_write_blocks[i]));
+    if (rc == CLIP_WRITE_OK) {
+        s->emitted = bits;
+        if (new_seq != 0)
+            clip_source_note_own_change(s, new_seq);
+        return STATUS_OK;
+    }
+    /* REFUSED: nothing changed. CLEARED: clipboard now
+     * empty, sequence deliberately not noted so the
+     * next poll advertises the clear. Either way the
+     * write is an honest failure, never partial success. */
+    return STATUS_UNSUCCESSFUL;
 }

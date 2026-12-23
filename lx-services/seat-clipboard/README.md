@@ -168,15 +168,62 @@ RFC 2483 text/uri-list CRLF/comment lines
 (https://2rfc.net/2483); confidence high, unresolved:
 real Explorer/compositor producer quirks unproven.
 
+Shared-root mapping + host->guest write done 2026-12-23
+(membrane): relevance plain -- UE-V + NK arms + Wine
+Mono + fences, one root/session/shell/profile; file
+copy/paste and host->guest clipboard writes through the
+one seat clipboard so guest Windows apps and host Linux
+apps feel like one machine under one shared root. Seat
+payload stays verbatim; translation only at the edges
+through an explicitly configured `SharedRoot` pair
+(guest drive/UNC prefix <-> host POSIX prefix, nothing
+hardcoded): only paths under the root translate,
+outside-root/relative/dot/empty-component/control/
+trailing-dot-space/Win32-invalid/case-colliding refuse
+whole with exact `MapError` reason, guest prefix ASCII
+case-insensitive, remainder verbatim, UNC + drive forms,
+list translation refuse-whole. Host bridge translates
+uri-list<->seat through the root (outside-root host copy
+refused, ticket kept; guest drive copy under root pastes
+as file:// URI, percent round-trip exact); guest C
+mirrors the mapping (same accept/refuse decisions) and
+writes host-origin supply into the real Windows
+clipboard: new svc85 `host-supply` verb (no ticket -- a
+ticket is answered by the guest listener rendering the
+guest clipboard, found by Wine run), listener writes
+once per generation/format-set, `clip_source_write`
+validates/builds all blocks first (text shape,
+DROPFILES with POSIX-under-root translated), sequence
+guard never clobbers an unseen guest copy, one
+OpenClipboard/EmptyClipboard/SetClipboardData-per-format
+with GMEM_MOVEABLE globals allocated before the open
+(system owns on success, freed on failure, set-failure
+after empty reported exact as cleared, never success),
+own-change sequence noted so the echo dedupes.
+Config: host `ClipboardState::set_shared_root`, guest
+`RT_CLIP_SHARED_GUEST` + `RT_CLIP_SHARED_HOST` env pair
+(both or neither, bad pair = listener stopped).
+Research: tvly absent in container; Microsoft Learn
+SetClipboardData ownership/GMEM_MOVEABLE/owner window
+(https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata),
+confidence high, unresolved: real Explorer/guest
+behavior. Proven: seat-clipboard 25/25, wayland core
+15/15 arm 16/16, vmci-seat 41, guest harness 238 legs,
+cross_e2e portable + Wine PASS, mingw PE32+ scratch
+build; Wine/Xvfb run: host text supply written by the
+real exe and read back `text=host` by a second Wine
+process, CF_HDROP SetClipboardData accepted but Wine's
+X11 driver does not enumerate/read it back (formats
+13/16/1/7 only) -- Wine limit exact, not a guest proof.
+
 NOT proven / not done: no real compositor round-trip, no
 host clipboard read or written on a real session; no
-shared-root drive<->POSIX mapping (drive paths paste
-nowhere on host yet, refused exact); no host->guest
-clipboard write; no virtual-file `FileContents`
-streaming (bytes recorded only, capped); nothing on a
-PC/VM. Next seam: shared-root drive<->POSIX path
-mapping + host->guest SetClipboardData write. No driver
-is ready to test from this lane; RustyTree is not fully
+real guest/PC clipboard write or Explorer paste; no
+virtual-file `FileContents` streaming (bytes recorded
+only, capped); nothing on a PC/VM. Next seam: real
+compositor + guest/PC clipboard proof (Mikal exact
+go-ahead), then FileContents streaming. No driver is
+ready to test from this lane; RustyTree is not fully
 built.
 
 No web search was needed for this lane: format ids and the

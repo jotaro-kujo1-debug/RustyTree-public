@@ -23,8 +23,8 @@
  * sequence-number poll in the guest session) is wired
  * into main_win.c behind the RT_CLIP_LISTEN opt-in.
  * CF_HDROP file lists ride the same advertise/supply
- * path (canonical seat list). Next seam: shared-root
- * drive<->POSIX mapping + host->guest clipboard write.
+ * path (canonical seat list). Shared-root mapping +
+ * host->guest write done 2026-12-23 (membrane).
  * Nothing here has run in a guest or on a
  * PC/VM.
  *
@@ -110,6 +110,16 @@ typedef int32_t (*clip_render_fn)(void *ctx,
                                   uint8_t *out, size_t cap,
                                   size_t *out_len);
 
+/* Host->guest write callback, injected like poll/render:
+ * entries are seat-payload records (token + host-bridge
+ * supply bytes) for one generation; the writer validates,
+ * builds, and writes the real guest clipboard
+ * (clip_source_write). STATUS_OK only when written. */
+struct clip_write_entry;
+typedef int32_t (*clip_write_fn)(void *ctx,
+                                 const struct clip_write_entry *entries,
+                                 size_t count);
+
 enum clip_listener_outcome_kind {
     CLIP_LISTENER_STOPPED = 0,  /* not running, source untouched */
     CLIP_LISTENER_IDLE = 1,     /* running, nothing to do */
@@ -117,9 +127,11 @@ enum clip_listener_outcome_kind {
     CLIP_LISTENER_ADVERTISED = 3,
     CLIP_LISTENER_CLEARED = 4,
     CLIP_LISTENER_SUPPLIED = 5, /* ticket answered with bytes */
-    CLIP_LISTENER_REFUSED = 6   /* fail closed, state unchanged
+    CLIP_LISTENER_REFUSED = 6,  /* fail closed, state unchanged
                                    (empty-supply ticket consume
                                    is the one recorded refusal) */
+    CLIP_LISTENER_WRITTEN = 7   /* host-origin supply written
+                                   to the guest clipboard once */
 };
 
 /* One poll step's result. Lengths and ids only, payload
@@ -142,6 +154,26 @@ struct clip_listener {
     int have_seq;
     uint64_t last_seq;
     uint64_t generation;
+    /* Host->guest writer (optional; NULL = seat records
+     * only, exactly as before). supplied_generation is
+     * the generation this listener itself supplied from
+     * the guest clipboard (never written back: no echo);
+     * attempted_generation is the last host generation a
+     * write was attempted for (once per generation, a
+     * refusal is not retried until a new host copy). */
+    clip_write_fn write;
+    void *write_ctx;
+    int have_supplied;
+    uint64_t supplied_generation;
+    int have_attempted;
+    uint64_t attempted_generation;
+    /* Format mask of the last write attempt at
+     * attempted_generation (bit0 cf-unicodetext, bit1
+     * cf-text, bit2 cf-hdrop): host formats arrive one
+     * host-supply at a time, so a generation is written
+     * again (all rendered formats, one atomic set) when
+     * its rendered set grows, never retried unchanged. */
+    int attempted_mask;
 };
 
 void clip_listener_init(struct clip_listener *l);
@@ -162,6 +194,17 @@ int clip_listener_start(struct clip_listener *l,
  * disarms nothing; seat state and seq dedupe survive for
  * a restart with the same owner. */
 void clip_listener_stop(struct clip_listener *l);
+
+/* Install the host->guest writer (clip_source_write over
+ * the real source in main_win.c). Poll order: pending
+ * host ticket first, then a host-origin rendered supply
+ * at the current generation is written once, then guest
+ * change notifications. Guards: listener running, armed
+ * session matches, generation current, generation not
+ * supplied by this listener and not already attempted.
+ * Returns 0 installed, -1 refused (NULL listener/fn). */
+int clip_listener_set_writer(struct clip_listener *l,
+                             clip_write_fn write, void *ctx);
 
 /* One listener step (see header shape). Fills *outcome
  * when non-NULL. Returns the outcome kind, or -1 on a

@@ -759,6 +759,19 @@ pub struct ClipboardState {
 }
 
 impl ClipboardState {
+    /// Configure the shared root for CF_HDROP edge
+    /// translation on the host bridge (explicit config,
+    /// validated by seat_clipboard::SharedRoot::new;
+    /// None = verbatim-only, no fake drive<->POSIX map).
+    /// The seat payload itself stays verbatim; translation
+    /// happens at the host edge (uri-list) and the guest
+    /// edge (DROPFILES/SetClipboardData).
+    pub fn set_shared_root(
+        &mut self, root: Option<seat_clipboard::SharedRoot>,
+    ) {
+        self.host.set_shared_root(root);
+    }
+
     /// Host selection changed: advertise through the same
     /// svc85 state a guest advertise would move.
     pub fn host_selection_changed(

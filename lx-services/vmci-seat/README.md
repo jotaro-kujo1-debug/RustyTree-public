@@ -203,7 +203,7 @@ Mono + fences, one root/session/shell/profile; the clipboard
 is part of the one session/profile shared between guest apps
 and the Linux shell, session-bound fail-closed, no session-0
 fallback. Request version u32=1 + seat-clipboard key=value
-request (verb arm/advertise/clear/request/supply,
+request (verb arm/advertise/clear/request/supply/host-supply,
 session/user bound to the one session+user that armed it;
 format advertisement + delayed render, allow-list
 CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/FileContents,
@@ -248,8 +248,15 @@ canonical seat file list validated both implementations
 (relative supply = accepted=0 reason=bad-file-list,
 ticket consumed), host uri-list through ClipboardState
 beside the one svc85 state, guest DROPFILES source.
-Next seam: shared-root drive<->POSIX mapping +
-host->guest clipboard write.
+Shared-root mapping + host->guest write done 2026-12-23
+(membrane): `ClipboardState::set_shared_root` explicit
+config, seat payload verbatim, edge translation only,
+outside-root refused whole exact; svc85 `host-supply`
+verb (no ticket) records host-origin bytes for the guest
+agent SetClipboardData write, seat-session reasons
+include stale-generation/oversize-payload. vmci-seat 41
+tests. Next seam: real compositor + guest/PC clipboard
+proof.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

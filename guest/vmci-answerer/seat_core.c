@@ -762,16 +762,15 @@ static int clip_append_refusal(char *buf, size_t cap, size_t *len,
         break;
     case CLIP_R_EMPTY_PAYLOAD:
         ok = ok && text_append_str(buf, cap, len,
-                 "empty render payload refused; ticket consumed, "
-                 "re-request to retry (fail closed)");
+                 "empty render payload refused whole "
+                 "(fail closed)");
         break;
     case CLIP_R_BAD_FILE_LIST:
         ok = ok && text_append_str(buf, cap, len,
                  "bad CF_HDROP file-list payload refused "
                  "whole: canonical seat form is UTF-8 "
                  "absolute paths, one per LF-terminated "
-                 "line; ticket consumed, re-request to "
-                 "retry (fail closed)");
+                 "line (fail closed)");
         break;
     case CLIP_R_OVERSIZE_PAYLOAD:
         ok = ok && text_append_str(buf, cap, len,
@@ -780,8 +779,7 @@ static int clip_append_refusal(char *buf, size_t cap, size_t *len,
              text_append_str(buf, cap, len, " bytes over cap ") &&
              text_append_u64(buf, cap, len, b) &&
              text_append_str(buf, cap, len,
-                 "; refused whole, ticket consumed, re-request "
-                 "to retry (fail closed)");
+                 "; refused whole (fail closed)");
         break;
     }
     return ok && text_append_str(buf, cap, len, "\n");
@@ -940,10 +938,11 @@ static int32_t handle_clipboard(const uint8_t *payload,
 {
     static const char *keys[8] = { "verb", "session", "user",
         "formats", "format", "generation", "ticket", "data-hex" };
-    static const char *verbs[5] = { "arm", "advertise", "clear",
-        "request", "supply" };
+    static const char *verbs[6] = { "arm", "advertise", "clear",
+        "request", "supply", "host-supply" };
     /* Exact key mask per verb, host decode_wire_request. */
-    static const int want[5] = { 0x07, 0x0f, 0x07, 0x37, 0xc7 };
+    static const int want[6] = { 0x07, 0x0f, 0x07, 0x37, 0xc7,
+        0xb7 };
     static char buf[2 * SEAT_MAX_FRAME + 4096];
     static uint8_t decoded[SEAT_MAX_FRAME / 2];
     const uint8_t *val[8];
@@ -987,10 +986,10 @@ static int32_t handle_clipboard(const uint8_t *payload,
     }
     if (!(seen & 1))
         return STATUS_INVALID_PARAMETER;
-    for (verb = 0; verb < 5; verb++)
+    for (verb = 0; verb < 6; verb++)
         if (bytes_eq(val[0], vlen[0], verbs[verb]))
             break;
-    if (verb == 5 || seen != want[verb])
+    if (verb == 6 || seen != want[verb])
         return STATUS_INVALID_PARAMETER;
     if (!parse_u32_wire(val[1], vlen[1], &session))
         return STATUS_INVALID_PARAMETER;
@@ -999,7 +998,7 @@ static int32_t handle_clipboard(const uint8_t *payload,
         return STATUS_INVALID_PARAMETER;
     if ((seen & 0x40) && !parse_u64_wire(val[6], vlen[6], &ticket))
         return STATUS_INVALID_PARAMETER;
-    if (verb == 4) {
+    if (verb == 4 || verb == 5) {
         /* Supply hex decodes before the binding check, host
          * order: bad hex = INVALID, ticket not consumed. */
         size_t i;
@@ -1188,6 +1187,84 @@ static int32_t handle_clipboard(const uint8_t *payload,
         }
         break;
     }
+    case 5: { /* host-supply: host-origin bytes, no ticket;
+                 format judged before binding, host order.
+                 Recorded for the listener host->guest
+                 write; refusals change nothing. */
+        int idx = clip_format_from_token(val[4], vlen[4]);
+        size_t i;
+        int advertised = 0;
+        bind = clip_binding_refusal(session, val[2], vlen[2],
+                                    &ra, &rb);
+        if (idx < 0) {
+            refusal = CLIP_R_UNKNOWN_FORMAT; have_refusal = 1;
+        } else if (bind >= 0) {
+            refusal = (enum clip_refusal)bind; have_refusal = 1;
+        } else if (clip.format_count == 0) {
+            refusal = CLIP_R_NOTHING_ADVERTISED;
+            have_refusal = 1;
+        } else if (generation != clip.generation) {
+            refusal = CLIP_R_STALE_GENERATION;
+            ra = clip.generation; rb = generation;
+            have_refusal = 1;
+        } else {
+            for (i = 0; i < clip.format_count; i++)
+                if (clip.formats[i] == idx)
+                    advertised = 1;
+            if (!advertised) {
+                refusal = CLIP_R_FORMAT_NOT_ADVERTISED;
+                rfmt = idx; have_refusal = 1;
+            } else if (clip.pending) {
+                refusal = CLIP_R_RENDER_PENDING;
+                have_refusal = 1;
+            } else if (dlen == 0) {
+                refusal = CLIP_R_EMPTY_PAYLOAD;
+                have_refusal = 1;
+            } else if (dlen > SEAT_CLIPBOARD_MAX_RENDER) {
+                refusal = CLIP_R_OVERSIZE_PAYLOAD;
+                ra = dlen; rb = SEAT_CLIPBOARD_MAX_RENDER;
+                have_refusal = 1;
+            } else if (idx == 3 &&
+                       !clip_file_list_ok(decoded, dlen)) {
+                refusal = CLIP_R_BAD_FILE_LIST;
+                have_refusal = 1;
+            } else {
+                for (i = 0; i < clip.rendered_count; i++)
+                    if (clip.rendered[i].format == idx &&
+                        clip.rendered[i].generation ==
+                            clip.generation) {
+                        memmove(&clip.rendered[i],
+                                &clip.rendered[i + 1],
+                                (clip.rendered_count - i - 1) *
+                                    sizeof(clip.rendered[0]));
+                        clip.rendered_count--;
+                        break;
+                    }
+                clip.rendered[clip.rendered_count].format = idx;
+                clip.rendered[clip.rendered_count].generation =
+                    clip.generation;
+                clip.rendered[clip.rendered_count].len = dlen;
+                clip.rendered_count++;
+                memcpy(clip.payloads[idx], decoded, dlen);
+                accepted = 1;
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                         "clipboard verb=host-supply format=") &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     clip_tokens[idx]) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " generation=") &&
+                     text_append_u64(buf, sizeof(buf), &blen,
+                                     clip.generation) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " bytes=") &&
+                     text_append_u64(buf, sizeof(buf), &blen,
+                                     (uint64_t)dlen) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     "\n");
+            }
+        }
+        break;
+    }
     default: { /* supply: hex already decoded above */
         bind = clip_binding_refusal(session, val[2], vlen[2],
                                     &ra, &rb);
@@ -1305,6 +1382,44 @@ int seat_clipboard_query(struct seat_clipboard_snapshot *out)
     }
     out->established = 0; /* membrane, never faked */
     return 0;
+}
+
+/* In-process rendered-payload read (see seat_core.h):
+ * session + current-generation + rendered checks, fail
+ * closed, never on the wire. */
+int seat_clipboard_rendered_payload(uint32_t session,
+                                    const char *format_token,
+                                    uint64_t generation,
+                                    uint8_t *out, size_t cap,
+                                    size_t *out_len)
+{
+    size_t i;
+    int fmt = -1;
+    if (!out_len || (cap > 0 && !out) || !format_token)
+        return -1;
+    *out_len = 0;
+    if (out && cap > 0)
+        memset(out, 0, cap);
+    if (!clip.armed || session == 0 || clip.session != session ||
+        generation != clip.generation)
+        return -1;
+    for (i = 0; i < 6; i++)
+        if (strcmp(format_token, clip_tokens[i]) == 0)
+            fmt = (int)i;
+    if (fmt < 0)
+        return -1;
+    for (i = 0; i < clip.rendered_count; i++) {
+        if (clip.rendered[i].format == fmt &&
+            clip.rendered[i].generation == generation) {
+            if (clip.rendered[i].len > cap)
+                return -1;
+            memcpy(out, clip.payloads[fmt],
+                   clip.rendered[i].len);
+            *out_len = clip.rendered[i].len;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,

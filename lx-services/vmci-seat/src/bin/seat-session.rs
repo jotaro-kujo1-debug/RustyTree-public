@@ -343,6 +343,8 @@ fn clipboard_reason(text: &str) -> &'static str {
         "bad-file-list"
     } else if text.contains("empty render payload") {
         "empty-payload"
+    } else if text.contains("bytes over cap") {
+        "oversize-payload"
     } else {
         "seat-refused"
     }

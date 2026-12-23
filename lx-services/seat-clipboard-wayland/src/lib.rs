@@ -40,11 +40,14 @@
 //! host session. Container tests prove the core state
 //! machine and that the binding compiles and fails closed
 //! with no compositor; they do NOT prove a host clipboard
-//! changed. Nothing touches a PC/VM. Next seam: shared-root
-//! drive<->POSIX path mapping + host->guest clipboard
-//! write (SetClipboardData), so drive paths can paste.
+//! changed. Nothing touches a PC/VM. Shared-root mapping +
+//! host->guest write done 2026-12-23 (membrane).
 
-use seat_clipboard::{encode_file_list, parse_file_list, Format, SeatClipboard, MAX_RENDER_BYTES};
+use seat_clipboard::{
+    check_case_collisions, encode_file_list, parse_file_list, Format,
+    MapError, SeatClipboard,
+    SharedRoot, MAX_RENDER_BYTES,
+};
 use std::fmt;
 
 #[cfg(feature = "wayland")]
@@ -100,6 +103,10 @@ pub enum Error {
     /// MIME asked for on host send is not allow-listed or
     /// not in the current guest advertisement.
     MimeNotOffered,
+    /// Shared-root translation refused whole (outside the
+    /// configured root or ambiguous); exact reason, path
+    /// never echoed. Ticket untouched on host supply.
+    SharedRoot(MapError),
     /// svc85 membrane refusal, unchanged semantics.
     Seat(seat_clipboard::Error),
     /// Real-arm failure (no compositor, no manager global,
@@ -121,6 +128,7 @@ impl fmt::Display for Error {
             Error::OversizePayload { len, cap } => write!(f, "host payload {len} bytes over cap {cap}; refused whole (fail closed)"),
             Error::BadGuestPayload => write!(f, "guest payload cannot be offered to host (bad shape); refusing (fail closed)"),
             Error::MimeNotOffered => write!(f, "MIME type not offered to host in current advertisement; refusing (fail closed)"),
+            Error::SharedRoot(e) => write!(f, "{e}"),
             Error::Seat(e) => write!(f, "{e}"),
             Error::Arm(m) => write!(f, "wayland arm: {m} (fail closed)"),
         }
@@ -177,6 +185,10 @@ pub struct HostWaylandBridge {
     last_sequence: Option<u64>,
     origin: Origin,
     host_mimes: Vec<&'static str>,
+    /// Explicit shared-root config for CF_HDROP edge
+    /// translation; None = verbatim-only, guest drive/UNC
+    /// paths refuse at uri-list conversion (no fake map).
+    shared_root: Option<SharedRoot>,
     pub calls: usize,
 }
 
@@ -214,6 +226,22 @@ fn format_mime(format: Format) -> Option<&'static str> {
 /// the seat; seat validation (absolute, no dot components)
 /// refuses whole on anything else.
 pub fn uri_list_to_file_list(bytes: &[u8]) -> Result<Vec<u8>> {
+    uri_list_to_file_list_with_root(bytes, None)
+}
+
+/// text/uri-list -> canonical seat file list, translating
+/// through the configured shared root when one is set:
+/// host POSIX paths under the host root become guest
+/// drive/UNC paths in the seat (the seat stays verbatim,
+/// translation is an edge act); a host path outside the
+/// root refuses whole (SharedRoot/OutsideRoot), never
+/// carried as a POSIX path the guest cannot paste. With
+/// no root, POSIX paths are carried verbatim exactly as
+/// before.
+pub fn uri_list_to_file_list_with_root(
+    bytes: &[u8],
+    root: Option<&SharedRoot>,
+) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(bytes).map_err(|_| Error::BadUriList)?;
     if text.is_empty() {
         return Err(Error::BadUriList);
@@ -236,7 +264,13 @@ pub fn uri_list_to_file_list(bytes: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::BadUriList);
     }
     let refs: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
-    encode_file_list(&refs).map_err(|_| Error::BadUriList)
+    let seat = encode_file_list(&refs).map_err(|_| Error::BadUriList)?;
+    match root {
+        None => Ok(seat),
+        Some(root) => root
+            .host_list_to_guest_list(&seat)
+            .map_err(Error::SharedRoot),
+    }
 }
 
 fn file_uri_to_path(uri: &str) -> Result<String> {
@@ -294,7 +328,46 @@ fn file_uri_to_path(uri: &str) -> Result<String> {
 /// unreserved + sub-delims + `:@/` stay raw, every other
 /// byte is %XX uppercase.
 pub fn file_list_to_uri_list(bytes: &[u8]) -> Result<Vec<u8>> {
-    let paths = parse_file_list(bytes).map_err(|_| Error::BadGuestPayload)?;
+    file_list_to_uri_list_with_root(bytes, None)
+}
+
+/// Canonical seat file list -> text/uri-list, translating
+/// through the configured shared root when one is set:
+/// guest drive/UNC paths under the guest root become host
+/// POSIX file:// URIs; a guest path outside the root, or
+/// a POSIX seat path outside the host root, refuses whole
+/// (SharedRoot, exact reason). With no root, only POSIX
+/// seat paths convert and guest drive/UNC paths refuse
+/// whole (BadGuestPayload), exactly as before: no fake
+/// mapping is ever claimed without explicit config.
+pub fn file_list_to_uri_list_with_root(
+    bytes: &[u8],
+    root: Option<&SharedRoot>,
+) -> Result<Vec<u8>> {
+    let paths = match root {
+        None => parse_file_list(bytes).map_err(|_| Error::BadGuestPayload)?,
+        Some(root) => {
+            // Translate the whole list first (refuse-whole,
+            // case collisions included); POSIX seat paths
+            // are already host form but must sit under the
+            // host root when one is configured.
+            let seat = parse_file_list(bytes)
+                .map_err(|_| Error::BadGuestPayload)?;
+            let mut host_paths = Vec::with_capacity(seat.len());
+            for p in &seat {
+                if p.starts_with('/') {
+                    root.host_to_guest(p).map_err(Error::SharedRoot)?;
+                    host_paths.push(p.clone());
+                } else {
+                    host_paths
+                        .push(root.guest_to_host(p).map_err(Error::SharedRoot)?);
+                }
+            }
+            check_case_collisions(&host_paths)
+                .map_err(Error::SharedRoot)?;
+            host_paths
+        }
+    };
     let mut out = Vec::new();
     for path in &paths {
         if !path.starts_with('/') {
@@ -347,6 +420,18 @@ impl HostWaylandBridge {
 
     pub fn origin(&self) -> Origin {
         self.origin
+    }
+
+    /// Configure (or clear) the shared root used to
+    /// translate CF_HDROP paths at this host edge. Config
+    /// is explicit input, validated by SharedRoot::new;
+    /// nothing is hardcoded or defaulted.
+    pub fn set_shared_root(&mut self, root: Option<SharedRoot>) {
+        self.shared_root = root;
+    }
+
+    pub fn shared_root(&self) -> Option<&SharedRoot> {
+        self.shared_root.as_ref()
     }
 
     pub fn last_sequence(&self) -> Option<u64> {
@@ -470,7 +555,10 @@ impl HostWaylandBridge {
             });
         }
         let converted: Vec<u8> = match ticket.format {
-            Format::Hdrop => uri_list_to_file_list(bytes)?,
+            Format::Hdrop => uri_list_to_file_list_with_root(
+                bytes,
+                self.shared_root.as_ref(),
+            )?,
             Format::UnicodeText | Format::Text => {
                 let text = std::str::from_utf8(bytes).map_err(|_| Error::BadText)?;
                 if text.contains('\0') {
@@ -552,7 +640,11 @@ impl HostWaylandBridge {
             return Err(Error::MimeNotOffered);
         }
         if let Some(p) = clip.rendered(format) {
-            let bytes = guest_payload_to_host(format, &p.bytes)?;
+            let bytes = guest_payload_to_host(
+                format,
+                &p.bytes,
+                self.shared_root.as_ref(),
+            )?;
             return Ok(HostSend::Bytes(bytes));
         }
         if let Some(t) = clip.pending_ticket() {
@@ -610,7 +702,11 @@ impl HostWaylandBridge {
 /// is UTF-16LE with optional trailing NUL; CF_TEXT is ASCII
 /// with optional trailing NUL. Interior NUL, odd length,
 /// unpaired surrogate, or non-ASCII CF_TEXT refuses whole.
-fn guest_payload_to_host(format: Format, bytes: &[u8]) -> Result<Vec<u8>> {
+fn guest_payload_to_host(
+    format: Format,
+    bytes: &[u8],
+    root: Option<&SharedRoot>,
+) -> Result<Vec<u8>> {
     match format {
         Format::UnicodeText => {
             if bytes.len() % 2 != 0 || bytes.is_empty() {
@@ -643,7 +739,7 @@ fn guest_payload_to_host(format: Format, bytes: &[u8]) -> Result<Vec<u8>> {
             }
             Ok(body.to_vec())
         }
-        Format::Hdrop => file_list_to_uri_list(bytes),
+        Format::Hdrop => file_list_to_uri_list_with_root(bytes, root),
         _ => Err(Error::BadGuestPayload),
     }
 }
@@ -1014,6 +1110,102 @@ mod tests {
         let seat = uri_list_to_file_list(b"file:///a%20b\r\n").unwrap();
         assert_eq!(seat, b"/a b\n");
         assert_eq!(file_list_to_uri_list(&seat).unwrap(), b"file:///a%20b\r\n");
+    }
+
+    #[test]
+    fn shared_root_host_uri_list_lands_as_guest_paths() {
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        host.set_shared_root(Some(
+            SharedRoot::new(r"Z:\share", "/srv/share").unwrap(),
+        ));
+        host.host_selection_changed(&mut clip, 1, "mikal", 1, &[MIME_URI_LIST])
+            .unwrap();
+        clip.request_render(1, "mikal", Format::Hdrop, clip.generation())
+            .unwrap();
+        // Percent-encoded host paths under the root land in
+        // the seat as guest drive paths, verbatim remainder.
+        host.host_supply(
+            &mut clip,
+            1,
+            "mikal",
+            b"file:///srv/share/a%20b.txt\r\nfile:///srv/share/caf%C3%A9%23.txt\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            clip.rendered(Format::Hdrop).unwrap().bytes,
+            "Z:\\share\\a b.txt\nZ:\\share\\café#.txt\n".as_bytes()
+        );
+        assert!(!host.established());
+    }
+
+    #[test]
+    fn shared_root_outside_refused_ticket_kept() {
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        host.set_shared_root(Some(
+            SharedRoot::new(r"Z:\share", "/srv/share").unwrap(),
+        ));
+        host.host_selection_changed(&mut clip, 1, "mikal", 1, &[MIME_URI_LIST])
+            .unwrap();
+        clip.request_render(1, "mikal", Format::Hdrop, clip.generation())
+            .unwrap();
+        // Outside-root host path: exact refusal, ticket
+        // kept, nothing recorded; in-root retry lands.
+        assert_eq!(
+            host.host_supply(
+                &mut clip,
+                1,
+                "mikal",
+                b"file:///home/mikal/a.txt\r\n"
+            ),
+            Err(Error::SharedRoot(MapError::OutsideRoot))
+        );
+        assert!(clip.pending_ticket().is_some());
+        assert_eq!(clip.rendered(Format::Hdrop), None);
+        assert!(host
+            .host_supply(&mut clip, 1, "mikal", b"file:///srv/share/a.txt\r\n")
+            .is_ok());
+        // Guest drive path outside the root refuses whole
+        // at host send; under the root it pastes as a URI.
+        let g = clip.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
+        let t = clip.request_render(1, "mikal", Format::Hdrop, g).unwrap();
+        clip.supply_render(1, "mikal", t.id, b"C:\\Users\\mikal\\a.txt\n")
+            .unwrap();
+        assert_eq!(
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST),
+            Err(Error::SharedRoot(MapError::OutsideRoot))
+        );
+        let g = clip.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
+        let t = clip.request_render(1, "mikal", Format::Hdrop, g).unwrap();
+        clip.supply_render(
+            1,
+            "mikal",
+            t.id,
+            "Z:\\share\\a b.txt\nZ:\\share\\café#.txt\n".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST)
+                .unwrap(),
+            HostSend::Bytes(
+                b"file:///srv/share/a%20b.txt\r\nfile:///srv/share/caf%C3%A9%23.txt\r\n"
+                    .to_vec()
+            )
+        );
+        // Pure converters round-trip through the root,
+        // percent-encoding exact both ways.
+        let root = SharedRoot::new(r"\\fileserver\team", "/mnt/team").unwrap();
+        let seat = uri_list_to_file_list_with_root(
+            b"file:///mnt/team/a%25b.txt\r\n",
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(seat, b"\\\\fileserver\\team\\a%b.txt\n");
+        assert_eq!(
+            file_list_to_uri_list_with_root(&seat, Some(&root)).unwrap(),
+            b"file:///mnt/team/a%25b.txt\r\n"
+        );
     }
 
     #[test]

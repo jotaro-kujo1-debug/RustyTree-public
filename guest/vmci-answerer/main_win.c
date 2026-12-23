@@ -340,6 +340,27 @@ static int start_clipboard(struct clip_listener *lst)
     clip_source_win_init(&clip_win);
     clip_source_init(&clip_src, &clip_source_win_ops,
                      &clip_win);
+    /* Shared root for host->guest file copy/paste:
+     * RT_CLIP_SHARED_GUEST (drive/UNC prefix) +
+     * RT_CLIP_SHARED_HOST (POSIX prefix), both or
+     * neither, explicit config only. A bad pair fails
+     * closed: listener stopped, seat unaffected. */
+    {
+        const char *sg = getenv("RT_CLIP_SHARED_GUEST");
+        const char *sh = getenv("RT_CLIP_SHARED_HOST");
+        if ((sg == NULL) != (sh == NULL) ||
+            (sg && clip_source_set_shared_root(&clip_src,
+                                               sg, sh) != 0)) {
+            fprintf(stderr, "clipboard shared root config "
+                            "refused, listener stopped, "
+                            "established=false\n");
+            return 0;
+        }
+        if (sg)
+            printf("clipboard shared root configured "
+                   "(guest prefix <-> host prefix), "
+                   "established=false\n");
+    }
     if (clip_source_start(&clip_src) != 0) {
         fprintf(stderr, "clipboard source start refused, "
                         "listener stopped, "
@@ -354,6 +375,19 @@ static int start_clipboard(struct clip_listener *lst)
                         "(session %lu), stopped, "
                         "established=false\n",
                 (unsigned long)session);
+        clip_source_stop(&clip_src);
+        return 0;
+    }
+    /* Host->guest write: host-origin svc85 supply is
+     * written into the real Windows clipboard once per
+     * generation (SetClipboardData via clip_source_win),
+     * own-change echo deduped by sequence. */
+    if (clip_listener_set_writer(lst, clip_source_write,
+                                 &clip_src) != 0) {
+        fprintf(stderr, "clipboard writer install refused, "
+                        "listener stopped, "
+                        "established=false\n");
+        clip_listener_stop(lst);
         clip_source_stop(&clip_src);
         return 0;
     }

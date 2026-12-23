@@ -98,6 +98,12 @@ struct fake_clip_ops {
     uint16_t units[64];
     size_t units_len;
     size_t big_units; /* when set, read reports this total */
+    int write_mode; /* 0 ok, 1 refused, 2 cleared */
+    int write_calls;
+    size_t write_count;
+    uint32_t write_formats[3];
+    uint8_t write_drop[512];
+    size_t write_drop_len;
 };
 static int fake_ops_start(void *ctx)
 {
@@ -196,10 +202,45 @@ static int fake_ops_read(void *ctx, uint16_t *units,
     memcpy(units, f->units, copy * sizeof(uint16_t));
     return total > cap ? CLIP_READ_TOO_SMALL : CLIP_READ_OK;
 }
+static int fake_ops_write(void *ctx,
+                          const struct clip_write_block *blocks,
+                          size_t count, uint32_t *seq_out)
+{
+    struct fake_clip_ops *f = ctx;
+    size_t i;
+    f->write_calls++;
+    f->write_count = count;
+    for (i = 0; i < count && i < 3; i++) {
+        f->write_formats[i] = blocks[i].format;
+        if (blocks[i].format == 15) {
+            size_t copy = blocks[i].len < sizeof(f->write_drop)
+                              ? blocks[i].len
+                              : sizeof(f->write_drop);
+            memcpy(f->write_drop, blocks[i].bytes, copy);
+            f->write_drop_len = blocks[i].len;
+        }
+    }
+    if (f->write_mode == 1)
+        return CLIP_WRITE_REFUSED; /* nothing changed */
+    f->seq++;
+    *seq_out = f->seq;
+    f->has_text = 0;
+    f->has_hdrop = 0;
+    if (f->write_mode == 2)
+        return CLIP_WRITE_CLEARED; /* emptied, set failed */
+    for (i = 0; i < count; i++) {
+        if (blocks[i].format == 13 || blocks[i].format == 1)
+            f->has_text = 1;
+        if (blocks[i].format == 15)
+            f->has_hdrop = 1;
+    }
+    f->dirty = 1; /* WM_CLIPBOARDUPDATE echo */
+    return CLIP_WRITE_OK;
+}
 static const struct clip_source_ops fake_clip_ops_vt = {
     fake_ops_start, fake_ops_stop, fake_ops_pump,
     fake_ops_sequence, fake_ops_examine, fake_ops_read,
-    fake_ops_read_hdrop
+    fake_ops_read_hdrop, fake_ops_write
 };
 static void fake_ops_set_text(struct fake_clip_ops *f,
                               const uint16_t *units, size_t n)
@@ -2395,8 +2436,7 @@ int main(void)
                    "ticket=2\ndata-hex=\n",
                    0, 1, 2,
                    "clipboard refusal: empty render payload "
-                   "refused; ticket consumed, re-request to "
-                   "retry (fail closed)\n",
+                   "refused whole (fail closed)\n",
                    "clipboard 85 empty supply refused consumed");
         CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
                    "ticket=2\ndata-hex=6800\n",
@@ -3133,6 +3173,222 @@ int main(void)
                       o.established == 0,
                       "clip source hdrop clear "
                       "generation=16 established=false");
+            }
+            /* Shared-root mapping + host->guest write:
+             * generation=16 cleared, seq=516, session=1.
+             * Host copy under the root writes text+DROPFILES
+             * once; guest supply never echoes back; failure
+             * paths exact. established=false throughout. */
+            {
+                struct clip_shared_root root;
+                uint8_t mout[256];
+                size_t mlen = 0;
+                CHECK(clip_shared_root_init(
+                          &root, "Z:\\share", "/srv/share") == 0 &&
+                      clip_guest_to_host(
+                          &root,
+                          (const uint8_t *)"z:\\SHARE\\a b.txt",
+                          16, mout, sizeof(mout), &mlen) ==
+                          STATUS_OK &&
+                      mlen == 18 &&
+                      memcmp(mout, "/srv/share/a b.txt", 18) == 0 &&
+                      clip_host_to_guest(
+                          &root,
+                          (const uint8_t *)"/srv/share/a b.txt",
+                          18, mout, sizeof(mout), &mlen) ==
+                          STATUS_OK &&
+                      mlen == 16 &&
+                      memcmp(mout, "Z:\\share\\a b.txt", 16) == 0,
+                      "clip shared root drive both directions");
+                CHECK(clip_guest_to_host(
+                          &root,
+                          (const uint8_t *)"C:\\share\\a.txt",
+                          14, mout, sizeof(mout), &mlen) ==
+                          STATUS_OBJECT_NAME_NOT_FOUND &&
+                      clip_host_to_guest(
+                          &root,
+                          (const uint8_t *)"/home/mikal/a.txt",
+                          17, mout, sizeof(mout), &mlen) ==
+                          STATUS_OBJECT_NAME_NOT_FOUND &&
+                      clip_guest_to_host(
+                          &root,
+                          (const uint8_t *)"Z:\\share\\..\\x",
+                          13, mout, sizeof(mout), &mlen) ==
+                          STATUS_INVALID_PARAMETER &&
+                      clip_host_to_guest(
+                          &root,
+                          (const uint8_t *)"/srv/share/a\\b",
+                          14, mout, sizeof(mout), &mlen) ==
+                          STATUS_INVALID_PARAMETER &&
+                      clip_shared_root_init(
+                          &root, "share", "/srv/share") == -1 &&
+                      !root.configured,
+                      "clip shared root outside ambiguous bad "
+                      "config refused exact");
+                CHECK(clip_shared_root_init(
+                          &root, "\\\\fileserver\\team",
+                          "/mnt/team") == 0 &&
+                      clip_guest_to_host(
+                          &root,
+                          (const uint8_t *)
+                              "\\\\FILESERVER\\TEAM\\x.txt",
+                          23, mout, sizeof(mout), &mlen) ==
+                          STATUS_OK &&
+                      mlen == 15 &&
+                      memcmp(mout, "/mnt/team/x.txt", 15) == 0,
+                      "clip shared root UNC guest to host");
+                CHECK(clip_source_set_shared_root(
+                          &src2, "Z:\\share", "/srv/share") == 0 &&
+                      clip_listener_set_writer(
+                          &lst2, clip_source_write, &src2) == 0,
+                      "clip shared root + writer installed");
+                /* Host advertise + host-supply both formats
+                 * (no ticket: a ticket would be answered by
+                 * the guest listener rendering the guest
+                 * clipboard). Stale host-supply refused. */
+                CLIP_CHECK("verb=advertise\nsession=1\n"
+                           "user=mikal\n"
+                           "formats=cf-unicodetext,cf-hdrop\n",
+                           1, 17, 2, "generation=17",
+                           "clipboard 85 host advertise "
+                           "generation=17");
+                CLIP_CHECK("verb=host-supply\nsession=1\n"
+                           "user=mikal\n"
+                           "format=cf-unicodetext\n"
+                           "generation=16\n"
+                           "data-hex=68006f00730074000000\n",
+                           0, 17, 2,
+                           "clipboard refusal: stale generation",
+                           "clipboard 85 host-supply stale "
+                           "refused");
+                CLIP_CHECK("verb=host-supply\nsession=1\n"
+                           "user=mikal\n"
+                           "format=cf-unicodetext\n"
+                           "generation=17\n"
+                           "data-hex=68006f00730074000000\n",
+                           1, 17, 2, "verb=host-supply",
+                           "clipboard 85 host-supply text");
+                CLIP_CHECK("verb=host-supply\nsession=1\n"
+                           "user=mikal\nformat=cf-hdrop\n"
+                           "generation=17\n"
+                           "data-hex="
+                           "2f7372762f73686172652f6120622e"
+                           "7478740a\n",
+                           1, 17, 2, "verb=host-supply",
+                           "clipboard 85 host-supply hdrop "
+                           "posix under root");
+                /* Poll writes both once: DROPFILES carries
+                 * the guest drive form. */
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_WRITTEN &&
+                      o.generation == 17 &&
+                      o.established == 0 &&
+                      ops.write_calls == 1 &&
+                      ops.write_count == 2 &&
+                      ops.write_formats[0] == 13 &&
+                      ops.write_formats[1] == 15 &&
+                      clip_dropfiles_to_file_list(
+                          ops.write_drop, ops.write_drop_len,
+                          out, sizeof(out), &out_len) ==
+                          STATUS_OK &&
+                      out_len == 17 &&
+                      memcmp(out, "Z:\\share\\a b.txt\n",
+                             17) == 0,
+                      "clip host write text+dropfiles guest "
+                      "form once");
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_IDLE &&
+                      ops.write_calls == 1,
+                      "clip host write echo deduped idle");
+                /* Guest copy: advertise + listener supply,
+                 * never written back. */
+                ops.seq = 518;
+                fake_ops_set_text(&ops, hi16, 3);
+                ops.has_hdrop = 0;
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_ADVERTISED &&
+                      o.generation == 18,
+                      "clip guest copy advertise "
+                      "generation=18");
+                CLIP_CHECK("verb=request\nsession=1\n"
+                           "user=mikal\n"
+                           "format=cf-unicodetext\n"
+                           "generation=18\n",
+                           1, 18, 1, "ticket=13",
+                           "clipboard 85 request guest text "
+                           "ticket=13");
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_SUPPLIED &&
+                      clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_IDLE &&
+                      ops.write_calls == 1,
+                      "clip guest supply never written back");
+                /* Direct write refusals: outside root,
+                 * ambiguous, case collision, bad text,
+                 * unseen guest sequence. Nothing written. */
+                {
+                    static const uint8_t outside[] =
+                        "/home/mikal/a.txt\n";
+                    static const uint8_t collide[] =
+                        "/srv/share/A.txt\n"
+                        "/srv/share/a.txt\n";
+                    static const uint8_t badtext[] = {
+                        'a', 0, 0, 0, 0, 0 };
+                    struct clip_write_entry e;
+                    e.token = "cf-hdrop";
+                    e.bytes = outside;
+                    e.len = sizeof(outside) - 1;
+                    CHECK(clip_source_write(&src2, &e, 1) ==
+                              STATUS_OBJECT_NAME_NOT_FOUND &&
+                          ops.write_calls == 1,
+                          "clip write outside root refused "
+                          "whole");
+                    e.bytes = collide;
+                    e.len = sizeof(collide) - 1;
+                    CHECK(clip_source_write(&src2, &e, 1) ==
+                              STATUS_INVALID_PARAMETER &&
+                          ops.write_calls == 1,
+                          "clip write case collision refused "
+                          "whole");
+                    e.token = "cf-unicodetext";
+                    e.bytes = badtext;
+                    e.len = sizeof(badtext);
+                    CHECK(clip_source_write(&src2, &e, 1) ==
+                              STATUS_INVALID_PARAMETER &&
+                          ops.write_calls == 1,
+                          "clip write interior NUL text "
+                          "refused whole");
+                    e.token = "cf-text";
+                    e.bytes = (const uint8_t *)"ok\0";
+                    e.len = 3;
+                    ops.seq = 519; /* unseen guest change */
+                    CHECK(clip_source_write(&src2, &e, 1) ==
+                              STATUS_UNSUCCESSFUL &&
+                          ops.write_calls == 1,
+                          "clip write unseen guest seq never "
+                          "clobbered");
+                    ops.seq = 518;
+                    ops.write_mode = 1; /* refused, unchanged */
+                    CHECK(clip_source_write(&src2, &e, 1) ==
+                              STATUS_UNSUCCESSFUL &&
+                          ops.write_calls == 2 && ops.seq == 518,
+                          "clip write ops refused exact "
+                          "unchanged");
+                    ops.write_mode = 2; /* emptied, set failed */
+                    CHECK(clip_source_write(&src2, &e, 1) ==
+                              STATUS_UNSUCCESSFUL &&
+                          ops.write_calls == 3 && ops.seq == 519,
+                          "clip write cleared failure exact");
+                    ops.write_mode = 0;
+                }
+                /* Cleared guest clipboard advertises clear
+                 * on next poll; seat truth stays honest. */
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_CLEARED &&
+                      o.generation == 19 &&
+                      o.established == 0,
+                      "clip cleared write poll clear "
+                      "generation=19 established=false");
             }
             clip_listener_stop(&lst2);
             clip_source_stop(&src2);

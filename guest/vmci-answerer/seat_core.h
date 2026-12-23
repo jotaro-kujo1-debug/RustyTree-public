@@ -730,6 +730,23 @@ struct seat_clipboard_snapshot {
 };
 int seat_clipboard_query(struct seat_clipboard_snapshot *out);
 
+/* In-process rendered-payload read for the host->guest
+ * clipboard write (clip_listener.c): copies the recorded
+ * supply bytes for one format at the current generation
+ * into out, only when the armed session matches and the
+ * generation is current. This never crosses the seat
+ * wire (svc85 replies carry lengths only); it exists so
+ * the guest agent can write a host-origin supply into
+ * the real Windows clipboard through clip_source_write.
+ * Returns 0 with *out_len set, -1 refused whole (not
+ * armed, wrong session, stale generation, format not
+ * rendered, unknown token, short cap; out wiped). */
+int seat_clipboard_rendered_payload(uint32_t session,
+                                    const char *format_token,
+                                    uint64_t generation,
+                                    uint8_t *out, size_t cap,
+                                    size_t *out_len);
+
 /* Stream callbacks. read_fn returns bytes read (0 = EOF, -1 = error).
  * write_fn returns 0 on success, -1 on error. */
 typedef int (*seat_read_fn)(void *ctx, uint8_t *buf, size_t len);
