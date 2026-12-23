@@ -211,6 +211,10 @@ VOID CmpReportNotify(PCM_KEY_CONTROL_BLOCK kcb, PHHIVE hive,
     rt_notify_count++;
 }
 
+#ifndef RT_CM_FREEKEY_REAL
+/* Enum/delete lane defines RT_CM_FREEKEY_REAL and links the
+ * real cmtredel.o CmpFreeKeyByCell (parent unlink + value/
+ * security free) instead of this create-failure-path shim. */
 NTSTATUS CmpFreeKeyByCell(PHHIVE hive, HCELL_INDEX cell, BOOLEAN unlink) {
     PCM_KEY_NODE node;
     (void)unlink;
@@ -228,6 +232,7 @@ NTSTATUS CmpFreeKeyByCell(PHHIVE hive, HCELL_INDEX cell, BOOLEAN unlink) {
     HvFreeCell(hive, cell);
     return STATUS_SUCCESS;
 }
+#endif /* RT_CM_FREEKEY_REAL */
 
 LONG_PTR FASTCALL ObfDereferenceObject(PVOID object) {
     ObDereferenceObjectDeferDelete(object);
