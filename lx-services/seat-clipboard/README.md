@@ -94,19 +94,30 @@ cap 66560 (supply past ~33 KiB hex-encoded refuses whole,
 ticket not consumed). Proven in vmci-seat tests:
 `clipboard_round_trip` + `svc85_clipboard_one_tcp_seat`.
 
+Guest C svc85 parity done 2026-12-23: guest/vmci-answerer
+seat_core speaks the same svc85 wire (full clipboard state
+machine in C, unlike svc83/84's shared handler; same decode
+order, refusal order/text, 24-byte header/render,
+established=0 honest, payload never echoed, frame cap
+66560). Relevance plain: UE-V + NK arms + Wine Mono +
+fences, one root/session/shell/profile -- the guest
+clipboard service must speak the same svc85 wire as the
+host seat so one profile's clipboard crosses the fence,
+membrane exact. Proven: guest harness 149 legs (40 svc85),
+cross_e2e Rust vmci-seat <-> guest C svc85 round-trip
+(arm/advertise/request/supply/clear + refusals, portable
+and Wine legs), `seat-session clipboard` client verb.
+
 NOT proven / not done: no real Wayland/X11/Windows clipboard
-is read or written; no guest agent clipboard listener; guest
-C answerer does not speak svc85 yet (guest parity next --
-full clipboard state machine in C, unlike svc83/84's shared
-handler); no CF_HDROP <-> `text/uri-list`
-path translation over the shared root; no virtual-file
-`FileContents` streaming (bytes recorded only, capped);
-nothing on a PC/VM. Next seam, in order: guest C svc85
-parity (seat_core + harness + cross_e2e leg), guest agent
-clipboard listener (WM_CLIPBOARDUPDATE / delayed-render
-owner), host Wayland data-control bridge, then CF_HDROP
-<-> text/uri-list translation. No driver is ready to test
-from this lane; RustyTree is not fully built.
+is read or written; no guest agent clipboard listener; no
+CF_HDROP <-> `text/uri-list` path translation over the
+shared root; no virtual-file `FileContents` streaming
+(bytes recorded only, capped); nothing on a PC/VM. Next
+seam, in order: guest agent clipboard listener
+(WM_CLIPBOARDUPDATE / delayed-render owner), host Wayland
+data-control bridge, then CF_HDROP <-> text/uri-list
+translation. No driver is ready to test from this lane;
+RustyTree is not fully built.
 
 No web search was needed for this lane: format ids and the
 delayed-render shape are standard Win32 clipboard semantics

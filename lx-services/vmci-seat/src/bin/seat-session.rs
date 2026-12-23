@@ -1,8 +1,7 @@
 //! Session lifecycle client for the NK logon arm seat:
-//! svc82 logon-arm, svc83 logoff, and svc84 shutdown against
-//! whatever seat
-//! answers at <addr>, plus a membrane stub seat server for
-//! container tests.
+//! svc82 logon-arm, svc83 logoff, svc84 shutdown, and svc85
+//! clipboard against whatever seat answers at <addr>, plus a
+//! membrane stub seat server for container tests.
 //!
 //! Relevance, plain: UE-V + NK arms + Wine Mono + fences, one
 //! root/session/shell/profile. A real Windows Start Menu Log
@@ -21,16 +20,24 @@
 //!     [--force]
 //!   seat-session shutdown <addr> --session <n>=1 --user <u>
 //!     [--force]
+//!   seat-session clipboard <addr> --verb
+//!     arm|advertise|clear|request|supply --session <n>
+//!     --user <u> [--formats <a,b>] [--format <tok>]
+//!     [--generation <n>] [--ticket <n>] [--data-hex <hex>]
+//!     [--extra <key=value>]...
 //!   seat-session serve-stub <addr>
 //!
-//! Exit codes exact: 0 = arm established / logoff or shutdown
-//! accepted by the answerer, 2 = refused (answerer refusal or
-//! bad request shape, nothing changed), 6 = seat unreachable /
-//! transport or malformed reply (fail closed, never a fake
-//! logoff/shutdown). Membrane: loopback stub answerer proves
-//! the wire only; logoff/shutdown established=false always --
-//! no NK guest session is ended here and nothing is powered
-//! off. A plaintext --password is refused un-echoed.
+//! Exit codes exact: 0 = arm established / logoff, shutdown
+//! or clipboard verb accepted by the answerer, 2 = refused
+//! (answerer semantic refusal or bad request shape, nothing
+//! changed), 6 = seat unreachable / transport or malformed
+//! reply, including a svc85 STATUS_INVALID_PARAMETER for
+//! malformed wire (fail closed, never a fake logoff/
+//! shutdown/clipboard change). Membrane: loopback stub
+//! answerer proves the wire only; logoff/shutdown/clipboard
+//! established=false always -- no NK guest session is ended
+//! here, nothing is powered off, and no real clipboard is
+//! touched. A plaintext --password is refused un-echoed.
 
 use rt_vmci_seat::{serve_stub_nk_tcp, SeatClient};
 use std::net::TcpListener;
@@ -41,6 +48,9 @@ const USAGE: &str = "usage: seat-session logon-arm <addr> --user <u> --domain <d
 --secret-ref lsa:DefaultPassword [--session <n>=1] [--count <n>] [--force]\n\
        seat-session logoff <addr> --session <n>=1 --user <u> [--force]\n\
        seat-session shutdown <addr> --session <n>=1 --user <u> [--force]\n\
+       seat-session clipboard <addr> --verb arm|advertise|clear|request|supply \
+--session <n> --user <u> [--formats <a,b>] [--format <tok>] \
+[--generation <n>] [--ticket <n>] [--data-hex <hex>] [--extra <key=value>]...\n\
        seat-session serve-stub <addr>";
 
 fn flag_val(args: &[String], i: &mut usize) -> Option<String> {
@@ -295,6 +305,148 @@ fn shutdown(args: &[String]) -> ExitCode {
     }
 }
 
+/// Exact refusal token for the summary line, classified from
+/// the answerer's own refusal text; anything unrecognized is
+/// seat-refused, never guessed finer.
+fn clipboard_reason(text: &str) -> &'static str {
+    if text.contains("no clipboard owner is armed") {
+        "not-armed"
+    } else if text.contains("already armed for session") {
+        "owner-armed"
+    } else if text.contains("armed clipboard session is") {
+        "wrong-session"
+    } else if text.contains("different user") {
+        "wrong-user"
+    } else if text.contains("session 0 is services-only") {
+        "session-zero"
+    } else if text.contains("no user:") {
+        "no-user"
+    } else if text.contains("bad user name") {
+        "bad-user"
+    } else if text.contains("unknown clipboard format") {
+        "unknown-format"
+    } else if text.contains("duplicate format") {
+        "duplicate-format"
+    } else if text.contains("formats, cap is") {
+        "too-many-formats"
+    } else if text.contains("nothing advertised") {
+        "nothing-advertised"
+    } else if text.contains("stale generation") {
+        "stale-generation"
+    } else if text.contains("not in the current advertisement") {
+        "format-not-advertised"
+    } else if text.contains("already outstanding") {
+        "render-pending"
+    } else if text.contains("no outstanding render ticket") {
+        "no-such-ticket"
+    } else if text.contains("empty render payload") {
+        "empty-payload"
+    } else {
+        "seat-refused"
+    }
+}
+
+/// svc85 clipboard verb against the seat at <addr>: one verb
+/// per connection, guest/host state persistent across
+/// connections. Relevance, plain: UE-V + NK arms + Wine Mono
+/// + fences, one root/session/shell/profile; the guest
+/// clipboard service must speak the same svc85 wire as the
+/// host seat so one profile's clipboard crosses the fence,
+/// membrane exact. --extra key=value appends a raw wire key
+/// (malformed-wire legs: the answerer must refuse INVALID
+/// un-echoed); values are never printed here.
+fn clipboard(args: &[String]) -> ExitCode {
+    let Some(addr) = args.first().cloned() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let (mut verb, mut session, mut user) =
+        (String::new(), 0u32, String::new());
+    let mut extra: Vec<(String, String)> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--verb" => match flag_val(args, &mut i) {
+                Some(v) => verb = v,
+                None => return ExitCode::from(2),
+            },
+            "--session" => match flag_val(args, &mut i)
+                .and_then(|v| v.parse().ok())
+            {
+                Some(v) => session = v,
+                None => return ExitCode::from(2),
+            },
+            "--user" => match flag_val(args, &mut i) {
+                Some(v) => user = v,
+                None => return ExitCode::from(2),
+            },
+            "--formats" | "--format" | "--generation"
+            | "--ticket" | "--data-hex" => {
+                let key = args[i].trim_start_matches('-').to_string();
+                match flag_val(args, &mut i) {
+                    Some(v) => extra.push((key, v)),
+                    None => return ExitCode::from(2),
+                }
+            }
+            "--extra" => match flag_val(args, &mut i)
+                .and_then(|v| {
+                    v.split_once('=')
+                        .map(|(k, val)| (k.to_string(), val.to_string()))
+                }) {
+                Some(kv) => extra.push(kv),
+                None => return ExitCode::from(2),
+            },
+            other => {
+                eprintln!("seat-session: unknown arg {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    if verb.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let extra_refs: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let Some(payload) =
+        seat_clipboard::encode_wire_request(&verb, session, &user, &extra_refs)
+    else {
+        eprintln!("seat-session: clipboard request does not encode (fail closed)");
+        return ExitCode::from(2);
+    };
+    let mut seat = match connect(&addr) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    match seat.clipboard(&payload) {
+        Ok(r) => {
+            println!(
+                "seat-session svc85 verb={} accepted={} established={} generation={} formats={} session={} user={} reason={}",
+                verb, r.accepted as u32, r.established as u32,
+                r.generation, r.formats_count, session, user,
+                if r.accepted { "none" } else { clipboard_reason(&r.text) }
+            );
+            for line in r.text.lines() {
+                println!("svc85: {line}");
+            }
+            if r.accepted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+        Err(e) => {
+            // Status/transport only; the payload (which may
+            // carry a malformed-leg secret) is never echoed.
+            eprintln!("seat-session: svc85 clipboard verb={verb}: {e:?} (fail closed)");
+            ExitCode::from(6)
+        }
+    }
+}
+
 fn serve_stub(args: &[String]) -> ExitCode {
     let Some(addr) = args.first().cloned() else {
         eprintln!("{USAGE}");
@@ -342,6 +494,7 @@ fn main() -> ExitCode {
         Some("logon-arm") => logon_arm(&args[1..]),
         Some("logoff") => logoff(&args[1..]),
         Some("shutdown") => shutdown(&args[1..]),
+        Some("clipboard") => clipboard(&args[1..]),
         Some("serve-stub") => serve_stub(&args[1..]),
         _ => {
             eprintln!("{USAGE}");

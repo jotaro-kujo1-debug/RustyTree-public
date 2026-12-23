@@ -1985,6 +1985,336 @@ int main(void)
                   "shutdown established=false",
                   "shutdown 84 force-auto next-boot warning "
                   "established=false");
+        /* Service 85 clipboard on the same guest state
+         * (independent of the svc82 session above: its own
+         * arm binds session+user). Header: ver, accepted,
+         * generation, formats_count, established=0, text_len.
+         * Render text mirrors seat-clipboard byte for byte. */
+        #define CLIP_CHECK(txt, acc, gen, fmtc, needle, name) \
+            do { n = 0; n += ARM_FRAME(SVC_CLIPBOARD, 1, txt); \
+                SERVE(); \
+                CHECK(rc == 0 && \
+                      resp_service(&m) == SVC_CLIPBOARD && \
+                      resp_status(&m) == STATUS_OK && \
+                      resp_u32(&m, 0) == 1 && \
+                      resp_u32(&m, 1) == (acc) && \
+                      resp_u32(&m, 2) == (gen) && \
+                      resp_u32(&m, 3) == (fmtc) && \
+                      resp_u32(&m, 4) == 0 && \
+                      m.out_len == 12 + 24 + resp_u32(&m, 5) && \
+                      OUT_HAS(needle) && \
+                      OUT_HAS("clipboard established=false " \
+                          "(membrane records only; no real " \
+                          "Wayland/X11/Windows clipboard touched, " \
+                          "no guest agent, no PC/VM)\n") && \
+                      !OUT_HAS("established=true"), name); \
+            } while (0)
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=cf-unicodetext\n",
+                   0, 0, 0,
+                   "clipboard refusal: no clipboard owner is "
+                   "armed; refusing: arm binds the one "
+                   "session+user first, no fallback (fail "
+                   "closed)\n"
+                   "clipboard owner none (not armed)\n"
+                   "clipboard generation=0 formats=none\n",
+                   "clipboard 85 advertise before arm refused");
+        CLIP_CHECK("verb=arm\nsession=0\nuser=mikal\n",
+                   0, 0, 0,
+                   "clipboard refusal: bad session 0: clipboard "
+                   "is bound to the one interactive session "
+                   ">= 1; session 0 is services-only",
+                   "clipboard 85 arm session-zero refused");
+        CLIP_CHECK("verb=arm\nsession=1\nuser=\n",
+                   0, 0, 0,
+                   "clipboard refusal: no user: every clipboard "
+                   "request names session+user (fail closed)\n",
+                   "clipboard 85 arm empty user refused");
+        CLIP_CHECK("verb=arm\nsession=1\nuser= mikal\n",
+                   0, 0, 0,
+                   "clipboard refusal: bad user name "
+                   "(fail closed)\n",
+                   "clipboard 85 arm bad user refused");
+        CLIP_CHECK("verb=arm\nsession=1\nuser=mikal\n",
+                   1, 0, 0,
+                   "clipboard verb=arm session=1 user=mikal\n"
+                   "clipboard owner session=1 user=mikal\n"
+                   "clipboard generation=0 formats=none\n",
+                   "clipboard 85 arm accepted established=false");
+        CLIP_CHECK("verb=arm\nsession=2\nuser=mikal\n",
+                   0, 0, 0,
+                   "clipboard refusal: clipboard already armed "
+                   "for session 1; refusing arm by a different "
+                   "owner: first arm wins",
+                   "clipboard 85 second owner session refused");
+        CLIP_CHECK("verb=arm\nsession=1\nuser=other\n",
+                   0, 0, 0,
+                   "clipboard refusal: clipboard already armed "
+                   "for session 1",
+                   "clipboard 85 second owner user refused");
+        CLIP_CHECK("verb=arm\nsession=1\nuser=mikal\n",
+                   1, 0, 0,
+                   "clipboard verb=arm session=1 user=mikal\n",
+                   "clipboard 85 re-arm same owner idempotent");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=cf-unicodetext\ngeneration=0\n",
+                   0, 0, 0,
+                   "clipboard refusal: nothing advertised: "
+                   "delayed render needs a format advertisement "
+                   "first (fail closed)\n",
+                   "clipboard 85 request before advertise refused");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=cf-unicodetext,cf-hdrop\n",
+                   1, 1, 2,
+                   "clipboard verb=advertise generation=1\n"
+                   "clipboard owner session=1 user=mikal\n"
+                   "clipboard generation=1 "
+                   "formats=cf-unicodetext,cf-hdrop\n",
+                   "clipboard 85 advertise generation=1");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=cf-unicodetext,text/html\n",
+                   0, 1, 2,
+                   "clipboard refusal: unknown clipboard format "
+                   "refused: allow-list is CF_TEXT/CF_DIB/"
+                   "CF_UNICODETEXT/CF_HDROP/PNG/FileContents",
+                   "clipboard 85 advertise unknown format refused "
+                   "unchanged");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=png,png\n",
+                   0, 1, 2,
+                   "clipboard refusal: duplicate format PNG in "
+                   "advertisement refused whole (fail closed)\n",
+                   "clipboard 85 advertise duplicate refused");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=png,png,png,png,png,png,png,png,png\n",
+                   0, 1, 2,
+                   "clipboard refusal: advertisement names 9 "
+                   "formats, cap is 8; refused whole "
+                   "(fail closed)\n",
+                   "clipboard 85 advertise over-cap refused");
+        CLIP_CHECK("verb=advertise\nsession=2\nuser=mikal\n"
+                   "formats=png\n",
+                   0, 1, 2,
+                   "clipboard refusal: armed clipboard session "
+                   "is 1, request names session 2; refusing: one "
+                   "root/session/shell/profile (fail closed)\n",
+                   "clipboard 85 advertise wrong session refused");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=other\n"
+                   "formats=png\n",
+                   0, 1, 2,
+                   "clipboard refusal: armed clipboard session "
+                   "belongs to a different user; refusing "
+                   "(fail closed)\n",
+                   "clipboard 85 advertise wrong user refused");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=cf-unicodetext\ngeneration=0\n",
+                   0, 1, 2,
+                   "clipboard refusal: stale generation 0, "
+                   "current generation is 1; refusing render "
+                   "against a superseded advertisement",
+                   "clipboard 85 request stale generation refused");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=png\ngeneration=1\n",
+                   0, 1, 2,
+                   "clipboard refusal: format PNG is not in the "
+                   "current advertisement; refusing render "
+                   "(fail closed)\n",
+                   "clipboard 85 request unadvertised refused");
+        /* Unknown format is judged before binding (host
+         * order): wrong session still gets unknown-format. */
+        CLIP_CHECK("verb=request\nsession=2\nuser=mikal\n"
+                   "format=text/html\ngeneration=1\n",
+                   0, 1, 2,
+                   "clipboard refusal: unknown clipboard format "
+                   "refused",
+                   "clipboard 85 request unknown format first");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=cf-unicodetext\ngeneration=1\n",
+                   1, 1, 2,
+                   "clipboard verb=request ticket=1 "
+                   "format=cf-unicodetext generation=1\n",
+                   "clipboard 85 request ticket=1");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=cf-hdrop\ngeneration=1\n",
+                   0, 1, 2,
+                   "clipboard refusal: a delayed-render request "
+                   "is already outstanding; supply it or "
+                   "clear/re-advertise first (fail closed)\n",
+                   "clipboard 85 second request pending refused");
+        /* Bad-hex supply: INVALID, un-echoed, ticket NOT
+         * consumed (supply below still lands). */
+        n = 0;
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=supply\nsession=1\nuser=mikal\nticket=1\n"
+            "data-hex=zz\n");
+        SERVE();
+        CHECK(rc == 0 && m.out_len == 12 &&
+              resp_service(&m) == SVC_CLIPBOARD &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER,
+              "clipboard 85 supply bad hex INVALID ticket kept");
+        CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
+                   "ticket=99\ndata-hex=6800\n",
+                   0, 1, 2,
+                   "clipboard refusal: no outstanding render "
+                   "ticket with that id (never issued, already "
+                   "supplied, or invalidated); refusing "
+                   "(fail closed)\n",
+                   "clipboard 85 supply wrong ticket refused");
+        CLIP_CHECK("verb=supply\nsession=1\nuser=other\n"
+                   "ticket=1\ndata-hex=6800\n",
+                   0, 1, 2,
+                   "clipboard refusal: armed clipboard session "
+                   "belongs to a different user",
+                   "clipboard 85 supply wrong user refused "
+                   "ticket kept");
+        /* "hello" UTF-16LE + NUL = 12 bytes; payload hex must
+         * never appear in the reply, only the length. */
+        CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
+                   "ticket=1\n"
+                   "data-hex=680065006c006c006f000000\n",
+                   1, 1, 2,
+                   "clipboard verb=supply "
+                   "format=cf-unicodetext generation=1 "
+                   "bytes=12\n"
+                   "clipboard owner session=1 user=mikal\n"
+                   "clipboard generation=1 "
+                   "formats=cf-unicodetext,cf-hdrop\n"
+                   "clipboard rendered format=cf-unicodetext "
+                   "generation=1 bytes=12\n",
+                   "clipboard 85 supply accepted bytes=12");
+        CHECK(!OUT_HAS("680065006c006c006f000000"),
+              "clipboard 85 supply payload never echoed");
+        CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
+                   "ticket=1\ndata-hex=6800\n",
+                   0, 1, 2,
+                   "clipboard refusal: no outstanding render "
+                   "ticket with that id",
+                   "clipboard 85 ticket single-use refused");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=cf-hdrop\ngeneration=1\n",
+                   1, 1, 2,
+                   "clipboard verb=request ticket=2 "
+                   "format=cf-hdrop generation=1\n",
+                   "clipboard 85 request hdrop ticket=2");
+        CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
+                   "ticket=2\ndata-hex=\n",
+                   0, 1, 2,
+                   "clipboard refusal: empty render payload "
+                   "refused; ticket consumed, re-request to "
+                   "retry (fail closed)\n",
+                   "clipboard 85 empty supply refused consumed");
+        CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
+                   "ticket=2\ndata-hex=6800\n",
+                   0, 1, 2,
+                   "clipboard refusal: no outstanding render "
+                   "ticket with that id",
+                   "clipboard 85 consumed ticket refused");
+        CLIP_CHECK("verb=clear\nsession=2\nuser=mikal\n",
+                   0, 1, 2,
+                   "clipboard refusal: armed clipboard session "
+                   "is 1, request names session 2",
+                   "clipboard 85 clear wrong session refused");
+        CLIP_CHECK("verb=clear\nsession=1\nuser=mikal\n",
+                   1, 2, 0,
+                   "clipboard verb=clear generation=2\n"
+                   "clipboard owner session=1 user=mikal\n"
+                   "clipboard generation=2 formats=none\n",
+                   "clipboard 85 clear generation=2");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=cf-unicodetext\ngeneration=2\n",
+                   0, 2, 0,
+                   "clipboard refusal: nothing advertised",
+                   "clipboard 85 request after clear refused");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=png\n",
+                   1, 3, 1,
+                   "clipboard verb=advertise generation=3\n",
+                   "clipboard 85 re-advertise generation=3");
+        CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                   "format=png\ngeneration=3\n",
+                   1, 3, 1,
+                   "clipboard verb=request ticket=3 format=png "
+                   "generation=3\n",
+                   "clipboard 85 request png ticket=3");
+        CLIP_CHECK("verb=advertise\nsession=1\nuser=mikal\n"
+                   "formats=cf-text\n",
+                   1, 4, 1,
+                   "clipboard verb=advertise generation=4\n"
+                   "clipboard owner session=1 user=mikal\n"
+                   "clipboard generation=4 formats=cf-text\n",
+                   "clipboard 85 re-advertise invalidates ticket");
+        CLIP_CHECK("verb=supply\nsession=1\nuser=mikal\n"
+                   "ticket=3\ndata-hex=6800\n",
+                   0, 4, 1,
+                   "clipboard refusal: no outstanding render "
+                   "ticket with that id",
+                   "clipboard 85 invalidated ticket refused");
+        /* Malformed batch: bad version, unknown verb,
+         * duplicate/missing/extra key, bad number, plaintext
+         * password field, odd hex. All INVALID, empty data,
+         * un-echoed, state untouched (clear below proves). */
+        n = 0;
+        n += ARM_FRAME(SVC_CLIPBOARD, 99,
+            "verb=arm\nsession=1\nuser=mikal\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=explode\nsession=1\nuser=mikal\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=arm\nsession=1\nsession=1\nuser=mikal\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=arm\nsession=1\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=clear\nsession=1\nuser=mikal\nformats=png\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=clear\nsession=one\nuser=mikal\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=clear\nsession=1\nuser=mikal\n"
+            "password=<redacted>\n");
+        n += ARM_FRAME(SVC_CLIPBOARD, 1,
+            "verb=supply\nsession=1\nuser=mikal\nticket=3\n"
+            "data-hex=680\n");
+        SERVE();
+        {
+            int ok = rc == 0 && m.out_len == 8 * 12, i;
+            for (i = 0; i < 8 && ok; i++) {
+                struct mem t; memset(&t, 0, sizeof(t));
+                memcpy(t.out, m.out + i * 12, 12);
+                ok = resp_service(&t) == SVC_CLIPBOARD &&
+                     resp_status(&t) ==
+                         STATUS_INVALID_PARAMETER;
+            }
+            CHECK(ok && !OUT_HAS("hunter2secret") &&
+                  !OUT_HAS("explode"),
+                  "clipboard 85 malformed batch INVALID "
+                  "plaintext un-echoed no state");
+        }
+        n = 0;
+        pl[0] = 1; pl[1] = pl[2] = pl[3] = 0;
+        n += build_frame(in + n, SVC_CLIPBOARD, pl, 4);
+        pl[4] = 0xff; pl[5] = 'x';
+        n += build_frame(in + n, SVC_CLIPBOARD, pl, 6);
+        SERVE();
+        CHECK(rc == 0 && m.out_len == 24 &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER,
+              "clipboard 85 truncated/non-utf8 INVALID");
+        /* Frame cap: header alone naming 66561 payload bytes
+         * fails closed before the body is read, no response. */
+        n = 0;
+        in[n++] = SVC_CLIPBOARD; in[n++] = 0; in[n++] = 0;
+        in[n++] = 0;
+        in[n++] = (SEAT_MAX_FRAME + 1) & 0xff;
+        in[n++] = ((SEAT_MAX_FRAME + 1) >> 8) & 0xff;
+        in[n++] = ((SEAT_MAX_FRAME + 1) >> 16) & 0xff;
+        in[n++] = 0;
+        SERVE();
+        CHECK(rc == -1 && m.out_len == 0,
+              "clipboard 85 oversize frame cap fail-closed");
+        CLIP_CHECK("verb=clear\nsession=1\nuser=mikal\n",
+                   1, 5, 0,
+                   "clipboard verb=clear generation=5\n"
+                   "clipboard owner session=1 user=mikal\n"
+                   "clipboard generation=5 formats=none\n",
+                   "clipboard 85 state intact after malformed");
+        #undef CLIP_CHECK
         #undef END_CHECK
         #undef ARM_FRAME
         #undef SERVE

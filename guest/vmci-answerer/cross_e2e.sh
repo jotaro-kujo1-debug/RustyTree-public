@@ -5,7 +5,8 @@
 # seat-session) talking to the real guest C core (seat_core.c)
 # over a real loopback TCP socket, svc82 logon-arm then svc81
 # fence-establish, plus the svc83 logoff / svc84 shutdown
-# session lifecycle against the same guest C state. The two
+# session lifecycle and the svc85 clipboard state machine
+# against the same guest C state. The two
 # implementations were only ever tested against their own
 # stubs; this catches wire drift here instead of on Mikal's PC.
 #
@@ -22,8 +23,19 @@
 # logoff accepted logged_off=1 established=0, shutdown after
 # logoff refuses (exclusive), re-arm then shutdown accepted
 # shut_down=1 established=0 (powers nothing off), logoff
-# after shutdown refuses. Membrane exact: established=false
-# always, ends no NK guest session, guest run unproven.
+# after shutdown refuses. seat-session clipboard (separate
+# connections, guest state persistent): advertise before arm
+# and session-zero arm refuse, arm binds the one
+# session+user (second owner refused), advertise/request/
+# supply delayed-render round-trip parses host-side
+# (ticket=1, bytes=12, payload never echoed), stale/
+# pending/wrong-ticket/reused-ticket refusals exact,
+# bad-hex and plaintext-password-field legs answer
+# STATUS_INVALID_PARAMETER un-echoed with no state change,
+# clear increments generation and renders then refuse.
+# Membrane exact: established=false always, ends no NK
+# guest session, no real clipboard touched, guest run
+# unproven.
 #
 # Membrane exact: container/Actions loopback, portable C core
 # with no Windows layer (seat_tcp_linux, NULL callbacks). Not
@@ -205,6 +217,75 @@ check_lifecycle() {
     echo "PASS lifecycle svc82->svc83 + re-arm->svc84 established=false exclusive ($tag)"
 }
 
+check_clipboard() {
+    local tag="$1"
+    echo "== seat-session clipboard $ADDR ($tag: svc85 vs guest C) =="
+    session_leg 2 "seat-session svc85 verb=advertise accepted=0 established=0 generation=0 formats=0 session=1 user=mikal reason=not-armed" \
+        clipboard "$ADDR" --verb advertise --session 1 --user mikal \
+        --formats cf-unicodetext
+    session_leg 2 "reason=session-zero" \
+        clipboard "$ADDR" --verb arm --session 0 --user mikal
+    session_leg 0 "seat-session svc85 verb=arm accepted=1 established=0 generation=0 formats=0 session=1 user=mikal reason=none" \
+        clipboard "$ADDR" --verb arm --session 1 --user mikal
+    session_leg 2 "reason=owner-armed" \
+        clipboard "$ADDR" --verb arm --session 1 --user other
+    session_leg 0 "seat-session svc85 verb=advertise accepted=1 established=0 generation=1 formats=2 session=1 user=mikal reason=none" \
+        clipboard "$ADDR" --verb advertise --session 1 --user mikal \
+        --formats cf-unicodetext,cf-hdrop
+    session_leg 2 "verb=advertise accepted=0 established=0 generation=1 formats=2 session=1 user=mikal reason=unknown-format" \
+        clipboard "$ADDR" --verb advertise --session 1 --user mikal \
+        --formats cf-unicodetext,text/html
+    session_leg 2 "reason=stale-generation" \
+        clipboard "$ADDR" --verb request --session 1 --user mikal \
+        --format cf-unicodetext --generation 0
+    session_leg 0 "svc85: clipboard verb=request ticket=1 format=cf-unicodetext generation=1" \
+        clipboard "$ADDR" --verb request --session 1 --user mikal \
+        --format cf-unicodetext --generation 1
+    session_leg 2 "reason=render-pending" \
+        clipboard "$ADDR" --verb request --session 1 --user mikal \
+        --format cf-hdrop --generation 1
+    # Bad-hex supply: STATUS_INVALID_PARAMETER (-1073741811),
+    # ticket not consumed (supply below still lands).
+    session_leg 6 "svc85 clipboard verb=supply: GuestStatus(-1073741811)" \
+        clipboard "$ADDR" --verb supply --session 1 --user mikal \
+        --ticket 1 --data-hex zz
+    session_leg 2 "reason=no-such-ticket" \
+        clipboard "$ADDR" --verb supply --session 1 --user mikal \
+        --ticket 99 --data-hex 6800
+    local out rc=0
+    out="$("$SESSION" clipboard "$ADDR" --verb supply --session 1 \
+        --user mikal --ticket 1 \
+        --data-hex 680065006c006c006f000000 2>&1)" || rc=$?
+    echo "$out"
+    echo "seat-session clipboard supply exit=$rc"
+    [ "$rc" -eq 0 ] || { echo "FAIL clipboard supply exit" >&2; return 1; }
+    grep -qF "svc85: clipboard verb=supply format=cf-unicodetext generation=1 bytes=12" <<<"$out"
+    if grep -qF "680065006c006c006f000000" <<<"$out"; then
+        echo "FAIL clipboard supply payload echoed" >&2; return 1
+    fi
+    session_leg 2 "reason=no-such-ticket" \
+        clipboard "$ADDR" --verb supply --session 1 --user mikal \
+        --ticket 1 --data-hex 6800
+    # Plaintext password field: INVALID, value un-echoed,
+    # generation unchanged (clear below lands at 2).
+    rc=0
+    out="$("$SESSION" clipboard "$ADDR" --verb clear --session 1 \
+        --user mikal --extra password=hunter2secret 2>&1)" || rc=$?
+    echo "$out"
+    echo "seat-session clipboard plaintext exit=$rc"
+    [ "$rc" -eq 6 ] || { echo "FAIL clipboard plaintext exit" >&2; return 1; }
+    grep -qF "GuestStatus(-1073741811)" <<<"$out"
+    if grep -qF "hunter2secret" <<<"$out"; then
+        echo "FAIL clipboard plaintext echoed" >&2; return 1
+    fi
+    session_leg 0 "seat-session svc85 verb=clear accepted=1 established=0 generation=2 formats=0 session=1 user=mikal reason=none" \
+        clipboard "$ADDR" --verb clear --session 1 --user mikal
+    session_leg 2 "reason=nothing-advertised" \
+        clipboard "$ADDR" --verb request --session 1 --user mikal \
+        --format cf-unicodetext --generation 2
+    echo "PASS clipboard svc85 arm->advertise->request->supply->clear established=false ($tag)"
+}
+
 start_server "$TMP/srv-rope.log"
 check_rope_refuses portable
 wait_server "$TMP/srv-rope.log"
@@ -216,6 +297,10 @@ wait_server "$TMP/srv-probe.log"
 start_server "$TMP/srv-lifecycle.log" "" 0
 check_lifecycle portable
 stop_server "$TMP/srv-lifecycle.log"
+
+start_server "$TMP/srv-clipboard.log" "" 0
+check_clipboard portable
+stop_server "$TMP/srv-clipboard.log"
 
 if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     echo "== Wine leg: mingw vmci-answerer.exe --tcp under Wine =="
@@ -242,6 +327,9 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     start_server "$TMP/srv-wine-lifecycle.log" "$TMP/vmci-answerer.exe" 0
     check_lifecycle wine
     stop_server "$TMP/srv-wine-lifecycle.log"
+    start_server "$TMP/srv-wine-clipboard.log" "$TMP/vmci-answerer.exe" 0
+    check_clipboard wine
+    stop_server "$TMP/srv-wine-clipboard.log"
 fi
 
-echo "PASS cross-e2e seat svc82+svc81+svc83+svc84 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off)"
+echo "PASS cross-e2e seat svc82+svc81+svc83+svc84+svc85 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off, no real clipboard touched)"

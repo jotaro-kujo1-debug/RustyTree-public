@@ -686,8 +686,10 @@ pub const SVC_CLIPBOARD: u32 = 85;
 /// password field) = STATUS_INVALID_PARAMETER + empty reply,
 /// no state touched, input never echoed. Payload bytes never
 /// appear in replies, only lengths. Membrane: loopback seat
-/// transport + membrane answerer; guest agent clipboard
-/// listener and host Wayland data-control are not wired yet.
+/// transport + membrane answerer; the guest C answerer
+/// speaks the same svc85 wire (cross_e2e Rust<->C), guest
+/// agent clipboard listener and host Wayland data-control
+/// are not wired yet (next seam).
 pub const CLIPBOARD_MAX: usize = MAX_FRAME;
 pub const CLIPBOARD_HDR_SIZE: usize = 24;
 

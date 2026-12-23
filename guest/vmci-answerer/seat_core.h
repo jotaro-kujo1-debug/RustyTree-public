@@ -317,6 +317,52 @@
  *                      exact: established=false always,
  *                      powers nothing off, ends no NK guest
  *                      session, guest run unproven.
+ *   85  SVC_CLIPBOARD  payload = version u32 LE (1) +
+ *                      seat-clipboard key=value request
+ *                      (<=66560 frame cap, exact key set per
+ *                      verb arm/advertise/clear/request/
+ *                      supply; supply bytes hex in data-hex).
+ *                      Relevance plain: UE-V + NK arms +
+ *                      Wine Mono + fences, one root/session/
+ *                      shell/profile; the guest clipboard
+ *                      service must speak the same svc85
+ *                      wire as the host seat so one
+ *                      profile's clipboard crosses the
+ *                      fence, membrane exact. Full guest
+ *                      mirror of the seat-clipboard state
+ *                      machine (unlike svc83/84's shared
+ *                      handler): first arm binds the one
+ *                      session+user (session 0, empty/bad
+ *                      user, second owner refused whole, no
+ *                      session-0 fallback), advertisement is
+ *                      allow-listed formats only
+ *                      (CF_TEXT/CF_DIB/CF_UNICODETEXT/
+ *                      CF_HDROP/PNG/FileContents, delayed
+ *                      render, generation increments),
+ *                      request issues the one outstanding
+ *                      single-use ticket, supply records the
+ *                      owner's bytes (lengths only in
+ *                      replies, payload never echoed),
+ *                      clear increments generation.
+ *                      Semantic refusals answer STATUS_OK
+ *                      accepted=0 with the refusal record
+ *                      and change nothing (empty supply
+ *                      consumes its ticket, as host);
+ *                      malformed/bad-version/oversize/
+ *                      plaintext-password-field/bad-hex =
+ *                      STATUS_INVALID_PARAMETER, empty
+ *                      reply, un-echoed, no state change,
+ *                      ticket not consumed. Response
+ *                      24-byte header (version, accepted,
+ *                      generation, formats_count,
+ *                      established=0, text_len) + render
+ *                      text, same shape host
+ *                      parse_clipboard_result checks.
+ *                      Membrane exact: established=false
+ *                      always, no real Wayland/X11/Windows
+ *                      clipboard read or written, no guest
+ *                      agent clipboard listener yet, guest
+ *                      run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -465,6 +511,14 @@
 #define SEAT_SHUTDOWN_MAX 4096u
 #define SEAT_SHUTDOWN_HDR_SIZE 24u
 #define SEAT_SHUTDOWN_STEPS 3u
+#define SVC_CLIPBOARD 85u
+#define SEAT_CLIPBOARD_VERSION 1u
+/* Bounded by the seat frame cap, as host CLIPBOARD_MAX: a
+ * supply payload hex-encoded past one frame refuses whole. */
+#define SEAT_CLIPBOARD_MAX SEAT_MAX_FRAME
+#define SEAT_CLIPBOARD_HDR_SIZE 24u
+#define SEAT_CLIPBOARD_MAX_FORMATS 8u
+#define SEAT_CLIPBOARD_MAX_RENDER 1048576u /* 1 MiB, host cap */
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u

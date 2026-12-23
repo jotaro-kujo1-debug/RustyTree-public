@@ -229,12 +229,18 @@ lengths. Host `client.clipboard(payload)`, answerer
 membrane state in `StubNkSeat` (state persists across
 connections); parser rejects header/render lies including
 established=1 and generation/formats_count mismatch.
+`seat-session clipboard <addr> --verb ...` is the
+shell-facing client (exit 0 accepted, 2 semantic refusal,
+6 transport/malformed incl. INVALID wire). Guest C
+answerer speaks 85 with the full clipboard state machine
+(unlike svc83/84 which shared one handler), same wire/
+refusal/render shape, proven Rust<->C in guest
+cross_e2e.sh (portable + Wine legs) and the guest harness.
 Membrane loopback transport only; NOT in the seat-listen-tcp
-ledger; guest C answerer does not speak 85 yet (guest parity
-is the next seam -- the C side needs the full clipboard
-state machine, unlike svc83/84 which shared one handler),
-no guest agent clipboard listener, no host Wayland/X11/
-Windows clipboard read or written, guest run unproven.
+ledger; no guest agent clipboard listener (next seam, then
+host Wayland data-control, then CF_HDROP <-> text/uri-list),
+no host Wayland/X11/Windows clipboard read or written,
+guest run unproven.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

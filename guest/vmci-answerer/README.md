@@ -199,16 +199,45 @@ the header. vsock/VMCI port **27351**.
   24-byte header + render text shape (83/84 header:
   logged_off/shut_down, steps, established=0). Membrane
   exact: `established=false` always, 83/84 end no NK guest
-  session and power nothing off. Proof: harness (109 legs)
+  session and power nothing off. Proof: harness (149 legs)
   + mingw build + cross-implementation E2E (`cross_e2e.sh`:
   host Rust rope-launch `--seat-tcp` refuses launch at
   svc82, seat-arm-probe sends svc82 then svc81 on one
-  connection, seat-session drives svc82->svc83 and
-  re-arm->svc84 with exact refusals, all
-  `established=false`; portable `seat_tcp_linux` wrapper in
-  Actions, real mingw exe under Wine with
-  `CROSS_E2E_WINE=1`). PC guest run unproven, not fully
-  built, no driver-ready claim.
+  connection, seat-session drives svc82->svc83,
+  re-arm->svc84 and the svc85 clipboard round-trip with
+  exact refusals, all `established=false`; portable
+  `seat_tcp_linux` wrapper in Actions, real mingw exe
+  under Wine with `CROSS_E2E_WINE=1`). PC guest run
+  unproven, not fully built, no driver-ready claim.
+- Service **85** clipboard: version 1 + seat-clipboard
+  key=value request (verb arm/advertise/clear/request/
+  supply, exact key set per verb, supply bytes hex).
+  Relevance plain: UE-V + NK arms + Wine Mono + fences, one
+  root/session/shell/profile; the guest clipboard service
+  must speak the same svc85 wire as the host seat so one
+  profile's clipboard crosses the fence, membrane exact.
+  Full clipboard state machine in `seat_core.c` (unlike
+  svc83/84's shared handler): first arm binds the one
+  session+user (session 0 / empty/bad user / second owner
+  refused whole, no session-0 fallback), advertisement is
+  allow-listed formats only (CF_TEXT/CF_DIB/CF_UNICODETEXT/
+  CF_HDROP/PNG/FileContents, delayed render, generation
+  increments), request issues the one outstanding
+  single-use ticket, supply records the owner's bytes
+  (payload never echoed, lengths only), clear increments
+  generation. Semantic refusals STATUS_OK accepted=0 with
+  the refusal record, unchanged (empty supply consumes its
+  ticket); malformed/bad-version/oversize/plaintext-
+  password-field/bad-hex = INVALID_PARAMETER, empty reply,
+  un-echoed, no state change. Response 24-byte header
+  (version, accepted, generation, formats_count,
+  established=0, text_len) + render text, same shape host
+  `parse_clipboard_result` checks; `seat-session clipboard`
+  is the Rust client. Membrane exact: `established=false`
+  always, no real Wayland/X11/Windows clipboard read or
+  written, no guest agent clipboard listener yet (next
+  seam, then host Wayland data-control, then CF_HDROP <->
+  text/uri-list). PC guest run unproven.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -231,12 +260,15 @@ the header. vsock/VMCI port **27351**.
 - `reg_win.c` — real registry lookup/set/enumerate (services 1/2/80).
 - `test_harness.c` — Linux harness, fake registry map.
 - `seat_tcp_linux.c` — portable loopback TCP wrapper around
-  `seat_core.c` (NULL callbacks; 70/81/82/83/84 answer, rest
-  NOT_IMPLEMENTED) for container/Actions cross-impl E2E.
+  `seat_core.c` (NULL callbacks; 70/81/82/83/84/85 answer,
+  rest NOT_IMPLEMENTED) for container/Actions cross-impl
+  E2E.
 - `cross_e2e.sh` — Rust rope/probe/seat-session <-> guest C
   core regression (svc82+svc81 established=false, rope
   refuses launch; svc83 logoff + svc84 shutdown lifecycle
-  accepted/refused exact, established=false, exclusive).
+  accepted/refused exact, established=false, exclusive;
+  svc85 clipboard arm/advertise/request/supply/clear
+  round-trip + refusals exact, established=false).
 - `build.sh` — harness + tests, then mingw exe.
 
 ## Guest install steps (PC proof, not done yet)
