@@ -691,5 +691,142 @@ ok $? "RT_SHOW entry over 240B ring slot lnk-refused payload-249 rc=2 no spawn"
 stop_seat
 
 
+# 38+ Programs discovery: real Start Menu\Programs folders
+# (per-user + ProgramData all-users + Users\Public) merged,
+# per-user shadows all-users, ProgramData shadows Public,
+# recursive subfolders, .lnk only; discovered shortcut
+# launches through the same fenced .lnk path with no
+# menu-apps.conf mapping (RT_MENU_APPS points at a missing
+# file in prog(), which item mode would refuse).
+"$NK" --state-dir "$STATE" launch-plan rt-settings.exe >/dev/null 2>&1
+start_seat "rt-settings.exe"
+PD="$ROOT/ProgramData/Microsoft/Windows/Start Menu/Programs"
+UP="$ROOT/Users/mikal/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"
+mkdir -p "$SM/Accessories" "$PD" "$UP/accessories" "$SM/a/b/c/d/e"
+rm -f "$SM/Settings.lnk"
+write_lnk "$SM/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/zebra' __NONE__ 1
+write_lnk "$SM/Accessories/Notepad.lnk" 'C:\Windows\System32\rt-settings.exe' '/public-notepad' __NONE__ 1
+write_lnk "$SM/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/public' __NONE__ 1
+write_lnk "$SM/Both.lnk" 'C:\Windows\System32\rt-settings.exe' '/public-both' __NONE__ 1
+write_lnk "$PD/DataApp.lnk" 'C:\Windows\System32\rt-settings.exe' '/dataapp' __NONE__ 1
+write_lnk "$PD/Both.lnk" 'C:\Windows\System32\rt-settings.exe' '/programdata' __NONE__ 1
+write_lnk "$UP/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/alpha' __NONE__ 1
+write_lnk "$UP/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/user "two words"' 'C:\Users' 7
+write_lnk "$UP/accessories/notepad.lnk" 'C:\Windows\System32\rt-settings.exe' '/user-notepad' __NONE__ 1
+echo not-a-shortcut > "$SM/notes.txt"
+write_lnk "$TMP/outside.lnk" 'C:\Windows\System32\rt-settings.exe' '/outside' __NONE__ 1
+ln -s "$TMP/outside.lnk" "$SM/Escape.lnk"
+mkdir -p "$TMP/outside-dir"
+write_lnk "$TMP/outside-dir/Inside.lnk" 'C:\Windows\System32\rt-settings.exe' '/inside' __NONE__ 1
+ln -s "$TMP/outside-dir" "$SM/LinkDir"
+write_lnk "$SM/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$SM/a/b/c/d/e/Deep.lnk" 'C:\Windows\System32\rt-settings.exe' '/deep' __NONE__ 1
+LONGNAME=$(printf 'n%.0s' $(seq 1 170))
+write_lnk "$SM/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+prog() {
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_PROFILE_USER=mikal RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" RT_LX_CREATE_ROOT="$ROOT" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        ./menu-launch.sh "$@" 2>&1); rc=$?
+  echo "$out" | grep -E 'menu-launch' || true
+}
+
+# 38 merged sorted list exact: shadowed Shared/accessories
+# keep per-user casing, Both once, notes.txt ignored,
+# symlink .lnk + symlinked dir + newline name + depth-5
+# subtree + 170-byte name excluded skipped=5 exact
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-programs 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "accessories/notepad
+Alpha
+Both
+DataApp
+Shared
+Zebra
+menu-launch status=programs-listed count=6 skipped=5 spawned=0" ]
+ok $? "list-programs merged sorted exact count=6 skipped=5 (shadow/subfolder/non-lnk/symlink/control/depth/long)"
+[ ! -f "$MARKER" ]; ok $? "list-programs spawned nothing (no marker)"
+
+# 39 discovered Shared launches the per-user shortcut (not
+# Public /public): args/Start-in/Run from its .lnk, CLI
+# appends, exit 7 reaped, no conf mapping consulted
+prog --program Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched program='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "program Shared launched per-user shortcut profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "program Shared child exact: cwd=Start-in RT_SHOW=minimized argv user+CLI (marker)"
+
+# 40 backslash + case + .lnk suffix normalize; per-user
+# accessories/notepad shadows Public Accessories/Notepad
+prog --program 'accessories\NOTEPAD.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched program='accessories/notepad'" \
+  && grep -q '^argv1=/user-notepad$' "$MARKER" && grep -q '^RT_SHOW=normal$' "$MARKER"
+ok $? "program accessories\\NOTEPAD.lnk normalized, per-user shadow launched (marker)"
+
+# 41 ProgramData Both shadows Public Both
+prog --program Both
+[ $rc = 0 ] && grep -q '^argv1=/programdata$' "$MARKER"
+ok $? "program Both launched ProgramData entry over Public (marker)"
+
+# 42 refusals spawn nothing (marker-proven): unknown,
+# dotdot escape, drive-absolute, symlinked entry excluded
+prog --program Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-program program='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown program unknown-program rc=2 no spawn"
+prog --program '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-program-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot program bad-program-name escapes-root rc=2 no spawn"
+prog --program 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-program-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive program bad-program-name absolute rc=2 no spawn"
+prog --program Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-program program='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk program unknown-program rc=2 no spawn (never followed)"
+
+# 43 bad profile user / no create root refuse whole
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-programs 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=programs-refused reason=bad-profile-user'
+out2=$(RT_PROFILE_USER='../evil' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-programs 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=programs-refused reason=bad-profile-user'
+ok $? "bad RT_PROFILE_USER a/b and ../evil programs-refused rc=2"
+out=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-programs 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=programs-refused reason=no-create-root'
+ok $? "no RT_LX_CREATE_ROOT programs-refused no-create-root rc=2"
+
+# 44 entry cap exact: 9 candidates + 257 = 266 > 256 refuses
+# whole, no entries printed, never silent truncation
+mkdir -p "$SM/Cap"
+i=1; while [ $i -le 257 ]; do : > "$SM/Cap/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-programs 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=programs-refused reason=too-many-entries limit=256 discovered=266 skipped=5 spawned=0" ]
+ok $? "257 over cap programs-refused too-many-entries discovered=266 no entries rc=2"
+
+# 45 conf-mapped item unchanged after discovery legs
+printf 'SETTINGS=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 0 ] && echo "$out" | grep -q 'status=launched profile_args=0 .*exit_code=7' \
+  && grep -q '^argc=0$' "$MARKER"
+ok $? "conf-mapped SETTINGS still launches argc=0 (regression)"
+stop_seat
+
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"
 [ $FAIL = 0 ]

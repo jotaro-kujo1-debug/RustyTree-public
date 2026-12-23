@@ -6,6 +6,9 @@
 # Usage: menu-launch.sh <ITEM LABEL> [-- args...]
 #   ITEM LABEL is one of the dwm_top.c menu labels (case-insensitive):
 #   PROGRAMS DOCUMENTS SETTINGS SEARCH HELP RUN LOG OFF SHUT DOWN
+#        menu-launch.sh --list-programs
+#        menu-launch.sh --program '<relative name>' [-- args...]
+#   (Programs discovery, below; no menu-apps.conf mapping needed.)
 #
 # Flow, fail closed at every gate, nothing spawned unless all pass:
 #   unknown label            -> status=unknown-item          exit 2
@@ -101,6 +104,59 @@
 # lnk-refused, never dropped. LOG OFF / SHUT DOWN mapped to a
 # shortcut never spawn, as with exe mappings.
 #
+# Programs discovery: a real Windows Start Menu Programs list
+# is discovered from the profile's Start Menu\Programs
+# folders, not hand-mapped in menu-apps.conf.
+#   --list-programs prints one discovered entry per line
+#   (relative display name, basename minus .lnk, subfolders
+#   as Accessories/Name), deterministic ASCII case-insensitive
+#   sort, then one summary line:
+#     menu-launch status=programs-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and parses no shortcut.
+#   --program '<relative name>' launches that discovered
+#   shortcut through the exact same .lnk path as a conf-mapped
+#   shortcut above (target/args/"Start in"/"Run:" from the
+#   shortcut, launch-plan + seat default-deny unchanged, CLI
+#   args append after shortcut args; no conf args/cwd exist
+#   here, so nothing overrides the shortcut). Name matching
+#   is ASCII case-insensitive, backslashes normalize to /,
+#   and a trailing .lnk is optional.
+# Sources, inside $RT_LX_CREATE_ROOT only (no root =
+# status=programs-refused reason=no-create-root, exit 2),
+# merged with shadowing by relative path (ASCII
+# case-insensitive compare, Windows semantics; the winning
+# entry keeps its own display casing):
+#   1. per-user (only when $RT_PROFILE_USER is set):
+#      Users\<user>\AppData\Roaming\Microsoft\Windows\
+#        Start Menu\Programs
+#   2. all-users: ProgramData\Microsoft\Windows\
+#        Start Menu\Programs
+#   3. public: Users\Public\Start Menu\Programs
+# $RT_PROFILE_USER must be one path component (1..64 bytes,
+# no / \ : * ? " < > | or control chars, not . or .., no
+# trailing dot/space, not a reserved device name); set-but-
+# bad refuses whole (programs-refused reason=bad-profile-
+# user), unset = all-users/public only. A missing source
+# folder contributes nothing. Recursive subfolders to depth
+# 4; .lnk only (extension case-insensitive); other files
+# ignored. Fail closed, never silent: symlinked .lnk files
+# and symlinked directories below a source root are never
+# followed, control-char/backslash names, relative names
+# over 160 bytes, guest .lnk paths over 160 bytes, and
+# subtrees past depth 4 are excluded and counted in
+# skipped=M (a source root itself resolving outside the
+# create root also counts once and contributes nothing);
+# more than 256 candidate shortcuts (pre-merge) refuses
+# whole with no entries printed (programs-refused
+# reason=too-many-entries). A --program name that is empty,
+# absolute, drive-shaped, or carries .. / . / empty
+# components or control chars refuses
+# status=bad-program-name; a clean name with no discovered
+# entry (including one excluded above) refuses
+# status=unknown-program; both exit 2, nothing spawned.
+# LOG OFF / SHUT DOWN and conf-mapped items are unchanged.
+# Presenter submenu rendering of this list is not done here.
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
 # /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
@@ -131,24 +187,213 @@
 set -u
 cd "$(dirname "$0")"
 
-LABEL=${1:-}
-if [ $# -gt 0 ]; then shift; fi
-if [ "${1:-}" = "--" ]; then shift; fi
-# Remaining "$@" are child args, passed through seat svc5.
+blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
+find_lx_direct() {
+  if [ -n "${LX_DIRECT_BIN:-}" ]; then printf '%s' "$LX_DIRECT_BIN"; return; fi
+  for cand in ../../lx-direct/target/release/lx-direct ../../lx-direct/target/debug/lx-direct; do
+    if [ -x "$cand" ]; then printf '%s' "$cand"; return; fi
+  done
+  command -v lx-direct 2>/dev/null || true
+}
+has_control() {
+  case "$1" in *'
+'*) return 0 ;; esac
+  printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'
+}
+lower_ascii() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 
-# Normalize: uppercase, squeeze whitespace, trim.
-NORM=$(printf '%s' "$LABEL" | tr 'a-z' 'A-Z' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
-case "$NORM" in
-  PROGRAMS|DOCUMENTS|SETTINGS|SEARCH|HELP|RUN|"LOG OFF"|"SHUT DOWN") ;;
-  *) echo "menu-launch status=unknown-item item='$LABEL' spawned=0"; exit 2 ;;
+# Programs discovery (header). Records are tab-joined
+# lower-rel / priority / display-rel / guest-lnk-path lines;
+# display names carry no tab/control/backslash (excluded in
+# the walk), so the join is exact.
+PROG_TAB=$(printf '\t')
+PROG_RECORDS=""; PROG_SKIPPED=0; PROG_CANDIDATES=0
+PROG_ENTRIES=""; PROG_COUNT=0; PROG_ROOT_P=""
+walk_programs() {
+  # $1 canonical host dir, $2 rel prefix ("" or "A/B/"),
+  # $3 depth below source root, $4 priority, $5 guest prefix.
+  # Positional params are per-call; p/name are reassigned each
+  # iteration, so recursion clobbering them is harmless.
+  for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    name=${p##*/}
+    if [ -L "$p" ]; then
+      # Symlinked .lnk / directory: never followed out of (or
+      # within) the root; counted, never silent.
+      case "$name" in
+        *.[Ll][Nn][Kk]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;;
+        *) [ -d "$p" ] && PROG_SKIPPED=$((PROG_SKIPPED+1)) ;;
+      esac
+      continue
+    fi
+    if [ -d "$p" ]; then
+      if has_control "$name"; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+      case "$name" in *\\*) PROG_SKIPPED=$((PROG_SKIPPED+1)); continue ;; esac
+      if [ $(($3 + 1)) -gt 4 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+      walk_programs "$p" "$2$name/" $(($3 + 1)) "$4" "$5"
+      continue
+    fi
+    if [ ! -f "$p" ]; then
+      case "$name" in *.[Ll][Nn][Kk]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
+      continue
+    fi
+    case "$name" in *.[Ll][Nn][Kk]) ;; *) continue ;; esac
+    base=${name%????}
+    rel=$2$base
+    if [ -z "$base" ] || has_control "$rel"; then
+      PROG_SKIPPED=$((PROG_SKIPPED+1)); continue
+    fi
+    case "$rel" in *\\*) PROG_SKIPPED=$((PROG_SKIPPED+1)); continue ;; esac
+    if [ "$(blen "$rel")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+    guest="$5\\$(printf '%s' "$2$name" | tr '/' '\\')"
+    if [ "$(blen "$guest")" -gt 160 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
+    PROG_CANDIDATES=$((PROG_CANDIDATES+1))
+    PROG_RECORDS="$PROG_RECORDS$(lower_ascii "$rel")$PROG_TAB$4$PROG_TAB$rel$PROG_TAB$guest
+"
+  done
+}
+scan_programs_source() {
+  # $1 host path, $2 guest prefix, $3 priority. Missing folder
+  # contributes nothing; a source resolving outside the
+  # create root counts once in skipped and contributes
+  # nothing; a non-directory in its place counts once too.
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    if [ ! -d "$1" ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); return; fi
+    canon=$(cd "$1" 2>/dev/null && pwd -P)
+    case "$canon" in
+      "$PROG_ROOT_P"|"$PROG_ROOT_P"/*) walk_programs "$canon" "" 0 "$3" "$2" ;;
+      *) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;;
+    esac
+  fi
+}
+discover_programs() {
+  if [ -z "${RT_LX_CREATE_ROOT:-}" ]; then
+    echo "menu-launch status=programs-refused reason=no-create-root spawned=0"; exit 2
+  fi
+  PROG_ROOT_P=$(cd "$RT_LX_CREATE_ROOT" 2>/dev/null && pwd -P)
+  if [ -z "$PROG_ROOT_P" ]; then
+    echo "menu-launch status=programs-refused reason=no-create-root spawned=0"; exit 2
+  fi
+  if [ "${RT_PROFILE_USER+x}" = x ]; then
+    u=$RT_PROFILE_USER
+    bad_user=0
+    if [ -z "$u" ] || [ "$(blen "$u")" -gt 64 ] || has_control "$u"; then bad_user=1; fi
+    case "$u" in
+      ""|"."|".."|*/*|*\\*|*:*|*\**|*\?*|*'"'*|*'<'*|*'>'*|*'|'*|*'.'|*' '|' '*|'.'*)
+        bad_user=1 ;;
+    esac
+    upper_u=$(printf '%s' "$u" | tr 'a-z' 'A-Z')
+    case "${upper_u%%.*}" in
+      CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) bad_user=1 ;;
+    esac
+    if [ "$bad_user" = 1 ]; then
+      echo "menu-launch status=programs-refused reason=bad-profile-user spawned=0"; exit 2
+    fi
+    scan_programs_source \
+      "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
+      "C:\\Users\\$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs" 1
+  fi
+  scan_programs_source \
+    "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
+    'C:\ProgramData\Microsoft\Windows\Start Menu\Programs' 2
+  scan_programs_source \
+    "$PROG_ROOT_P/Users/Public/Start Menu/Programs" \
+    'C:\Users\Public\Start Menu\Programs' 3
+  if [ "$PROG_CANDIDATES" -gt 256 ]; then
+    echo "menu-launch status=programs-refused reason=too-many-entries limit=256 discovered=$PROG_CANDIDATES skipped=$PROG_SKIPPED spawned=0"
+    exit 2
+  fi
+  if [ -n "$PROG_RECORDS" ]; then
+    # Sort by lower-rel, then priority (shadowing), then exact
+    # display; keep the first record per lower-rel.
+    PROG_ENTRIES=$(printf '%s' "$PROG_RECORDS" \
+      | LC_ALL=C sort -t "$PROG_TAB" -k1,1 -k2,2n -k3,3 \
+      | awk -F "$PROG_TAB" '!seen[$1]++')
+    PROG_COUNT=$(printf '%s\n' "$PROG_ENTRIES" | grep -c '')
+  fi
+}
+
+MODE=item
+PROG_FIELD=""
+case "${1:-}" in
+--list-programs)
+  if [ $# -ne 1 ]; then
+    echo "menu-launch status=programs-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  discover_programs
+  if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
+  echo "menu-launch status=programs-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
+  exit 0 ;;
+--program)
+  MODE=program
+  if [ $# -lt 2 ]; then
+    echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"; exit 2
+  fi
+  PROG_INPUT=$2; shift 2
+  if [ $# -gt 0 ]; then
+    if [ "$1" = "--" ]; then shift; else
+      echo "menu-launch status=programs-refused reason=unexpected-args spawned=0"; exit 2
+    fi
+  fi
+  # Remaining "$@" are child args, appended after the
+  # shortcut arguments by the shared launch path below.
+  PROG_REL=$(printf '%s' "$PROG_INPUT" | tr '\\' '/')
+  case "$PROG_REL" in *.[Ll][Nn][Kk]) PROG_REL=${PROG_REL%????} ;; esac
+  prog_bad=""
+  if has_control "$PROG_INPUT"; then prog_bad=control-char
+  elif [ -z "$PROG_REL" ]; then prog_bad=empty
+  elif [ "$(blen "$PROG_REL")" -gt 160 ]; then prog_bad=too-long
+  else
+    case "$PROG_REL" in
+      /*|[A-Za-z]:*) prog_bad=absolute ;;
+      *:*|*'./'*|*' /'*|*'.'|*' ') prog_bad=bad-component ;;
+      *//*|*/) prog_bad=empty-component ;;
+    esac
+    case "/$PROG_REL/" in
+      */../*) prog_bad=escapes-root ;;
+      */./*) [ -z "$prog_bad" ] && prog_bad=bad-component ;;
+    esac
+    if [ -z "$prog_bad" ]; then
+      slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
+      [ "$slashes" -gt 4 ] && prog_bad=too-deep
+    fi
+  fi
+  if [ -n "$prog_bad" ]; then
+    echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"; exit 2
+  fi
+  discover_programs
+  MATCH=$(printf '%s\n' "$PROG_ENTRIES" \
+    | awk -F "$PROG_TAB" -v want="$(lower_ascii "$PROG_REL")" \
+        '$1 == want { print; exit }')
+  if [ -z "$MATCH" ]; then
+    echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"; exit 2
+  fi
+  PROG_DISPLAY=$(printf '%s' "$MATCH" | cut -f3)
+  EXE=$(printf '%s' "$MATCH" | cut -f4)
+  PROG_FIELD=" program='$PROG_DISPLAY'"
+  NORM=PROGRAMS
+  PROFILE_ARGS=""; PROFILE_N=0; RAW_CWD=""
+  ;;
+*)
+  LABEL=${1:-}
+  if [ $# -gt 0 ]; then shift; fi
+  if [ "${1:-}" = "--" ]; then shift; fi
+  # Remaining "$@" are child args, passed through seat svc5.
+  # Normalize: uppercase, squeeze whitespace, trim.
+  NORM=$(printf '%s' "$LABEL" | tr 'a-z' 'A-Z' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
+  case "$NORM" in
+    PROGRAMS|DOCUMENTS|SETTINGS|SEARCH|HELP|RUN|"LOG OFF"|"SHUT DOWN") ;;
+    *) echo "menu-launch status=unknown-item item='$LABEL' spawned=0"; exit 2 ;;
+  esac
+  case "$NORM" in
+    "LOG OFF"|"SHUT DOWN")
+      echo "menu-launch status=intent-only item='$NORM' reason=non-launch-item spawned=0"
+      exit 0 ;;
+  esac
+  ;;
 esac
 
-case "$NORM" in
-  "LOG OFF"|"SHUT DOWN")
-    echo "menu-launch status=intent-only item='$NORM' reason=non-launch-item spawned=0"
-    exit 0 ;;
-esac
-
+if [ "$MODE" = item ]; then
 APPS=""
 if [ -n "${RT_MENU_APPS:-}" ]; then
   APPS=$RT_MENU_APPS
@@ -193,6 +438,7 @@ fi
 # Control chars (tab is the separator, allowed) never reach argv.
 if printf '%s' "$RAW" | tr -d '\t' | LC_ALL=C grep -q '[[:cntrl:]]'; then
   echo "menu-launch status=bad-mapping item='$NORM' reason=control-char spawned=0"; exit 2
+fi
 fi
 # Tokenize exe + profile args (rules in header), no eval. Output:
 # exe, then one arg per line (args carry no newline: control
@@ -241,6 +487,7 @@ RT_RAW=$1 RT_TOK_MODE=${2:-} LC_ALL=C awk '
     }
   }'
 }
+if [ "$MODE" = item ]; then
 PARSED=$(tokenize "$RAW")
 rc=$?
 if [ $rc -ne 0 ]; then
@@ -257,25 +504,19 @@ EXE=$(printf '%s\n' "$PARSED" | head -1)
 PROFILE_ARGS=$(printf '%s\n' "$PARSED" | tail -n +2)
 PROFILE_N=0
 [ -n "$PROFILE_ARGS" ] && PROFILE_N=$(printf '%s\n' "$PROFILE_ARGS" | grep -c '')
+fi
 
-blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
-find_lx_direct() {
-  if [ -n "${LX_DIRECT_BIN:-}" ]; then printf '%s' "$LX_DIRECT_BIN"; return; fi
-  for cand in ../../lx-direct/target/release/lx-direct ../../lx-direct/target/debug/lx-direct; do
-    if [ -x "$cand" ]; then printf '%s' "$cand"; return; fi
-  done
-  command -v lx-direct 2>/dev/null || true
-}
-
-# Shortcut mapping (header): first token *.lnk reads target /
-# args / "Start in" / "Run:" from the shortcut in the create
-# root. Sets EXE to the target basename (plan + allowlist
+# Shortcut mapping / discovered program (header): EXE names a
+# *.lnk guest path (conf token, or the discovered shortcut);
+# read target / args / "Start in" / "Run:" from the shortcut
+# in the create root. Sets EXE to the target basename (plan +
+# allowlist
 # shape unchanged), GUEST_EXE to the full target guest path.
 LNK_SET=0
 SHOW=""
 LNK_CWD=""
 case "$EXE" in
-*.lnk|*.LNK)
+*.[Ll][Nn][Kk])
   LNK_SET=1
   LNK_GUEST=$EXE
   case "$LNK_GUEST" in
@@ -705,8 +946,8 @@ EXIT_CODE=$(printf '%s' "$DRAIN" | sed -n 's/.*exit_code=\(-\?[0-9]*\).*/\1/p' |
 REAPED=$(printf '%s' "$DRAIN" | sed -n 's/.*reaped=\([0-9]\).*/\1/p' | head -1)
 printf '%s\n' "$DRAIN" | sed 's/^/  /'
 if [ $rc -ne 0 ] || [ -z "$EXIT_CODE" ] || [ "$REAPED" != "1" ]; then
-  echo "menu-launch status=launched-unreaped profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
+  echo "menu-launch status=launched-unreaped$PROG_FIELD profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
   exit 7
 fi
-echo "menu-launch status=launched profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
+echo "menu-launch status=launched$PROG_FIELD profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
 exit 0
