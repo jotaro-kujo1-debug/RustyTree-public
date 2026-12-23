@@ -121,6 +121,26 @@ Membrane loopback transport only; NOT in the seat-listen-tcp
 ledger yet because no guest answerer speaks 81 — adding it
 would break the current PC proof run. Actual NK guest mount
 over vsock unproven.
+Service 82 logon-arm: request version u32=1 + nk-logon
+key=value plan config (user/domain/secret-ref/count/force/
+target-session/existing-sessions/target, <=4096); LSA-secret
+reference only, a plaintext `password=` field is refused
+un-echoed as STATUS_INVALID_PARAMETER. Response 24-byte
+header (version, established, steps_ok, steps_total, unwound,
+text_len) + arm render text, same shape as 81. Host
+`client.logon_arm(payload)`, answerer
+`answer_logon_arm_with_state` over persistent stub NK logon
+arm in the nk-logon crate (reuses its plan() validation:
+single-session guard, nk-overlay target refused, secret
+reference, count/session rules; ordered validate -> fragment
+-> merge-software-hive -> lsa-secret-ref ->
+delete-defaultpassword -> session-arm, partial failure
+unwinds reverse, established=false travels back with the
+refusal/unwind record, caller must not launch). Parser
+rejects header/text lies. Membrane loopback transport only;
+NOT in the seat-listen-tcp ledger yet because no guest
+answerer speaks 82. Autologon is not applied in any NK guest
+by this service; LSA secret not stored.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

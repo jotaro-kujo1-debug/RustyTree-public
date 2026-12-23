@@ -111,6 +111,9 @@ pub enum Error {
     OverlayTargetRefused,
     Hive(String),
     Io(String),
+    /// Malformed seat wire payload (svc82). Never carries a
+    /// password value.
+    Wire(String),
 }
 
 impl fmt::Display for Error {
@@ -153,6 +156,7 @@ impl fmt::Display for Error {
             ),
             Error::Hive(m) => write!(f, "hive: {m}"),
             Error::Io(m) => write!(f, "io: {m}"),
+            Error::Wire(m) => write!(f, "wire: {m} (fail closed)"),
         }
     }
 }
@@ -477,6 +481,252 @@ pub fn write_hive_fragment(p: &LogonPlan, out: &Path) -> Result<usize> {
     Ok(bytes.len())
 }
 
+// ---- NK arm logon call (seat service 82, membrane) ----
+// Request payload: version u32 LE =1, then key=value lines
+// carrying the LogonConfig exactly (user, domain, secret-ref,
+// count, force, target-session, existing-sessions, target).
+// There is no password field: a `password=` / `defaultpassword=`
+// line on the wire is refused un-echoed, unknown/duplicate/
+// missing keys fail closed. The stub NK answerer reuses plan()
+// above for every semantic rule (single-session guard, target,
+// secret reference, count, session) — no divergent copy — then
+// runs ordered steps validate -> fragment -> merge-software-hive
+// -> lsa-secret-ref -> delete-defaultpassword -> session-arm,
+// partial failure unwinding completed steps in reverse.
+// Membrane stub NK side in-process: fragment bytes are real REGF
+// (apply_to_hive_fragment read-back), but merging into a guest
+// SOFTWARE hive, storing the LSA secret, and autologon itself
+// are NOT done here and never claimed.
+pub const LOGON_ARM_VERSION: u32 = 1;
+pub const LOGON_ARM_MAX: usize = 4096;
+pub const LOGON_ARM_STEPS: usize = 6;
+
+pub fn encode_arm_request(cfg: &LogonConfig) -> Option<Vec<u8>> {
+    // No field may inject extra wire lines.
+    for f in [&cfg.user, &cfg.domain, &cfg.secret_ref] {
+        if f.contains(['\n', '\r']) { return None; }
+    }
+    let existing = cfg.existing_sessions.iter()
+        .map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let text = format!(
+        "user={}\ndomain={}\nsecret-ref={}\ncount={}\nforce={}\ntarget-session={}\nexisting-sessions={}\ntarget={}\n",
+        cfg.user, cfg.domain, cfg.secret_ref,
+        cfg.auto_logon_count.map(|n| n.to_string()).unwrap_or_else(|| "omit".into()),
+        cfg.force_auto_logon as u32, cfg.target_session, existing,
+        match cfg.target { Target::SoftwareHive => "software-hive", Target::NkOverlay => "nk-overlay" },
+    );
+    if text.len() + 4 > LOGON_ARM_MAX { return None; }
+    let mut v = LOGON_ARM_VERSION.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    Some(v)
+}
+
+pub fn decode_arm_request(payload: &[u8]) -> Result<LogonConfig> {
+    if payload.len() < 5 || payload.len() > LOGON_ARM_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap()) != LOGON_ARM_VERSION
+    { return Err(Error::Wire("bad version or length".into())); }
+    let text = std::str::from_utf8(&payload[4..])
+        .map_err(|_| Error::Wire("payload not utf8".into()))?;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut get: std::collections::HashMap<&str, &str> = Default::default();
+    for line in text.lines() {
+        let (k, v) = line.split_once('=')
+            .ok_or_else(|| Error::Wire("line without key=value".into()))?;
+        // Plaintext on the wire: refused, value never stored in
+        // the error, so it cannot leak into logs or replies.
+        if k.eq_ignore_ascii_case("password")
+            || k.eq_ignore_ascii_case("defaultpassword")
+        { return Err(Error::PlaintextPasswordRefused); }
+        const KEYS: [&str; 8] = ["user", "domain", "secret-ref", "count",
+            "force", "target-session", "existing-sessions", "target"];
+        if !KEYS.contains(&k) {
+            return Err(Error::Wire(format!("unknown key {k:?}")));
+        }
+        if seen.contains(&k) {
+            return Err(Error::Wire(format!("duplicate key {k:?}")));
+        }
+        seen.push(k);
+        get.insert(k, v);
+    }
+    if seen.len() != 8 {
+        return Err(Error::Wire("missing key(s)".into()));
+    }
+    let num = |k: &str| get[k].parse::<u32>()
+        .map_err(|_| Error::Wire(format!("bad number for {k}")));
+    let existing_sessions = if get["existing-sessions"].is_empty() {
+        Vec::new()
+    } else {
+        get["existing-sessions"].split(',')
+            .map(|n| n.parse::<u32>()
+                .map_err(|_| Error::Wire("bad existing-sessions".into())))
+            .collect::<Result<Vec<u32>>>()?
+    };
+    Ok(LogonConfig {
+        user: get["user"].into(),
+        domain: get["domain"].into(),
+        secret_ref: get["secret-ref"].into(),
+        auto_logon_count: if get["count"] == "omit" { None } else { Some(num("count")?) },
+        force_auto_logon: match get["force"] {
+            "0" => false, "1" => true,
+            _ => return Err(Error::Wire("force must be 0 or 1".into())),
+        },
+        target_session: num("target-session")?,
+        existing_sessions,
+        target: match get["target"] {
+            "software-hive" => Target::SoftwareHive,
+            "nk-overlay" => Target::NkOverlay,
+            _ => return Err(Error::Wire("bad target".into())),
+        },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogonArmStep { pub name: &'static str, pub ok: bool }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogonArmResult {
+    pub steps: Vec<LogonArmStep>,
+    pub unwound: Vec<&'static str>,
+    pub established: bool,
+    /// plan() refusal reason when validate fails (no password).
+    pub refusal: Option<String>,
+    pub fragment_bytes: usize,
+    pub plan_render: String,
+}
+impl LogonArmResult {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        for st in &self.steps {
+            s.push_str(&format!("logon-arm step {} {}\n",
+                st.name, if st.ok { "ok" } else { "FAILED" }));
+        }
+        if let Some(r) = &self.refusal {
+            s.push_str(&format!("logon-arm refusal {r}\n"));
+        }
+        if self.fragment_bytes > 0 {
+            s.push_str(&format!("logon-arm fragment-bytes {}\n", self.fragment_bytes));
+        }
+        for u in &self.unwound {
+            s.push_str(&format!("logon-arm unwind {u}\n"));
+        }
+        if !self.plan_render.is_empty() {
+            s.push_str(&self.plan_render);
+        }
+        s.push_str(&format!(
+            "logon-arm established={} (membrane stub NK; autologon not applied in NK guest, LSA secret not stored)\n",
+            self.established));
+        s
+    }
+}
+
+const LOGON_STEPS: [(&str, &str); LOGON_ARM_STEPS] = [
+    ("validate", ""),
+    ("fragment", "discard-fragment"),
+    ("merge-software-hive", "remove-winlogon-values"),
+    ("lsa-secret-ref", "clear-secret-ref"),
+    ("delete-defaultpassword", "restore-prior-defaultpassword-state"),
+    ("session-arm", "disarm-session"),
+];
+
+/// Stub NK answerer state, persistent across calls so a second
+/// arm (duplicate/second session) is refused by the same
+/// single-session guard plan() applies to existing sessions.
+#[derive(Default)]
+pub struct StubNkLogonArm {
+    pub armed_session: Option<u32>,
+    pub applied_values: Vec<(String, String)>,
+    pub secret_ref: Option<String>,
+    pub fragment_bytes: usize,
+    pub defaultpassword_deleted: bool,
+    /// Test-only fault injection: step name that fails.
+    pub fail_at: Option<&'static str>,
+    pub calls: usize,
+}
+
+impl StubNkLogonArm {
+    pub fn apply(&mut self, payload: &[u8]) -> Result<LogonArmResult> {
+        self.calls += 1;
+        let mut cfg = decode_arm_request(payload)?;
+        // The stub's already-armed session is an existing
+        // interactive session for plan()'s guard.
+        if let Some(s) = self.armed_session {
+            if !cfg.existing_sessions.contains(&s) {
+                cfg.existing_sessions.push(s);
+            }
+        }
+        let mut res = LogonArmResult {
+            steps: vec![], unwound: vec![], established: false,
+            refusal: None, fragment_bytes: 0, plan_render: String::new(),
+        };
+        let plan = match plan(&cfg) {
+            Ok(p) => {
+                res.steps.push(LogonArmStep { name: "validate", ok: true });
+                res.plan_render = p.render();
+                p
+            }
+            Err(e) => {
+                res.steps.push(LogonArmStep { name: "validate", ok: false });
+                res.refusal = Some(e.to_string());
+                return Ok(res);
+            }
+        };
+        for (name, _undo) in LOGON_STEPS.iter().skip(1) {
+            let failed = self.fail_at == Some(name) || match *name {
+                "fragment" => match apply_to_hive_fragment(&plan) {
+                    Ok(b) => { self.fragment_bytes = b.len(); res.fragment_bytes = b.len(); false }
+                    Err(_) => true,
+                },
+                "merge-software-hive" => {
+                    if self.applied_values.is_empty() {
+                        self.applied_values = plan.values.iter()
+                            .map(|v| (v.name.to_string(), v.data.clone())).collect();
+                        false
+                    } else { true }
+                }
+                // Reference only: the secret itself is stored
+                // guest-side via LsaStorePrivateData, never here.
+                "lsa-secret-ref" => {
+                    if self.secret_ref.is_none() {
+                        self.secret_ref = Some(cfg.secret_ref.clone());
+                        false
+                    } else { true }
+                }
+                "delete-defaultpassword" => { self.defaultpassword_deleted = true; false }
+                _ => { // session-arm
+                    if self.armed_session.is_none() {
+                        self.armed_session = Some(cfg.target_session);
+                        false
+                    } else { true }
+                }
+            };
+            if failed {
+                // A step that recorded state before failing (only
+                // fragment can) is unwound too; clear in reverse
+                // order of completion.
+                res.steps.push(LogonArmStep { name, ok: false });
+                for (n, undo) in LOGON_STEPS.iter().rev() {
+                    let done = *n == *name && *name == "fragment"
+                        && self.fragment_bytes > 0
+                        || res.steps.iter().any(|s| s.name == *n && s.ok);
+                    if done && !undo.is_empty() {
+                        match *n {
+                            "fragment" => { self.fragment_bytes = 0; res.fragment_bytes = 0; }
+                            "merge-software-hive" => self.applied_values.clear(),
+                            "lsa-secret-ref" => self.secret_ref = None,
+                            "delete-defaultpassword" => self.defaultpassword_deleted = false,
+                            _ => self.armed_session = None,
+                        }
+                        res.unwound.push(undo);
+                    }
+                }
+                return Ok(res);
+            }
+            res.steps.push(LogonArmStep { name, ok: true });
+        }
+        res.established = true;
+        Ok(res)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +832,77 @@ mod tests {
         let n = regf.read_value(&path, "AutoLogonCount", &mut buf).unwrap();
         assert_eq!(&buf[..n], &2u32.to_le_bytes()[..]);
         assert!(regf.read_value(&path, "DefaultPassword", &mut buf).is_err());
+    }
+    #[test]
+    fn arm_wire_roundtrip_plaintext_refused_un_echoed() {
+        let cfg = good();
+        let payload = encode_arm_request(&cfg).unwrap();
+        assert_eq!(decode_arm_request(&payload).unwrap(), cfg);
+        let text = String::from_utf8(payload[4..].to_vec()).unwrap();
+        assert!(text.contains("secret-ref=lsa:DefaultPassword"));
+        // Plaintext field on the wire: refused, value not in error.
+        let mut evil = LOGON_ARM_VERSION.to_le_bytes().to_vec();
+        evil.extend_from_slice(text.replace(
+            "secret-ref=lsa:DefaultPassword",
+            "password=hunter2").as_bytes());
+        let err = decode_arm_request(&evil).unwrap_err();
+        assert_eq!(err, Error::PlaintextPasswordRefused);
+        assert!(!err.to_string().contains("hunter2"));
+        // Unknown / duplicate keys fail closed.
+        let mut unk = payload.clone();
+        unk.extend_from_slice(b"bogus=1\n");
+        assert!(matches!(decode_arm_request(&unk), Err(Error::Wire(_))));
+        let mut dup = payload.clone();
+        dup.extend_from_slice(b"user=other\n");
+        assert!(matches!(decode_arm_request(&dup), Err(Error::Wire(_))));
+    }
+
+    #[test]
+    fn arm_stub_success_then_second_session_refused() {
+        let payload = encode_arm_request(&good()).unwrap();
+        let mut arm = StubNkLogonArm::default();
+        let r = arm.apply(&payload).unwrap();
+        assert!(r.established);
+        assert_eq!(r.steps.len(), LOGON_ARM_STEPS);
+        assert!(r.steps.iter().all(|s| s.ok));
+        assert!(r.fragment_bytes >= 4096, "real REGF fragment: {}", r.fragment_bytes);
+        assert_eq!(arm.armed_session, Some(1));
+        assert_eq!(arm.secret_ref.as_deref(), Some("lsa:DefaultPassword"));
+        assert!(arm.defaultpassword_deleted);
+        assert!(r.render().contains("logon-arm established=true (membrane stub NK"));
+        // Second arm over same stub: single-session guard refuses.
+        let r2 = arm.apply(&payload).unwrap();
+        assert!(!r2.established);
+        assert_eq!(r2.steps.len(), 1);
+        assert!(r2.refusal.as_deref().unwrap().contains("already exist"));
+        // Payload naming an existing second session also refused.
+        let mut c = good();
+        c.existing_sessions = vec![2];
+        let r3 = StubNkLogonArm::default()
+            .apply(&encode_arm_request(&c).unwrap()).unwrap();
+        assert!(!r3.established);
+    }
+
+    #[test]
+    fn arm_bad_target_refused_and_unwind_reverse() {
+        let mut c = good();
+        c.target = Target::NkOverlay;
+        let r = StubNkLogonArm::default()
+            .apply(&encode_arm_request(&c).unwrap()).unwrap();
+        assert!(!r.established);
+        assert!(r.refusal.as_deref().unwrap().contains("nk-overlay refused"));
+        // Fault at last step: completed steps unwind in exact
+        // reverse order and stub state is cleared for a retry.
+        let payload = encode_arm_request(&good()).unwrap();
+        let mut arm = StubNkLogonArm { fail_at: Some("session-arm"), ..Default::default() };
+        let r = arm.apply(&payload).unwrap();
+        assert!(!r.established);
+        assert_eq!(r.unwound, ["restore-prior-defaultpassword-state",
+            "clear-secret-ref", "remove-winlogon-values", "discard-fragment"]);
+        assert!(arm.armed_session.is_none() && arm.applied_values.is_empty()
+            && arm.secret_ref.is_none() && arm.fragment_bytes == 0
+            && !arm.defaultpassword_deleted);
+        arm.fail_at = None;
+        assert!(arm.apply(&payload).unwrap().established);
     }
 }

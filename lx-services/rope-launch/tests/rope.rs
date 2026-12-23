@@ -31,6 +31,11 @@ fn cfg(work: &PathBuf, package_in: Option<PathBuf>) -> RopeConfig {
         fence_user: "mikal".into(),
         fence_box: "oldgame".into(),
         fence_session: 1,
+        logon_user: "mikal".into(),
+        logon_domain: "RUSTYTREE".into(),
+        logon_secret_ref: "lsa:DefaultPassword".into(),
+        logon_count: None,
+        logon_force: false,
     }
 }
 
@@ -54,6 +59,16 @@ fn rope_end_to_end_then_apply_on_next_start() {
     assert!(rep.render().contains("arm step token SeFilterToken nk=partial ok"));
     assert_eq!(rep.fence_arm_calls, 1);
     assert!(rep.fence_arm.as_ref().unwrap().established);
+    // Logon arm svc82 ran over the seat frame before fence-arm.
+    assert_eq!(rep.logon_arm_calls, 1);
+    assert!(rep.logon_arm.as_ref().unwrap().established);
+    let rendered = rep.render();
+    assert!(rendered.contains("logon-arm svc82: logon-arm established=true"));
+    assert!(rendered.contains("logon-arm transport: seat frame loopback"));
+    assert!(rendered.contains("autologon not applied in NK guest"));
+    assert!(rendered.find("logon-arm svc82").unwrap()
+        < rendered.find("fence-arm svc81").unwrap(),
+        "logon arm before fence establish");
 
     // Second process-start: captured package applies pre-launch.
     let work2 = tmpdir("e2e2");
@@ -96,4 +111,31 @@ fn fence_escape_fails_closed_no_launch() {
         // exists to carry; error names fence-root, not fence-arm.
         assert!(!err.contains("fence-arm"), "arm must not be called: {err}");
     }
+}
+
+#[test]
+fn logon_arm_refusal_fails_closed_no_launch() {
+    for (user, domain, secret) in [
+        ("", "RUSTYTREE", "lsa:DefaultPassword"),
+        ("mikal", "", "lsa:DefaultPassword"),
+        ("mikal", "RUSTYTREE", ""),
+        ("mikal", "RUSTYTREE", "lsa:SomethingElse"),
+    ] {
+        let work = tmpdir("logon-bad");
+        let mut c = cfg(&work, None);
+        c.logon_user = user.into();
+        c.logon_domain = domain.into();
+        c.logon_secret_ref = secret.into();
+        let err = run_rope(&c).unwrap_err();
+        assert!(err.contains("logon-arm"), "{err}");
+        assert!(err.contains("launch not proceeding"), "{err}");
+        assert!(!work.join("package-out").exists(), "no capture after logon refusal");
+    }
+    // Count 0 is the exhausted state, refused by the arm.
+    let work = tmpdir("logon-count0");
+    let mut c = cfg(&work, None);
+    c.logon_count = Some(0);
+    let err = run_rope(&c).unwrap_err();
+    assert!(err.contains("logon-arm"), "{err}");
+    assert!(!work.join("package-out").exists());
 }

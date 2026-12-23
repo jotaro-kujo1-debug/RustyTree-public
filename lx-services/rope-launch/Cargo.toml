@@ -15,3 +15,4 @@ nk-uev = { path = "../nk-uev" }
 lx-uev-bridge = { path = "../uev-bridge" }
 rt-vmci-seat = { path = "../vmci-seat" }
 fence-root = { path = "../fence-root" }
+nk-logon = { path = "../nk-logon" }

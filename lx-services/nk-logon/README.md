@@ -59,8 +59,12 @@ the vendored nk-registry writer (`save::save`, same as nk-stack
 `DefaultPassword` absent, before returning bytes. It also emits
 a manifest in nk-stack `provision-regf` key=value format.
 Stage order: fragment merge + LSA secret happen guest-side
-before first winlogon start; rope-launch stages run after
-logon, so this arm sits before the rope, not in it.
+before first winlogon start. The rope now asks for this arm
+pre-launch over seat svc82 (membrane loopback, stub NK
+answerer in this crate reusing plan() validation, ordered
+validate/fragment/merge/lsa-secret-ref/delete-defaultpassword/
+session-arm, reverse unwind); that asks, it does not apply —
+guest merge before first winlogon start is still owed.
 
 ## Run
 
@@ -73,8 +77,10 @@ cargo run --offline -- plan --user mikal --domain RUSTYTREE \
 
 ## Honest state: membrane, container only
 
-Proven 2026-12-23: `cargo test --offline` 10/10 (7 unit + 3
-CLI: exact keys, count/force opt-in, missing user/domain/secret
+Proven 2026-12-23: `cargo test --offline` 13/13 (10 unit + 3
+CLI, incl. svc82 wire round-trip, plaintext field refused
+un-echoed, stub arm success/second-session refusal, bad
+target refusal, reverse unwind: exact keys, count/force opt-in, missing user/domain/secret
 fail-closed, count 0 / session 0 refused, duplicate/second
 session refused, nk-overlay target refused, REGF fragment
 read-back with no DefaultPassword, plaintext `--password`

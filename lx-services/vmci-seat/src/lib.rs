@@ -19,7 +19,8 @@
 //! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
 //! 4 event wait-check, 5 create-process, window 10-15, files
 //! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
-//! 60-63, reverse 101-103, seat block 70-81 (80 reg-enum, 81 fence-establish).
+//! 60-63, reverse 101-103, seat block 70-82 (80 reg-enum, 81 fence-establish,
+//! 82 logon-arm).
 //! This crate adds SVC_SEAT_PING=70
 //! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
 //! for host composition) in the free 70-99 block.
@@ -363,6 +364,101 @@ pub fn answer_fence_establish_with_state(
 }
 pub fn answer_fence_establish(payload: &[u8]) -> (i32, Vec<u8>) {
     answer_fence_establish_with_state(&mut FenceEstablishState::default(), payload)
+}
+
+/// Logon arm (NK arm): payload version u32=1 + nk-logon
+/// key=value plan config (user/domain/secret-ref/count/force/
+/// target-session/existing-sessions/target); LSA-secret
+/// reference only, a plaintext password field on the wire is
+/// refused un-echoed. Free id in seat block 70-99 after 81.
+/// Membrane stub NK side in nk-logon crate; autologon is not
+/// applied in any NK guest by this service.
+pub const SVC_LOGON_ARM: u32 = 82;
+/// Request bounded exactly as nk-logon's arm (4096). Response:
+/// 24-byte header (version, established 0/1, steps_ok,
+/// steps_total, unwound_count, text_len) + LogonArmResult
+/// render text, same shape as svc81. A refused/not-established
+/// result (plan refusal or partial step failure, reverse
+/// unwind done answerer-side) travels as STATUS_OK with
+/// established=0 so the refusal/unwind record is not lost; the
+/// caller must treat established=0 as no launch. Malformed
+/// request (bad version/size, unknown/duplicate/missing key,
+/// plaintext password field) = STATUS_INVALID_PARAMETER, no
+/// state touched, password value never echoed. Membrane:
+/// loopback seat transport + stub NK answerer; actual NK
+/// guest autologon over vsock unproven.
+pub const LOGON_ARM_MAX: usize = 4096;
+pub const LOGON_ARM_HDR_SIZE: usize = 24;
+pub const LOGON_ARM_STEPS: u32 = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogonArmResult {
+    pub established: bool,
+    pub steps_ok: u32,
+    pub steps_total: u32,
+    pub unwound: u32,
+    pub text: String,
+}
+
+pub fn parse_logon_arm_result(d: &[u8]) -> Option<LogonArmResult> {
+    if d.len() < LOGON_ARM_HDR_SIZE { return None; }
+    let f = |i: usize| u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != nk_logon::LOGON_ARM_VERSION || f(1) > 1 { return None; }
+    let (established, steps_ok, steps_total, unwound) =
+        (f(1) == 1, f(2), f(3), f(4));
+    if steps_total == 0 || steps_total > LOGON_ARM_STEPS
+        || steps_ok > steps_total || unwound > LOGON_ARM_STEPS
+        || d.len() != LOGON_ARM_HDR_SIZE + f(5) as usize
+    { return None; }
+    // Honesty: established means every step ok, nothing unwound;
+    // not-established means a step failed (ok < total).
+    if established && (steps_ok != LOGON_ARM_STEPS
+        || steps_total != LOGON_ARM_STEPS || unwound != 0)
+    { return None; }
+    if !established && steps_ok == steps_total { return None; }
+    let text = std::str::from_utf8(&d[LOGON_ARM_HDR_SIZE..]).ok()?.to_string();
+    // Header must agree with the arm's own render, membrane
+    // label included; a lying header fails closed.
+    let want = if established { "logon-arm established=true" }
+               else { "logon-arm established=false" };
+    if !text.contains(want) || !text.contains("membrane stub NK")
+        || !text.contains("autologon not applied in NK guest")
+        || text.matches("logon-arm unwind ").count() != unwound as usize
+        || text.matches(" ok\n").count() != steps_ok as usize
+    { return None; }
+    Some(LogonArmResult { established, steps_ok, steps_total, unwound, text })
+}
+
+/// Answerer state for svc82: the stub NK logon arm, persistent
+/// across calls so a second arm hits the single-session guard
+/// instead of silently re-arming.
+#[derive(Default)]
+pub struct LogonArmState { pub arm: nk_logon::StubNkLogonArm }
+
+pub fn answer_logon_arm_with_state(
+    st: &mut LogonArmState, payload: &[u8],
+) -> (i32, Vec<u8>) {
+    if payload.len() < 5 || payload.len() > LOGON_ARM_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap())
+            != nk_logon::LOGON_ARM_VERSION
+    { return (STATUS_INVALID_PARAMETER, Vec::new()); }
+    match st.arm.apply(payload) {
+        Err(_) => (STATUS_INVALID_PARAMETER, Vec::new()),
+        Ok(r) => {
+            let text = r.render();
+            let mut o = Vec::with_capacity(LOGON_ARM_HDR_SIZE + text.len());
+            for v in [nk_logon::LOGON_ARM_VERSION, r.established as u32,
+                      r.steps.iter().filter(|s| s.ok).count() as u32,
+                      r.steps.len() as u32, r.unwound.len() as u32,
+                      text.len() as u32]
+            { o.extend_from_slice(&v.to_le_bytes()); }
+            o.extend_from_slice(text.as_bytes());
+            (STATUS_OK, o)
+        }
+    }
+}
+pub fn answer_logon_arm(payload: &[u8]) -> (i32, Vec<u8>) {
+    answer_logon_arm_with_state(&mut LogonArmState::default(), payload)
 }
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
@@ -2086,6 +2182,24 @@ impl SeatClient {
         { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
         let data = self.call(SVC_FENCE_ESTABLISH, payload)?;
         parse_fence_establish_result(&data).ok_or(SeatError::Truncated)
+    }
+
+    /// Service 82: logon-arm over the seat frame. Payload is
+    /// nk_logon::encode_arm_request output (version + key=value
+    /// config, LSA-secret reference only); bad version/size
+    /// fails client-side, malformed or lying reply fails
+    /// closed. established=false is a real answer (refusal or
+    /// unwind record in text), not a transport error: caller
+    /// must not launch on it.
+    pub fn logon_arm(&mut self, payload: &[u8])
+        -> Result<LogonArmResult, SeatError>
+    {
+        if payload.len() < 5 || payload.len() > LOGON_ARM_MAX
+            || u32::from_le_bytes(payload[..4].try_into().unwrap())
+                != nk_logon::LOGON_ARM_VERSION
+        { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
+        let data = self.call(SVC_LOGON_ARM, payload)?;
+        parse_logon_arm_result(&data).ok_or(SeatError::Truncated)
     }
 
     pub fn ping(&mut self) -> Result<(), SeatError> {

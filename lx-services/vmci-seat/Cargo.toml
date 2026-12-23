@@ -5,8 +5,10 @@ edition = "2021"
 
 # Detached workspace, builds offline. Host seat channel to
 # the VMware guest NT kernel (wineserver shape) over VMCI/vsock.
-# fence-root is the svc81 answerer shape (own glue, no donor code).
+# fence-root is the svc81 answerer shape, nk-logon the svc82
+# answerer shape (own glue, no donor code).
 [workspace]
 
 [dependencies]
 fence-root = { path = "../fence-root" }
+nk-logon = { path = "../nk-logon" }

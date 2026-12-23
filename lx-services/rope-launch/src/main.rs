@@ -2,6 +2,7 @@
 //! Usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f]
 //!        [--prefix dir] [--dotnet-exe f] [--work dir]
 //!        [--fence-user u] [--fence-box b] [--fence-session n]
+//!        [--logon-user u] [--logon-domain d] [--logon-count n] [--logon-force]
 
 use rope_launch::{default_template, run_rope, RopeConfig};
 use std::path::PathBuf;
@@ -10,7 +11,8 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(exe) = args.first().cloned() else {
-        eprintln!("usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f] [--prefix dir] [--dotnet-exe f] [--work dir] [--fence-user u] [--fence-box b] [--fence-session n]");
+        eprintln!("usage: rope-launch <exe-name> [--layers '<value>'] [--sdb f] [--prefix dir] [--dotnet-exe f] [--work dir] [--fence-user u] [--fence-box b] [--fence-session n]
+//!        [--logon-user u] [--logon-domain d] [--logon-count n] [--logon-force]");
         return ExitCode::from(2);
     };
     let mut cfg = RopeConfig {
@@ -29,9 +31,19 @@ fn main() -> ExitCode {
         fence_user: "mikal".into(),
         fence_box: exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string(),
         fence_session: 1,
+        logon_user: "mikal".into(),
+        logon_domain: "RUSTYTREE".into(),
+        logon_secret_ref: "lsa:DefaultPassword".into(),
+        logon_count: None,
+        logon_force: false,
     };
     let mut i = 1;
     while i < args.len() {
+        if args[i] == "--logon-force" {
+            cfg.logon_force = true;
+            i += 1;
+            continue;
+        }
         let val = args.get(i + 1).cloned();
         match args[i].as_str() {
             "--layers" => cfg.layers = val,
@@ -41,6 +53,11 @@ fn main() -> ExitCode {
             "--fence-box" => cfg.fence_box = val.unwrap_or_default(),
             "--fence-session" => {
                 cfg.fence_session = val.and_then(|v| v.parse().ok()).unwrap_or(0)
+            }
+            "--logon-user" => cfg.logon_user = val.unwrap_or_default(),
+            "--logon-domain" => cfg.logon_domain = val.unwrap_or_default(),
+            "--logon-count" => {
+                cfg.logon_count = val.and_then(|v| v.parse().ok())
             }
             "--dotnet-exe" => cfg.dotnet_exe = val.map(PathBuf::from),
             "--work" => {

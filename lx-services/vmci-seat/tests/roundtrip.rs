@@ -23,6 +23,7 @@ fn fake_guest() -> String {
         let mut dummy_gpu = DummyGpu::new();
         let mut fence_state = DxgFenceState::default();
         let mut fence_establish_state = FenceEstablishState::default();
+        let mut logon_arm_state = LogonArmState::default();
         // Fake window 12345: visible+foreground 10,20 800x600.
         let mut win = (STATE_FLAG_VISIBLE | STATE_FLAG_FOREGROUND,
                        10i32, 20i32, 800i32, 600i32);
@@ -53,6 +54,8 @@ fn fake_guest() -> String {
                 answer_dxg_fence_with_state(&mut fence_state, payload),
             SVC_FENCE_ESTABLISH =>
                 answer_fence_establish_with_state(&mut fence_establish_state, payload),
+            SVC_LOGON_ARM =>
+                answer_logon_arm_with_state(&mut logon_arm_state, payload),
             SVC_SURFACE_LIST => {
                 if payload.is_empty() {
                     (STATUS_OK, b"12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n".to_vec())
@@ -796,4 +799,81 @@ fn fence_establish_round_trip() {
     let mut lie2 = good.clone(); lie2[4..8].copy_from_slice(&0u32.to_le_bytes());
     assert!(parse_fence_establish_result(&lie2).is_none());
     assert!(parse_fence_establish_result(&good[..good.len() - 1]).is_none());
+}
+
+fn logon_plan_payload() -> Vec<u8> {
+    // Literal wire text: the seat test pins the wire, not the
+    // nk-logon emitter. LSA-secret reference only, no password.
+    let text = concat!(
+        "user=mikal\n",
+        "domain=RUSTYTREE\n",
+        "secret-ref=lsa:DefaultPassword\n",
+        "count=omit\n",
+        "force=0\n",
+        "target-session=1\n",
+        "existing-sessions=\n",
+        "target=software-hive\n",
+    );
+    let mut v = 1u32.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+#[test]
+fn logon_arm_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let payload = logon_plan_payload();
+    let r = client.logon_arm(&payload).unwrap();
+    assert!(r.established);
+    assert_eq!((r.steps_ok, r.steps_total, r.unwound), (6, 6, 0));
+    assert!(r.text.contains("logon-arm step validate ok"));
+    assert!(r.text.contains("logon-arm step session-arm ok"));
+    assert!(r.text.contains("membrane stub NK"));
+    assert!(r.text.contains("autologon not applied in NK guest"));
+    assert!(r.text.contains("AutoAdminLogon REG_SZ \"1\""));
+    assert!(r.text.contains("DefaultPassword DELETE"));
+    // Same arm again over the same seat: answerer state is
+    // persistent, single-session guard refuses, established=false
+    // travels back with the refusal record.
+    let r2 = client.logon_arm(&payload).unwrap();
+    assert!(!r2.established);
+    assert_eq!((r2.steps_ok, r2.steps_total, r2.unwound), (0, 1, 0));
+    assert!(r2.text.contains("already exist"));
+    // Bad target (nk-overlay, SYSTEM-only) refused with reason.
+    let overlay = {
+        let t = String::from_utf8(payload[4..].to_vec()).unwrap()
+            .replace("target=software-hive", "target=nk-overlay");
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(t.as_bytes()); v
+    };
+    let r3 = client.logon_arm(&overlay).unwrap();
+    assert!(!r3.established);
+    assert!(r3.text.contains("nk-overlay refused"));
+    // Plaintext password field on the wire: invalid parameter,
+    // value never echoed in any reply.
+    let evil = {
+        let t = String::from_utf8(payload[4..].to_vec()).unwrap()
+            .replace("secret-ref=lsa:DefaultPassword", "password=hunter2");
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(t.as_bytes()); v
+    };
+    assert_eq!(client.logon_arm(&evil).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    let (st, data) = answer_logon_arm(&evil);
+    assert_eq!(st, STATUS_INVALID_PARAMETER);
+    assert!(!String::from_utf8_lossy(&data).contains("hunter2"));
+    // Bad version never reaches the wire client-side.
+    let mut bad = payload.clone(); bad[0] = 9;
+    assert_eq!(client.logon_arm(&bad).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(answer_logon_arm(&bad).0, STATUS_INVALID_PARAMETER);
+    // Parser rejects lying headers.
+    let (_, good) = answer_logon_arm(&payload);
+    assert!(parse_logon_arm_result(&good).unwrap().established);
+    let mut lie = good.clone(); lie[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(parse_logon_arm_result(&lie).is_none());
+    let mut lie2 = good.clone(); lie2[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert!(parse_logon_arm_result(&lie2).is_none());
+    assert!(parse_logon_arm_result(&good[..good.len() - 1]).is_none());
 }

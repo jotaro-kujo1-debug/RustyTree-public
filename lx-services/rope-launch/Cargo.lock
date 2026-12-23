@@ -15,6 +15,47 @@ name = "lx-uev-bridge"
 version = "0.1.0"
 
 [[package]]
+name = "nk-logon"
+version = "0.1.0"
+dependencies = [
+ "nk-registry",
+]
+
+[[package]]
+name = "nk-ntabi"
+version = "0.11.0"
+
+[[package]]
+name = "nk-pod"
+version = "0.11.0"
+dependencies = [
+ "nk-ntabi",
+]
+
+[[package]]
+name = "nk-registry"
+version = "0.11.0"
+dependencies = [
+ "nk-rtl",
+ "nk-security",
+]
+
+[[package]]
+name = "nk-rtl"
+version = "0.11.0"
+dependencies = [
+ "nk-ntabi",
+ "nk-pod",
+]
+
+[[package]]
+name = "nk-security"
+version = "0.11.0"
+dependencies = [
+ "nk-pod",
+]
+
+[[package]]
 name = "nk-uev"
 version = "0.1.0"
 
@@ -25,6 +66,7 @@ dependencies = [
  "appcompat-shims",
  "fence-root",
  "lx-uev-bridge",
+ "nk-logon",
  "nk-uev",
  "rt-vmci-seat",
 ]
@@ -34,4 +76,5 @@ name = "rt-vmci-seat"
 version = "0.1.0"
 dependencies = [
  "fence-root",
+ "nk-logon",
 ]
