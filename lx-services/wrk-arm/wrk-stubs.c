@@ -11,8 +11,8 @@ typedef void VOID; typedef char* PCH; typedef ULONG* PULONG;
 typedef struct { ULONG SizeOfBitMap; PULONG Buffer; } RTL_BITMAP, *PRTL_BITMAP;
 #define TRUE 1
 #define FALSE 0
-ULONG CmCheckRegistry, CmRegistryLogSizeLimit, CmpBootType, CmpDontGrowLogFile;
-ULONG CmpFlushOnLockRelease, CmpLazyFlush, CmpMiniNTBoot, CmpSelfHeal;
+ULONG CmRegistryLogSizeLimit, CmpBootType, CmpDontGrowLogFile;
+ULONG CmpFlushOnLockRelease, CmpMiniNTBoot, CmpSelfHeal;
 ULONG CmpStashBufferSize, HvCheckBinDebug, HvCheckHiveDebug, HvRecoverDataDebug;
 ULONG HvShutdownComplete;
 PVOID CmpMachineHiveList, CmpStashBuffer, CmpStashBufferLock;
@@ -21,6 +21,15 @@ VOID ExFreePoolWithTag(PVOID p, ULONG tag){(void)tag;zfree(p);}
 VOID CmpFree(PVOID p, ULONG q){(void)q;zfree(p);}
 #define STUB0(n) ULONG_PTR n(){return 0;}
 STUB0(CcPurgeCacheSection) STUB0(CmpAcquireFileObjectForFile)
+/* CmCheckRegistry/CmpLazyFlush are FUNCTIONS in the donor
+ * (cmchek.c/cmworker.c), not variables: defining them as
+ * ULONGs made the first non-volatile HvMarkDirty call jump
+ * into .data. CmpLazyFlush only arms the lazy-flush timer;
+ * this membrane has no timer/DPC, so count the calls and
+ * let explicit CmFlushKey do the writing (labelled limit). */
+ULONG rt_lazy_flush_calls;
+VOID CmpLazyFlush(VOID){ rt_lazy_flush_calls++; }
+STUB0(CmCheckRegistry)
 STUB0(CmpDereferenceHiveView)
 STUB0(CmpDereferenceHiveViewWithLock) STUB0(CmpDestroyHiveViewList)
 STUB0(CmpDoFileSetSize) STUB0(CmpFileWriteThroughCache)

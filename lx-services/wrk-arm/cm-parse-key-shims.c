@@ -128,10 +128,28 @@ VOID CmpRemoveKeyControlBlock(PCM_KEY_CONTROL_BLOCK kcb) {
     }
 }
 VOID CmpCleanUpSubKeyInfo(PCM_KEY_CONTROL_BLOCK kcb) {
+    /* Donor semantics (cmsubs.c): drop hint flags, then refresh
+     * cached SubKeyCount from the node; invalid if no node.
+     * Zeroing it made KeyCachedInformation report 0 subkeys
+     * after child creates. */
+    PCM_KEY_NODE node;
+    if (!kcb) return;
     if (kcb->ExtFlags & CM_KCB_SUBKEY_HINT) rt_free(kcb->IndexHint);
     kcb->ExtFlags &= ~(CM_KCB_NO_SUBKEY | CM_KCB_SUBKEY_ONE |
                        CM_KCB_SUBKEY_HINT);
-    kcb->SubKeyCount = 0;
+    if (kcb->KeyCell == HCELL_NIL || !kcb->KeyHive) {
+        kcb->ExtFlags |= CM_KCB_INVALID_CACHED_INFO;
+        return;
+    }
+    node = (PCM_KEY_NODE)HvGetCell(kcb->KeyHive, kcb->KeyCell);
+    if (!node) {
+        kcb->ExtFlags |= CM_KCB_INVALID_CACHED_INFO;
+        return;
+    }
+    kcb->ExtFlags &= ~CM_KCB_INVALID_CACHED_INFO;
+    kcb->SubKeyCount =
+        node->SubKeyCounts[Stable] + node->SubKeyCounts[Volatile];
+    HvReleaseCell(kcb->KeyHive, kcb->KeyCell);
 }
 VOID CmpCleanUpKcbValueCache(PCM_KEY_CONTROL_BLOCK kcb) {
     /* ValueCache here only ever holds node-copied Count/List cell
