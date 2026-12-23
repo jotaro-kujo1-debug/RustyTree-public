@@ -46,9 +46,21 @@ file/env state, honest ENOENT), math, loader, x11-window
 help, rpc, kernel-mem (records only), socket. Unknown
 library/symbol fail closed, no zero placeholder.
 
-MIPS (o32 subset) and SPARC (V8 subset) instruction translators
-beside the TWIN x86 seam: guest executes, syscall/ta stops to
-the ABI answerer, guest resumes. Unknown instruction fail
-closed. Test: `python3 test_abi_answerers.py` PASS=19.
+MIPS (o32 entry subset) and SPARC (V8 entry subset) instruction
+translators beside the TWIN x86 seam: guest executes, syscall/ta
+stops to the ABI answerer, guest resumes. Entry shapes covered:
+MIPS lui/addiu address build, addu/or/sll, lb/sb/lh/sh/lw/sw,
+regimm/blez/bgtz, jal/jalr/jr, mult/div hi/lo, delay slot;
+SPARC save/restore register windows, sethi/or, ld/st/ldub/stb/
+lduh/sth, cc arithmetic, sll/srl/sra, call/jmpl, branch delay
+slot + annul. Unknown instruction fail closed.
+
+Symbol-level coverage: `coverage(imports)` routes imported API
+names to answerer families (posix-core, math, loader, x11-window,
+gl-present, audio, media, terminal, help, rpc, kernel-mem,
+socket) by named sets + API prefix; known names get a family
+body or record, unknown names stay refused. Routing coverage is
+not full semantics for every symbol.
+Test: `python3 test_abi_answerers.py` PASS=32.
 Limits: membrane answerer records/subset translation, no closed
 binary executed, no driver ready, not fully built.

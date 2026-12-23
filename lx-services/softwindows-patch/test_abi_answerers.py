@@ -69,5 +69,62 @@ out4 = sparc2.run([0x21048D15, 0xA0142278, 0xE0202010, 0xE2002010])
 check("sparc-mem", out4["ok"] and out4["regs"][17] == 0x12345678)
 check("sparc-unknown-refused", not SparcTranslator(solaris_answerer()).run([0xBFFFFFFF])["ok"])
 
+# --- entry-code shapes + symbol coverage (widened subsets) ---
+cov = irix.coverage(["malloc", "XCreateWindow", "XtVaCreateManagedWidget",
+                     "errno", "nope_fn_xyz"])
+check("coverage-counts", cov["total"] == 5 and cov["covered"] == 4
+      and cov["missing"] == ["nope_fn_xyz"])
+check("known-symbol-record", irix.call("libX11.so.1", "XDrawLine")["ok"])
+check("known-data-record", irix.call("libc.so.1", "errno")["ok"])
+check("posix-string-body", irix.call("libc.so.1", "strcmp", "a", "b")["result"] == -1)
+
+# MIPS entry shape: lui/addiu gp build, addu, sll, sb/lb, mult/mflo,
+# bgez with delay slot (delay executes, skipped word does not)
+m3 = MipsTranslator(irix_answerer())
+out5 = m3.run([0x3C1C1000, 0x279C7C64,          # lui/addiu $gp
+               0x24080013, 0x24090017,          # t0=19 t1=23
+               0x01095021,                      # addu t2,t0,t1 =42
+               0x000A5880,                      # sll t3,t2,2 =168
+               0xA00A0010,                      # sb t2,16(zero)
+               0x800B0010,                      # lb t3? -> t3=42 (rt=11)
+               0x01090018,                      # mult t0,t1
+               0x00006012])                     # mflo t4 =437
+check("mips-entry-gp", out5["ok"] and out5["regs"][28] == 0x10007C64)
+check("mips-entry-addu-sll", out5["regs"][10] == 42)
+check("mips-entry-byte", out5["regs"][11] == 42)
+check("mips-entry-mult", out5["regs"][12] == 437)
+m4 = MipsTranslator(irix_answerer())
+out6 = m4.run([0x24080001,        # t0=1
+               0x05010002,        # bgez t0,+2 -> pc4
+               0x24090007,        # delay slot: t1=7 (executes)
+               0x24090063,        # skipped: t1=99
+               0x240A002A])       # t2=42
+check("mips-delay-slot", out6["ok"] and out6["regs"][9] == 7
+      and out6["regs"][10] == 42)
+
+# SPARC entry shape: save window, sll, stb/ldub, cmp+bne delay slot,
+# restore window. save %sp,-64,%sp = 0x9DE3BFC0, restore = 0x81E80000
+s3 = SparcTranslator(solaris_answerer())
+s3.r[14] = 4096  # %sp
+out7 = s3.run([0x9DE3BFC0,        # save %sp,-64,%sp
+               0xA0102013,        # mov 19,%l0
+               0xA12C2003,        # sll %l0,3,%l0 =152
+               0xC2202010,        # stb %l0,[%g0+16]
+               0xE2002010])       # ld [%g0+16],%l1 (word, low byte 152)
+check("sparc-entry-save", out7["ok"] and out7["regs"][30] == 4032)
+check("sparc-entry-sll", out7["regs"][16] == 152)
+s4 = SparcTranslator(solaris_answerer())
+out8 = s4.run([0xA0102001,        # mov 1,%l0
+               0x80A42001,        # cmp %l0,1 (subcc %l0,1,%g0)
+               0x22800003,        # be +3 -> pc5
+               0xA2102007,        # delay: mov 7,%l1
+               0xA2102063,        # skipped mov 99,%l1
+               0xA410202A])       # mov 42,%l2
+check("sparc-delay-slot", out8["ok"] and out8["regs"][17] == 7
+      and out8["regs"][18] == 42)
+check("sparc-restore-word", SparcTranslator(solaris_answerer()).run(
+      [0x81E80000])["ok"])
+
+
 print("PASS=%d FAIL=%d" % (passed, failed))
 raise SystemExit(1 if failed else 0)
