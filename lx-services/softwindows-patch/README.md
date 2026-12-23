@@ -3,7 +3,7 @@
 Own code beside a closed SoftWindows install. Original binary
 untouched, hash-verified, fail closed missing/mismatch. Overlay
 config/env is our layer only. No binary patching, no closed files
-in repo. Provide your own legally obtained files.
+in repo. Public repo is the Actions space: code runs Actions here and syncs back to the private repo. Binaries are not put here.
 
 Fedora note: default install root `/opt/SoftWindows2`; point
 `install_root` at your own install, set `binary_sha256` to your

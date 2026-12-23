@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Own wrapper/shim/overlay layer for a closed SoftWindows install.
-Original binary untouched. No binary patching. Provide your own
-legally obtained files. Fail closed on missing/mismatched binary."""
+Original binary untouched. No binary patching. Public repo is
+the Actions space; binaries are not put here. Fail closed on missing/mismatched binary."""
 import hashlib, json, os, sys
 def sha256(p):
     h=hashlib.sha256()

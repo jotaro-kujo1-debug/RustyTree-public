@@ -54,11 +54,11 @@ call eax. NTSync: /dev/ntsync absent in container, labelled
 absent, never faked; sync record only when real device exists.
 Run: sh thunk_build.sh (PASS=6 FAIL=0 both clones).
 
-Wabi ELF identification: Solaris SPARC/x86 binaries are ELF in shape. License commercial, discontinued does not make them free to use or redistribute. Provide your own legally obtained files. Usable code remains TWIN LGPL-2.0 pieces.
+Wabi ELF identification: Solaris SPARC/x86 binaries are ELF in shape. License commercial, discontinued does not make them free to use or redistribute. Public repo is the Actions space: code runs Actions here and syncs back to the private repo. Binaries are not put here. Usable code remains TWIN LGPL-2.0 pieces.
 
 Membrane only. Not Wabi source/binaries, not whole Twin, not
 Win16/32 run, no genuine Microsoft DLL call, not PC proof,
 no driver ready, not fully built. Next: NK/win32k real answers
 behind user/kernel/gdi thunk records, genuine upper DLL call.
 
-Wabi ELF binaries are NOT in this public repo. Provide your own legally obtained files.
+Wabi ELF binaries are not put in this public repo. This repo is the Actions space; code syncs back to the private repo.
