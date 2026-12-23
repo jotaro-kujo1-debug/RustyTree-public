@@ -1,0 +1,58 @@
+; RustyTreeLX.inf - PnP install for ivshmem 1af4:1110 (plain + doorbell)
+; Unsigned package: test-signing required, see README.md.
+; CatalogFile named but no .cat ships (no signing cert); pnputil
+; will warn/fail on catalog under normal signing policy. That is
+; honest, not hidden: test mode is the intended install path.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+CatalogFile=RustyTreeLX.cat
+DriverVer=12/21/2026,0.1.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTamd64
+
+[Models.NTamd64]
+%DeviceDesc%=Install, PCI\VEN_1AF4&DEV_1110
+%DeviceDesc%=Install, PCI\VEN_1AF4&DEV_1110&REV_01
+
+[Install]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+RustyTreeLXPnP.sys
+
+[DestinationDirs]
+DriverFiles=12
+
+[Install.Services]
+AddService=RustyTreeLXPnP,0x00000002,ServiceInstall
+
+[ServiceInstall]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\RustyTreeLXPnP.sys
+
+; MSI: ask PnP for message-signaled interrupts, cap at the 2
+; vectors the doorbell shape uses (0 dispatch, 1 reverse).
+; Plain ivshmem assigns no message resources; driver then runs
+; polling and reports msi_connected=0. Registry shape per
+; Microsoft "Enabling Message-Signaled Interrupts in the Registry".
+[Install.HW]
+AddReg=InterruptReg
+
+[InterruptReg]
+HKR,"Interrupt Management",,0x00000010
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",,0x00000010
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MSISupported,0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties",MessageNumberLimit,0x00010001,2
+
+[Strings]
+Provider="RustyTree"
+DeviceDesc="RustyTreeLX ivshmem LXCore wrapper"
+ServiceDesc="RustyTreeLX PnP wrapper driver"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RustyTree Pod
+Comment=Buttons for our pod: check, start, stop, backup, restore
+Exec=bash -c "$HOME/RustyTree/pod/rustytree-pod/gui/launch.sh"
+Icon=computer
+Terminal=false
+Categories=System;

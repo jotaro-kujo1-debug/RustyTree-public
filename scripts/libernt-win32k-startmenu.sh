@@ -18,10 +18,34 @@ mkdir -p "$WORK/shots"
 # lacks TRAP_PERF enum (value 6, asm-generic/siginfo.h): scratch
 # sed only. GPU bridge gen needs vulkan python module; skip GPU,
 # sysroot only after core/viewer compile.
-if [ ! -x "$WORK/nekont/ntlayer" ]; then
+# Stale-binary hash stamp: rebuild only when donor source
+# changed; mtime/missing-binary checks test old code and lie.
+SRC_HASH=$(cd "$ROOT/donors/code/nekont" && find . -type f \
+  \( -name '*.c' -o -name '*.h' -o -name '*.inc' -o -name 'build.sh' \) \
+  -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+STAMP="$WORK/nekont/.rt-source.sha"
+if [ ! -x "$WORK/nekont/ntlayer" ] || [ ! -f "$STAMP" ] \
+   || [ "$(cat "$STAMP")" != "$SRC_HASH" ]; then
+  echo "ntlayer source stamp mismatch: rebuilding (hash ${SRC_HASH:0:12})"
   # Overlay donor sources onto work copy; never delete it, so
   # .cache (230MB LiberNT image), sysroot, openshell survive rebuilds.
-  mkdir -p "$WORK/nekont"; cp -a --no-preserve=ownership "$ROOT/donors/code/nekont/." "$WORK/nekont/"
+  # Prune source files deleted upstream (stale overlay trap),
+  # preserving cache/sysroot/openshell/shim and built outputs.
+  mkdir -p "$WORK/nekont"
+  python3 - "$ROOT/donors/code/nekont" "$WORK/nekont" <<'PYEOF'
+import os,sys
+src,dst=sys.argv[1],sys.argv[2]
+keep={'.cache','sysroot','openshell','shim','ntlayer','ntview-wl','cmlib.o','.rt-source.sha'}
+for root,dirs,files in os.walk(dst):
+    rel=os.path.relpath(root,dst)
+    dirs[:]=[d for d in dirs if not (rel=='.' and d in keep)]
+    for f in files:
+        if rel=='.' and f in keep: continue
+        if f.endswith(('-code.c','-client.h')): continue
+        if not os.path.exists(os.path.join(src,rel,f)):
+            os.remove(os.path.join(root,f))
+PYEOF
+  cp -a --no-preserve=ownership "$ROOT/donors/code/nekont/." "$WORK/nekont/"
   (cd "$WORK/nekont" && sed -i 's/si_code != TRAP_PERF/si_code != 6/' ntlayer.c \
     && ./third_party/libernt-cmlib/build.sh "$PWD/cmlib.o" \
     && gcc -O1 -g -w -static -no-pie -Wl,-Ttext-segment=0x7b000000 -o ntlayer.tmp ntlayer.c cmlib.o \
@@ -34,6 +58,9 @@ if [ ! -x "$WORK/nekont/ntlayer" ]; then
     && gcc -O2 -w -Wno-incompatible-pointer-types -o ntview-wl.tmp ntview-wl.c ./*-code.c -lwayland-client -lpthread \
     && mv ntview-wl.tmp ntview-wl \
     && NEKONT_ONLY=sysroot ./build.sh)
+  echo "$SRC_HASH" > "$STAMP"
+else
+  echo "ntlayer stamp match ${SRC_HASH:0:12}: rebuild skipped"
 fi
 cd "$WORK/nekont"
 
@@ -82,7 +109,8 @@ if [ ! -f sysroot/c/Windows/system32/advapi32_real.dll ]; then
     > shim/exports.txt
   { echo "LIBRARY advapi32"; echo EXPORTS
     sed 's/.*/  &=advapi32_real.&/' shim/exports.txt
-    echo "  InitiateShutdownW"; } > shim/advapi32.def
+    echo "  InitiateShutdownW"
+    echo "  EnumDynamicTimeZoneInformation"; } > shim/advapi32.def
   x86_64-w64-mingw32-gcc -shared -o shim/advapi32.dll \
     "$ROOT/scripts/libernt-advapi32-shim.c" shim/advapi32.def
   cp sysroot/c/Windows/system32/advapi32.dll \
@@ -118,7 +146,7 @@ shot() { # name timeout-secs windows-path [args...]
     echo "screenshot skipped (no grim/display); see $WORK/shots/$name.log"
   fi
   grep -E 'fatal|Failed to snap' "$WORK/shots/$name.log" | head -3 || true
-  sleep $((t-12+2))
+  sleep $((t > 12 ? t - 12 + 2 : 2))
 }
 shot explorer    25 'C:\windows\explorer.exe'
 shot notepad     20 'C:\Windows\System32\notepad.exe'

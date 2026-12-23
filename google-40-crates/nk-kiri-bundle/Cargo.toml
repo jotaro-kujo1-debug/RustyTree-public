@@ -1,0 +1,19 @@
+[package]
+name = "nk-kiri-bundle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Core NK kernel & memory crates
+nk-ntabi = { path = "../nk-ntabi" }
+nk-memory = { path = "../nk-memory" }
+nkkrnl = { path = "../nkkrnl" }
+
+# Kiri workspace crates (cloned from https://github.com)
+kiri = { path = "../kiri/crates/kiri" }
+kiri-init = { path = "../kiri/crates/kiri-init" }
+kiri-proto = { path = "../kiri/crates/kiri-proto" }
+kiri-image = { path = "../kiri/crates/kiri-image" }
+
+# Direct Linux syscall / mmap / mprotect bindings
+libc = "0.2"

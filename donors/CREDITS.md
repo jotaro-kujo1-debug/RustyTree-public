@@ -20,6 +20,7 @@ Licenses open per Mikal 2026-12-19.
 | gilnett/wstrace | GPL-3.0-or-later @37b36798 (verified 2026-12-13) | donor_ipc_trace + live IOCTL |
 | jgarzik/nk | MIT (verified repo LICENSE/GitHub 2026-12-13) @72723f8f | nk-om object |
 | microsoft/WSL 3.1 relay | relay unverified - secondary reporting only | donor_shell |
+| LiberNT LX subsystem | GPL-3.0 (repo), GPL-3.0-or-later headers; interface facts only, no code copied | donors/libernt-lx.md flip-wrapper map |
 | MobtgZhang/nt61-core | MIT @bf7fdeab (verified 2026-12-13) | donor_kernel |
 | NekoNT | GPL-3.0; LiberNT parts keep own headers | donor_kernel, donor_neko_qpc (qpc_math.h port, live IOCTL 0x222070) |
 | ntlinux | GPL-3.0 | donor_compat |
@@ -49,3 +50,10 @@ Licenses open per Mikal 2026-12-19.
 | jgarzik/nk Native & Win32 Subsystem | MIT @d629c20 | nk-native piece, vendored third_party lib crates linked, PAL routing |
 | jgarzik/nk Display/GUI/Console | MIT @d629c20 | nk-gui piece, win32k shadow SSDT |
 | msuiche/nanokrnl nanox | MIT @c8a1555 | thin emulator pattern, src/nanox_arm.rs arm host, no code copied |
+| stakach/userspace-ntos | Apache-2.0 OR MIT; downloaded LiberNT userspace GPL-3.0/ReactOS-retained, fetched separately | donor_candidate_main_root_pending_desktop_proof |
+| Winlator | GPL-3.0 | pattern only, donors/winlator-gamenative.md |
+| Ataraxy-Labs/weave | MIT OR Apache-2.0 @v0.7.1 | merge tool only, docs/WEAVE-OVERLAP.md |
+| Bottles (bottlesdevs) | GPL-3.0 @fa1f6e0 | pattern only, bottle.yml launcher manifest shape |
+| cl91/NeptuneOS | GPL-3.0 (verified repo LICENSE 2026-12-21); bundled drivers own licenses | donor_candidate_driver_tenant_pattern, donors/cl91-neptuneos.md |
+| libracoder/kiri | Apache-2.0 (verified repo LICENSE 2026-12-21) | donor_candidate_pod_spawner, donors/libracoder-kiri.md |
+| Google AI Mode inverted-virt relay | relayed AI design, no license claimed; own Rust re-implementation | pattern only, pod-weave frame/fd/protocol shapes, donors/google-ai-inverted-virt.md |

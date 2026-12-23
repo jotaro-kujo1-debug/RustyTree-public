@@ -1,0 +1,240 @@
+//! lx-direct CLI: seat | client | ask | bench. Plain output, exit 0/1/2.
+
+use lx_direct::*;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::time::{Duration, Instant};
+
+fn usage() -> ! {
+    eprintln!("usage:");
+    eprintln!("  lx-direct seat <shmfile> [stop-after-N]");
+    eprintln!("  lx-direct client <shmfile> reg-query <key>");
+    eprintln!("  lx-direct client <shmfile> reg-set <key> <value>");
+    eprintln!("  lx-direct client <shmfile> event-signal <name>");
+    eprintln!("  lx-direct client <shmfile> event-wait-check <name>");
+    eprintln!("  lx-direct client <shmfile> create-process <exe> [cwd] [args...]");
+    eprintln!("  lx-direct client <shmfile> gpu-adapter|gpu-capsets");
+    eprintln!("  lx-direct client <shmfile> win-register <class> | win-create <atom> <title>");
+    eprintln!("  lx-direct client <shmfile> file-write <guestpath> <text> | file-read <guestpath>");
+    eprintln!("  seat create-process env: RT_LX_CREATE_ROOT + RT_LX_CREATE_ALLOW (comma basenames)");
+    eprintln!("    optional RT_LX_CREATE_LAUNCHER (one-root launcher); unset = launches denied");
+    eprintln!("  lx-direct ask <shmfile> nt-query-version");
+    eprintln!("  lx-direct bench [round-trips]");
+    std::process::exit(2);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        usage();
+    }
+    match args[1].as_str() {
+        "seat" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let stop_after: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let shm = Shm::create(&args[2]).unwrap_or_else(|e| {
+                eprintln!("ERR {e}");
+                std::process::exit(1);
+            });
+            let mut state = SeatState::from_env();
+            println!("seat ready shm={} services=1-5,window10-15,files20-23,gpu30-31,reverse101-102 create_configured={}", args[2], state.create_configured());
+            let served = serve(&shm, &mut state, stop_after);
+            println!("seat served={served}");
+        }
+        "client" => {
+            if args.len() < 4
+                || (args.len() < 5 && args[3] != "gpu-adapter" && args[3] != "gpu-capsets")
+            {
+                usage();
+            }
+            let (service, data): (u32, Vec<u8>) = match args[3].as_str() {
+                "reg-query" => (SVC_REG_QUERY, args[4].clone().into_bytes()),
+                "reg-set" => {
+                    if args.len() < 6 {
+                        usage();
+                    }
+                    (SVC_REG_SET, format!("{}\0{}", args[4], args[5]).into_bytes())
+                }
+                "event-signal" => (SVC_EVENT_SIGNAL, args[4].clone().into_bytes()),
+                "event-wait-check" => (SVC_EVENT_WAIT_CHECK, args[4].clone().into_bytes()),
+                // exe NUL cwd NUL args... cwd "-" means empty.
+                "create-process" => {
+                    let cwd = args.get(5).map(|c| if c == "-" { "" } else { c.as_str() }).unwrap_or("");
+                    let mut payload = format!("{}\0{}", args[4], cwd);
+                    for a in args.iter().skip(6) {
+                        payload.push('\0');
+                        payload.push_str(a);
+                    }
+                    (SVC_CREATE_PROCESS, payload.into_bytes())
+                }
+                "gpu-adapter" => (SVC_GPU_QUERY_ADAPTER, 1u32.to_le_bytes().to_vec()),
+                "gpu-capsets" => (SVC_GPU_GET_CAPSETS, 1u32.to_le_bytes().to_vec()),
+                "win-register" => {
+                    let mut p = vec![0u8; 24];
+                    p[0..8].copy_from_slice(&1u64.to_le_bytes());
+                    p.extend(args[4].encode_utf16().flat_map(|u| u.to_le_bytes()));
+                    (SVC_WIN_REGISTER_CLASS, p)
+                }
+                "win-create" => {
+                    if args.len() < 6 {
+                        usage();
+                    }
+                    let atom: u16 = args[4].parse().unwrap_or_else(|_| usage());
+                    let mut p = vec![0u8; 52];
+                    p[0..8].copy_from_slice(&1u64.to_le_bytes());
+                    p[8..16].copy_from_slice(&7u64.to_le_bytes());
+                    p[16..18].copy_from_slice(&atom.to_le_bytes());
+                    p.extend(args[5].encode_utf16().flat_map(|u| u.to_le_bytes()));
+                    (SVC_WIN_CREATE, p)
+                }
+                // Handled multi-call below; placeholder never sent.
+                "file-write" | "file-read" => (SVC_FILE_OPEN, Vec::new()),
+                other => {
+                    eprintln!("ERR unknown service {other}");
+                    std::process::exit(2);
+                }
+            };
+            let shm = Shm::open(&args[2], Duration::from_secs(2)).unwrap_or_else(|e| {
+                eprintln!("ERR {e}");
+                std::process::exit(1);
+            });
+            // Multi-call file legs: open/write/close, open/read/close
+            // over the real ring in one CLI invocation.
+            if args[3] == "file-write" || args[3] == "file-read" {
+                if args.len() < 5 || (args[3] == "file-write" && args.len() < 6) {
+                    usage();
+                }
+                let mode: u8 = if args[3] == "file-write" { 1 } else { 0 };
+                let mut open = vec![mode];
+                open.extend_from_slice(args[4].as_bytes());
+                let (st, v) = call(&shm, SVC_FILE_OPEN, &open, Duration::from_secs(2))
+                    .unwrap_or_else(|e| { eprintln!("ERR {e}"); std::process::exit(1) });
+                if st != STATUS_OK || v.len() < 4 {
+                    println!("status={st} payload=");
+                    std::process::exit(1);
+                }
+                let handle = u32::from_le_bytes(v[..4].try_into().unwrap());
+                let (st, payload) = if mode == 1 {
+                    let mut w = Vec::new();
+                    w.extend_from_slice(&handle.to_le_bytes());
+                    w.extend_from_slice(&0u64.to_le_bytes());
+                    w.extend_from_slice(args[5].as_bytes());
+                    call(&shm, SVC_FILE_WRITE, &w, Duration::from_secs(2))
+                        .unwrap_or_else(|e| { eprintln!("ERR {e}"); std::process::exit(1) })
+                } else {
+                    let mut r = Vec::new();
+                    r.extend_from_slice(&handle.to_le_bytes());
+                    r.extend_from_slice(&0u64.to_le_bytes());
+                    r.extend_from_slice(&200u16.to_le_bytes());
+                    call(&shm, SVC_FILE_READ, &r, Duration::from_secs(2))
+                        .unwrap_or_else(|e| { eprintln!("ERR {e}"); std::process::exit(1) })
+                };
+                let _ = call(&shm, SVC_FILE_CLOSE, &handle.to_le_bytes(), Duration::from_secs(2));
+                println!("status={st} payload={}", String::from_utf8_lossy(&payload));
+                std::process::exit(if st == STATUS_OK { 0 } else { 1 });
+            }
+            match call(&shm, service, &data, Duration::from_secs(2)) {
+                Ok((status, payload)) => {
+                    let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+                    println!(
+                        "status={status} payload={} payload_hex={hex}",
+                        String::from_utf8_lossy(&payload)
+                    );
+                    std::process::exit(if status == STATUS_OK || status == WAIT_TIMEOUT { 0 } else { 1 });
+                }
+                Err(e) => {
+                    eprintln!("ERR {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        // Reverse channel from a second host process: seat asks the
+        // guest stub an NT question over the same ring.
+        "ask" => {
+            if args.len() < 4 || args[3] != "nt-query-version" {
+                usage();
+            }
+            let shm = Shm::open(&args[2], Duration::from_secs(2)).unwrap_or_else(|e| {
+                eprintln!("ERR {e}");
+                std::process::exit(1);
+            });
+            match reverse_call(&shm, REV_NT_QUERY_VERSION, b"", Duration::from_secs(5)) {
+                Ok((status, payload)) => {
+                    println!("status={status} payload={}", String::from_utf8_lossy(&payload));
+                    std::process::exit(if status == STATUS_OK { 0 } else { 1 });
+                }
+                Err(e) => {
+                    eprintln!("ERR {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "bench" => {
+            let n: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10_000);
+            bench(n);
+        }
+        _ => usage(),
+    }
+}
+
+/// Same payload both ways: reg-query "bench-key" -> "bench-value".
+/// Shared-memory ring + futex doorbell vs Unix socket line protocol
+/// (the seat_route.py shape). Seat/server in a thread both times.
+fn bench(n: u32) {
+    // --- shared memory ---
+    let path = format!("/tmp/lx-direct-bench-{}.shm", std::process::id());
+    let seat_shm = Shm::create(&path).expect("create shm");
+    let client_shm = Shm::open(&path, Duration::from_secs(2)).expect("open shm");
+    let handle = std::thread::spawn(move || {
+        let mut state = SeatState::default();
+        state.dispatch(SVC_REG_SET, b"bench-key\0bench-value");
+        serve(&seat_shm, &mut state, n)
+    });
+    let t0 = Instant::now();
+    for _ in 0..n {
+        let (st, v) = call(&client_shm, SVC_REG_QUERY, b"bench-key", Duration::from_secs(5))
+            .expect("shm call");
+        assert_eq!(st, STATUS_OK);
+        assert_eq!(v, b"bench-value");
+    }
+    let shm_elapsed = t0.elapsed();
+    handle.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    // --- unix socket line protocol ---
+    let sock = format!("/tmp/lx-direct-bench-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).expect("bind sock");
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut line = String::new();
+        for _ in 0..n {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            // "reg-query bench-key\n" -> "0 bench-value\n"
+            writer.write_all(b"0 bench-value\n").unwrap();
+        }
+    });
+    let stream = UnixStream::connect(&sock).expect("connect sock");
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    let mut line = String::new();
+    let t0 = Instant::now();
+    for _ in 0..n {
+        writer.write_all(b"reg-query bench-key\n").unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "0 bench-value\n");
+    }
+    let sock_elapsed = t0.elapsed();
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&sock);
+
+    println!("bench round-trips={n} payload=reg-query bench-key -> bench-value");
+    println!("shm-ring-futex total={shm_elapsed:?} ns/op={}", shm_elapsed.as_nanos() / n as u128);
+    println!("unix-socket-line total={sock_elapsed:?} ns/op={}", sock_elapsed.as_nanos() / n as u128);
+}

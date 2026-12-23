@@ -1,0 +1,29 @@
+# rope-launch — one end-to-end launch path
+
+Existing pieces twisted into one rope, in sequence, each stage
+calling the next with real data. No new donors.
+
+Knot pattern: Microsoft's UE-V + App-V integration — UE-V
+monitors application open by program name and optionally
+file/product version, applies stored settings before the app
+starts normally, translates file/registry paths to the
+virtualized location. The shims matcher's identity (exe name +
+version) is that process-start trigger key here.
+
+Stages: trigger -> appcompat shims plan (SDB + Layers) -> NK
+mediator merged hive (plan in virtual store, base untouched,
+Mono RuntimePath guest path) -> UE-V apply pre-launch into the
+mediator hive -> .NET launch under host Wine/Mono -> UE-V
+capture on exit -> seat dxg-fence svc79 signal/wait-check.
+
+Run:
+  cargo run -- Hello.exe --layers '~ RUNASADMIN WINXPSP3' \
+    --prefix ~/workspace/nk-share/wineprefix \
+    --dotnet-exe ~/workspace/nk-share/hello/Hello.exe \
+    --work /tmp/rope-run
+
+Proven in container 2026-12-22: two consecutive runs, second
+applying the first run's captured package pre-launch; Mono
+hello exit 42; fence signaled. Membrane only — NK guest
+logon, .NET inside NK, real UE-V agent, in-process shim
+hooking, and PC run remain unproven. Mikal bare-metal tester.

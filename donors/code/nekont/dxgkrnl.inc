@@ -140,7 +140,20 @@ static NTSTATUS dxg_query_adapter_info(u8 *q, u32 *outinfo)
         if (sz < 24) return DXGST_INVALID_PARAM; { u64 ram = (u64)sysconf(_SC_PHYS_PAGES) * 4096; ((u64 *)buf)[0] = 0; ((u64 *)buf)[1] = 0; ((u64 *)buf)[2] = ram / 2; } return 0;
     case 13: /* KMTQAITYPE_DRIVERVERSION: D3DKMT_DRIVERVERSION = KMT_DRIVERVERSION_WDDM_1_3 (4000) hmm: use WDDM 1.2 = 3000 */
         if (sz < 4) return DXGST_INVALID_PARAM; *(u32 *)buf = dxg_hw() ? 3100 : 3000; return 0;   /* WDDM 3.1, as Proton-GE reports */
-    case 1:  /* KMTQAITYPE_UMDRIVERNAME: no user-mode D3D driver DLL -> wined3d (OpenGL) is used */
+    case 1: { /* KMTQAITYPE_UMDRIVERNAME: D3DKMT_UMDFILENAMEINFO
+                 {u32 Version; WCHAR UmdFileName[MAX_PATH]} (524).
+                 NT_AVGPU=1 splices avgpu host UMD; unset keeps
+                 wined3d route. Search: MS DXGKDDI_QUERYADAPTERINFO,
+                 Mesa D3DKMT.cpp version check DX10/DX11. */
+        const char *gate = getenv("NT_AVGPU");
+        if (!gate || gate[0] != '1') return (NTSTATUS)0xC0000034;
+        if (sz < 524) return DXGST_INVALID_PARAM;
+        u32 version = *(u32 *)buf;
+        if (version != 1 && version != 2) return DXGST_INVALID_PARAM;
+        memset(buf + 4, 0, 520);
+        dxg_wcpy((u16 *)(buf + 4), "avgpu_umd.dll", 260);
+        if (dxg_trace()) fprintf(stderr, "[dxg] UMDRIVERNAME -> avgpu_umd.dll version=%u\n", version);
+        return 0; }
     case 2:  /* KMTQAITYPE_UMOPENGLINFO */
         return (NTSTATUS)0xC0000034;
     case 8: case 54: return (NTSTATUS)0xC0000034;   /* ADAPTERREGISTRYINFO */

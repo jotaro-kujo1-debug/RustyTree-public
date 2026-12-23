@@ -1,0 +1,13 @@
+[package]
+name = "lx-stdio"
+version = "0.1.0"
+edition = "2021"
+description = "Stdio relay for seat create-process: stdout/stderr/exit code chunked over the lx-direct ring"
+
+# Detached workspace, std-only, builds offline. No dependency on
+# lx-direct on purpose: the seat owner wires dispatch arms 20-23
+# to StdioRelay::dispatch (same signature as SeatState::dispatch)
+# and hands the spawned Child (piped stdio) to register_child.
+# Numbers 20-23 deliberately avoid the 6-11 range already claimed
+# by the files/window/gpu service prototypes.
+[workspace]

@@ -1,0 +1,35 @@
+FROM docker.io/library/debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN dpkg --add-architecture i386 && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      wine \
+      wine64 \
+      wine32:i386 \
+      winbind \
+      libgl1 \
+      libgl1:i386 \
+      libvulkan1 \
+      libvulkan1:i386 \
+      mesa-vulkan-drivers \
+      mesa-vulkan-drivers:i386 \
+      libasound2 \
+      libasound2:i386 \
+      libpulse0 \
+      libpulse0:i386 \
+      fonts-liberation \
+      ca-certificates \
+      procps && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY kernel-entrypoint.sh /usr/local/bin/kernel-entrypoint.sh
+RUN chmod +x /usr/local/bin/kernel-entrypoint.sh
+
+ENV WINEPREFIX=/wineprefix \
+    WINEARCH=win64 \
+    WINEDEBUG=-all
+
+WORKDIR /apps
+ENTRYPOINT ["/usr/local/bin/kernel-entrypoint.sh"]

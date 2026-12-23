@@ -1,0 +1,10 @@
+[package]
+name = "rustytree-pod-weave"
+version = "0.1.0"
+edition = "2021"
+description = "Useful Google AI copy-box shapes lifted into RustyTree glue: ivshmem frame header/crop, SCM_RIGHTS fd handoff, wl_shm viewer spec, guest-agent protocol dispatch (own Rust, std only, no RAIL)"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]

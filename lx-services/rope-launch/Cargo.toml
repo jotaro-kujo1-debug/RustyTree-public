@@ -1,0 +1,16 @@
+[package]
+name = "rope-launch"
+version = "0.1.0"
+edition = "2021"
+description = "One end-to-end RustyTree launch path: process-start trigger (exe name+version) -> appcompat shims plan + UE-V apply into NK mediator hive -> Mono/.NET launch -> UE-V capture on exit -> seat dxg-fence (membrane)"
+
+# Detached workspace, std-only, builds offline. Glue only: every
+# stage calls an existing sibling crate as-is; no donor code copied
+# or modified here.
+[workspace]
+
+[dependencies]
+appcompat-shims = { path = "../appcompat-shims" }
+nk-uev = { path = "../nk-uev" }
+lx-uev-bridge = { path = "../uev-bridge" }
+rt-vmci-seat = { path = "../vmci-seat" }

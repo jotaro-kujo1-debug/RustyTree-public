@@ -1,0 +1,10 @@
+[package]
+name = "rt-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "RustyTree bridge CLI: status, apps, launch, desktop-entries. Plain output."
+
+[dependencies]
+rt-pod = { path = "../rt-pod" }
+rt-apps = { path = "../rt-apps" }
+rt-agent = { path = "../rt-agent" }

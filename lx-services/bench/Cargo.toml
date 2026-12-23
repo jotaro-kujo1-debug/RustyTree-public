@@ -1,0 +1,17 @@
+[package]
+name = "lx-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Latency/throughput bench for lx-direct ring services: real ring, real seat, per-service p50/p95/p99 and ops/sec"
+license = "GPL-3.0-or-later"
+
+# Detached workspace, builds offline. Depends on the real seat
+# (lx-direct) so numbers measure the shipped dispatch path:
+# security gate + norn cache + NK brain included, not a mock.
+[workspace]
+
+[profile.release]
+opt-level = 3
+
+[dependencies]
+lx-direct = { path = "../../lx-direct" }

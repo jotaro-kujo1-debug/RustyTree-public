@@ -1,0 +1,11 @@
+[package]
+name = "lx-uev-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "UE-V settings-location template capture/apply + Wine Mono RuntimePath resolution (SDD-NK-UEV-WINE-001 Phases 3-5 shape)"
+
+# Detached workspace, std-only, builds offline. Membrane only:
+# template parse, settings package capture/apply, registry
+# backends, seat payload shapes, Mono resolution order. No NK
+# guest, no real UE-V agent, no Wine Mono payload proven here.
+[workspace]

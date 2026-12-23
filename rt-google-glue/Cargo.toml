@@ -1,0 +1,38 @@
+[package]
+name = "rt-google-glue"
+version = "0.1.0"
+edition = "2021"
+description = "RustyTree glue seat wiring the compile-clean Google 40-crate pieces together. Glue only: no Google line is edited; broken crates stay blocked and named in google-40-crates/MANIFEST.md."
+
+# Detached from any parent workspace; Google crates are path dependencies.
+[workspace]
+
+[dependencies]
+nk-pod = { path = "../google-40-crates/nk-pod" }
+nk-ntabi = { path = "../google-40-crates/nk-ntabi" }
+nk-apiset = { path = "../google-40-crates/nk-apiset" }
+nk-security = { path = "../google-40-crates/nk-security" }
+nk-fsrtl = { path = "../google-40-crates/nk-fsrtl" }
+nk-nls = { path = "../google-40-crates/nk-nls" }
+nk-pdb = { path = "../google-40-crates/nk-pdb" }
+nk-power = { path = "../google-40-crates/nk-power" }
+nk-tracing = { path = "../google-40-crates/nk-tracing" }
+nkcon = { path = "../google-40-crates/nkcon" }
+nkgui = { path = "../google-40-crates/nkgui" }
+libc = "0.2"
+
+# Existing creature NK crates (jgarzik/nk @d629c20, MIT, vendored in
+# third_party/) answering the seams where the Google boxes are
+# hole-blocked. Renamed rt-* so both sides link in one seat:
+# Google crates are v0.1.0, vendored NK crates are v0.11.0.
+rt-nk-object = { package = "nk-object", path = "../third_party/nk-object" }
+rt-nk-registry = { package = "nk-registry", path = "../third_party/nk-registry" }
+rt-nk-alpc = { package = "nk-alpc", path = "../third_party/nk-alpc" }
+rt-nk-executive = { package = "nk-executive", path = "../third_party/nk-executive" }
+rt-nk-process = { package = "nk-process", path = "../third_party/nk-process" }
+rt-nk-memory = { package = "nk-memory", path = "../third_party/nk-memory" }
+rt-nk-io = { package = "nk-io", path = "../third_party/nk-io" }
+rt-nk-rtl = { package = "nk-rtl", path = "../third_party/nk-rtl" }
+rt-nk-ntabi = { package = "nk-ntabi", path = "../third_party/nk-ntabi" }
+
+orakernel = { path = "..", default-features = false }

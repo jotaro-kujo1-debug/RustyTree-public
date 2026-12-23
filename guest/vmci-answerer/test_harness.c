@@ -1,0 +1,1528 @@
+/* test_harness.c — Linux harness for the portable core.
+ * Feeds frames through seat_serve over in-memory buffers with a
+ * fake registry map (same shape as vmci-seat roundtrip.rs fake
+ * guest: "LXDirect\Version" -> "10.0.19045"). This proves framing
+ * and dispatch only; it is not a Windows or VMCI proof. */
+#include "seat_core.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int failures = 0;
+#define CHECK(cond, name) do { \
+    if (cond) { printf("PASS %s\n", name); } \
+    else { printf("FAIL %s\n", name); failures++; } \
+} while (0)
+
+/* ---- fake registry: static hits + writable store for set ---- */
+struct fake_reg_store { int calls; enum seat_hive hive;
+    char subkey[128]; char value[64]; uint32_t type;
+    uint8_t data[256]; size_t data_len; };
+static int32_t fake_reg_set(void *ctx, enum seat_hive hive,
+                            const char *subkey, const char *value_name,
+                            uint32_t type, const uint8_t *data,
+                            size_t data_len)
+{
+    struct fake_reg_store *f = ctx;
+    f->calls++; f->hive = hive; f->type = type;
+    snprintf(f->subkey, sizeof(f->subkey), "%s", subkey);
+    snprintf(f->value, sizeof(f->value), "%s", value_name);
+    if (data_len > sizeof(f->data)) return STATUS_BUFFER_TOO_SMALL;
+    memcpy(f->data, data, data_len);
+    f->data_len = data_len;
+    return STATUS_OK;
+}
+static int32_t fake_reg(void *ctx, enum seat_hive hive,
+                        const char *subkey, const char *value_name,
+                        uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    (void)ctx;
+    *out_len = 0;
+    if (hive == SEAT_HIVE_HKLM && strcmp(subkey, "LXDirect") == 0 &&
+        strcmp(value_name, "Version") == 0) {
+        const char *v = "10.0.19045";
+        size_t n = strlen(v);
+        if (n > out_cap) return STATUS_BUFFER_TOO_SMALL;
+        memcpy(out, v, n);
+        *out_len = n;
+        return STATUS_OK;
+    }
+    if (hive == SEAT_HIVE_HKCU &&
+        strcmp(subkey, "Software\\RustyTree") == 0 &&
+        strcmp(value_name, "Seat") == 0) {
+        const char *v = "vmci";
+        memcpy(out, v, 4);
+        *out_len = 4;
+        return STATUS_OK;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+/* ---- fake registry enumeration (service 80): in-memory tree.
+ * HKCU\Software\RustyTree: subkeys SeatProof, Doorbell;
+ * values ""=SZ "root", Seat=SZ "vmci", Count=DWORD 7 (string
+ * data verbatim incl. NUL, as stored). HKLM\LXDirect: value
+ * Version. HKCU root: subkey Software. Else not-found. ---- */
+struct fake_reg_enum { int calls; };
+static int32_t fake_reg_enum(void *ctx, enum seat_hive hive,
+                             const char *subkey, uint32_t kind,
+                             uint32_t index, char *name,
+                             size_t name_cap, size_t *name_len,
+                             uint32_t *type, uint8_t *data,
+                             size_t data_cap, size_t *data_len)
+{
+    static const char *rt_sub[] = { "SeatProof", "Doorbell" };
+    static const struct { const char *name; uint32_t type;
+                          const char *data; size_t len; } rt_val[] = {
+        { "", SEAT_REG_SZ, "root", 5 },
+        { "Seat", SEAT_REG_SZ, "vmci", 5 },
+        { "Count", SEAT_REG_DWORD, "\7\0\0\0", 4 },
+    };
+    struct fake_reg_enum *f = ctx;
+    f->calls++;
+    *name_len = 0; *data_len = 0; *type = 0;
+    if (hive == SEAT_HIVE_HKCU &&
+        strcmp(subkey, "Software\\RustyTree") == 0) {
+        if (kind == SEAT_REG_ENUM_SUBKEYS) {
+            if (index >= 2) return STATUS_NO_MORE_ENTRIES;
+            if (strlen(rt_sub[index]) > name_cap)
+                return STATUS_BUFFER_TOO_SMALL;
+            memcpy(name, rt_sub[index], strlen(rt_sub[index]));
+            *name_len = strlen(rt_sub[index]);
+            return STATUS_OK;
+        }
+        if (index >= 3) return STATUS_NO_MORE_ENTRIES;
+        if (strlen(rt_val[index].name) > name_cap ||
+            rt_val[index].len > data_cap)
+            return STATUS_BUFFER_TOO_SMALL;
+        memcpy(name, rt_val[index].name, strlen(rt_val[index].name));
+        *name_len = strlen(rt_val[index].name);
+        *type = rt_val[index].type;
+        memcpy(data, rt_val[index].data, rt_val[index].len);
+        *data_len = rt_val[index].len;
+        return STATUS_OK;
+    }
+    if (hive == SEAT_HIVE_HKLM && strcmp(subkey, "LXDirect") == 0) {
+        if (kind == SEAT_REG_ENUM_SUBKEYS || index >= 1)
+            return STATUS_NO_MORE_ENTRIES;
+        if (7 > name_cap || 11 > data_cap)
+            return STATUS_BUFFER_TOO_SMALL;
+        memcpy(name, "Version", 7); *name_len = 7;
+        *type = SEAT_REG_SZ;
+        memcpy(data, "10.0.19045", 11); *data_len = 11;
+        return STATUS_OK;
+    }
+    if (hive == SEAT_HIVE_HKCU && subkey[0] == '\0') {
+        if (kind == SEAT_REG_ENUM_VALUES || index >= 1)
+            return STATUS_NO_MORE_ENTRIES;
+        memcpy(name, "Software", 8); *name_len = 8;
+        return STATUS_OK;
+    }
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+/* ---- fake window lister: ctx int mode 0=hit 1=empty 2=oversize ---- */
+static int32_t fake_win_list(void *ctx, uint8_t *out, size_t out_cap,
+                             size_t *out_len)
+{
+    int mode = *(int *)ctx;
+    static const char lines[] =
+        "12345\t4242\tNotepad\n67890\t4242\tExplorer\n";
+    *out_len = 0;
+    if (mode == 1)
+        return STATUS_OK; /* empty desktop: ok, no data */
+    if (mode == 2)
+        return STATUS_BUFFER_TOO_SMALL; /* list exceeds frame cap */
+    if (sizeof(lines) - 1 > out_cap)
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(out, lines, sizeof(lines) - 1);
+    *out_len = sizeof(lines) - 1;
+    return STATUS_OK;
+}
+
+/* ---- fake surface lister: same modes as fake_win_list ---- */
+static int32_t fake_surface_list(void *ctx, uint8_t *out, size_t out_cap,
+                                 size_t *out_len)
+{
+    int mode = *(int *)ctx;
+    static const char lines[] =
+        "12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n"
+        "67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n";
+    *out_len = 0;
+    if (mode == 1)
+        return STATUS_OK;
+    if (mode == 2)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (sizeof(lines) - 1 > out_cap)
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(out, lines, sizeof(lines) - 1);
+    *out_len = sizeof(lines) - 1;
+    return STATUS_OK;
+}
+
+/* ---- fake spawner: ctx mode 0=hit 1=error; counts calls,
+ * records last cmdline ---- */
+struct fake_spawn { int mode; int calls; char last[256]; };
+static int32_t fake_spawn(void *ctx, char *cmdline,
+                          uint8_t *out, size_t out_cap,
+                          size_t *out_len)
+{
+    struct fake_spawn *f = ctx;
+    f->calls++;
+    snprintf(f->last, sizeof(f->last), "%s", cmdline);
+    *out_len = 0;
+    if (f->mode == 1)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (out_cap < 4) return STATUS_BUFFER_TOO_SMALL;
+    memcpy(out, "4242", 4);
+    *out_len = 4;
+    return STATUS_OK;
+}
+
+
+/* ---- fake named events: retained manual-reset table ---- */
+struct fake_events { char name[4][64]; int signaled[4]; int count; int calls; };
+static int32_t fake_event(void *ctx, int signal, const char *name)
+{
+    struct fake_events *e = ctx;
+    int i;
+    e->calls++;
+    for (i = 0; i < e->count; i++)
+        if (strcmp(e->name[i], name) == 0)
+            break;
+    if (i == e->count) {
+        if (e->count >= 4) return STATUS_BUFFER_TOO_SMALL;
+        snprintf(e->name[i], sizeof(e->name[i]), "%s", name);
+        e->signaled[i] = 0;
+        e->count++;
+    }
+    if (signal) {
+        e->signaled[i] = 1;
+        return STATUS_OK;
+    }
+    return e->signaled[i] ? STATUS_OK : STATUS_WAIT_TIMEOUT;
+}
+
+
+static size_t build_frame(uint8_t *dst, uint32_t service,
+                          const void *payload, size_t len);
+/* ---- fake NTFS manager: one in-memory file + dir listing ---- */
+struct fake_file_store { int calls; uint8_t data[256]; size_t len; };
+static int32_t fake_file(void *ctx, const struct seat_file_op *op,
+                         uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    struct fake_file_store *f = ctx;
+    f->calls++;
+    *out_len = 0;
+    switch (op->kind) {
+    case SEAT_FILE_LIST: {
+        static const char lines[] = "SeatProof.txt\t11\t0\nDocs\t0\t1\n";
+        if (sizeof(lines) - 1 > out_cap) return STATUS_BUFFER_TOO_SMALL;
+        memcpy(out, lines, sizeof(lines) - 1);
+        *out_len = sizeof(lines) - 1;
+        return STATUS_OK;
+    }
+    case SEAT_FILE_STAT:
+        if (out_cap < 24) return STATUS_BUFFER_TOO_SMALL;
+        memset(out, 0, 24);
+        out[0] = (uint8_t)f->len;
+        *out_len = 24;
+        return STATUS_OK;
+    case SEAT_FILE_READ: {
+        size_t avail = op->offset < f->len ? f->len - (size_t)op->offset : 0;
+        size_t n = avail < op->length ? avail : op->length;
+        if (n > out_cap) n = out_cap;
+        memcpy(out, f->data + op->offset, n);
+        *out_len = n;
+        return STATUS_OK;
+    }
+    case SEAT_FILE_WRITE:
+        if ((op->flags & SEAT_FILE_FLAG_CREATE) && op->offset == 0)
+            f->len = 0;
+        if (op->offset + op->data_len > sizeof(f->data))
+            return STATUS_BUFFER_TOO_SMALL;
+        memcpy(f->data + op->offset, op->data, op->data_len);
+        if (op->offset + op->data_len > f->len)
+            f->len = op->offset + op->data_len;
+        memset(out, 0, 4);
+        out[0] = (uint8_t)op->data_len;
+        *out_len = 4;
+        return STATUS_OK;
+    default:
+        return STATUS_NOT_IMPLEMENTED;
+    }
+}
+static size_t build_file_rw(uint8_t *dst, uint32_t service,
+                            uint64_t offset, uint32_t word,
+                            const char *path, const void *data,
+                            size_t data_len)
+{
+    uint8_t pl[1024];
+    size_t plen = strlen(path), i;
+    uint32_t f[4] = { (uint32_t)offset, (uint32_t)(offset >> 32),
+                      word, (uint32_t)plen };
+    for (i = 0; i < 4; i++) {
+        pl[i*4] = f[i] & 0xff; pl[i*4+1] = (f[i] >> 8) & 0xff;
+        pl[i*4+2] = (f[i] >> 16) & 0xff; pl[i*4+3] = (f[i] >> 24) & 0xff;
+    }
+    memcpy(pl + 16, path, plen);
+    if (data_len) memcpy(pl + 16 + plen, data, data_len);
+    return build_frame(dst, service, pl, 16 + plen + data_len);
+}
+
+/* ---- in-memory stream ---- */
+struct mem {
+    const uint8_t *in; size_t in_len, in_pos;
+    uint8_t out[SEAT_MAX_FRAME + 64]; size_t out_len;
+};
+static int mem_read(void *ctx, uint8_t *buf, size_t len)
+{
+    struct mem *m = ctx;
+    size_t avail = m->in_len - m->in_pos;
+    if (avail == 0) return 0;
+    if (len > avail) len = avail;
+    /* Feed one byte at a time sometimes: framing must not assume
+     * whole-frame reads. */
+    if (len > 3) len = 3;
+    memcpy(buf, m->in + m->in_pos, len);
+    m->in_pos += len;
+    return (int)len;
+}
+static int mem_write(void *ctx, const uint8_t *buf, size_t len)
+{
+    struct mem *m = ctx;
+    if (m->out_len + len > sizeof(m->out)) return -1;
+    memcpy(m->out + m->out_len, buf, len);
+    m->out_len += len;
+    return 0;
+}
+
+static size_t build_frame(uint8_t *dst, uint32_t service,
+                          const void *payload, size_t len)
+{
+    dst[0] = service & 0xff; dst[1] = (service >> 8) & 0xff;
+    dst[2] = (service >> 16) & 0xff; dst[3] = (service >> 24) & 0xff;
+    dst[4] = len & 0xff; dst[5] = (len >> 8) & 0xff;
+    dst[6] = (len >> 16) & 0xff; dst[7] = (len >> 24) & 0xff;
+    memcpy(dst + 8, payload, len);
+    return 8 + len;
+}
+
+/* ---- fake input injector: records last event ---- */
+struct fake_input { int calls; struct seat_input_event last; };
+static int32_t fake_input(void *ctx, const struct seat_input_event *ev,
+                          uint32_t *injected)
+{
+    struct fake_input *f = ctx;
+    f->calls++;
+    f->last = *ev;
+    *injected = ev->kind == SEAT_INPUT_MOUSE_BUTTON ||
+                        ev->kind == SEAT_INPUT_MOUSE_WHEEL ? 2 : 1;
+    return STATUS_OK;
+}
+static size_t build_input(uint8_t *dst, uint32_t version, uint64_t hwnd,
+                          uint32_t kind, int32_t x, int32_t y,
+                          uint32_t code, uint32_t flags)
+{
+    uint8_t pl[SEAT_INPUT_SIZE];
+    uint32_t f[8] = { version, (uint32_t)hwnd, (uint32_t)(hwnd >> 32),
+                      kind, (uint32_t)x, (uint32_t)y, code, flags };
+    int i;
+    for (i = 0; i < 8; i++) {
+        pl[i*4] = f[i] & 0xff; pl[i*4+1] = (f[i] >> 8) & 0xff;
+        pl[i*4+2] = (f[i] >> 16) & 0xff; pl[i*4+3] = (f[i] >> 24) & 0xff;
+    }
+    return build_frame(dst, SVC_INPUT, pl, sizeof(pl));
+}
+
+/* ---- fake window-state layer: one stateful window ---- */
+struct fake_state { int calls; struct seat_state_req last;
+                    struct seat_window_state ws; };
+static int32_t fake_state(void *ctx, const struct seat_state_req *req,
+                          struct seat_window_state *ws)
+{
+    struct fake_state *f = ctx;
+    f->calls++; f->last = *req;
+    if (req->hwnd != 12345)
+        return (int32_t)0xC0000008u; /* STATUS_INVALID_HANDLE */
+    switch (req->op) {
+    case SEAT_STATE_MOVE_RESIZE:
+        f->ws.x = req->x; f->ws.y = req->y;
+        f->ws.w = req->w; f->ws.h = req->h;
+        f->ws.flags &= ~SEAT_STATE_FLAG_MINIMIZED;
+        break;
+    case SEAT_STATE_MINIMIZE:
+        f->ws.flags |= SEAT_STATE_FLAG_MINIMIZED;
+        f->ws.flags &= ~SEAT_STATE_FLAG_MAXIMIZED;
+        break;
+    case SEAT_STATE_MAXIMIZE:
+        f->ws.flags |= SEAT_STATE_FLAG_MAXIMIZED;
+        f->ws.flags &= ~SEAT_STATE_FLAG_MINIMIZED;
+        break;
+    case SEAT_STATE_RESTORE:
+        f->ws.flags &= ~(SEAT_STATE_FLAG_MINIMIZED |
+                         SEAT_STATE_FLAG_MAXIMIZED);
+        break;
+    case SEAT_STATE_CLOSE:
+        *ws = f->ws;
+        ws->flags |= SEAT_STATE_FLAG_CLOSING;
+        return STATUS_OK;
+    default: break; /* query: no change */
+    }
+    *ws = f->ws;
+    return STATUS_OK;
+}
+static size_t build_state(uint8_t *dst, uint32_t version, uint64_t hwnd,
+                          uint32_t op, int32_t x, int32_t y,
+                          int32_t w, int32_t h, uint32_t flags)
+{
+    uint8_t pl[SEAT_STATE_REQ_SIZE];
+    uint32_t f[9] = { version, (uint32_t)hwnd, (uint32_t)(hwnd >> 32),
+                      op, (uint32_t)x, (uint32_t)y, (uint32_t)w,
+                      (uint32_t)h, flags };
+    int i;
+    for (i = 0; i < 9; i++) {
+        pl[i*4] = f[i] & 0xff; pl[i*4+1] = (f[i] >> 8) & 0xff;
+        pl[i*4+2] = (f[i] >> 16) & 0xff; pl[i*4+3] = (f[i] >> 24) & 0xff;
+    }
+    return build_frame(dst, SVC_WINDOW_STATE, pl, sizeof(pl));
+}
+
+static size_t build_reg_enum(uint8_t *dst, uint32_t version,
+                             uint32_t kind, uint32_t start,
+                             uint32_t max_count, uint32_t reserved,
+                             const char *path)
+{
+    uint8_t pl[24 + 128];
+    size_t path_len = strlen(path);
+    uint32_t f[6] = { version, kind, start, max_count, reserved,
+                      (uint32_t)path_len };
+    int i;
+    for (i = 0; i < 6; i++) {
+        pl[i*4] = f[i] & 0xff; pl[i*4+1] = (f[i] >> 8) & 0xff;
+        pl[i*4+2] = (f[i] >> 16) & 0xff; pl[i*4+3] = (f[i] >> 24) & 0xff;
+    }
+    memcpy(pl + 24, path, path_len);
+    return build_frame(dst, SVC_REG_ENUM, pl, 24 + path_len);
+}
+
+static uint32_t resp_service(const struct mem *m)
+{
+    return m->out[0] | (m->out[1] << 8) | (m->out[2] << 16) |
+           ((uint32_t)m->out[3] << 24);
+}
+static int32_t resp_status(const struct mem *m)
+{
+    return (int32_t)(m->out[8] | (m->out[9] << 8) | (m->out[10] << 16) |
+                     ((uint32_t)m->out[11] << 24));
+}
+/* Response data u32 LE at field idx (data starts at out+12). */
+static uint32_t resp_u32(const struct mem *m, int idx)
+{
+    const uint8_t *p = m->out + 12 + idx * 4;
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static size_t build_doorbell(uint8_t *dst, uint32_t version,
+                             uint32_t since_seq, const char *name)
+{
+    uint8_t pl[12 + 64];
+    size_t name_len = strlen(name);
+    uint32_t f[3] = { version, since_seq, (uint32_t)name_len };
+    int i;
+    for (i = 0; i < 3; i++) {
+        pl[i*4] = f[i] & 0xff; pl[i*4+1] = (f[i] >> 8) & 0xff;
+        pl[i*4+2] = (f[i] >> 16) & 0xff; pl[i*4+3] = (f[i] >> 24) & 0xff;
+    }
+    memcpy(pl + 12, name, name_len);
+    return build_frame(dst, SVC_DOORBELL, pl, 12 + name_len);
+}
+
+int main(void)
+{
+    uint8_t in[4096];
+    struct mem m;
+    size_t n;
+    int rc;
+    int win_mode = 0;
+    struct fake_spawn spawner = { 0, 0, "" };
+    struct fake_events events = { {{0}}, {0}, 0, 0 };
+    struct fake_input input_rec = { 0, { 0, 0, 0, 0, 0, 0 } };
+    struct fake_reg_store reg_store = { 0 };
+    struct fake_reg_enum enum_rec = { 0 };
+    struct fake_file_store file_store = { 0 };
+    struct fake_state state_rec = { 0, { 0, 0, 0, 0, 0, 0 },
+        { 12345, SEAT_STATE_FLAG_VISIBLE | SEAT_STATE_FLAG_FOREGROUND,
+          10, 20, 800, 600, 4242 } };
+
+    /* ping echo + registry hit + registry miss + unknown, one
+     * connection, four frames back to back. */
+    n = 0;
+    n += build_frame(in + n, SVC_SEAT_PING, "rt-seat", 7);
+    n += build_frame(in + n, SVC_REG_QUERY, "LXDirect\\Version", 16);
+    n += build_frame(in + n, SVC_REG_QUERY, "LXDirect\\Nope", 13);
+    n += build_frame(in + n, 999, "x", 1);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0, "serve clean EOF rc=0");
+    /* frame1: 8 hdr + 4 status + 7 echo = 19 */
+    CHECK(m.out_len >= 19 && resp_service(&m) == SVC_SEAT_PING &&
+          resp_status(&m) == STATUS_OK &&
+          memcmp(m.out + 12, "rt-seat", 7) == 0, "ping 70 echo");
+    /* frame2 at 19: status ok, data 10.0.19045 (10 bytes) */
+    CHECK(m.out_len >= 19 + 22 &&
+          memcmp(m.out + 19 + 12, "10.0.19045", 10) == 0,
+          "reg query hit LXDirect\\Version");
+    /* frame3 at 41: miss status, no data */
+    {
+        struct mem t; memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 41, m.out_len - 41);
+        t.out_len = m.out_len - 41;
+        CHECK(resp_service(&t) == SVC_REG_QUERY &&
+              resp_status(&t) == STATUS_OBJECT_NAME_NOT_FOUND,
+              "reg query miss OBJECT_NAME_NOT_FOUND");
+        /* frame4 at 41+12=53: unknown fail-closed */
+        memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 53, m.out_len - 53);
+        t.out_len = m.out_len - 53;
+        CHECK(resp_service(&t) == 999 &&
+              resp_status(&t) == STATUS_NOT_IMPLEMENTED,
+              "unknown service 999 NOT_IMPLEMENTED");
+        CHECK(m.out_len == 53 + 12, "exact response byte count");
+    }
+
+    /* HKCU prefix parse */
+    n = build_frame(in, SVC_REG_QUERY, "HKCU\\Software\\RustyTree\\Seat",
+                    strlen("HKCU\\Software\\RustyTree\\Seat"));
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          memcmp(m.out + 12, "vmci", 4) == 0, "HKCU prefix parse");
+
+    /* malformed registry payload: no backslash */
+    n = build_frame(in, SVC_REG_QUERY, "NoBackslash", 11);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER,
+          "reg payload no backslash INVALID_PARAMETER");
+
+    /* oversize header: rejected, no response bytes */
+    in[0] = 1; in[1] = in[2] = in[3] = 0;
+    {
+        uint32_t big = SEAT_MAX_FRAME + 1;
+        in[4] = big & 0xff; in[5] = (big >> 8) & 0xff;
+        in[6] = (big >> 16) & 0xff; in[7] = (big >> 24) & 0xff;
+    }
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = 8;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == -1 && m.out_len == 0, "oversize header reject, no reply");
+
+    /* truncated frame: header promises 10, body 3, then EOF */
+    n = build_frame(in, SVC_SEAT_PING, "abc", 3);
+    in[4] = 10;
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == -1 && m.out_len == 0, "truncated frame fail-closed");
+
+    /* window list hit: hwnd<TAB>pid<TAB>title lines */
+    win_mode = 0;
+    n = build_frame(in, SVC_WINDOW_LIST, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    {
+        static const char want[] =
+            "12345\t4242\tNotepad\n67890\t4242\tExplorer\n";
+        CHECK(rc == 0 && resp_service(&m) == SVC_WINDOW_LIST &&
+              resp_status(&m) == STATUS_OK &&
+              m.out_len == 12 + sizeof(want) - 1 &&
+              memcmp(m.out + 12, want, sizeof(want) - 1) == 0,
+              "window list 71 hit lines");
+    }
+
+    /* window list empty: STATUS_OK, zero data bytes */
+    win_mode = 1;
+    n = build_frame(in, SVC_WINDOW_LIST, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK && m.out_len == 12,
+          "window list 71 empty ok");
+
+    /* window list oversize: fail closed BUFFER_TOO_SMALL, no data
+     * (never a truncated list) */
+    win_mode = 2;
+    n = build_frame(in, SVC_WINDOW_LIST, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_BUFFER_TOO_SMALL &&
+          m.out_len == 12,
+          "window list 71 oversize BUFFER_TOO_SMALL no partial");
+
+    /* window list with payload: malformed, fail closed */
+    win_mode = 0;
+    n = build_frame(in, SVC_WINDOW_LIST, "x", 1);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER,
+          "window list 71 payload INVALID_PARAMETER");
+
+    /* create-process hit: pid text back, cmdline exact */
+    spawner.mode = 0; spawner.calls = 0;
+    n = build_frame(in, SVC_CREATE_PROCESS, "notepad.exe C:\\x.txt",
+                    strlen("notepad.exe C:\\x.txt"));
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_service(&m) == SVC_CREATE_PROCESS &&
+          resp_status(&m) == STATUS_OK && m.out_len == 12 + 4 &&
+          memcmp(m.out + 12, "4242", 4) == 0 &&
+          spawner.calls == 1 &&
+          strcmp(spawner.last, "notepad.exe C:\\x.txt") == 0,
+          "create-process 5 hit pid text");
+
+    /* create-process empty payload: fail closed, spawner untouched */
+    spawner.calls = 0;
+    n = build_frame(in, SVC_CREATE_PROCESS, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          spawner.calls == 0,
+          "create-process 5 empty INVALID_PARAMETER no spawn");
+
+    /* create-process embedded NUL: fail closed, spawner untouched */
+    spawner.calls = 0;
+    n = build_frame(in, SVC_CREATE_PROCESS, "cmd.exe\0evil", 12);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          spawner.calls == 0,
+          "create-process 5 NUL INVALID_PARAMETER no spawn");
+
+    /* create-process oversize cmdline: direct dispatch (frame cap
+     * allows it, cmdline cap does not), spawner untouched */
+    {
+        static uint8_t big[SEAT_MAX_CMDLINE + 1];
+        uint8_t out[64]; size_t out_len = 0; int32_t st;
+        memset(big, 'a', sizeof(big));
+        spawner.calls = 0;
+        st = seat_dispatch(SVC_CREATE_PROCESS, big, sizeof(big),
+                           fake_reg, NULL, fake_reg_set, &reg_store, fake_win_list, &win_mode,
+                           fake_surface_list, &win_mode,
+                           fake_event, &events, fake_spawn, &spawner,
+                           fake_input, &input_rec, fake_file, &file_store,
+                           fake_state, &state_rec, fake_reg_enum, &enum_rec, out, sizeof(out), &out_len);
+        CHECK(st == STATUS_INVALID_PARAMETER && spawner.calls == 0,
+              "create-process 5 oversize INVALID_PARAMETER no spawn");
+    }
+
+    /* create-process spawner error: status through, no pid text */
+    spawner.mode = 1; spawner.calls = 0;
+    n = build_frame(in, SVC_CREATE_PROCESS, "nope.exe", 8);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_OBJECT_NAME_NOT_FOUND &&
+          m.out_len == 12 && spawner.calls == 1,
+          "create-process 5 error status no pid");
+
+
+    /* gpu adapter identity: version 1 -> 168-byte GTX 1060/avgpu */
+    {
+        uint8_t ver[4] = { 1, 0, 0, 0 };
+        n = build_frame(in, SVC_GPU_QUERY_ADAPTER, ver, 4);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        /* data at m.out+12: vendor, device, ..., vram at +32 */
+        CHECK(rc == 0 && resp_service(&m) == SVC_GPU_QUERY_ADAPTER &&
+              resp_status(&m) == STATUS_OK &&
+              m.out_len == 12 + SEAT_ADAPTER_SIZE &&
+              m.out[12] == 0xDE && m.out[13] == 0x10 &&
+              m.out[16] == 0x02 && m.out[17] == 0x1C &&
+              memcmp(m.out + 12 + 40, "NVIDIA GeForce GTX 1060", 23) == 0 &&
+              memcmp(m.out + 12 + 104, "avgpu_umd.dll", 13) == 0,
+              "gpu adapter 30 GTX 1060 avgpu identity");
+    }
+
+    /* gpu adapter bad version: fail closed */
+    {
+        uint8_t ver[4] = { 99, 0, 0, 0 };
+        n = build_frame(in, SVC_GPU_QUERY_ADAPTER, ver, 4);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+              m.out_len == 12,
+              "gpu adapter 30 bad version INVALID_PARAMETER");
+    }
+
+    /* gpu adapter empty payload: fail closed */
+    n = build_frame(in, SVC_GPU_QUERY_ADAPTER, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          m.out_len == 12,
+          "gpu adapter 30 empty INVALID_PARAMETER");
+
+    /* gpu adapter caps 76: identity + every cap unknown */
+    {
+        uint8_t req[8] = { 1, 0, 0, 0, 15, 0, 0, 0 };
+        n = build_frame(in, SVC_GPU_ADAPTER_CAPS, req, 8);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        /* data at m.out+12: vendor +8, device +12, vram +24,
+         * known mask +40, unknown mask +44, caps values +48.. */
+        CHECK(rc == 0 && resp_service(&m) == SVC_GPU_ADAPTER_CAPS &&
+              resp_status(&m) == STATUS_OK &&
+              m.out_len == 12 + SEAT_GPU_CAPS_RESP_SIZE &&
+              m.out[12 + 8] == 0xDE && m.out[12 + 9] == 0x10 &&
+              m.out[12 + 12] == 0x02 && m.out[12 + 13] == 0x1C &&
+              m.out[12 + 24] == 0x00 && m.out[12 + 25] == 0x0C &&
+              m.out[12 + 40] == 0 && m.out[12 + 44] == 15 &&
+              m.out[12 + 48] == 0 && m.out[12 + 52] == 0 &&
+              m.out[12 + 56] == 0 && m.out[12 + 60] == 0 &&
+              memcmp(m.out + 12 + 72, "NVIDIA GeForce GTX 1060", 23) == 0 &&
+              memcmp(m.out + 12 + 136, "avgpu_umd.dll", 13) == 0,
+              "gpu adapter caps 76 identity caps unknown");
+    }
+
+    /* gpu adapter caps 76 bad version/mask/length: fail closed */
+    {
+        static const uint8_t bad[3][8] = {
+            { 99, 0, 0, 0, 15, 0, 0, 0 },
+            { 1, 0, 0, 0, 0, 0, 0, 0 },
+            { 1, 0, 0, 0, 16, 0, 0, 0 },
+        };
+        static const uint8_t short_req[4] = { 1, 0, 0, 0 };
+        int i, ok = 1;
+        for (i = 0; i < 3; i++) {
+            n = build_frame(in, SVC_GPU_ADAPTER_CAPS, bad[i], 8);
+            memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+            rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                           fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+            if (!(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+                  m.out_len == 12))
+                ok = 0;
+        }
+        n = build_frame(in, SVC_GPU_ADAPTER_CAPS, short_req, 4);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(ok && rc == 0 &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER && m.out_len == 12,
+              "gpu adapter caps 76 bad version/mask/length INVALID_PARAMETER");
+    }
+
+    /* gpu submit 77: NOP+CLEAR+DRAW dummy-executed honest */
+    {
+        static const uint32_t req_words[] = {
+            1, 1, 42, 3, 64, 0,                 /* header */
+            1, 0,                               /* NOP */
+            2, 16, 0xFF000000u, 1000, 0, 0,     /* CLEAR */
+            3, 24, 3, 1, 0, 0, 4, 0,            /* DRAW */
+        };
+        uint8_t req[sizeof(req_words)];
+        size_t k;
+        for (k = 0; k < sizeof(req_words) / 4; k++) {
+            req[k * 4] = (uint8_t)(req_words[k] & 0xff);
+            req[k * 4 + 1] = (uint8_t)((req_words[k] >> 8) & 0xff);
+            req[k * 4 + 2] = (uint8_t)((req_words[k] >> 16) & 0xff);
+            req[k * 4 + 3] = (uint8_t)((req_words[k] >> 24) & 0xff);
+        }
+        n = build_frame(in, SVC_GPU_SUBMIT, req, sizeof(req));
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        /* data at m.out+12: submit +8, queue +12, validated +16,
+         * executed +20, flags +24, bytes +28 */
+        CHECK(rc == 0 && resp_service(&m) == SVC_GPU_SUBMIT &&
+              resp_status(&m) == STATUS_OK &&
+              m.out_len == 12 + SEAT_GPU_SUBMIT_RESP_SIZE &&
+              resp_u32(&m, 2) == 42 && resp_u32(&m, 3) == 1 &&
+              resp_u32(&m, 4) == 3 && resp_u32(&m, 5) == 3 &&
+              resp_u32(&m, 6) == (SEAT_GPU_SUBMIT_VALIDATED |
+                                   SEAT_GPU_SUBMIT_EXECUTED |
+                                   SEAT_GPU_SUBMIT_DUMMY_EXECUTED) &&
+              resp_u32(&m, 7) == 64,
+              "gpu submit 77 validated dummy-executed 3");
+    }
+
+    /* gpu submit 77 bad opcode/draw/count: fail closed */
+    {
+        static const uint32_t bad_op[] = { 1, 1, 42, 1, 8, 0, 99, 0 };
+        static const uint32_t bad_draw[] = {
+            1, 1, 42, 1, 32, 0, 3, 24, 0, 1, 0, 0, 4, 0 };
+        static const uint32_t bad_count[] = { 1, 1, 42, 2, 8, 0, 1, 0 };
+        const uint32_t *bads[3] = { bad_op, bad_draw, bad_count };
+        size_t lens[3] = { sizeof(bad_op), sizeof(bad_draw),
+                           sizeof(bad_count) };
+        int i, ok = 1;
+        for (i = 0; i < 3; i++) {
+            uint8_t req[64];
+            size_t k;
+            for (k = 0; k < lens[i] / 4; k++) {
+                req[k * 4] = (uint8_t)(bads[i][k] & 0xff);
+                req[k * 4 + 1] = (uint8_t)((bads[i][k] >> 8) & 0xff);
+                req[k * 4 + 2] = (uint8_t)((bads[i][k] >> 16) & 0xff);
+                req[k * 4 + 3] = (uint8_t)((bads[i][k] >> 24) & 0xff);
+            }
+            n = build_frame(in, SVC_GPU_SUBMIT, req, lens[i]);
+            memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+            rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                           fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                       fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+            if (!(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+                  m.out_len == 12))
+                ok = 0;
+        }
+        CHECK(ok, "gpu submit 77 bad opcode/draw/count INVALID_PARAMETER");
+    }
+
+    /* gpu present 78: dummy frame recorded, count bumps */
+    {
+        static const uint32_t req1_words[] = {
+            1, 7, 64, 64, 1, 0xb7c903a8u, 0, 0 };
+        static const uint32_t req2_words[] = {
+            1, 8, 1920, 1080, 1, 0x12345678u, 0, 0 };
+        uint8_t req[32];
+        size_t k;
+        uint32_t count1;
+        for (k = 0; k < 8; k++) {
+            req[k * 4] = (uint8_t)(req1_words[k] & 0xff);
+            req[k * 4 + 1] = (uint8_t)((req1_words[k] >> 8) & 0xff);
+            req[k * 4 + 2] = (uint8_t)((req1_words[k] >> 16) & 0xff);
+            req[k * 4 + 3] = (uint8_t)((req1_words[k] >> 24) & 0xff);
+        }
+        n = build_frame(in, SVC_GPU_PRESENT, req, sizeof(req));
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        /* data words: frame 2, w 3, h 4, flags 5, count 6,
+         * checksum 7, format 8, reserved 9 */
+        count1 = resp_u32(&m, 6);
+        CHECK(rc == 0 && resp_service(&m) == SVC_GPU_PRESENT &&
+              resp_status(&m) == STATUS_OK &&
+              m.out_len == 12 + SEAT_GPU_PRESENT_RESP_SIZE &&
+              resp_u32(&m, 2) == 7 && resp_u32(&m, 3) == 64 &&
+              resp_u32(&m, 4) == 64 &&
+              resp_u32(&m, 5) == (SEAT_GPU_PRESENT_VALIDATED |
+                                   SEAT_GPU_PRESENT_PRESENTED |
+                                   SEAT_GPU_PRESENT_DUMMY_PRESENTED) &&
+              count1 >= 1 && resp_u32(&m, 7) == 0xb7c903a8u &&
+              resp_u32(&m, 8) == SEAT_GPU_PRESENT_FORMAT_BGRA8 &&
+              resp_u32(&m, 9) == 0,
+              "gpu present 78 dummy-presented frame recorded");
+        for (k = 0; k < 8; k++) {
+            req[k * 4] = (uint8_t)(req2_words[k] & 0xff);
+            req[k * 4 + 1] = (uint8_t)((req2_words[k] >> 8) & 0xff);
+            req[k * 4 + 2] = (uint8_t)((req2_words[k] >> 16) & 0xff);
+            req[k * 4 + 3] = (uint8_t)((req2_words[k] >> 24) & 0xff);
+        }
+        n = build_frame(in, SVC_GPU_PRESENT, req, sizeof(req));
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 2) == 8 &&
+              resp_u32(&m, 6) == count1 + 1,
+              "gpu present 78 presented_count increments");
+    }
+
+    /* gpu present 78 bad id/dims/format/checksum/flags/length */
+    {
+        static const uint32_t bads[5][8] = {
+            { 1, 0, 64, 64, 1, 0xb7c903a8u, 0, 0 },
+            { 1, 7, 0, 64, 1, 0xb7c903a8u, 0, 0 },
+            { 1, 7, 64, 64, 99, 0xb7c903a8u, 0, 0 },
+            { 1, 7, 64, 64, 1, 0, 0, 0 },
+            { 1, 7, 64, 64, 1, 0xb7c903a8u, 1, 0 },
+        };
+        int i, ok = 1;
+        for (i = 0; i < 5; i++) {
+            uint8_t req[32];
+            size_t k;
+            for (k = 0; k < 8; k++) {
+                req[k * 4] = (uint8_t)(bads[i][k] & 0xff);
+                req[k * 4 + 1] = (uint8_t)((bads[i][k] >> 8) & 0xff);
+                req[k * 4 + 2] = (uint8_t)((bads[i][k] >> 16) & 0xff);
+                req[k * 4 + 3] = (uint8_t)((bads[i][k] >> 24) & 0xff);
+            }
+            n = build_frame(in, SVC_GPU_PRESENT, req, sizeof(req));
+            memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+            rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                           fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                       fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+            if (!(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+                  m.out_len == 12))
+                ok = 0;
+        }
+        n = build_frame(in, SVC_GPU_PRESENT, "x", 1);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(ok && rc == 0 &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER && m.out_len == 12,
+              "gpu present 78 bad id/dims/format/checksum/flags/length INVALID_PARAMETER");
+    }
+
+    /* dxg fence 79: wait unsignaled, signal, wait signaled, regress fails */
+    {
+        static const uint32_t ops[4][8] = {
+            {1,2,42,7,0,0,0,0},{1,1,42,7,0,0,0,0},
+            {1,2,42,7,0,0,0,0},{1,1,42,3,0,0,0,0}};
+        int i, ok=1;
+        for(i=0;i<4;i++){ uint8_t req[32]; size_t k;
+            for(k=0;k<8;k++){req[k*4]=ops[i][k]&0xff;req[k*4+1]=(ops[i][k]>>8)&0xff;req[k*4+2]=(ops[i][k]>>16)&0xff;req[k*4+3]=(ops[i][k]>>24)&0xff;}
+            n=build_frame(in,SVC_DXG_FENCE,req,sizeof(req));
+            memset(&m,0,sizeof(m));m.in=in;m.in_len=n;
+            rc=seat_serve(mem_read,mem_write,&m,fake_reg,NULL,fake_reg_set,&reg_store,fake_win_list,&win_mode,fake_surface_list,&win_mode,fake_event,&events,fake_spawn,&spawner,fake_input,&input_rec,fake_file,&file_store,fake_state,&state_rec,fake_reg_enum,&enum_rec);
+            if(i==0&&!(resp_status(&m)==STATUS_OK&&resp_u32(&m,4)==(SEAT_DXG_FENCE_VALIDATED|SEAT_DXG_FENCE_NTSYNC_SHAPE)&&resp_u32(&m,5)==0))ok=0;
+            if(i==1&&!(resp_status(&m)==STATUS_OK&&resp_u32(&m,5)==7))ok=0;
+            if(i==2&&!(resp_status(&m)==STATUS_OK&&(resp_u32(&m,4)&SEAT_DXG_FENCE_SIGNALED)))ok=0;
+            if(i==3&&resp_status(&m)!=STATUS_INVALID_PARAMETER)ok=0;
+        }
+        CHECK(ok,"dxg fence 79 signal/wait-check monotonic ntsync-shape");
+    }
+    /* surface list hit: geometry/format/shm_id metadata lines */
+    win_mode = 0;
+    n = build_frame(in, SVC_SURFACE_LIST, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    {
+        static const char want[] =
+            "12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n"
+            "67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n";
+        CHECK(rc == 0 && resp_service(&m) == SVC_SURFACE_LIST &&
+              resp_status(&m) == STATUS_OK &&
+              m.out_len == 12 + sizeof(want) - 1 &&
+              memcmp(m.out + 12, want, sizeof(want) - 1) == 0,
+              "surface list 72 hit metadata lines");
+    }
+
+    /* surface list empty + oversize + payload: fail closed like 71 */
+    win_mode = 1;
+    n = build_frame(in, SVC_SURFACE_LIST, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK && m.out_len == 12,
+          "surface list 72 empty ok");
+
+    win_mode = 2;
+    n = build_frame(in, SVC_SURFACE_LIST, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_BUFFER_TOO_SMALL &&
+          m.out_len == 12,
+          "surface list 72 oversize BUFFER_TOO_SMALL no partial");
+
+    win_mode = 0;
+    n = build_frame(in, SVC_SURFACE_LIST, "x", 1);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER,
+          "surface list 72 payload INVALID_PARAMETER");
+
+
+    /* event wait-check before signal: 258 not-yet, normal answer */
+    n = build_frame(in, SVC_EVENT_WAIT_CHECK, "RustyTreeProof", 14);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_service(&m) == SVC_EVENT_WAIT_CHECK &&
+          resp_status(&m) == STATUS_WAIT_TIMEOUT && m.out_len == 12,
+          "event 4 wait-check before signal WAIT_TIMEOUT 258");
+
+    /* event signal then wait-check: both STATUS_OK, no data */
+    n = 0;
+    n += build_frame(in + n, SVC_EVENT_SIGNAL, "RustyTreeProof", 14);
+    n += build_frame(in + n, SVC_EVENT_WAIT_CHECK, "RustyTreeProof", 14);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    {
+        struct mem t; memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 12, m.out_len - 12);
+        t.out_len = m.out_len - 12;
+        CHECK(rc == 0 && resp_service(&m) == SVC_EVENT_SIGNAL &&
+              resp_status(&m) == STATUS_OK &&
+              resp_service(&t) == SVC_EVENT_WAIT_CHECK &&
+              resp_status(&t) == STATUS_OK && m.out_len == 24,
+              "event 3 signal then 4 wait-check signaled");
+    }
+
+    /* event bad names fail closed, event layer untouched */
+    events.calls = 0;
+    n = build_frame(in, SVC_EVENT_SIGNAL, "", 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          events.calls == 0,
+          "event 3 empty name INVALID_PARAMETER no call");
+    n = build_frame(in, SVC_EVENT_WAIT_CHECK, "bad\0name", 8);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          events.calls == 0,
+          "event 4 NUL name INVALID_PARAMETER no call");
+
+
+    /* reg set SZ hit: type/path/value exact, NUL appended by core */
+    {
+        uint8_t pay[128]; size_t pn = 0;
+        const char *path = "HKCU\\Software\\RustyTree\\SeatProof";
+        reg_store.calls = 0;
+        pay[pn++] = 1; pay[pn++] = 0; pay[pn++] = 0; pay[pn++] = 0;
+        pay[pn++] = (uint8_t)strlen(path); pay[pn++] = 0; pay[pn++] = 0; pay[pn++] = 0;
+        memcpy(pay + pn, path, strlen(path)); pn += strlen(path);
+        memcpy(pay + pn, "seat-set", 8); pn += 8;
+        n = build_frame(in, SVC_REG_SET, pay, pn);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_service(&m) == SVC_REG_SET &&
+              resp_status(&m) == STATUS_OK && m.out_len == 12 &&
+              reg_store.calls == 1 && reg_store.hive == SEAT_HIVE_HKCU &&
+              strcmp(reg_store.subkey, "Software\\RustyTree") == 0 &&
+              strcmp(reg_store.value, "SeatProof") == 0 &&
+              reg_store.type == SEAT_REG_SZ &&
+              reg_store.data_len == 9 &&
+              memcmp(reg_store.data, "seat-set", 8) == 0 &&
+              reg_store.data[8] == 0,
+              "reg set 2 SZ hit NUL appended");
+    }
+
+    /* reg set DWORD wrong size + bad type: fail closed, no call */
+    {
+        uint8_t pay[64]; size_t pn = 0;
+        const char *path = "HKCU\\Software\\RustyTree\\Num";
+        reg_store.calls = 0;
+        pay[pn++] = 4; pay[pn++] = 0; pay[pn++] = 0; pay[pn++] = 0;
+        pay[pn++] = (uint8_t)strlen(path); pay[pn++] = 0; pay[pn++] = 0; pay[pn++] = 0;
+        memcpy(pay + pn, path, strlen(path)); pn += strlen(path);
+        pay[pn++] = 1; pay[pn++] = 2; /* DWORD needs 4 */
+        n = build_frame(in, SVC_REG_SET, pay, pn);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+              reg_store.calls == 0,
+              "reg set 2 DWORD bad size INVALID_PARAMETER no call");
+        pay[0] = 99;
+        n = build_frame(in, SVC_REG_SET, pay, pn);
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+              reg_store.calls == 0,
+              "reg set 2 bad type INVALID_PARAMETER no call");
+    }
+
+    /* reg set truncated header: fail closed, no call */
+    reg_store.calls = 0;
+    n = build_frame(in, SVC_REG_SET, "abc", 3);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          reg_store.calls == 0,
+          "reg set 2 truncated INVALID_PARAMETER no call");
+
+
+    /* input mouse button hit: move+down injected count 2 */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 12345, SEAT_INPUT_MOUSE_BUTTON, 100, 200,
+                    0, SEAT_INPUT_FLAG_DOWN);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_service(&m) == SVC_INPUT &&
+          resp_status(&m) == STATUS_OK && m.out_len == 16 &&
+          m.out[12] == 2 && input_rec.calls == 1 &&
+          input_rec.last.hwnd == 12345 && input_rec.last.x == 100 &&
+          input_rec.last.y == 200 && input_rec.last.code == 0,
+          "input 74 mouse button hit count 2");
+
+    /* input key tap down: VK_RETURN 13, count 1 */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_KEY, 0, 0, 13,
+                    SEAT_INPUT_FLAG_DOWN);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK && m.out[12] == 1 &&
+          input_rec.calls == 1 && input_rec.last.code == 13,
+          "input 74 key down hit count 1");
+
+    /* input bad kind/version/flags/button: fail closed, no inject */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, 99, 0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 bad kind INVALID_PARAMETER no inject");
+    n = build_input(in, 99, 0, SEAT_INPUT_MOUSE_MOVE, 1, 2, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 bad version INVALID_PARAMETER no inject");
+    n = build_input(in, 1, 0, SEAT_INPUT_KEY, 0, 0, 13,
+                    SEAT_INPUT_FLAG_DOWN | SEAT_INPUT_FLAG_UP);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 key down+up INVALID_PARAMETER no inject");
+    n = build_input(in, 1, 0, SEAT_INPUT_MOUSE_BUTTON, 0, 0, 7,
+                    SEAT_INPUT_FLAG_DOWN);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 bad button INVALID_PARAMETER no inject");
+
+
+    /* file write chunk -> stat -> read chunk -> list */
+    file_store.calls = 0;
+    n = build_file_rw(in, SVC_FILE_WRITE, 0, SEAT_FILE_FLAG_CREATE,
+                      "C:\\Users\\Public\\SeatProof.txt",
+                      "hello-seat!", 11);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK && m.out[12] == 11 &&
+          file_store.len == 11, "file 23 write chunk written=11");
+    n = build_frame(in, SVC_FILE_STAT, "C:\\Users\\Public\\SeatProof.txt", 29);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK && m.out[12] == 11,
+          "file 21 stat size 11");
+    n = build_file_rw(in, SVC_FILE_READ, 6, 60000,
+                      "C:\\Users\\Public\\SeatProof.txt", NULL, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          memcmp(m.out + 12, "seat!", 5) == 0,
+          "file 22 read chunk offset 6 short EOF");
+    n = build_frame(in, SVC_FILE_LIST, "C:\\Users\\Public", 15);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          memcmp(m.out + 12, "SeatProof.txt\t11\t0\n", 19) == 0,
+          "file 20 list lines");
+    /* traversal / relative / oversize chunk: fail closed, no op */
+    file_store.calls = 0;
+    n = build_frame(in, SVC_FILE_LIST, "C:\\Users\\..\\Windows", 19);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          file_store.calls == 0, "file 20 dotdot INVALID_PARAMETER no op");
+    n = build_file_rw(in, SVC_FILE_READ, 0, 60001,
+                      "C:\\Users\\Public\\SeatProof.txt", NULL, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          file_store.calls == 0, "file 22 chunk>60000 INVALID_PARAMETER no op");
+    n = build_frame(in, SVC_FILE_STAT, "relative\\path.txt", 17);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          file_store.calls == 0, "file 21 relative INVALID_PARAMETER no op");
+
+    /* doorbell 73: baseline -> unchanged -> window change bumps
+     * seq -> event signal folds in. First doorbell poll in this
+     * process, so baseline bit must be set. */
+    win_mode = 0;
+    n = build_doorbell(in, SEAT_DOORBELL_VERSION, 0, "DoorbellProof");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_service(&m) == SVC_DOORBELL &&
+          resp_status(&m) == STATUS_OK && m.out_len == 12 + SEAT_DOORBELL_SIZE &&
+          resp_u32(&m, 0) == 1 &&
+          (resp_u32(&m, 1) & SEAT_DOORBELL_BASELINE) != 0 &&
+          (resp_u32(&m, 1) & SEAT_DOORBELL_CHANGED) != 0 &&
+          resp_u32(&m, 2) == 2 &&
+          resp_u32(&m, 4) == SEAT_DOORBELL_EVENT_NOT_YET,
+          "doorbell 73 baseline seq=1 changed count=2 event not-yet");
+    {
+        uint32_t hash1 = resp_u32(&m, 3);
+        /* Same desktop, host caught up: unchanged, same seq/hash. */
+        n = build_doorbell(in, SEAT_DOORBELL_VERSION, 1, "DoorbellProof");
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                       fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 0) == 1 && resp_u32(&m, 1) == 0 &&
+              resp_u32(&m, 3) == hash1,
+              "doorbell 73 unchanged poll seq stable flags=0");
+        /* Desktop changes (empty list): seq bumps, changed set. */
+        win_mode = 1;
+        n = build_doorbell(in, SEAT_DOORBELL_VERSION, 1, "");
+        memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+        rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                       fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                       fake_event, &events, fake_spawn, &spawner,
+                       fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 0) == 2 &&
+              (resp_u32(&m, 1) & SEAT_DOORBELL_CHANGED) != 0 &&
+              resp_u32(&m, 2) == 0 && resp_u32(&m, 3) != hash1 &&
+              resp_u32(&m, 4) == SEAT_DOORBELL_EVENT_NONE,
+              "doorbell 73 window change seq=2 count=0 no event");
+        win_mode = 0;
+    }
+    /* Signal the event, next poll folds it in, windows back to
+     * the 2-window list bumps seq again. */
+    n = build_frame(in, SVC_EVENT_SIGNAL, "DoorbellProof", 13);
+    n += build_doorbell(in + n, SEAT_DOORBELL_VERSION, 2, "DoorbellProof");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    {
+        struct mem t; memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 12, m.out_len - 12);
+        t.out_len = m.out_len - 12;
+        CHECK(rc == 0 && resp_service(&t) == SVC_DOORBELL &&
+              resp_status(&t) == STATUS_OK && resp_u32(&t, 0) == 3 &&
+              (resp_u32(&t, 1) & SEAT_DOORBELL_EVENT_SIGNALED) != 0 &&
+              resp_u32(&t, 4) == SEAT_DOORBELL_EVENT_SIGNALED_STATE,
+              "doorbell 73 event signaled folded in seq=3");
+    }
+    /* Bad version / bad name: fail closed, event layer untouched. */
+    events.calls = 0;
+    n = build_doorbell(in, 99, 0, "DoorbellProof");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          events.calls == 0,
+          "doorbell 73 bad version INVALID_PARAMETER no event call");
+    n = build_doorbell(in, SEAT_DOORBELL_VERSION, 0, "bad\x01name");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          events.calls == 0,
+          "doorbell 73 bad event name INVALID_PARAMETER no event call");
+
+    /* window-state 75: query -> move/resize -> minimize ->
+     * restore -> close, guest state re-read each time. */
+    n = build_state(in, SEAT_STATE_VERSION, 12345, SEAT_STATE_QUERY,
+                    0, 0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_service(&m) == SVC_WINDOW_STATE &&
+          resp_status(&m) == STATUS_OK &&
+          m.out_len == 12 + SEAT_STATE_RESP_SIZE &&
+          resp_u32(&m, 0) == 12345 &&
+          (resp_u32(&m, 2) & SEAT_STATE_FLAG_VISIBLE) != 0 &&
+          (int32_t)resp_u32(&m, 3) == 10 &&
+          (int32_t)resp_u32(&m, 5) == 800 && resp_u32(&m, 7) == 4242,
+          "state 75 query hwnd/flags/rect/pid");
+    n = build_state(in, SEAT_STATE_VERSION, 12345,
+                    SEAT_STATE_MOVE_RESIZE, 100, 120, 1024, 768, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          (int32_t)resp_u32(&m, 3) == 100 &&
+          (int32_t)resp_u32(&m, 4) == 120 &&
+          (int32_t)resp_u32(&m, 5) == 1024 &&
+          (int32_t)resp_u32(&m, 6) == 768,
+          "state 75 move/resize re-read rect");
+    n = build_state(in, SEAT_STATE_VERSION, 12345, SEAT_STATE_MINIMIZE,
+                    0, 0, 0, 0, 0);
+    n += build_state(in + n, SEAT_STATE_VERSION, 12345,
+                     SEAT_STATE_RESTORE, 0, 0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    {
+        struct mem t; memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 12 + SEAT_STATE_RESP_SIZE,
+               m.out_len - 12 - SEAT_STATE_RESP_SIZE);
+        t.out_len = m.out_len - 12 - SEAT_STATE_RESP_SIZE;
+        CHECK(rc == 0 &&
+              (resp_u32(&m, 2) & SEAT_STATE_FLAG_MINIMIZED) != 0 &&
+              resp_status(&t) == STATUS_OK &&
+              (resp_u32(&t, 2) & SEAT_STATE_FLAG_MINIMIZED) == 0,
+              "state 75 minimize then restore flags");
+    }
+    n = build_state(in, SEAT_STATE_VERSION, 12345, SEAT_STATE_CLOSE,
+                    0, 0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          (resp_u32(&m, 2) & SEAT_STATE_FLAG_CLOSING) != 0,
+          "state 75 close posted closing flag");
+    /* Bad frames fail closed, window layer untouched. */
+    state_rec.calls = 0;
+    n = build_state(in, 99, 12345, SEAT_STATE_QUERY, 0, 0, 0, 0, 0);
+    n += build_state(in + n, SEAT_STATE_VERSION, 0, SEAT_STATE_QUERY,
+                     0, 0, 0, 0, 0);
+    n += build_state(in + n, SEAT_STATE_VERSION, 12345, 99,
+                     0, 0, 0, 0, 0);
+    n += build_state(in + n, SEAT_STATE_VERSION, 12345,
+                     SEAT_STATE_MOVE_RESIZE, 0, 0, 0, 600, 0);
+    n += build_state(in + n, SEAT_STATE_VERSION, 12345,
+                     SEAT_STATE_MINIMIZE, 5, 0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          state_rec.calls == 0,
+          "state 75 bad version/hw0/op/geom INVALID_PARAMETER no op");
+    n = build_state(in, SEAT_STATE_VERSION, 99999, SEAT_STATE_QUERY,
+                    0, 0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == (int32_t)0xC0000008u,
+          "state 75 dead hwnd INVALID_HANDLE");
+
+    /* Service 80 registry enumeration (membrane: fake tree). */
+    n = build_reg_enum(in, 1, SEAT_REG_ENUM_SUBKEYS, 0, 256, 0,
+                       "HKCU\\Software\\RustyTree");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    /* hdr: ver,kind,start,returned=2,flags=VALIDATED,res; then
+     * name_len=9 "SeatProof", name_len=8 "Doorbell" */
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          resp_u32(&m, 0) == 1 && resp_u32(&m, 1) == 1 &&
+          resp_u32(&m, 3) == 2 &&
+          resp_u32(&m, 4) == SEAT_REG_ENUM_VALIDATED &&
+          resp_u32(&m, 6) == 9 &&
+          memcmp(m.out + 12 + 28, "SeatProof", 9) == 0 &&
+          memcmp(m.out + 12 + 28 + 9 + 4, "Doorbell", 8) == 0,
+          "reg enum 80 subkeys page");
+    /* Values page 2 of 3: start=1 max=1 -> Seat, HAS_MORE */
+    n = build_reg_enum(in, 1, SEAT_REG_ENUM_VALUES, 1, 1, 0,
+                       "HKCU\\Software\\RustyTree");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          resp_u32(&m, 2) == 1 && resp_u32(&m, 3) == 1 &&
+          resp_u32(&m, 4) == (SEAT_REG_ENUM_VALIDATED |
+                              SEAT_REG_ENUM_HAS_MORE) &&
+          resp_u32(&m, 6) == 4 && resp_u32(&m, 7) == SEAT_REG_SZ &&
+          resp_u32(&m, 8) == 5 &&
+          memcmp(m.out + 12 + 36, "Seat", 4) == 0 &&
+          memcmp(m.out + 12 + 40, "vmci", 5) == 0,
+          "reg enum 80 values page has_more verbatim data");
+    /* Last value + start past end + hive root + unknown key */
+    n = build_reg_enum(in, 1, SEAT_REG_ENUM_VALUES, 2, 256, 0,
+                       "HKCU\\Software\\RustyTree");
+    n += build_reg_enum(in + n, 1, SEAT_REG_ENUM_VALUES, 99, 8, 0,
+                        "HKCU\\Software\\RustyTree");
+    n += build_reg_enum(in + n, 1, SEAT_REG_ENUM_SUBKEYS, 0, 8, 0,
+                        "HKCU");
+    n += build_reg_enum(in + n, 1, SEAT_REG_ENUM_VALUES, 0, 8, 0,
+                        "HKCU\\Software\\Nope");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    {
+        /* frame sizes: 12+24+12+5+4=57, 12+24=36, 12+24+4+8=48 */
+        struct mem t;
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 3) == 1 &&
+              resp_u32(&m, 4) == SEAT_REG_ENUM_VALIDATED &&
+              resp_u32(&m, 7) == SEAT_REG_DWORD &&
+              m.out[12 + 36 + 5] == 7,
+              "reg enum 80 last value dword no has_more");
+        memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 57, m.out_len - 57);
+        CHECK(resp_status(&t) == STATUS_OK && resp_u32(&t, 3) == 0,
+              "reg enum 80 start past end empty ok");
+        memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 57 + 36, m.out_len - 57 - 36);
+        CHECK(resp_status(&t) == STATUS_OK && resp_u32(&t, 3) == 1 &&
+              memcmp(t.out + 12 + 28, "Software", 8) == 0,
+              "reg enum 80 bare hive root");
+        memset(&t, 0, sizeof(t));
+        memcpy(t.out, m.out + 57 + 36 + 48, m.out_len - 57 - 36 - 48);
+        CHECK(resp_status(&t) == STATUS_OBJECT_NAME_NOT_FOUND,
+              "reg enum 80 unknown key OBJECT_NAME_NOT_FOUND");
+    }
+    /* Bad frames fail closed, registry layer untouched. */
+    enum_rec.calls = 0;
+    n = build_reg_enum(in, 99, 1, 0, 8, 0, "HKCU\\Software");
+    n += build_reg_enum(in + n, 1, 3, 0, 8, 0, "HKCU\\Software");
+    n += build_reg_enum(in + n, 1, 1, 0, 0, 0, "HKCU\\Software");
+    n += build_reg_enum(in + n, 1, 1, 0, 257, 0, "HKCU\\Software");
+    n += build_reg_enum(in + n, 1, 1, 0, 8, 1, "HKCU\\Software");
+    n += build_reg_enum(in + n, 1, 1, 0, 8, 0, "HKXX\\Software");
+    n += build_reg_enum(in + n, 1, 1, 0, 8, 0, "HKCU\\\\Software");
+    n += build_reg_enum(in + n, 1, 1, 0, 8, 0, "HKCU\\Software\\");
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          enum_rec.calls == 0 && m.out_len == 8 * 12,
+          "reg enum 80 bad ver/kind/max/reserved/hive/path INVALID no layer");
+
+    printf(failures ? "RESULT FAIL %d\n" : "RESULT PASS all\n", failures);
+    return failures ? 1 : 0;
+}

@@ -1,0 +1,5 @@
+[package]
+name = "rt-apps"
+version = "0.1.0"
+edition = "2021"
+description = "Per-app window launching, WinApps shape: FreeRDP RemoteApp command lines against 127.0.0.1:8005, app manifest, .desktop generation. No credentials in code."

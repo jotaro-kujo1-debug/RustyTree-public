@@ -1,0 +1,37 @@
+Google MORE code box summary — nt-norn/src/genetics.rs
+Source: Google AI Mode MORE rounds, 2026-12-21. This is a design summary
+of the received copy box, not the exact source text.
+
+Design received:
+- Digital genome for the Norn: a set of genes the brain inherits.
+- Each gene carries: an id, mutability (how readily it changes),
+  decay, curiosity trait level, pain trait level, and dendrite
+  weights (the drive->action synapse strengths from brain.rs).
+- Genes have dominance/mutation/crossover behaviour: breeding two
+  parents mixes their genes/weights into an offspring genome.
+- Mutation perturbs offspring weights/traits, clamped so values
+  stay in range instead of running away.
+- Genome export as a hex string, so a genome can be saved, copied,
+  and re-imported (USB genome storage was prose in a later round:
+  brain_save_path on the WIN_USB stick with /tmp fallback).
+- Depended on brain::{Dendrite, NornAction, NornBrain} types from
+  the earlier brain.rs copy box.
+
+Lifted into nt-norn (src/genetics.rs), std-only, deterministic RNG
+(the crate's xorshift64*, no rand/serde):
+- Gene { id, mutability, decay, curiosity, pain, weights } with
+  traits clamped 0..=1 and weights clamped -2..=2 on every path,
+  NaN mapped to 0.
+- Genome::from_brain captures one gene per dendrite (ltw weight,
+  susceptibility as mutability, curiosity/pain chemistry as
+  traits); apply_to_brain writes weights/susceptibility back.
+- Crossover: single-point over flattened weights, per-gene trait
+  donor, generation = max(parents)+1. Mutate: per-gene
+  probability mutability*rate, jitter scaled by mutability,
+  offspring clamped. Breed = crossover + mutate from one seed;
+  same seed = same offspring, proven by test.
+- Hex export/import is our own format ("RTNG" magic, version,
+  generation, quantized traits/weights, FNV-1a checksum);
+  import strictly rejects bad hex/magic/version/truncation/
+  trailing bytes/checksum mismatch.
+No jealous Clippy.

@@ -1,0 +1,10 @@
+[package]
+name = "rustytree-mdop-weave"
+version = "0.1.0"
+edition = "2021"
+description = "App-V package/manifest + UE-V settings sync shapes (MED-V/RAIL dropped) woven into RustyTree one-root (own Rust implementation, no Microsoft binaries)"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]

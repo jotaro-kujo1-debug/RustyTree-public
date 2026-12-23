@@ -1,0 +1,5 @@
+/* RustyTree shell-host icon: Oliver Tree-faced tree logo,
+   no wineglass (Mikal standing logo order 2026-12-10,
+   reskin order 2026-12-20). Path relative to repo root;
+   windres runs from there in build_shell_host. */
+1 ICON "assets/rustytree-logo.ico"

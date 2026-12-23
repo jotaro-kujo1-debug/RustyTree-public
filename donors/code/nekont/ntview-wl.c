@@ -273,7 +273,7 @@ static int desktop_main(int fd)
     surf = wl_compositor_create_surface(comp);
     struct xdg_surface *xs = xdg_wm_base_get_xdg_surface(wm, surf); xdg_surface_add_listener(xs, &xsl, NULL);
     struct xdg_toplevel *tl = xdg_surface_get_toplevel(xs); xdg_toplevel_add_listener(tl, &tll, NULL);
-    xdg_toplevel_set_title(tl, "LiberNT on Linux (ntlayer)"); xdg_toplevel_set_app_id(tl, "ntlayer");
+    xdg_toplevel_set_title(tl, "RustyTree"); xdg_toplevel_set_app_id(tl, "rustytree");
     xdg_toplevel_set_min_size(tl, W, H); xdg_toplevel_set_max_size(tl, W, H);
     wl_surface_commit(surf);
     evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -422,7 +422,7 @@ static void clipc(const struct wle *e, int *x, int *y, int *w, int *h)
 static void host_title(const char *t, char *o, size_t n)
 {
     static const char *suf[] = { " \xe2\x80\x94 Mozilla Firefox", " - Mozilla Firefox", " \xe2\x80\x93 Mozilla Firefox" };
-    snprintf(o, n, "%s", t[0] ? t : "ntlayer"); size_t l = strlen(o);
+    snprintf(o, n, "%s", t[0] ? t : "RustyTree"); size_t l = strlen(o);
     for (int i = 0; i < 3; i++) { size_t k = strlen(suf[i]); if (l > k && !strcmp(o + l - k, suf[i])) { o[l - k] = 0; break; } }
 }
 static int read_winlist(void)
@@ -489,7 +489,7 @@ static void sync_windows(void)
         if (!w) {
             w = win_new(e->hwnd); if (!w) continue;
             w->s = wl_compositor_create_surface(comp); w->xs = xdg_wm_base_get_xdg_surface(wm, w->s); xdg_surface_add_listener(w->xs, &sxsl, w);
-            w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &stll, w); xdg_toplevel_set_app_id(w->tl, "ntlayer");
+            w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &stll, w); xdg_toplevel_set_app_id(w->tl, "rustytree");
             if (deco) { w->dec = zxdg_decoration_manager_v1_get_toplevel_decoration(deco, w->tl); zxdg_toplevel_decoration_v1_set_mode(w->dec, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE); }
             /* a window that is fullscreen from its first appearance (a game started with fullscreen saved) asks for it in the initial state,
                before the first commit: some compositors drop set_fullscreen on a toplevel that is committed but not yet mapped */

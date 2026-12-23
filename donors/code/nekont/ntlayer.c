@@ -3453,6 +3453,65 @@ static void ed_after(u32 id, u32 g0, u64 *a, int ok, greg_t *r)
     mprotect(pg, 0x1000, PROT_READ | PROT_EXEC);
     if (trace || getenv("NT_DIRECTLOG")) fprintf(stderr, "[direct] NtUserEnumDisplaySettings stub at %p calls ntlayer directly\n", (void *)st);
 }
+/* RustyTree glue (2026-12-21): trap-path seat wire. When do_syscall
+   returns ST_NOTIMPL for a candidate service and NT_SEAT_SOCK names
+   the rt-google-glue seat socket, ask the seat (Google clean crates +
+   existing NK, labeled source) and use its answer. Default OFF (env
+   unset = existing behavior). Seat absent/timeout/unknown = keep
+   ST_NOTIMPL, fail closed. Bounded: 200ms poll, one short line each
+   way, never hangs the shell. Candidates are services observed
+   NOTIMPL in acceptance that the seat answers from state it owns:
+   NtPowerInformation level 4 (google:nk-power) and
+   NtQueryInformationToken class 44 (google:nk-security). */
+static int seat_hexval(char ch) { return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1; }
+static NTSTATUS seat_ask(const char *name, u32 id, u64 *a, NTSTATUS st)
+{
+    if (st != ST_NOTIMPL) return st;
+    if (strcmp(name, "NtPowerInformation") && strcmp(name, "NtQueryInformationToken")) return st;
+    const char *sock = getenv("NT_SEAT_SOCK");
+    if (!sock || !*sock) { fprintf(stderr, "[seat] dispatch %s nr=%u candidate but NT_SEAT_SOCK %s (gate off)\n", name, id, sock ? "empty" : "unset"); return st; }
+    u32 cls; u8 *out; u32 outlen; u32 *retlen = NULL;
+    if (!strcmp(name, "NtPowerInformation")) { cls = (u32)a[0]; out = (u8 *)a[3]; outlen = (u32)a[4]; }
+    else if (!strcmp(name, "NtQueryInformationToken")) { cls = (u32)a[1]; out = (u8 *)a[2]; outlen = (u32)a[3]; retlen = (u32 *)a[4]; }
+    else return st;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return st;
+    struct sockaddr_un un; memset(&un, 0, sizeof un); un.sun_family = AF_UNIX;
+    if (strlen(sock) >= sizeof un.sun_path) { close(fd); return st; }
+    strcpy(un.sun_path, sock);
+    struct timeval tv = { 0, 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (connect(fd, (struct sockaddr *)&un, sizeof un) < 0) { fprintf(stderr, "[seat] dispatch %s nr=%u class=%u -> seat connect failed %s errno=%d, keep NOTIMPL\n", name, id, cls, sock, errno); close(fd); return st; }
+    char q[128]; int qn = snprintf(q, sizeof q, "nt %s %u %u\n", name, cls, outlen);
+    if (write(fd, q, qn) != qn) { close(fd); return st; }
+    char buf[1024]; int n = 0;
+    struct pollfd pfd = { fd, POLLIN, 0 };
+    while (n < (int)sizeof buf - 1 && poll(&pfd, 1, 200) > 0) {
+        int k = read(fd, buf + n, sizeof buf - 1 - n);
+        if (k <= 0) break;
+        n += k; if (memchr(buf, '\n', n)) break;
+    }
+    close(fd); buf[n] = 0;
+    if (strncmp(buf, "OK source=", 10)) { fprintf(stderr, "[seat] dispatch %s nr=%u class=%u -> seat ERR/no-answer, keep NOTIMPL\n", name, id, cls); return st; }
+    char *sp = strstr(buf, "status="), *np = strstr(buf, "need="), *dp = strstr(buf, "data=");
+    char *src = buf + 10; char *srcend = strchr(src, ' ');
+    if (!sp || !np || !dp) return st;
+    u32 status = (u32)strtoul(sp + 7, NULL, 0), need = (u32)strtoul(np + 5, NULL, 0);
+    dp += 5;
+    u32 copy = need < outlen ? need : outlen;
+    if (out && copy) {
+        for (u32 i = 0; i < copy; i++) {
+            int hi = seat_hexval(dp[i * 2]), lo = seat_hexval(dp[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return st;
+            out[i] = (u8)(hi << 4 | lo);
+        }
+    }
+    if (retlen) *retlen = need;
+    fprintf(stderr, "[seat] dispatch %s nr=%u class=%u pid=%d -> seat source=%.*s status=%#x need=%u copied=%u\n",
+            name, id, cls, (int)getpid(), srcend ? (int)(srcend - src) : 0, src, status, need, copy);
+    return (NTSTATUS)status;
+}
 static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
 {
     ucontext_t *uc = ctx; greg_t *r = uc->uc_mcontext.gregs;
@@ -3534,7 +3593,8 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ctx)
            h_cursys = name; h_cursp = sp; h_allocfail = 0;
            apc_alertable = IS_ALERTABLE(name, c.a);
            if (apc_alertable && nuapc && apc_pending(apc_cur_tid())) st = !SCIS(name, "NtTestAlert") ? (NTSTATUS)0xC0 /* STATUS_USER_APC */ : 0;   /* pending: no wait at all */
-           else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+           else st = do_syscall(name, &c, uc); if (h_allocfail && st == ST_OK) st = (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+           st = seat_ask(name, id, c.a, st); /* RustyTree glue: NOTIMPL candidate -> seat, env-gated NT_SEAT_SOCK, fail closed */ }
     if ((u32)st >= 0xFFFFFF00u && getenv("NT_VMLOG")) fprintf(stderr, "[sys:%d] %s(%#lx,%#lx,%#lx,%#lx) returned errno-like status %#x\n", (int)syscall(SYS_gettid), name, c.a[0], c.a[1], c.a[2], c.a[3], (u32)st);
     { static int rg = -1; if (rg < 0) rg = getenv("NT_EXITTRACE") != NULL; if (rg && st != (NTSTATUS)0x7fffffff) { struct sring *e = &sring[sring_n++ & 127]; e->name = name; e->st = (u32)st; e->a0 = c.a[0]; e->a1 = c.a[1]; e->a2 = c.a[2]; e->a3 = c.a[3]; e->tid = (int)syscall(SYS_gettid); } }
     if (st == (NTSTATUS)0x7fffffff) { if (trace) fprintf(stderr, "[sys] %s -> context switch rip=%#llx\n", name, (unsigned long long)r[REG_RIP]); }

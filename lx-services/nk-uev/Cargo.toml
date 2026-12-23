@@ -1,0 +1,10 @@
+[package]
+name = "nk-uev"
+version = "0.1.0"
+edition = "2021"
+description = "UE-V/NK registry gate glue: merged-read base+virtual hive overlay and CmRegisterCallbackEx-shaped callback registry (membrane, std-only)"
+
+# Detached workspace, std-only: no external deps, nothing to fetch.
+[workspace]
+
+[dependencies]

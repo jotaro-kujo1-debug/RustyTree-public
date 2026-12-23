@@ -1,0 +1,5 @@
+[package]
+name = "rt-pod"
+version = "0.1.0"
+edition = "2021"
+description = "Pod control over pod/rustytree-pod/pod.sh. Guard semantics stay in pod.sh; this crate only calls it and parses plain output. Fixed loopback ports, never 0.0.0.0."

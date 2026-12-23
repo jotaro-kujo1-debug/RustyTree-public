@@ -1,0 +1,10 @@
+[package]
+name = "rustytree-nt-norn"
+version = "0.1.0"
+edition = "2021"
+description = "Norn learning layer above NK: pod frame/vsock telemetry -> chemicals/drives -> dendrite-weighted actions, reward/punish learning (own Rust, std only, deterministic, no Clippy)"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]

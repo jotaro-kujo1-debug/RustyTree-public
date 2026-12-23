@@ -1,0 +1,71 @@
+name: rustytree-tests
+
+# Mikal order 2026-12-22 ~19:34 PST: get tests done in GitHub Actions.
+# Headless membrane only; bare-metal/PC proof is Mikal's run.
+# Skips, exact: dotnet-talk needs Wine+Wine Mono prefix (proven container
+# 636edce, not in Actions); wrk-arm hive load needs Microsoft WRK donor
+# + genuine hive, local-only, never in repo/Actions (proven b98a90a).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/issue14]
+    paths:
+      - .github/workflows/rustytree-tests.yml
+      - lx-services/vmci-seat/**
+      - lx-services/nk-stack/**
+      - lx-services/appcompat-shims/**
+      - lx-services/uev-bridge/**
+      - lx-services/nk-uev/**
+      - lx-services/uev-probe/**
+      - lx-services/rope-launch/**
+      - lx-services/dwm-top/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustytree-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [vmci-seat, nk-stack, appcompat-shims, uev-bridge, nk-uev, uev-probe, rope-launch]
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo test ${{ matrix.crate }}
+        run: |
+          cargo --version
+          cd lx-services/${{ matrix.crate }}
+          cargo test 2>&1 | tee /tmp/test.log
+          grep -E 'test result' /tmp/test.log
+          ! grep -E 'test result: FAILED' /tmp/test.log
+
+  dwm-top:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install wayland dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwayland-dev gcc
+      - name: dwm-top build + tear-free presenter run
+        run: |
+          cd lx-services/dwm-top
+          sh build.sh 2>&1 | tee /tmp/dwm.log
+          grep -E 'torn=0' /tmp/dwm.log
+          grep -E 'PASS tear-free' /tmp/dwm.log
+
+  skips-labelled:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Exact skips
+        run: |
+          echo "SKIP dotnet-talk: needs Wine + Wine Mono 9.0.0 prefix; proven container membrane 636edce round-trip 209B byte-identical"
+          echo "SKIP wrk-arm hive-load: needs Microsoft WRK donor + genuine SYSTEM hive, local-only never committed; proven container membrane b98a90a Select Current=1"
+          echo "membrane=headless-actions bare-metal=unproven mikal-tester"

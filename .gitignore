@@ -33,3 +33,4 @@ qt-shell/build/
 __pycache__/
 
 dist/
+guest/vmci-answerer/test_harness

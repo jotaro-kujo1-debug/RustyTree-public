@@ -1,0 +1,165 @@
+# vmci-seat — VMCI seat channel (membrane)
+
+Host forwards kernel-bound calls to the guest NT kernel acting as
+wineserver, over VMware VMCI sockets. Shipped shape context:
+VMware hosts Windows, WinApps paints per-app windows, this channel
+lets host pieces ask the guest seat (registry, events,
+create-process, .NET services 60-63) and get real NT answers.
+
+## Honest state: membrane, container only
+
+Proven in container (`cargo test`, loopback TCP stand-in, same
+framing): registry-style query round-trip, ping, unknown service
+fail-closed, oversize rejected both directions, timeout
+fail-closed, guest-death (EOF mid-frame) detected, .vmx CID parse.
+
+NOT proven: any real VMCI/vsock connection, Windows guest
+answerer, PC run. The vsock connect code compiles and follows the
+kernel `sockaddr_vm` layout; it has never talked to a VMware guest.
+
+## Protocol
+
+Frame (same as lx-services ring): `service u32 LE, len u32 LE,
+payload`. Response payload: `status i32 LE, data`. Max frame
+66560 bytes; oversize rejected before allocation. Service numbers
+are the existing dispatch map (1-5 seat, 10-15 window, 20-27
+files, 30-31 gpu, 40-43 stdio, 50-58 registry-deep, 60-63
+dotnet, 101-103 reverse). New here: `SVC_SEAT_PING = 70` and
+`SVC_WINDOW_LIST = 71` (free block; guest returns
+`hwnd<TAB>pid<TAB>title` lines, oversize fails closed
+`STATUS_BUFFER_TOO_SMALL`, never truncated; `seat-ping` prints
+the list after the registry proof, non-fatal against an older
+guest exe). Service 5 create-process is answered by the guest
+answerer: payload is UTF-8 command-line bytes, no NUL, max
+32767; response is the new pid as decimal text; empty/oversize/
+NUL fail closed `STATUS_INVALID_PARAMETER`. `seat-ping` only
+sends it with an explicit `--spawn <cmdline...>` argument and
+prints the pid; without the flag nothing launches. Service 2 registry set: payload `type u32 LE, path_len u32 LE,
+path, raw value`; host `reg_set`/`reg_set_sz` validate type and
+DWORD/QWORD size client-side; guest creates/opens the key and
+`RegSetValueEx`. `seat-listen-tcp` sets
+`HKCU\Software\RustyTree\SeatProof` and queries it back.
+Services 3/4 named events: payload is the event name bytes (no NUL, max
+512 printable ASCII); guest creates/opens a manual-reset named
+event, signal sets it, wait-check answers `STATUS_OK` signaled
+or 258 not-yet. Host `event_signal`/`event_wait_check` wrap
+them (`Ok(false)` = 258); `seat-listen-tcp` prints the
+before/signal/after proof line. Service 73 doorbell poll:
+payload version/since_seq/name_len/event-name; guest hashes
+its window list, bumps seq only on change, folds in the
+event state; host `client.doorbell(since, Some(name))`
+returns seq/flags/window_count/hash/event_state and re-lists
+71/72 only when changed. `seat-listen-tcp` prints doorbell +
+repoll lines. Service 74 input injection:
+32-byte event (version, hwnd, kind move/button/wheel/key, x/y,
+code, flags), guest `SendInput`, response injected count; host
+`InputEvent`/`client.input()` validate client-side.
+`seat-listen-tcp` injects only with explicit `--input-move X Y`.
+Service 75 window state: 36-byte request (version, hwnd, op
+query/move-resize/minimize/maximize/restore/close, geometry,
+flags=0), 32-byte reply (hwnd, state flags, rect, pid); host
+`client.window_state(...)`/`query_window_state(hwnd)` validate
+client-side and reject mismatched replies. Guest DWM stays
+authoritative; close posts WM_CLOSE and replies pre-close
+snapshot + closing flag. `seat-listen-tcp` only queries the
+first surface window (non-destructive).
+Service 76 gpu-adapter-caps: 8-byte request (version,
+caps_mask), 200-byte host avgpu identity+caps response;
+host `client.gpu_adapter_caps(mask)` validates client-side
+and rejects caps-lying replies, `host_gpu_adapter_caps` /
+`answer_gpu_adapter_caps` are the host source of truth /
+reverse-channel answerer. All caps explicit unknown until
+a host probe is wired in. `seat-listen-tcp` ledger proof
+gpu-adapter-caps.
+Service 77 gpu-submit: 24-byte header (queue/submit ids,
+packet_count, packets_len) + NOP/CLEAR/DRAW/DISPATCH/
+BARRIER packets, exact sizes and field ranges fail-closed;
+36-byte response (validated/executed counts, flags,
+packet_bytes, FNV-1a32 packet-stream checksum). No host
+Vulkan/D3D12 executor wired yet: packets dummy-execute on
+a Winlator-style software GPU (64x64 in-memory framebuffer,
+`DummyGpu` / `dummy_execute_gpu_submit`), executed=validated
++ EXECUTED + DUMMY_EXECUTED, never a claim of real
+GTX/Vulkan execution; parser rejects execution lies. Host
+`client.gpu_submit(...)`, `validate_gpu_submit` /
+`answer_gpu_submit` reverse-channel
+answerer. `seat-listen-tcp` ledger proof gpu-submit.
+Service 78 gpu-present: 32-byte request (frame_id, width/
+height, format BGRA8, dummy-framebuffer checksum, flags/
+reserved 0), 40-byte response (frame echo, flags,
+presented_count, checksum, format). No host Wayland/
+Vulkan presenter wired yet: frame recorded in dummy
+framebuffer state (`DummyGpu::present_frame` /
+`answer_gpu_present_with_state`), PRESENTED +
+DUMMY_PRESENTED, never a claim of a real Wayland/Vulkan
+present; parser rejects presentation lies. Host
+`client.gpu_present(...)`, `validate_gpu_present` /
+`answer_gpu_present` reverse-channel answerer.
+`seat-listen-tcp` ledger proof gpu-present.
+Service 79 dxg-fence: signal/wait-check, NTSYNC_SHAPE
+honesty flag, ledger proof dxg-fence.
+Service 80 reg-enum: 24-byte header (version, kind
+1 subkeys / 2 values, start_index, max_count 1..256,
+reserved 0, path_len) + key path; 24-byte response header
+(version, kind, start, returned, flags HAS_MORE|VALIDATED,
+reserved) + entries (subkey name; value name+verbatim
+type+raw data). Host `client.reg_enum(...)` /
+`reg_enum_all(...)` pages until HAS_MORE clears, so UE-V
+capture can walk a tree recursively instead of named
+values only. Bad version/kind/max/reserved/hive/path
+fails closed both sides; oversize page fails whole.
+`seat-listen-tcp` ledger proof reg-enum (16 proofs total).
+Membrane: loopback fake + C harness only; PC guest run
+unproven, Mikal is bare-metal tester.
+vsock port:
+**27351**.
+
+## Addressing (researched)
+
+- Linux host: `socket(AF_VSOCK=40, SOCK_STREAM, 0)`, connect to
+  `sockaddr_vm { svm_family=40, svm_cid=<guest CID>, svm_port=27351 }`.
+  Kernel header `linux/vm_sockets.h`: `VMADDR_CID_HOST=2`,
+  `VMADDR_CID_ANY=-1U`, struct is family/reserved1/port/cid/flags.
+- Guest CID is the `vmci0.id` value in the VM's .vmx. Host reads
+  it with `parse_vmx_cid`. From inside the guest, the host is
+  CID 2.
+- Windows guest answerer: Winsock, address family from
+  `VMCISock_GetAFValue()` (header `vmci_sockets.h`, installed by
+  VMware Tools under `Program Files\Common Files\VMware\Drivers\vmci\sockets\include`),
+  `sockaddr_vm` with `svm_cid=VMADDR_CID_ANY`, `svm_port=27351`,
+  bind/listen/accept like TCP. Guest answerer does not exist yet;
+  that is the next piece (small C or Rust service in guest,
+  dispatching to the same service handlers).
+
+## PC proof steps (not done yet)
+
+1. Shut the VM down cleanly. Back up the .vmx. Ensure these lines
+   exist (Workstation usually writes them already; do not invent
+   a new id if one is present — the existing id IS the CID):
+
+   ```
+   vmci0.present = "TRUE"
+   vmci0.unrestricted = "false"
+   vmci0.id = "<existing number>"
+   ```
+
+   `vmci0.unrestricted = "false"` keeps the guest able to talk to
+   the host only, not other VMs. That is the isolation we want.
+2. Boot the VM, VMware Tools running in guest.
+3. Host check the CID parses: grep `vmci0.id` in the .vmx.
+4. Guest answerer listening on vsock port 27351 (to be built).
+5. Host client `connect_vsock(cid, timeout)`, `ping()` must echo,
+   then a registry query (service 1) must answer. Only then is
+   this heart-backed; until then it is membrane.
+
+## Sources
+
+- Broadcom KB, vsock on Workstation Linux, vmx lines:
+  https://knowledge.broadcom.com/external/article/315625/how-to-ssh-to-a-vm-from-wsfusion-using-v.html
+- Kernel vm_sockets.h (CID values, sockaddr_vm):
+  https://cregit.origin.kernel.org/code/4.19/include/uapi/linux/vm_sockets.h.html
+- VMware VMCI Sockets Programming Guide (VMCISock_GetAFValue,
+  sockaddr_vm, Winsock guest side):
+  http://jerryching.spdns.de/Software/Dial%20Up/VMware/VMware%20Workstation%2012%20Player%20for%20Windows%2064-bit/VMware%20Workstation%2012%20Player%20for%20Windows%2064-bit/VMCI%20Sockets%20Programming%20Guide.pdf
+- open-vm-tools asyncsocket VMCI listen shape:
+  https://raw.githubusercontent.com/vmware/open-vm-tools/HEAD/open-vm-tools/lib/asyncsocket/asyncsocket.c

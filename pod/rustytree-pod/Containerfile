@@ -1,0 +1,40 @@
+# RustyTree Pod image — authored here, every package named.
+# samba is here for one reason: QEMU user-net smb=/profile shells out to
+# smbd to serve the one-root profile to the guest as \\10.0.2.4\qemu.
+# Guest-only NAT share; smbd never listens on the host or LAN.
+# Base: Debian slim. Pin the digest after first PC build:
+#   podman images --digests | grep debian
+# and record it in README.md. Until then the tag is the pin we have.
+FROM docker.io/library/debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      qemu-system-x86 \
+      qemu-utils \
+      ovmf \
+      curl \
+      ca-certificates \
+      websockify \
+      iproute2 \
+      procps \
+      samba \
+ && rm -rf /var/lib/apt/lists/*
+
+# noVNC: upstream master pinned, NOT Debian bookworm 1.3.0 — old build
+# drag logic only knows left/right; top/bottom bar needs newer upstream
+# (anchor classes noVNC_top/noVNC_bottom, verified in base.css).
+ARG NOVNC_COMMIT=20549ae8f89572fd1c5625a9bd8cb61beac3cfee
+ARG NOVNC_SHA256=8738688e7076b10d6130fe074125959a310255b13c7855ca98992e5de8e41889
+RUN curl -fsSL "https://github.com/novnc/noVNC/archive/${NOVNC_COMMIT}.tar.gz" -o /tmp/novnc.tgz \
+ && echo "${NOVNC_SHA256}  /tmp/novnc.tgz" | sha256sum -c - \
+ && mkdir -p /usr/share/novnc \
+ && tar xzf /tmp/novnc.tgz -C /usr/share/novnc --strip-components=1 \
+ && rm /tmp/novnc.tgz \
+ && grep -q noVNC_bottom /usr/share/novnc/app/styles/base.css
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# 8006 = noVNC (websockify -> QEMU VNC). 3389 = guest RDP via hostfwd.
+EXPOSE 8006 3389
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

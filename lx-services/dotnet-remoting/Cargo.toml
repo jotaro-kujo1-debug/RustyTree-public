@@ -1,0 +1,8 @@
+[package]
+name = "rt-dotnet-remoting"
+version = "0.1.0"
+edition = "2021"
+
+# Detached workspace, std-only, builds offline. Seat owner wires
+# dispatch arms 60-63 to the guest answerer; host proxy asks.
+[workspace]

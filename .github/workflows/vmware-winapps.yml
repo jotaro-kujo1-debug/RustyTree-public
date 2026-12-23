@@ -1,0 +1,29 @@
+name: vmware-winapps
+on:
+  push:
+    branches: [integration/issue14]
+    paths:
+      - 'lx-services/vmci-seat/**'
+      - 'guest/vmci-answerer/**'
+      - 'pod/rustytree-pod/gui/**'
+      - '.github/workflows/vmware-winapps.yml'
+  workflow_dispatch:
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: GUI py_compile
+        run: python3 -m py_compile pod/rustytree-pod/gui/server.py
+      - name: vmci-seat cargo test
+        working-directory: lx-services/vmci-seat
+        run: cargo test
+      - name: guest answerer harness + mingw exe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          bash guest/vmci-answerer/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmci-answerer-exe
+          path: guest/vmci-answerer/vmci-answerer.exe

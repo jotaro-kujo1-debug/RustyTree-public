@@ -1,0 +1,732 @@
+//! Container tests over the loopback TCP stand-in, same framing
+//! as the vsock channel. Fake guest answers registry-style query
+//! (service 1) from a map; everything else fails closed.
+
+use rt_vmci_seat::*;
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+fn fake_guest() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut stream = SeatStream::Tcp(tcp);
+        let mut reg: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut events: HashMap<Vec<u8>, bool> = HashMap::new();
+        let mut file_data: Vec<u8> = Vec::new();
+        // Dummy GPU state persists across 77/78 calls so the
+        // presented_count record is real, not per-call fresh.
+        let mut dummy_gpu = DummyGpu::new();
+        let mut fence_state = DxgFenceState::default();
+        // Fake window 12345: visible+foreground 10,20 800x600.
+        let mut win = (STATE_FLAG_VISIBLE | STATE_FLAG_FOREGROUND,
+                       10i32, 20i32, 800i32, 600i32);
+        reg.insert(b"LXDirect\\Version".to_vec(), b"10.0.19045".to_vec());
+        let _ = serve_connection(&mut stream, &mut |service, payload| match service {
+            SVC_SEAT_PING => (STATUS_OK, payload.to_vec()),
+            SVC_GPU_QUERY_ADAPTER => {
+                if payload != GPU_VERSION.to_le_bytes() {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                } else {
+                    let mut v = vec![0u8; ADAPTER_SIZE];
+                    for (i, x) in [0x10DEu32, 0x1C02, 0, 0, 0x4E54_4C59, 0, 3, 1, 3072, 8]
+                        .iter().enumerate()
+                    {
+                        v[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                    }
+                    v[40..40 + 23].copy_from_slice(b"NVIDIA GeForce GTX 1060");
+                    v[104..104 + 13].copy_from_slice(b"avgpu_umd.dll");
+                    (STATUS_OK, v)
+                }
+            }
+            SVC_GPU_ADAPTER_CAPS => answer_gpu_adapter_caps(payload),
+            SVC_GPU_SUBMIT => answer_gpu_submit(payload),
+            SVC_GPU_PRESENT =>
+                answer_gpu_present_with_state(&mut dummy_gpu, payload),
+            SVC_REG_ENUM => answer_reg_enum(payload),
+            SVC_DXG_FENCE =>
+                answer_dxg_fence_with_state(&mut fence_state, payload),
+            SVC_SURFACE_LIST => {
+                if payload.is_empty() {
+                    (STATUS_OK, b"12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n".to_vec())
+                } else {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                }
+            }
+            SVC_INPUT => {
+                // 32-byte v1 event; button/wheel inject 2, else 1.
+                if payload.len() != INPUT_SIZE
+                    || payload[0..4] != INPUT_VERSION.to_le_bytes()
+                {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                } else {
+                    let kind = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+                    let n: u32 = if kind == INPUT_MOUSE_BUTTON
+                        || kind == INPUT_MOUSE_WHEEL { 2 } else { 1 };
+                    (STATUS_OK, n.to_le_bytes().to_vec())
+                }
+            }
+            SVC_DOORBELL => {
+                // Fixed 2-window desktop: seq 1, hash fixed.
+                // since != 1 (incl. 0 baseline) = changed.
+                if payload.len() < 12
+                    || payload[0..4] != DOORBELL_VERSION.to_le_bytes()
+                {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                } else {
+                    let since = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                    let nlen = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+                    if payload.len() != 12 + nlen {
+                        (STATUS_INVALID_PARAMETER, Vec::new())
+                    } else {
+                        let name = &payload[12..];
+                        let (state, eflag) = if name.is_empty() {
+                            (DOORBELL_EVENT_NONE, 0)
+                        } else if events.get(name).copied().unwrap_or(false) {
+                            (DOORBELL_EVENT_SIGNALED_STATE, DOORBELL_EVENT_SIGNALED)
+                        } else {
+                            (DOORBELL_EVENT_NOT_YET, 0)
+                        };
+                        let mut flags = eflag;
+                        if since != 1 { flags |= DOORBELL_CHANGED; }
+                        if since == 0 { flags |= DOORBELL_BASELINE; }
+                        let mut v = Vec::new();
+                        for x in [1u32, flags, 2, 0xDEAD_BEEF, state] {
+                            v.extend_from_slice(&x.to_le_bytes());
+                        }
+                        (STATUS_OK, v)
+                    }
+                }
+            }
+            SVC_WINDOW_STATE => {
+                if payload.len() != STATE_REQ_SIZE
+                    || payload[0..4] != STATE_VERSION.to_le_bytes()
+                {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                } else {
+                    let hwnd = u64::from_le_bytes(payload[4..12].try_into().unwrap());
+                    let op = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+                    let g = |o: usize| i32::from_le_bytes(
+                        payload[o..o + 4].try_into().unwrap());
+                    if hwnd != 12345 {
+                        (0xC000_0008u32 as i32, Vec::new())
+                    } else {
+                        let mut closing = 0;
+                        match op {
+                            STATE_MOVE_RESIZE => {
+                                win.1 = g(16); win.2 = g(20);
+                                win.3 = g(24); win.4 = g(28);
+                                win.0 &= !STATE_FLAG_MINIMIZED;
+                            }
+                            STATE_MINIMIZE => {
+                                win.0 |= STATE_FLAG_MINIMIZED;
+                                win.0 &= !STATE_FLAG_MAXIMIZED;
+                            }
+                            STATE_MAXIMIZE => {
+                                win.0 |= STATE_FLAG_MAXIMIZED;
+                                win.0 &= !STATE_FLAG_MINIMIZED;
+                            }
+                            STATE_RESTORE => {
+                                win.0 &= !(STATE_FLAG_MINIMIZED
+                                           | STATE_FLAG_MAXIMIZED);
+                            }
+                            STATE_CLOSE => closing = STATE_FLAG_CLOSING,
+                            STATE_QUERY => {}
+                            _ => return (STATUS_INVALID_PARAMETER, Vec::new()),
+                        }
+                        let mut v = Vec::new();
+                        v.extend_from_slice(&hwnd.to_le_bytes());
+                        for x in [win.0 | closing] {
+                            v.extend_from_slice(&x.to_le_bytes());
+                        }
+                        for x in [win.1, win.2, win.3, win.4] {
+                            v.extend_from_slice(&x.to_le_bytes());
+                        }
+                        v.extend_from_slice(&4242u32.to_le_bytes());
+                        (STATUS_OK, v)
+                    }
+                }
+            }
+            SVC_EVENT_SIGNAL => {
+                events.insert(payload.to_vec(), true);
+                (STATUS_OK, Vec::new())
+            }
+            SVC_EVENT_WAIT_CHECK => {
+                if events.get(payload).copied().unwrap_or(false) {
+                    (STATUS_OK, Vec::new())
+                } else {
+                    events.entry(payload.to_vec()).or_insert(false);
+                    (STATUS_WAIT_TIMEOUT, Vec::new())
+                }
+            }
+            SVC_REG_SET => {
+                // type u32, path_len u32, path, value; store SZ
+                // without trailing NUL like guest query strips it.
+                if payload.len() < 8 {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                } else {
+                    let ty = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    let plen = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+                    if 8 + plen > payload.len() || ![1,2,3,4,7,11].contains(&ty) {
+                        (STATUS_INVALID_PARAMETER, Vec::new())
+                    } else {
+                        let mut v = payload[8 + plen..].to_vec();
+                        if v.last() == Some(&0) { v.pop(); }
+                        reg.insert(payload[8..8 + plen].to_vec(), v);
+                        (STATUS_OK, Vec::new())
+                    }
+                }
+            }
+
+            SVC_FILE_LIST => (STATUS_OK,
+                format!("SeatProof.txt\t{}\t0\nDocs\t0\t1\n", file_data.len()).into_bytes()),
+            SVC_FILE_STAT => {
+                let mut v = vec![0u8; 24];
+                v[0..8].copy_from_slice(&(file_data.len() as u64).to_le_bytes());
+                (STATUS_OK, v)
+            }
+            SVC_FILE_READ | SVC_FILE_WRITE => {
+                if payload.len() < 16 {
+                    (STATUS_INVALID_PARAMETER, Vec::new())
+                } else {
+                    let off = u64::from_le_bytes(payload[0..8].try_into().unwrap()) as usize;
+                    let word = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                    let plen = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                    if 16 + plen > payload.len() {
+                        (STATUS_INVALID_PARAMETER, Vec::new())
+                    } else if service == SVC_FILE_READ {
+                        let end = (off + word as usize).min(file_data.len());
+                        let start = off.min(file_data.len());
+                        (STATUS_OK, file_data[start..end].to_vec())
+                    } else {
+                        let data = &payload[16 + plen..];
+                        if word & FILE_FLAG_CREATE != 0 && off == 0 {
+                            file_data.clear();
+                        }
+                        if file_data.len() < off + data.len() {
+                            file_data.resize(off + data.len(), 0);
+                        }
+                        file_data[off..off + data.len()].copy_from_slice(data);
+                        (STATUS_OK, (data.len() as u32).to_le_bytes().to_vec())
+                    }
+                }
+            }
+            SVC_REG_QUERY => match reg.get(payload) {
+                Some(v) => (STATUS_OK, v.clone()),
+                None => (STATUS_INVALID_PARAMETER, Vec::new()),
+            },
+            _ => (STATUS_NOT_IMPLEMENTED, Vec::new()),
+        });
+    });
+    addr
+}
+
+#[test]
+fn registry_query_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    client.ping().unwrap();
+    let v = client.call(SVC_REG_QUERY, b"LXDirect\\Version").unwrap();
+    assert_eq!(v, b"10.0.19045");
+    // Missing value: guest status surfaces, not empty success.
+    let err = client.call(SVC_REG_QUERY, b"LXDirect\\Nope").unwrap_err();
+    assert_eq!(err, SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+}
+
+#[test]
+fn unknown_service_fail_closed() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let err = client.call(999, b"x").unwrap_err();
+    assert_eq!(err, SeatError::UnknownService(999));
+}
+
+#[test]
+fn oversize_rejected_both_directions() {
+    // Client refuses to send oversize.
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let big = vec![0u8; MAX_FRAME + 1];
+    assert_eq!(client.call(SVC_REG_QUERY, &big).unwrap_err(), SeatError::Oversize);
+    assert_eq!(frame(SVC_REG_QUERY, &big).unwrap_err(), SeatError::Oversize);
+
+    // Reader rejects an oversize length header without reading body.
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(&SVC_REG_QUERY.to_le_bytes());
+    hdr.extend_from_slice(&((MAX_FRAME + 1) as u32).to_le_bytes());
+    let mut cursor = std::io::Cursor::new(hdr);
+    assert_eq!(read_frame(&mut cursor).unwrap_err(), SeatError::Oversize);
+}
+
+#[test]
+fn timeout_fail_closed() {
+    // Guest accepts and never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (_tcp, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_secs(5));
+    });
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_millis(200)).unwrap();
+    let err = client.call(SVC_SEAT_PING, b"rt-seat").unwrap_err();
+    assert_eq!(err, SeatError::Timeout);
+}
+
+#[test]
+fn guest_death_detected() {
+    // Guest accepts, reads nothing, hangs up: EOF, not success.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let _ = tcp.write_all(&[1, 0, 0]); // partial header, then drop
+    });
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let err = client.call(SVC_SEAT_PING, b"rt-seat").unwrap_err();
+    assert_eq!(err, SeatError::GuestDead);
+}
+
+#[test]
+fn vmx_cid_parse() {
+    let vmx = "displayName = \"Mikals\"\nvmci0.present = \"TRUE\"\nvmci0.id = \"1456032017\"\n";
+    assert_eq!(parse_vmx_cid(vmx), Some(1456032017));
+    assert_eq!(parse_vmx_cid("vmci0.present = \"TRUE\"\n"), None);
+    // Reserved/host CIDs are never a guest.
+    assert_eq!(parse_vmx_cid("vmci0.id = \"2\"\n"), None);
+    // Real VMware writes the id signed; same bits as u32 CID.
+    assert_eq!(
+        parse_vmx_cid("vmci0.id = \"-1235632484\"\n"),
+        Some(3059334812)
+    );
+}
+
+#[test]
+fn gpu_adapter_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let data = client
+        .call(SVC_GPU_QUERY_ADAPTER, &GPU_VERSION.to_le_bytes())
+        .unwrap();
+    let a = parse_gpu_adapter(&data).expect("168-byte adapter struct");
+    assert_eq!(a.vendor, 0x10DE);
+    assert_eq!(a.device, 0x1C02);
+    assert_eq!(a.vram_mb, 3072);
+    assert_eq!(a.wddm, (3, 1));
+    assert_eq!(a.name, "NVIDIA GeForce GTX 1060");
+    assert_eq!(a.driver, "avgpu_umd.dll");
+    // Bad version and bad struct length fail closed.
+    assert!(client.call(SVC_GPU_QUERY_ADAPTER, &99u32.to_le_bytes()).is_err());
+    assert!(parse_gpu_adapter(&data[..100]).is_none());
+}
+
+#[test]
+fn surface_list_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let data = client.call(SVC_SURFACE_LIST, b"").unwrap();
+    let surfaces = parse_surface_list(&data).expect("surface lines parse");
+    assert_eq!(surfaces.len(), 2);
+    assert_eq!(surfaces[0].hwnd, 12345);
+    assert_eq!(surfaces[0].pid, 4242);
+    assert_eq!((surfaces[0].x, surfaces[0].y), (10, 20));
+    assert_eq!((surfaces[0].w, surfaces[0].h), (800, 600));
+    assert_eq!(surfaces[0].format, "BGRA8");
+    assert_eq!(surfaces[0].shm_id, 0);
+    assert_eq!(surfaces[0].title, "Notepad");
+    assert_eq!(surfaces[1].x, -5);
+    // Payload is malformed; malformed lines fail closed.
+    assert!(client.call(SVC_SURFACE_LIST, b"x").is_err());
+    assert!(parse_surface_list(b"12345\t4242\tNotepad\n").is_none());
+    assert_eq!(parse_surface_list(b"").unwrap().len(), 0);
+}
+
+#[test]
+fn event_signal_wait_check_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Before signal: not-yet is Ok(false), not an error.
+    assert_eq!(client.event_wait_check("RustyTreeProof"), Ok(false));
+    client.event_signal("RustyTreeProof").unwrap();
+    assert_eq!(client.event_wait_check("RustyTreeProof"), Ok(true));
+    // Manual-reset: check does not consume the signal.
+    assert_eq!(client.event_wait_check("RustyTreeProof"), Ok(true));
+    // Other names stay unsignaled; bad names fail closed client-side.
+    assert_eq!(client.event_wait_check("Other"), Ok(false));
+    assert!(client.event_signal("").is_err());
+    assert!(client.event_wait_check("bad\0name").is_err());
+}
+
+#[test]
+fn registry_set_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    client.reg_set_sz(r"HKCU\Software\RustyTree\SeatProof", "seat-set").unwrap();
+    let v = client.call(SVC_REG_QUERY, br"HKCU\Software\RustyTree\SeatProof").unwrap();
+    assert_eq!(v, b"seat-set");
+    client.reg_set(r"HKCU\Software\RustyTree\Num", REG_DWORD, &42u32.to_le_bytes()).unwrap();
+    // Bad type / DWORD size / empty path fail client-side.
+    assert_eq!(client.reg_set(r"HKCU\Software\RustyTree\X", 99, b"v").unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(client.reg_set(r"HKCU\Software\RustyTree\X", REG_DWORD, b"ab").unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(client.reg_set("", REG_SZ, b"v").unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+}
+
+#[test]
+fn input_inject_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Mouse button = move+down, key = single, move = single.
+    assert_eq!(client.input(&InputEvent::mouse_button(12345, 100, 200, 0, true)), Ok(2));
+    assert_eq!(client.input(&InputEvent::key(0, 13, true)), Ok(1));
+    assert_eq!(client.input(&InputEvent::mouse_move(0, 10, 20)), Ok(1));
+    // Encode shape: version, hwnd, kind at fixed offsets.
+    let enc = InputEvent::mouse_button(12345, 100, 200, 0, true).encode().unwrap();
+    assert_eq!(&enc[0..4], &INPUT_VERSION.to_le_bytes());
+    assert_eq!(u64::from_le_bytes(enc[4..12].try_into().unwrap()), 12345);
+    assert_eq!(u32::from_le_bytes(enc[12..16].try_into().unwrap()), INPUT_MOUSE_BUTTON);
+    // Invalid events fail closed client-side, never sent.
+    assert!(InputEvent::mouse_button(0, 0, 0, 7, true).encode().is_none());
+    assert!(InputEvent::key(0, 0, true).encode().is_none());
+    assert!(client.input(&InputEvent::key(0, 13, true)).is_ok());
+    let bad = InputEvent { hwnd: 0, kind: 99, x: 0, y: 0, code: 0, flags: 0 };
+    assert!(client.input(&bad).is_err());
+}
+
+#[test]
+fn file_symbiosis_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let path = r"C:\Users\Public\SeatProof.txt";
+    // Write chunk (create), stat, read chunk at offset, list.
+    assert_eq!(client.file_write(path, 0, b"hello-seat!", true), Ok(11));
+    let st = client.file_stat(path).unwrap();
+    assert_eq!(st.size, 11);
+    assert!(!st.is_dir);
+    assert_eq!(client.file_read(path, 6, 60000).unwrap(), b"seat!");
+    assert_eq!(client.file_read(path, 11, 60000).unwrap(), b"");
+    let entries = client.file_list(r"C:\Users\Public").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "SeatProof.txt");
+    assert_eq!(entries[0].size, 11);
+    assert!(entries[1].is_dir);
+    // Traversal / relative / oversize chunk fail client-side.
+    assert!(client.file_list(r"C:\Users\..\Windows").is_err());
+    assert!(client.file_stat(r"relative\path.txt").is_err());
+    assert!(client.file_read(path, 0, 60001).is_err());
+    assert!(client.file_write(path, 0, &vec![0u8; FILE_CHUNK + 1], true).is_err());
+    // Malformed list/stat fail closed.
+    assert!(parse_file_list(b"onlyname\n").is_none());
+    assert!(parse_file_stat(&[0u8; 10]).is_none());
+}
+
+#[test]
+fn doorbell_poll_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // First poll: baseline + changed, event not-yet.
+    let d = client.doorbell(0, Some("DoorbellProof")).unwrap();
+    assert_eq!(d.seq, 1);
+    assert!(d.baseline() && d.changed());
+    assert_eq!(d.window_count, 2);
+    assert_eq!(d.event_state, DOORBELL_EVENT_NOT_YET);
+    assert!(!d.event_signaled());
+    // Caught up: unchanged. Signal folds into the next poll.
+    let d = client.doorbell(1, Some("DoorbellProof")).unwrap();
+    assert!(!d.changed() && !d.baseline());
+    client.event_signal("DoorbellProof").unwrap();
+    let d = client.doorbell(1, Some("DoorbellProof")).unwrap();
+    assert!(!d.changed() && d.event_signaled());
+    // No event asked = state none; bad name fails client-side.
+    assert_eq!(client.doorbell(1, None).unwrap().event_state,
+               DOORBELL_EVENT_NONE);
+    assert!(client.doorbell(0, Some("bad\0name")).is_err());
+    // Malformed replies fail closed: short, seq 0, flag/state lie.
+    assert!(parse_doorbell(&[0u8; 19]).is_none());
+    assert!(parse_doorbell(&[0u8; DOORBELL_SIZE]).is_none());
+    let mut lie = vec![0u8; DOORBELL_SIZE];
+    lie[0..4].copy_from_slice(&1u32.to_le_bytes());
+    lie[4..8].copy_from_slice(&DOORBELL_EVENT_SIGNALED.to_le_bytes());
+    assert!(parse_doorbell(&lie).is_none());
+}
+
+#[test]
+fn window_state_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Query: real fake state, no change.
+    let s = client.query_window_state(12345).unwrap();
+    assert_eq!((s.hwnd, s.pid), (12345, 4242));
+    assert!(s.visible() && s.foreground() && !s.minimized() && !s.closing());
+    assert_eq!((s.x, s.y, s.w, s.h), (10, 20, 800, 600));
+    // Move/resize, minimize, restore, maximize: re-read each time.
+    let s = client.window_state(12345, STATE_MOVE_RESIZE, 100, 120, 1024, 768).unwrap();
+    assert_eq!((s.x, s.y, s.w, s.h), (100, 120, 1024, 768));
+    assert!(client.window_state(12345, STATE_MINIMIZE, 0, 0, 0, 0).unwrap().minimized());
+    let s = client.window_state(12345, STATE_RESTORE, 0, 0, 0, 0).unwrap();
+    assert!(!s.minimized() && !s.maximized());
+    assert!(client.window_state(12345, STATE_MAXIMIZE, 0, 0, 0, 0).unwrap().maximized());
+    // Close: closing flag on the pre-close snapshot.
+    assert!(client.window_state(12345, STATE_CLOSE, 0, 0, 0, 0).unwrap().closing());
+    // Dead hwnd surfaces guest status; bad requests fail client-side.
+    assert_eq!(client.query_window_state(99999).unwrap_err(),
+               SeatError::GuestStatus(0xC000_0008u32 as i32));
+    assert!(client.query_window_state(0).is_err());
+    assert!(client.window_state(12345, 99, 0, 0, 0, 0).is_err());
+    assert!(client.window_state(12345, STATE_MOVE_RESIZE, 0, 0, 0, 600).is_err());
+    assert!(client.window_state(12345, STATE_MINIMIZE, 5, 0, 0, 0).is_err());
+    // Malformed replies fail closed.
+    assert!(parse_window_state(&[0u8; STATE_RESP_SIZE]).is_none());
+    assert!(parse_window_state(&[0u8; 31]).is_none());
+}
+
+#[test]
+fn gpu_adapter_caps_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let c = client.gpu_adapter_caps(GPU_CAPS_ALL).unwrap();
+    assert_eq!((c.vendor, c.device, c.vram_mb), (0x10DE, 0x1C02, 3072));
+    assert_eq!(c.wddm, (3, 1));
+    assert_eq!(c.name, "NVIDIA GeForce GTX 1060");
+    assert_eq!(c.driver, "avgpu_umd.dll");
+    // Honest caps: none known, all requested unknown, values zero.
+    assert_eq!(c.caps_known_mask, 0);
+    assert_eq!(c.caps_unknown_mask, GPU_CAPS_ALL);
+    assert_eq!((c.d3d_feature_level, c.vulkan_api_version,
+                c.shader_model, c.ray_tracing), (0, 0, 0, 0));
+    assert!(!c.cap_known(GPU_CAP_D3D_FEATURE_LEVEL));
+    // Bad masks fail client-side and at the answerer.
+    assert!(client.gpu_adapter_caps(0).is_err());
+    assert!(client.gpu_adapter_caps(16).is_err());
+    assert_eq!(answer_gpu_adapter_caps(&[1, 0, 0, 0]).0,
+               STATUS_INVALID_PARAMETER);
+    assert_eq!(answer_gpu_adapter_caps(&99u32.to_le_bytes()).0,
+               STATUS_INVALID_PARAMETER);
+    // Parser fail-closed: truncated, bad version, invented cap
+    // value without known bit, known/unknown overlap.
+    let good = host_gpu_adapter_caps(GPU_CAPS_ALL).unwrap();
+    assert!(parse_gpu_adapter_caps(&good).is_some());
+    assert!(parse_gpu_adapter_caps(&good[..100]).is_none());
+    let mut lie = good;
+    lie[48..52].copy_from_slice(&0x0C01u32.to_le_bytes()); // FL 12.1, not known
+    assert!(parse_gpu_adapter_caps(&lie).is_none());
+    let mut overlap = good;
+    overlap[40..44].copy_from_slice(&GPU_CAP_VULKAN_API.to_le_bytes());
+    assert!(parse_gpu_adapter_caps(&overlap).is_none());
+    let mut badver = good;
+    badver[0..4].copy_from_slice(&99u32.to_le_bytes());
+    assert!(parse_gpu_adapter_caps(&badver).is_none());
+    assert!(host_gpu_adapter_caps(0).is_none());
+    assert!(host_gpu_adapter_caps(16).is_none());
+}
+
+#[test]
+fn gpu_submit_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.gpu_submit(1, 42, &[
+        GpuPacket::nop(),
+        GpuPacket::clear(0xFF00_0000, 1000, 0),
+        GpuPacket::draw(3, 1, 0, 0, 4),
+        GpuPacket::dispatch(8, 8, 1),
+        GpuPacket::barrier(1, 2),
+    ]).unwrap();
+    // Honest execution: dummy/software GPU ran all five,
+    // flagged dummy, never claimed real GTX/Vulkan work.
+    assert_eq!(r.validated_packets, 5);
+    assert_eq!(r.executed_packets, 5);
+    assert!(!r.executor_unavailable());
+    assert!(r.executed());
+    assert!(r.dummy_executed());
+    assert_eq!((r.queue_id, r.submit_id), (1, 42));
+    // Bad submissions fail client-side, never reach the wire.
+    assert!(client.gpu_submit(0, 42, &[GpuPacket::nop()]).is_err());
+    assert!(client.gpu_submit(1, 0, &[GpuPacket::nop()]).is_err());
+    assert!(client.gpu_submit(1, 42, &[]).is_err());
+    assert!(client.gpu_submit(1, 42, &[GpuPacket::draw(0, 1, 0, 0, 4)]).is_err());
+    assert!(client.gpu_submit(1, 42, &[GpuPacket::draw(3, 1, 0, 0, 99)]).is_err());
+    assert!(client.gpu_submit(1, 42, &[GpuPacket::clear(0, 1001, 0)]).is_err());
+    assert!(client.gpu_submit(1, 42, &[GpuPacket::barrier(0, 2)]).is_err());
+    assert!(client.gpu_submit(1, 42,
+        &[GpuPacket { opcode: 99, words: vec![] }]).is_err());
+    // Answerer fail-closed: truncated, bad version, count lie.
+    assert_eq!(answer_gpu_submit(&[1, 0, 0, 0]).0,
+               STATUS_INVALID_PARAMETER);
+    assert_eq!(answer_gpu_submit(&[0u8; 32]).0,
+               STATUS_INVALID_PARAMETER);
+    // Parser fail-closed: truncated, executed without flag,
+    // executed > validated, unavailable + execution claim.
+    let (_, good) = answer_gpu_submit(&{
+        let mut p = Vec::new();
+        for v in [GPU_SUBMIT_VERSION, 1, 7, 1, 8, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&GPU_OP_NOP.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p
+    });
+    assert!(parse_gpu_submit_result(&good).is_some());
+    assert!(parse_gpu_submit_result(&good[..20]).is_none());
+    let mut lie = good.clone();
+    lie[20..24].copy_from_slice(&0u32.to_le_bytes()); // dummy, executed!=validated
+    assert!(parse_gpu_submit_result(&lie).is_none());
+    let mut lie1b = good.clone();
+    lie1b[24..28].copy_from_slice(
+        &GPU_SUBMIT_VALIDATED.to_le_bytes()); // executed=1, no EXECUTED flag
+    assert!(parse_gpu_submit_result(&lie1b).is_none());
+    let mut lie2 = good.clone();
+    lie2[20..24].copy_from_slice(&2u32.to_le_bytes()); // executed > validated
+    lie2[24..28].copy_from_slice(
+        &(GPU_SUBMIT_VALIDATED | GPU_SUBMIT_EXECUTED).to_le_bytes());
+    assert!(parse_gpu_submit_result(&lie2).is_none());
+    let mut lie3 = good;
+    lie3[20..24].copy_from_slice(&1u32.to_le_bytes());
+    lie3[24..28].copy_from_slice(&(GPU_SUBMIT_VALIDATED
+        | GPU_SUBMIT_EXECUTED | GPU_SUBMIT_EXECUTOR_UNAVAILABLE).to_le_bytes());
+    assert!(parse_gpu_submit_result(&lie3).is_none());
+}
+
+#[test]
+fn gpu_present_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Present the dummy-executor frame shape: 64x64 BGRA8,
+    // checksum from the service-77 dummy framebuffer.
+    let r = client.gpu_present(7, 64, 64, 0xb7c9_03a8).unwrap();
+    // Honest presentation: recorded in dummy state, flagged
+    // dummy, never claimed as a real Wayland/Vulkan present.
+    assert_eq!((r.frame_id, r.width, r.height), (7, 64, 64));
+    assert_eq!(r.format, GPU_PRESENT_FORMAT_BGRA8);
+    assert_eq!(r.checksum, 0xb7c9_03a8);
+    assert!(r.presented());
+    assert!(r.dummy_presented());
+    assert!(!r.presenter_unavailable());
+    assert_eq!(r.presented_count, 1);
+    // Second present bumps the recorded count in dummy state.
+    let r2 = client.gpu_present(8, 1920, 1080, 0x1234_5678).unwrap();
+    assert_eq!(r2.presented_count, 2);
+    assert!(r2.dummy_presented());
+    // Bad presents fail client-side, never reach the wire.
+    assert!(client.gpu_present(0, 64, 64, 0xb7c9_03a8).is_err());
+    assert!(client.gpu_present(7, 0, 64, 0xb7c9_03a8).is_err());
+    assert!(client.gpu_present(7, 64, 8193, 0xb7c9_03a8).is_err());
+    assert!(client.gpu_present(7, 8192, 8192, 0xb7c9_03a8).is_err());
+    assert!(client.gpu_present(7, 64, 64, 0).is_err());
+    // Answerer fail-closed: truncated, bad version, bad format.
+    assert_eq!(answer_gpu_present(&[1, 0, 0, 0]).0,
+               STATUS_INVALID_PARAMETER);
+    assert_eq!(answer_gpu_present(&[0u8; 32]).0,
+               STATUS_INVALID_PARAMETER);
+    let mut bad_fmt = GpuPresentRequest::bgra8(7, 64, 64, 0xb7c9_03a8)
+        .encode().unwrap();
+    bad_fmt[16..20].copy_from_slice(&99u32.to_le_bytes());
+    assert_eq!(answer_gpu_present(&bad_fmt).0,
+               STATUS_INVALID_PARAMETER);
+    // Parser fail-closed: truncated, dummy without presented,
+    // presented_count without PRESENTED flag, unavailable +
+    // presentation claim, nonzero reserved.
+    let (_, good) = answer_gpu_present(
+        &GpuPresentRequest::bgra8(7, 64, 64, 0xb7c9_03a8)
+            .encode().unwrap());
+    assert!(parse_gpu_present_result(&good).is_some());
+    assert!(parse_gpu_present_result(&good[..20]).is_none());
+    let mut lie = good.clone();
+    lie[24..28].copy_from_slice(&0u32.to_le_bytes()); // dummy, count 0
+    assert!(parse_gpu_present_result(&lie).is_none());
+    let mut lie1b = good.clone();
+    lie1b[20..24].copy_from_slice(
+        &GPU_PRESENT_VALIDATED.to_le_bytes()); // count=1, no PRESENTED
+    assert!(parse_gpu_present_result(&lie1b).is_none());
+    let mut lie2 = good.clone();
+    lie2[20..24].copy_from_slice(&(GPU_PRESENT_VALIDATED
+        | GPU_PRESENT_PRESENTED | GPU_PRESENT_DUMMY_PRESENTED
+        | GPU_PRESENT_PRESENTER_UNAVAILABLE).to_le_bytes());
+    assert!(parse_gpu_present_result(&lie2).is_none());
+    let mut lie3 = good;
+    lie3[36..40].copy_from_slice(&1u32.to_le_bytes()); // reserved
+    assert!(parse_gpu_present_result(&lie3).is_none());
+}
+
+#[test]
+fn dxg_fence_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let a = client.dxg_fence(DXG_FENCE_WAIT_CHECK, 42, 7).unwrap();
+    assert!(!a.signaled()); assert_eq!(a.completed, 0); assert!(a.ntsync_shape());
+    let b = client.dxg_fence(DXG_FENCE_SIGNAL, 42, 7).unwrap();
+    assert!(b.signaled()); assert_eq!(b.completed, 7);
+    let c = client.dxg_fence(DXG_FENCE_WAIT_CHECK, 42, 7).unwrap();
+    assert!(c.signaled());
+    // Monotonic: regressing signal fails closed guest-side.
+    assert!(client.dxg_fence(DXG_FENCE_SIGNAL, 42, 3).is_err());
+    assert!(client.dxg_fence(99, 42, 7).is_err());
+    assert!(client.dxg_fence(DXG_FENCE_SIGNAL, 0, 7).is_err());
+    assert_eq!(answer_dxg_fence(&[0u8; 32]).0, STATUS_INVALID_PARAMETER);
+    let (_, good) = answer_dxg_fence(&DxgFenceRequest{op:1,fence_id:9,value:5}.encode().unwrap());
+    assert!(parse_dxg_fence_result(&good).is_some());
+    let mut lie = good.clone(); lie[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(parse_dxg_fence_result(&lie).is_none()); // no NTSYNC_SHAPE honesty flag
+}
+
+#[test]
+fn reg_enum_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Subkeys of the fake tree, one page.
+    let page = client.reg_enum(REG_ENUM_SUBKEYS, r"HKCU\Software\RustyTree", 0, 256).unwrap();
+    assert!(!page.has_more());
+    assert_eq!(page.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+               vec!["SeatProof", "Doorbell"]);
+    // Values paged 1 at a time: default, Seat, Count.
+    let p1 = client.reg_enum(REG_ENUM_VALUES, r"HKCU\Software\RustyTree", 0, 1).unwrap();
+    assert!(p1.has_more());
+    assert_eq!(p1.entries[0].name, "");
+    assert_eq!(p1.entries[0].value_type, REG_SZ);
+    assert_eq!(p1.entries[0].data, b"root\0");
+    // Whole walk via reg_enum_all.
+    let all = client.reg_enum_all(REG_ENUM_VALUES, r"HKCU\Software\RustyTree").unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[1].name, "Seat");
+    assert_eq!(all[2].name, "Count");
+    assert_eq!(all[2].value_type, REG_DWORD);
+    assert_eq!(all[2].data, vec![7, 0, 0, 0]);
+    // Start past end: empty page, still OK. Bare hive root.
+    let past = client.reg_enum(REG_ENUM_VALUES, r"HKCU\Software\RustyTree", 99, 8).unwrap();
+    assert!(past.entries.is_empty() && !past.has_more());
+    let root = client.reg_enum_all(REG_ENUM_SUBKEYS, "HKCU").unwrap();
+    assert_eq!(root[0].name, "Software");
+    // Unknown key fails closed with NOT_FOUND status.
+    assert_eq!(client.reg_enum(REG_ENUM_VALUES, r"HKCU\Software\Nope", 0, 8).unwrap_err(),
+               SeatError::GuestStatus(STATUS_OBJECT_NAME_NOT_FOUND));
+    // Bad kind/count/path never reach the wire.
+    for (kind, max, path) in [(3, 8, r"HKCU\Software"), (1, 0, r"HKCU\Software"),
+                              (1, 257, r"HKCU\Software"), (1, 8, r"HKXX\Software"),
+                              (1, 8, r"HKCU\\Software"), (1, 8, r"HKCU\Software\")] {
+        assert_eq!(client.reg_enum(kind, path, 0, max).unwrap_err(),
+                   SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    }
+    // Answerer-side validation: bad version/reserved/truncated.
+    assert_eq!(answer_reg_enum(&[0u8; 24]).0, STATUS_INVALID_PARAMETER);
+    let mut bad = encode_reg_enum(1, 0, 8, r"HKCU\Software").unwrap();
+    bad[16] = 1; // reserved nonzero
+    assert_eq!(answer_reg_enum(&bad).0, STATUS_INVALID_PARAMETER);
+    let good = encode_reg_enum(2, 0, 8, r"HKCU\Software\RustyTree").unwrap();
+    assert_eq!(answer_reg_enum(&good[..good.len() - 1]).0, STATUS_INVALID_PARAMETER);
+    // Parser rejects lying pages: HAS_MORE on a short page,
+    // trailing bytes, missing VALIDATED.
+    let (_, page_bytes) = answer_reg_enum(&good);
+    let mut lying = page_bytes.clone();
+    lying[16] = (REG_ENUM_VALIDATED | REG_ENUM_HAS_MORE) as u8;
+    assert!(parse_reg_enum(&lying, 2, 0, 8).is_none());
+    let mut trailing = page_bytes.clone();
+    trailing.push(0);
+    assert!(parse_reg_enum(&trailing, 2, 0, 8).is_none());
+    let mut unvalidated = page_bytes;
+    unvalidated[16] = 0;
+    assert!(parse_reg_enum(&unvalidated, 2, 0, 8).is_none());
+}

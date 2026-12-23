@@ -1,0 +1,27 @@
+Google MORE code box summary — nt-norn/src/telemetry.rs
+Source: Google AI Mode MORE rounds, 2026-12-21. This is a design summary
+of the received copy box, not the exact source text.
+
+Design received:
+- PodHealthSnapshot struct: one snapshot of pod health for the Norn brain.
+- vsock presence check: does the vsock device/path exist.
+- KVM presence check: does /dev/kvm exist.
+- Framebuffer sequence read from the shared frame file header:
+  magic 0x4E544642 ("NTFB") at bytes 0..4, sequence u64 at bytes 8..16.
+- FPS derived from sequence delta between samples over elapsed time.
+- nt-viewer process count by scanning running processes.
+- RAM figure was a hardcoded 1650 stub in the copy box (not measured).
+- vsock latency / HWND count were snapshot fields, not all live-measured
+  in the shown code.
+
+Lifted into nt-norn (src/telemetry.rs), std-only, real measurements:
+- Frame header sequence read with magic check; both the Google layout
+  (seq bytes 8..16) and this repo's pod-weave layout (seq bytes 4..12,
+  seqlock even) are explicit FrameLayout variants, never guessed.
+- FPS from sequence delta / elapsed time, wrapping-safe.
+- Guest RAM from real QEMU process RSS in /proc/<pid>/status (VmRSS),
+  host memory from /proc/meminfo MemAvailable. No hardcoded 1650.
+- nt-viewer/ntview process count from /proc comm/cmdline scan.
+- vsock (/dev/vsock) and KVM (/dev/kvm) existence checks.
+- Tests use a temp framebuffer file and a temp /proc fixture.
+No jealous Clippy.

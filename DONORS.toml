@@ -675,8 +675,6 @@ plugs_into = "PAL GUI downcalls + win32k_crossing -> nkgui/nkcon/nkwin/nkws over
 feature_gate = "nk-gui"
 status = "adopted_direction_2026-12-19"
 notes = "Session 1 only, session 0 fails closed; transport via stitch slice 3 / Spectre channel"
-status = "adopted_direction_2026-12-19"
-notes = "Session 1 only, session 0 fails closed; transport via stitch slice 3 / Spectre channel"
 
 [donors.nanox]
 name = "msuiche/nanokrnl nanox thin x86-64 emulator (pattern, no code copied)"
@@ -689,3 +687,39 @@ plugs_into = "trimmed NK arms in-process: RAM + CPU slice stub + UART/APIC devic
 feature_gate = "nk-native"
 status = "adopted_glue_2026-12-20"
 notes = "Mikal 2026-12-20: stuff trimmed NK in nanox. Full NK/win32k/dwm stays QEMU guest stitch; nanox code/wasm not adopted"
+
+[donors.userspace_ntos]
+name = "stakach/userspace-ntos NT personality on rust-micro/seL4"
+repo = "https://github.com/stakach/userspace-ntos"
+commit = "b56165b75"
+licence = "Apache-2.0 OR MIT; downloaded LiberNT userspace GPL-3.0/ReactOS-retained, fetched separately"
+group = "kernel"
+adapted_into = "donors/stakach-userspace-ntos.md, docs/USERSPACE-NTOS-MAIN-ROOT.md, docs/USERSPACE-NTOS-BOOT.md"
+plugs_into = "main-root candidate arm if Explorer seal/interaction/reboot proven; QEMU/seL4 oracle until plain Linux splice proven"
+feature_gate = "win32k-crossing"
+status = "candidate_pending_desktop_proof_2026-12-20"
+notes = "Built+booted TCG timeout before Explorer seal, membrane NOT READY; no restart pivot, side-by-side weave comparison only"
+
+[donors.winlator]
+name = "Winlator Wine patch stack (pattern, no code copied)"
+repo = "https://github.com/brunodev85/winlator"
+commit = "unrecorded"
+licence = "GPL-3.0; pattern only, combined work GPL-3.0"
+group = "shell"
+adapted_into = "donors/winlator-gamenative.md"
+plugs_into = "launcher/container UI shape later; Android bionic/X/ARM64EC pieces do not close NekoNT session/win32k gap"
+feature_gate = "arch-arm64"
+status = "donor_note_only_2026-12-20"
+notes = "PC x86_64 native, no FEX/Box64 main root; gate: only if closes NekoNT-to-merge gap proven acceptance"
+
+[donors.weave]
+name = "Ataraxy-Labs/weave entity-level semantic merge (tool, not linked)"
+repo = "https://github.com/Ataraxy-Labs/weave"
+commit = "v0.7.1"
+licence = "MIT OR Apache-2.0"
+group = "trace"
+adapted_into = "docs/WEAVE-OVERLAP.md, scripts/weave-overlap.sh"
+plugs_into = "side-by-side donor overlap comparison then weaving; git merge driver, no runtime seam"
+feature_gate = "none"
+status = "tool_adopted_2026-12-20"
+notes = "Mikal: only side-by-side code comparison then weaving, no pivots that restart"

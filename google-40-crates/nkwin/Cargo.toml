@@ -1,0 +1,11 @@
+[package]
+name = "nkwin"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nk-pod = { path = "../nk-pod" }
+nk-ntabi = { path = "../nk-ntabi" }
+nk-alpc = { path = "../nk-alpc" }
+nkcon = { path = "../nkcon" }
+nkgui = { path = "../nkgui" }

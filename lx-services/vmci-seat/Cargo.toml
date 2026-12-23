@@ -1,0 +1,8 @@
+[package]
+name = "rt-vmci-seat"
+version = "0.1.0"
+edition = "2021"
+
+# Detached workspace, std-only, builds offline. Host seat channel to
+# the VMware guest NT kernel (wineserver shape) over VMCI/vsock.
+[workspace]

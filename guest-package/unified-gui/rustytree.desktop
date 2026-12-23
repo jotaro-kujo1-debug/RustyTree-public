@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RustyTree
+Comment=Windows programs on Linux, one root
+Exec=bash -c "bash $HOME/RustyTree/guest-package/unified-gui/launch.sh"
+Icon=applications-system
+Terminal=false
+Categories=System;

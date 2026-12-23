@@ -1,0 +1,18 @@
+#!/bin/sh
+# RustyTree USB desktop init (Google MORE rounds, new signed-out thread;
+# not the original page). Grouped txt save.
+set -eu
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /run/rustytree /mnt/data
+# Persistent data partition, if present, keeps the Mikal Walton profile.
+for dev in /dev/disk/by-label/RTDATA /dev/sda2 /dev/vda2; do
+  if [ -b "$dev" ]; then mount "$dev" /mnt/data 2>/dev/null && break || true; fi
+done
+export HOME=/mnt/data/home/mikal
+export XDG_RUNTIME_DIR=/run/rustytree
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR" || true
+echo "rustytree-usb: starting desktop"
+exec python3 /usr/lib/rustytree/desktop.py

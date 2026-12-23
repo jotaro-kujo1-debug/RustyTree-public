@@ -1,0 +1,16 @@
+#!/bin/bash
+# Build the RustyTree USB desktop image.
+set -euo pipefail
+OUT="${OUT:-rustytree-usb.img}"
+SIZE_MB="${SIZE_MB:-1024}"
+ROOTFS="${ROOTFS:-rootfs}"
+mkdir -p "$ROOTFS/usr/lib/rustytree" "$ROOTFS/sbin"
+cp desktop.py.txt "$ROOTFS/usr/lib/rustytree/desktop.py"
+cp apps.py.txt "$ROOTFS/usr/lib/rustytree/apps.py"
+cp init.txt "$ROOTFS/sbin/init"
+chmod +x "$ROOTFS/sbin/init"
+python3 -m py_compile "$ROOTFS/usr/lib/rustytree/desktop.py" \
+  "$ROOTFS/usr/lib/rustytree/apps.py"
+truncate -s "${SIZE_MB}M" "$OUT"
+echo "built $OUT (${SIZE_MB} MiB) from $ROOTFS"
+echo "next: ./test_qemu.sh $OUT   or   ./flash_usb.sh $OUT /dev/sdX"

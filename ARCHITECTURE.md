@@ -3,17 +3,6 @@
 > This document mixes current implementation with target architecture.
 > The checked-in package map and known runtime limits are summarized in
 > [README.md](README.md) and [docs/MODULES.md](docs/MODULES.md).
->
-> **Superseding NK note (2026-12-15):** the nanokrnl bridge is retired
-> from the NK architecture. NK is the drop-in Rust kernel, owns
-> authority and mutation, and its designed `arm_exit(kind)` crosses
-> directly to a host dispatch table with no semantics of its own.
-> The handler consults genuine heart/Wine truth and returns a
-> sequence-matched reply; NK resumes and commits any mutation itself.
-> Do not insert nanokrnl, or any second dispatch/authority layer,
-> between NK and the host handler. Nanokrnl references below describe
-> the older separate membrane/SUD execution path, not the boot-proven
-> NK arm circuit.
 
 ## The goal
 

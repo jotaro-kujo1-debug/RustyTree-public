@@ -1,0 +1,51 @@
+Google MORE rounds -- vsock probe / healer / commands / storage
+Design summaries of received copy boxes (not exact source text).
+No jealous Clippy (user rejected 2026-12-21); no Clippy fields anywhere.
+
+vsock_probe.rs (Google box)
+- Direct AF_VSOCK (family 40) socket to guest CID 3, port 5000,
+  round-trip latency in microseconds, HWND count query.
+- Lifted: nt-norn/src/vsock_probe.rs, std-only, no libc crate:
+  socket/connect/poll/setsockopt/getsockopt/send/recv/close/fcntl
+  declared as extern "C", sockaddr_vm laid out by hand (16 bytes).
+  Length-prefixed ping frame (u32 LE length + "PING"), expects
+  "PONG" or "PONG <hwnd_count>". Non-blocking connect with poll
+  timeout, SO_RCVTIMEO/SO_SNDTIMEO after connect.
+- Honest alive/rtt: missing /dev/vhost-vsock, connect refused,
+  timeout, or bad reply all return alive=false with the real
+  error string and rtt=None. Nothing is simulated. A unix-socket
+  fallback probe speaks the same framing for local guest-agent
+  sockets and for tests.
+
+healer.rs (Google box)
+- execute_self_repair(action): failed checks mapped to Linux
+  repair commands run via std::process::Command, shell-out based.
+- Lifted safer: nt-norn/src/healer.rs builds a RepairPlan
+  (action -> subsystem -> argv steps, no shell strings).
+  DRY-RUN IS THE DEFAULT: nothing executes, in particular no
+  pkill and no systemctl, unless the caller passes an explicit
+  execute policy. Destructive steps (restart/kill) additionally
+  need allow_destructive. Program allowlist; shell metacharacters
+  in argv are rejected. Dry-run and blocked steps are reported
+  as such, never as success.
+
+commands.rs (Google box)
+- Chat keyword parser: "oliver push gpu", "oliver sleep",
+  "oliver heal audio", "oliver export dna".
+- Lifted: nt-norn/src/commands.rs, case-insensitive, optional
+  "oliver"/"norn" prefix: sleep, push gpu, heal audio, heal/probe
+  vsock, export/import dna, save, load, good/bad (reward/punish),
+  status, help. Unknown text parses to None, never guessed.
+
+storage (Google prose: USB genome path)
+- Point brain_save_path at /media/$USER/WIN_USB/
+  oliver-norn-genome.json with /tmp fallback.
+- Lifted: nt-norn/src/storage.rs. Save/load brain + genome hex
+  in one checksummed text file (RTNORN1 header, chemicals, tick,
+  last action, rng state, dendrite weights, genome_hex= RTNG
+  hex, FNV-1a checksum). Atomic write (tmp + rename), strict
+  load (bad magic/checksum/truncation/unknown field rejected).
+  Path resolution order: explicit path, then existing
+  /media/$USER/WIN_USB, then /run/media/$USER/WIN_USB, then
+  $HOME/.local/share/rustytree/nt-norn, then /tmp fallback.
+  No Clippy fields in the format; a clippy= line is rejected.

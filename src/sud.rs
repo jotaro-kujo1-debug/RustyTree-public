@@ -80,6 +80,79 @@ pub const NT_DELAY_EXECUTION: u64 = 0x34;
 pub const NT_CREATE_FILE: u64 = 0x55;
 pub const NT_OPEN_FILE: u64 = 0x33;
 pub const NT_QUERY_SYSTEM_TIME: u64 = 0x5A;
+/// LiberNT (ReactOS SSDT) numbering differs from genuine Win10 19045:
+/// its ntdll NtQuerySystemTime stub carries 0xb9, read from the real
+/// stub bytes in the LiberNT sysroot. The two number spaces collide
+/// in general (LiberNT NtClose 0x1e == genuine NtFreeVirtualMemory
+/// 0x1e), so LiberNT numbers are only honored when the process
+/// declares LiberNT numbering via set_libernt_numbering().
+pub const LIBERNT_NT_QUERY_SYSTEM_TIME: u64 = 0xB9;
+static LIBERNT_NUMBERING: AtomicU8 = AtomicU8::new(0);
+/// Declare that trapped stubs in this process use LiberNT/ReactOS
+/// SSDT numbering instead of genuine Win10 numbering.
+pub fn set_libernt_numbering(on: bool) {
+    LIBERNT_NUMBERING.store(on as u8, Ordering::Relaxed);
+}
+/// LiberNT/ReactOS SSDT number -> implemented service, generated
+/// 2026-12-21 by reading stub bytes (mov r10,rcx; mov eax,nr;
+/// syscall) from every named export of the LiberNT sysroot
+/// ntdll.dll (1991 exports, 799 syscall stubs) and intersecting
+/// by NAME with the services dispatch() actually implements.
+/// 46 aliases. Excluded, fail-closed: NtCallbackReturn (internal
+/// trampoline number space), NtQueryObject / NtCreateThread /
+/// NtTerminateThread / NtQueryInformationThread (handlers are
+/// STATUS_NOT_IMPLEMENTED shells). 12 LiberNT numbers collide
+/// with a different genuine Win10 service (e.g. LiberNT NtClose
+/// 0x1e == genuine NtFreeVirtualMemory 0x1e), which is why this
+/// table is only consulted under set_libernt_numbering(true).
+pub static LIBERNT_ALIASES: &[(u64, NtSyscall)] = &[
+    (0x12, NtSyscall::NtAllocateVirtualMemory), // genuine 0x18
+    (0x1c, NtSyscall::NtCancelTimer), // genuine 0x61
+    (0x1e, NtSyscall::NtClose), // genuine 0xf
+    (0x28, NtSyscall::NtCreateEvent), // genuine 0x48
+    (0x2a, NtSyscall::NtCreateFile), // genuine 0x55
+    (0x2e, NtSyscall::NtCreateKey), // genuine 0x1d
+    (0x30, NtSyscall::NtCreateMutant), // genuine 0xb4
+    (0x37, NtSyscall::NtCreateSection), // genuine 0x4a
+    (0x38, NtSyscall::NtCreateSemaphore), // genuine 0xc0
+    (0x3b, NtSyscall::NtCreateTimer), // genuine 0xc3
+    (0x40, NtSyscall::NtDelayExecution), // genuine 0x34
+    (0x47, NtSyscall::NtDeleteValueKey), // genuine 0xd7
+    (0x48, NtSyscall::NtDeviceIoControlFile), // genuine 0x7
+    (0x4a, NtSyscall::NtDuplicateObject), // genuine 0x3c
+    (0x4e, NtSyscall::NtEnumerateKey), // genuine 0x32
+    (0x50, NtSyscall::NtEnumerateValueKey), // genuine 0x13
+    (0x5a, NtSyscall::NtFreeVirtualMemory), // genuine 0x1e
+    (0x74, NtSyscall::NtMapViewOfSection), // genuine 0x28
+    (0x7b, NtSyscall::NtOpenEvent), // genuine 0x40
+    (0x7d, NtSyscall::NtOpenFile), // genuine 0x33
+    (0x80, NtSyscall::NtOpenKey), // genuine 0x12
+    (0x81, NtSyscall::NtOpenMutant), // genuine 0x125
+    (0x86, NtSyscall::NtOpenSection), // genuine 0x37
+    (0x87, NtSyscall::NtOpenSemaphore), // genuine 0x12c
+    (0x9a, NtSyscall::NtQueryDirectoryFile), // genuine 0x35
+    (0xa1, NtSyscall::NtQueryInformationFile), // genuine 0x11
+    (0xa4, NtSyscall::NtQueryInformationProcess), // genuine 0x19
+    (0xaa, NtSyscall::NtQueryKey), // genuine 0x16
+    (0xb8, NtSyscall::NtQuerySystemInformation), // genuine 0x36
+    (0xb9, NtSyscall::NtQuerySystemTime), // genuine 0x5a
+    (0xbc, NtSyscall::NtQueryValueKey), // genuine 0x17
+    (0xbd, NtSyscall::NtQueryVirtualMemory), // genuine 0x23
+    (0xbe, NtSyscall::NtQueryVolumeInformationFile), // genuine 0x49
+    (0xc0, NtSyscall::NtRaiseException), // genuine 0x168
+    (0xc2, NtSyscall::NtReadFile), // genuine 0x6
+    (0xc7, NtSyscall::NtReleaseMutant), // genuine 0x20
+    (0xc8, NtSyscall::NtReleaseSemaphore), // genuine 0xa
+    (0xd5, NtSyscall::NtResetEvent), // genuine 0x17a
+    (0xe7, NtSyscall::NtSetEvent), // genuine 0xe
+    (0x101, NtSyscall::NtSetTimer), // genuine 0x62
+    (0x104, NtSyscall::NtSetValueKey), // genuine 0x60
+    (0x10e, NtSyscall::NtTerminateProcess), // genuine 0x2c
+    (0x119, NtSyscall::NtUnmapViewOfSection), // genuine 0x2a
+    (0x11c, NtSyscall::NtWaitForMultipleObjects), // genuine 0x5b
+    (0x11d, NtSyscall::NtWaitForSingleObject), // genuine 0x4
+    (0x120, NtSyscall::NtWriteFile), // genuine 0x8
+];
 pub const NT_QUERY_SYSTEM_INFORMATION: u64 = 0x36;
 pub const NT_QUERY_VIRTUAL_MEMORY: u64 = 0x23;
 pub const NT_QUERY_INFORMATION_PROCESS: u64 = 0x19;
@@ -306,6 +379,11 @@ pub enum NtSyscall {
 
 impl NtSyscall {
     pub fn from_number(n: u64) -> NtSyscall {
+        if LIBERNT_NUMBERING.load(Ordering::Relaxed) != 0 {
+            if let Some((_, svc)) = LIBERNT_ALIASES.iter().find(|(nr, _)| *nr == n) {
+                return *svc;
+            }
+        }
         match n {
             NT_READ_FILE => NtSyscall::NtReadFile,
             NT_WRITE_FILE => NtSyscall::NtWriteFile,

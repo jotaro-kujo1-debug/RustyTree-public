@@ -1,0 +1,5 @@
+[package]
+name = "rt-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Guest agent line-protocol client, WinPodX shape, reusing pod/nt-adapter seat protocol replies (OK .../ERR ...). Loopback only, fail-closed when absent."

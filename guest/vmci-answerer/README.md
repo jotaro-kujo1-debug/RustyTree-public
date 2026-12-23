@@ -1,0 +1,216 @@
+# vmci-answerer — Windows guest seat answerer (membrane)
+
+Guest half of `lx-services/vmci-seat`: host forwards kernel-bound
+calls over VMware VMCI sockets, the guest NT kernel answers like a
+wineserver. Shipped shape: VMware hosts Windows, WinApps paints
+per-app windows, this channel is how host pieces ask the guest
+seat questions and get real NT answers.
+
+## Honest state: membrane, container only
+
+Proven in container: portable core compiles for Linux and for
+Windows (mingw cross-compile, PE32+ x86-64 exe); Linux harness
+passes ping echo, registry hit/miss, HKCU prefix parse, malformed
+payload, unknown-service fail-closed, oversize reject, truncated
+frame fail-closed, window-list hit/empty/oversize-fail-closed
+(fake lister), create-process hit/empty/NUL/oversize/error
+(fake spawner, invalid payloads never reach the spawner); same core over a real loopback TCP socket
+answers a Python wire client with the exact vmci-seat framing.
+
+NOT proven: the exe has never run in a Windows guest, never bound
+a real VMCI socket, never answered over VMCI. No PC proof yet.
+
+## Protocol (matches lx-services/vmci-seat)
+
+Frame `service u32 LE, len u32 LE, payload`; response payload
+`status i32 LE, data`; max frame 66560, oversize rejected from
+the header. vsock/VMCI port **27351**.
+
+- Service **70** ping: echoes payload, `STATUS_OK`.
+- Service **1** registry query: payload is raw path bytes, no NUL
+  (host test shape `LXDirect\Version`). Split at last backslash:
+  subkey `\` value name; trailing backslash = default value.
+  Optional hive prefix `HKLM\` / `HKCU\` / `HKCR\` / `HKU\` (or
+  long `HKEY_...` forms); no prefix defaults to HKLM. Answered by
+  real `RegOpenKeyExA(KEY_READ)` + `RegQueryValueExA`, read-only.
+  Response data is raw value bytes; `REG_SZ`/`REG_EXPAND_SZ`
+  trailing NUL stripped. Miss = `STATUS_OBJECT_NAME_NOT_FOUND`
+  (0xC0000034).
+- Service **2** registry set: payload `type u32 LE, path_len
+  u32 LE, path bytes, raw value bytes` (path shape as service 1).
+  Types REG_SZ/EXPAND_SZ/BINARY/DWORD/MULTI_SZ/QWORD; DWORD=4
+  bytes, QWORD=8, string trailing NUL ensured. Guest
+  `RegCreateKeyExA(KEY_SET_VALUE)` + `RegSetValueExA`. Bad
+  type/length/path = `STATUS_INVALID_PARAMETER`, nothing written.
+- Service **3** event signal / **4** event wait-check: payload
+  is the event name bytes, no NUL, max 512 printable ASCII
+  (backslash allowed for `Global\...`). Guest creates/opens a
+  named manual-reset event (`CreateEventA`), retains the handle,
+  `SetEvent` on signal; wait-check is non-blocking
+  (`WaitForSingleObject(h, 0)`): `STATUS_OK` = signaled,
+  258 `STATUS_WAIT_TIMEOUT` = not yet (normal answer).
+  Check-before-signal creates the unsignaled event and answers
+  258. Bad name = `STATUS_INVALID_PARAMETER`, fail closed.
+- Service **5** create-process: payload is command-line bytes,
+  UTF-8, no NUL, max 32767 bytes. Guest spawns it with
+  `CreateProcessA` (zeroed `STARTUPINFO`, child inherits the
+  answerer's session/desktop, handles closed at once — the
+  answerer does not wait on the child). Response data is the new
+  pid as decimal text. Empty / oversize / embedded NUL =
+  `STATUS_INVALID_PARAMETER`, nothing spawned. Spawn failure maps
+  Win32 errors to NTSTATUS (not-found =
+  `STATUS_OBJECT_NAME_NOT_FOUND`, access denied =
+  `STATUS_ACCESS_DENIED`, else `STATUS_UNSUCCESSFUL`), no pid
+  text. Host only sends this when explicitly asked
+  (`seat-ping --spawn <cmdline...>`).
+- Service **71** window list: empty payload; response data is
+  `hwnd<TAB>pid<TAB>title\n` lines for visible titled top-level
+  windows (`EnumWindows`/`GetWindowTextA`/
+  `GetWindowThreadProcessId`, tabs/newlines in titles flattened).
+  Empty list = `STATUS_OK`, no data. List exceeding the frame
+  cap fails closed `STATUS_BUFFER_TOO_SMALL`, never truncated.
+  Non-empty payload = `STATUS_INVALID_PARAMETER`.
+- Service **72** surface list stub: empty payload; response
+  data is `hwnd<TAB>pid<TAB>x<TAB>y<TAB>w<TAB>h<TAB>format
+  <TAB>shm_id<TAB>title\n` lines for the service-71 windows
+  with real geometry (`GetWindowRect`). Stub: format `BGRA8`,
+  `shm_id` 0 (no shared buffer yet; host falls back to
+  RAIL/dirty-rect). Oversize fails closed
+  `STATUS_BUFFER_TOO_SMALL`, never truncated. Non-empty
+  payload = `STATUS_INVALID_PARAMETER`.
+- Service **73** doorbell poll: payload version u32=1,
+  since_seq u32 (host's last seq, 0 = unknown), name_len u32,
+  event name bytes (empty = no event check). Guest hashes the
+  service-71 window list (FNV-1a), bumps seq only on a real
+  change, wait-checks the named event. Response 20 bytes:
+  seq, flags (bit0 changed vs since_seq, bit1 event signaled,
+  bit2 baseline first poll), window_count, hash, event_state
+  (0 none / 1 not-yet / 2 signaled). Quiet desktop polls
+  unchanged; answerer restart resets seq and the mismatch
+  still sets bit0. Bad version/name/length =
+  `STATUS_INVALID_PARAMETER`, nothing touched. Host re-lists
+  71/72 only when bit0 is set.
+- Service **74** input injection stub: 32-byte payload
+  (version u32=1, hwnd u64, kind u32, x/y i32 guest screen px,
+  code u32, flags u32). Kinds: 1 mouse move, 2 mouse button
+  (code 0/1/2 = L/R/M), 3 wheel (code = signed delta), 4 key
+  (code = virtual-key 1..255); flags bit0 down / bit1 up
+  (exactly one for button/key), bit2 extended key. Guest
+  injects with real `SendInput` (button/wheel move first in
+  the same batch; absolute coords mapped over the virtual
+  desktop). hwnd 0 = current focus/pointer; nonzero must be a
+  real window (`IsWindow`, else `STATUS_INVALID_HANDLE`) and
+  is foregrounded best-effort. Response is u32 LE injected
+  count; short SendInput = `STATUS_UNSUCCESSFUL`. Bad
+  version/kind/code/flags/coords =
+  `STATUS_INVALID_PARAMETER`, nothing injected. Host sends
+  only on explicit `--input-move X Y` (seat-listen-tcp).
+- Service **75** window state: 36-byte payload (version u32=1,
+  hwnd u64 nonzero, op u32, x/y/w/h i32, flags u32=0). Ops:
+  1 query, 2 move/resize (w/h 1..65535), 3 minimize,
+  4 maximize, 5 restore, 6 close (WM_CLOSE posted; app may
+  prompt/refuse). Non-move ops carry zero geometry. Guest
+  DWM/win32k authoritative: `SetWindowPos`
+  (SWP_NOZORDER|SWP_NOACTIVATE) / `ShowWindow`, then state
+  re-read. Response 32 bytes: hwnd u64, flags u32 (visible /
+  minimized / maximized / foreground / closing), x/y/w/h i32,
+  pid u32. Close reply is pre-close snapshot + closing flag.
+  Dead hwnd = `STATUS_INVALID_HANDLE`; bad version/op/hw0/
+  geometry = `STATUS_INVALID_PARAMETER`, nothing touched.
+  Host proof query is non-destructive (first surface window).
+- Service **30** GPU adapter identity: payload u32 LE version 1;
+  response is the 168-byte adapter struct shared with lx-direct
+  (10 u32 LE + name[64] + driver[64]): NVIDIA GeForce GTX 1060
+  3GB (vendor 0x10DE, device 0x1C02, 3072MB, WDDM 3.1),
+  driver `avgpu_umd.dll`. Guest view: Linux host owns the GTX,
+  avgpu shape; DX split across the seat later. Bad version or
+  length = `STATUS_INVALID_PARAMETER`, fail closed.
+- Service **76** GPU adapter caps: 8-byte payload (version
+  u32=1, caps_mask nonzero subset of D3D-FL/Vulkan/shader/
+  ray-tracing bits); response 200 bytes host avgpu identity
+  (GTX 1060 3GB, 0x10DE:0x1C02, 3072MB, WDDM 3.1) + caps
+  known/unknown masks + caps fields. Every cap answers
+  explicit unknown (known mask 0, values 0) until a host
+  probe is wired in; never an invented feature level.
+  Service 30 stays the guest-asserted 168-byte identity.
+  Bad version/mask/length = `STATUS_INVALID_PARAMETER`.
+- Service **77** GPU submit: 24-byte header (version 1,
+  queue_id, submit_id, packet_count 1..256, packets_len,
+  flags 0) + NOP/CLEAR/DRAW/DISPATCH/BARRIER command
+  packets (exact payload sizes, field ranges fail-closed).
+  Response 36 bytes: validated/executed counts, flags,
+  packet_bytes, FNV-1a32 checksum of the packet stream.
+  No host executor wired yet: packets dummy-execute on a
+  Winlator-style software GPU (static 64x64 framebuffer),
+  executed=validated with DUMMY_EXECUTED flag, never a
+  claim of real GTX/Vulkan execution. Bad header/packet/field =
+  `STATUS_INVALID_PARAMETER`.
+- Service **78** GPU present: 32-byte payload (version 1,
+  frame_id nonzero, width/height 1..8192 product
+  <=7680*4320, format 1=BGRA8, checksum nonzero, flags/
+  reserved 0). Response 40 bytes: frame_id, dims, flags,
+  presented_count, checksum, format. No host Wayland/Vulkan
+  presenter wired yet: frame is recorded in the dummy
+  framebuffer state shared with 77 (count bumps, last frame
+  kept), flags PRESENTED + DUMMY_PRESENTED, never a claim
+  of a real Wayland/Vulkan present. Bad version/id/dims/
+  format/checksum/flags = `STATUS_INVALID_PARAMETER`,
+  nothing recorded.
+- Service **80** registry enumeration: 24-byte header
+  (version 1, kind 1 subkeys / 2 values, start_index,
+  max_count 1..256, reserved 0, path_len) + key path
+  (`HKCU\Software\RustyTree`; bare hive = root, unknown
+  HK hive / empty component fail closed). Response 24-byte
+  header (version, kind, start, returned, flags HAS_MORE|
+  VALIDATED, reserved) + entries: subkey name_len+name;
+  value name_len+type+data_len+name+raw data verbatim
+  (string NUL kept). Host pages start += returned until
+  HAS_MORE clears: recursive UE-V capture walk instead of
+  named values only. Guest answers from the real registry
+  (`RegEnumKeyExA`/`RegEnumValueA` in `reg_win.c`); page
+  over frame cap fails whole `STATUS_BUFFER_TOO_SMALL`.
+  Membrane: harness fake tree + mingw build only, PC guest
+  run unproven.
+- Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
+  fail closed. Malformed registry payload:
+  `STATUS_INVALID_PARAMETER`.
+
+## Files
+
+- `seat_core.h/.c` — portable framing + dispatch, no sockets,
+  registry lookup, window lister and spawner injected.
+- `win_list.c` — real window lister (service 71) + surface lister (72).
+- `spawn_win.c` — real process spawner (service 5).
+- `event_win.c` — real named manual-reset events (services 3/4).
+- `input_win.c` — real SendInput injection (service 74).
+- `state_win.c` — real window state query/move/min/max/close (75).
+- `main_win.c` — Winsock VMCI listener. Address family from
+  `VMCISock_GetAFValue()` in `vsocklib.dll` (VMware Tools); if the
+  DLL or export is missing it fails closed with a clear message,
+  no guessed AF value. Binds `sockaddr_vm` CID ANY, port 27351.
+  `--tcp <port>` = loopback-only TCP test mode, `--once` = one
+  connection then exit.
+- `reg_win.c` — real registry lookup/set/enumerate (services 1/2/80).
+- `test_harness.c` — Linux harness, fake registry map.
+- `build.sh` — harness + tests, then mingw exe.
+
+## Guest install steps (PC proof, not done yet)
+
+1. VMware Tools installed in guest, VMCI device present. Check in
+   guest: `C:\Program Files\Common Files\VMware\Drivers\vmci\`
+   exists and `vsocklib.dll` is loadable (answerer prints the VMCI
+   address family + local CID on start; missing DLL = clear
+   error, nothing bound).
+2. Copy `vmci-answerer.exe` into the guest, run it (console).
+   Expect: `listening VMCI port 27351`. No Windows Firewall rule
+   needed: VMCI does not traverse the guest NIC.
+3. Host: CID from `vmci0.id` in the .vmx, `vmci-seat`
+   `connect_vsock(cid)`, `ping()` must echo `rt-seat`, then a
+   service 1 registry query (e.g.
+   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\CurrentBuild`)
+   must answer with the real guest value.
+4. Only then is this heart-backed. Until then: membrane.
+
+Isolation note: keep `vmci0.unrestricted = "false"` in the .vmx
+so the guest talks to the host only, not other VMs (see
+lx-services/vmci-seat README).

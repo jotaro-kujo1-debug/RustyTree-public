@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""App registry for the RustyTree USB desktop."""
+import os
+import shutil
+import subprocess
+
+APPS = [
+    ("Home", ["xdg-open", os.path.expanduser("~")]),
+    ("Notepad", ["rustytree-notepad"]),
+    ("Task Manager", ["rustytree-taskmgr"]),
+    ("Control Panel", ["rustytree-control"]),
+    ("Device Manager", ["rustytree-devmgmt"]),
+    ("Terminal", ["xterm"]),
+]
+
+
+def launch(name):
+    for app_name, cmd in APPS:
+        if app_name == name:
+            exe = shutil.which(cmd[0])
+            if exe is None:
+                print(f"apps: {cmd[0]} not found, not launching {name}")
+                return False
+            subprocess.Popen([exe] + cmd[1:])
+            return True
+    print(f"apps: unknown app {name!r}")
+    return False

@@ -1,0 +1,12 @@
+[package]
+name = "nk-process"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nk-pod = { path = "../nk-pod" }
+nk-ntabi = { path = "../nk-ntabi" }
+nk-kcore = { path = "../nk-kcore" }
+nk-memory = { path = "../nk-memory" }
+nk-object = { path = "../nk-object" }
+nk-security = { path = "../nk-security" }

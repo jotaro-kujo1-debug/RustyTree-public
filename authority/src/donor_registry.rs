@@ -510,7 +510,7 @@ fn class_allows(class: HiveClass, access: Access, policy: &Policy) -> bool {
 /// Validate one request under `policy` against the current epoch.
 /// Check order: path, epoch, profile binding, access, value name,
 /// payload shape, value-type write gates.
-pub fn validate_request(req: &Request<'_>, current: Epoch, policy: &Policy) -> Result<Validated, Issue> {
+pub fn validate_request( req: &Request<'_>, current: Epoch, policy: &Policy, ) -> Result<Validated, Issue> {
     let parsed = parse_path(req.path)?;
     req.binding.epoch.check_current(current)?;
     let bound_sid = if parsed.class.is_profile() {

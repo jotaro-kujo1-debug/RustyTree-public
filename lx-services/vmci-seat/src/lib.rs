@@ -1,0 +1,2117 @@
+//! VMCI seat channel: host forwards kernel-bound calls to the guest
+//! NT kernel acting as wineserver, over VMware VMCI sockets.
+//!
+//! Shipped shape: VMware hosts Windows, WinApps paints per-app
+//! windows, this channel is how host pieces ask the guest kernel
+//! seat questions (registry, events, create-process, .NET) with
+//! real NT semantics answering, instead of a reimplementation.
+//!
+//! Transport: Linux host AF_VSOCK (40) stream socket to
+//! (guest CID, SEAT_PORT). Guest CID is `vmci0.id` in the .vmx;
+//! host CID is VMADDR_CID_HOST=2 from the guest's side. Windows
+//! guest answerer uses Winsock with the address family from
+//! VMCISock_GetAFValue() (vmci_sockets.h, shipped with VMware
+//! Tools) and sockaddr_vm { svm_cid, svm_port }.
+//!
+//! Framing reuses the lx-services ring frame: service u32 LE,
+//! payload_len u32 LE, payload. Response payload is status i32 LE
+//! followed by data. Service numbers are the existing dispatch map
+//! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
+//! 4 event wait-check, 5 create-process, window 10-15, files
+//! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
+//! 60-63, reverse 101-103, seat block 70-80 (80 reg-enum).
+//! This crate adds SVC_SEAT_PING=70
+//! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
+//! for host composition) in the free 70-99 block.
+//!
+//! Fail-closed everywhere: unknown service, oversize frame,
+//! service mismatch, timeout, and guest death (EOF mid-frame or
+//! between frames) are errors, never empty success.
+//!
+//! Membrane: framing, client, fake-guest round-trip, and vsock
+//! connect code proven in-container over loopback TCP stand-in
+//! (same framing). NOT proven: real VMCI connect to a VMware
+//! guest, Windows guest answerer, any PC run. See README.
+
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+pub const SVC_REG_QUERY: u32 = 1;
+pub const SVC_REG_SET: u32 = 2;
+/// Registry value types for SVC_REG_SET payload
+/// (type u32 LE, path_len u32 LE, path, raw value bytes).
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
+pub const REG_BINARY: u32 = 3;
+pub const REG_DWORD: u32 = 4;
+pub const REG_MULTI_SZ: u32 = 7;
+pub const REG_QWORD: u32 = 11;
+/// Named manual-reset event in the guest: payload is the event
+/// name bytes, no NUL, max 512 printable ASCII (backslash
+/// allowed for Global\... names). Signal = create/open +
+/// SetEvent, STATUS_OK. Wait-check = non-blocking: STATUS_OK
+/// signaled, STATUS_WAIT_TIMEOUT (258) not yet.
+pub const SVC_EVENT_SIGNAL: u32 = 3;
+pub const SVC_EVENT_WAIT_CHECK: u32 = 4;
+pub const MAX_EVENT_NAME: usize = 512;
+pub const SVC_CREATE_PROCESS: u32 = 5;
+/// Filesystem symbiosis (files block 20-27): guest NT kernel /
+/// NTFS is the filesystem manager, host asks over the seat.
+/// 20 list: payload dir path, response "name<TAB>size<TAB>
+/// is_dir\n" lines. 21 stat: payload path, response 24 bytes
+/// size u64 + mtime FILETIME u64 + attrs u32 + is_dir u32.
+/// 22 read chunk: offset u64 + length u32 (1..=60000) +
+/// path_len u32 + path, response raw chunk (short at EOF).
+/// 23 write chunk: offset u64 + flags u32 (bit0 create/
+/// truncate) + path_len u32 + path + data (<=60000),
+/// response written u32. Paths drive-absolute, no ".."
+/// component; guest core fails traversal closed.
+///
+/// Two tables (design; full text in guest file_win.h): one
+/// headless guest manages the shared tree, described by a
+/// windows-boot table (canonical_id -> NT path) and a
+/// linux-boot table (canonical_id -> Linux path). One writer
+/// per canonical_id, dirty-state sync, conflict keeps both.
+/// Today junctions + \\tsclient\home give one-copy home
+/// symbiosis; these services add real NTFS semantics.
+pub const SVC_FILE_LIST: u32 = 20;
+pub const SVC_FILE_STAT: u32 = 21;
+pub const SVC_FILE_READ: u32 = 22;
+pub const SVC_FILE_WRITE: u32 = 23;
+pub const MAX_FILE_PATH: usize = 1024;
+pub const FILE_CHUNK: usize = 60000;
+pub const FILE_FLAG_CREATE: u32 = 1;
+
+/// One parsed SVC_FILE_LIST line.
+#[derive(Debug, PartialEq)]
+pub struct FileEntry {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+/// Parse file-list lines; malformed line = None, fail closed.
+pub fn parse_file_list(data: &[u8]) -> Option<Vec<FileEntry>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() { continue; }
+        let f: Vec<&str> = line.splitn(3, '\t').collect();
+        if f.len() != 3 || f[0].is_empty() { return None; }
+        out.push(FileEntry {
+            name: f[0].to_string(),
+            size: f[1].parse().ok()?,
+            is_dir: match f[2] { "0" => false, "1" => true, _ => return None },
+        });
+    }
+    Some(out)
+}
+
+/// Parsed SVC_FILE_STAT response (24 bytes).
+#[derive(Debug, PartialEq)]
+pub struct FileStat {
+    pub size: u64,
+    pub mtime_filetime: u64,
+    pub attrs: u32,
+    pub is_dir: bool,
+}
+pub fn parse_file_stat(data: &[u8]) -> Option<FileStat> {
+    if data.len() != 24 { return None; }
+    let u64le = |o: usize| u64::from_le_bytes(data[o..o+8].try_into().unwrap());
+    let u32le = |o: usize| u32::from_le_bytes(data[o..o+4].try_into().unwrap());
+    Some(FileStat { size: u64le(0), mtime_filetime: u64le(8),
+                    attrs: u32le(16), is_dir: u32le(20) != 0 })
+}
+/// GPU adapter identity (existing lx-direct gpu block 30-31):
+/// payload u32 LE version 1, response 168-byte adapter struct
+/// (10 u32 LE + name[64] + driver[64]). Guest view: Linux host
+/// owns the GTX 1060, avgpu shape; DX split across seat later.
+pub const SVC_GPU_QUERY_ADAPTER: u32 = 30;
+pub const GPU_VERSION: u32 = 1;
+pub const ADAPTER_SIZE: usize = 168;
+/// Service 76 gpu-adapter (SEAT-PLAN): host avgpu adapter
+/// identity + caps. Reconciles with service 30: 30 is the
+/// guest-asserted 168-byte identity struct (lx-direct shape);
+/// 76 is the host-answered query the guest dxgkrnl stub will
+/// make, identity plus explicit caps fields. Request 8 bytes:
+/// version u32=1, caps_mask u32 (nonzero subset of CAP_*).
+/// Response 200 bytes: version, struct_size, vendor, device,
+/// subsys, revision, vram_mb, wddm_major, wddm_minor, flags,
+/// caps_known_mask, caps_unknown_mask, d3d_feature_level
+/// (major<<8|minor), vulkan_api_version (major<<22|minor<<12|
+/// patch), shader_model (major<<8|minor), ray_tracing
+/// (0 unknown/no, 1 yes), reserved 0, name[64], driver[64].
+/// Caps honesty rule: a caps value is meaningful only when its
+/// bit is in caps_known_mask; unknown caps are explicit zero
+/// with the bit in caps_unknown_mask, never invented numbers.
+/// Today no host probe/Vulkan query is wired into the seat, so
+/// every requested cap answers unknown. Identity (GTX 1060
+/// 3GB, 0x10DE:0x1C02, 3072MB) matches service 30.
+pub const SVC_GPU_ADAPTER_CAPS: u32 = 76;
+pub const GPU_CAPS_VERSION: u32 = 1;
+pub const GPU_CAPS_REQ_SIZE: usize = 8;
+pub const GPU_CAPS_RESP_SIZE: usize = 200;
+pub const GPU_CAP_D3D_FEATURE_LEVEL: u32 = 1;
+pub const GPU_CAP_VULKAN_API: u32 = 2;
+pub const GPU_CAP_SHADER_MODEL: u32 = 4;
+pub const GPU_CAP_RAY_TRACING: u32 = 8;
+pub const GPU_CAPS_ALL: u32 = GPU_CAP_D3D_FEATURE_LEVEL
+    | GPU_CAP_VULKAN_API | GPU_CAP_SHADER_MODEL | GPU_CAP_RAY_TRACING;
+pub const GPU_FLAG_HOST_PCI_IDENTITY: u32 = 8;
+pub const GPU_FLAG_HOST_ANSWERED: u32 = 16;
+pub const GPU_FLAGS_KNOWN: u32 = GPU_FLAG_HOST_PCI_IDENTITY
+    | GPU_FLAG_HOST_ANSWERED;
+/// Service 77 gpu-submit (SEAT-PLAN): command-buffer packets,
+/// cheap half guest-side, heavy half host avgpu on the real
+/// GTX via Vulkan/D3D12. Request: 24-byte header (version=1,
+/// queue_id nonzero, submit_id nonzero, packet_count
+/// 1..=256, packets_len, flags=0) then packets, each opcode
+/// u32 + payload_len u32 (multiple of 4, <=4096) + payload.
+/// Opcodes: 1 NOP (0B), 2 CLEAR (16B: color_bgra, depth_milli
+/// 0..=1000, stencil 0..=255, reserved 0), 3 DRAW (24B:
+/// vertex_count 1..=16M, instance_count 1..=65535,
+/// first_vertex, first_instance, topology 1..=5, reserved 0),
+/// 4 DISPATCH (12B: x/y/z 1..=65535, product <=16M),
+/// 5 BARRIER (8B: src/dst stage masks, nonzero subset 0x3F).
+/// Response 36 bytes: version, struct_size, submit_id,
+/// queue_id, validated_packets, executed_packets, flags,
+/// packet_bytes, checksum (FNV-1a32 of the packet stream,
+/// proves the exact bytes arrived). Execution honesty, same
+/// rule as service 76 caps: no host Vulkan/D3D12 executor is
+/// wired into the seat yet, so packets run on a Winlator-style
+/// dummy/software GPU (in-memory framebuffer/state) and the
+/// answer says so: executed_packets=validated with
+/// GPU_SUBMIT_DUMMY_EXECUTED set, never a claim of real
+/// GTX/Vulkan execution. A reply claiming execution without
+/// the EXECUTED flag, executed > validated, or dummy with
+/// executed != validated is a lie and the parser rejects it.
+pub const SVC_GPU_SUBMIT: u32 = 77;
+pub const GPU_SUBMIT_VERSION: u32 = 1;
+pub const GPU_SUBMIT_HDR_SIZE: usize = 24;
+pub const GPU_SUBMIT_RESP_SIZE: usize = 36;
+pub const GPU_SUBMIT_MAX_PACKETS: u32 = 256;
+pub const GPU_SUBMIT_MAX_PACKET_PAYLOAD: u32 = 4096;
+pub const GPU_OP_NOP: u32 = 1;
+pub const GPU_OP_CLEAR: u32 = 2;
+pub const GPU_OP_DRAW: u32 = 3;
+pub const GPU_OP_DISPATCH: u32 = 4;
+pub const GPU_OP_BARRIER: u32 = 5;
+pub const GPU_SUBMIT_VALIDATED: u32 = 1;
+pub const GPU_SUBMIT_EXECUTED: u32 = 2;
+pub const GPU_SUBMIT_EXECUTOR_UNAVAILABLE: u32 = 4;
+pub const GPU_SUBMIT_DUMMY_EXECUTED: u32 = 8;
+pub const GPU_SUBMIT_FLAGS_KNOWN: u32 = GPU_SUBMIT_VALIDATED
+    | GPU_SUBMIT_EXECUTED | GPU_SUBMIT_EXECUTOR_UNAVAILABLE
+    | GPU_SUBMIT_DUMMY_EXECUTED;
+/// Service 78 gpu-present (SEAT-PLAN): present one frame the
+/// dummy executor (77) produced. Request 32 bytes: version=1,
+/// frame_id nonzero, width/height 1..=8192 (product
+/// <= 7680*4320), format (1 = BGRA8, the service-72 surface
+/// format), checksum nonzero (FNV-1a32 of the dummy
+/// framebuffer, proves which frame), flags=0, reserved=0.
+/// Response 40 bytes: version, struct_size, frame_id, width,
+/// height, flags, presented_count, checksum, format,
+/// reserved=0. Presentation honesty, same rule as 76/77: no
+/// host Wayland/Vulkan presenter is wired into the seat yet,
+/// so the frame is recorded in the dummy framebuffer state
+/// (presented_count bumps, last frame/dims/checksum kept)
+/// and the answer says so: PRESENTED + DUMMY_PRESENTED,
+/// never a claim of a real Wayland surface or Vulkan
+/// swapchain present. A reply claiming presentation without
+/// the PRESENTED flag, dummy without presented, or
+/// presenter-unavailable alongside a presentation claim is
+/// a lie and the parser rejects it.
+pub const SVC_GPU_PRESENT: u32 = 78;
+pub const GPU_PRESENT_VERSION: u32 = 1;
+pub const GPU_PRESENT_REQ_SIZE: usize = 32;
+pub const GPU_PRESENT_RESP_SIZE: usize = 40;
+pub const GPU_PRESENT_FORMAT_BGRA8: u32 = 1;
+pub const GPU_PRESENT_MAX_DIM: u32 = 8192;
+pub const GPU_PRESENT_MAX_PIXELS: u64 = 7680 * 4320;
+pub const GPU_PRESENT_VALIDATED: u32 = 1;
+pub const GPU_PRESENT_PRESENTED: u32 = 2;
+pub const GPU_PRESENT_DUMMY_PRESENTED: u32 = 4;
+pub const GPU_PRESENT_PRESENTER_UNAVAILABLE: u32 = 8;
+pub const GPU_PRESENT_FLAGS_KNOWN: u32 = GPU_PRESENT_VALIDATED
+    | GPU_PRESENT_PRESENTED | GPU_PRESENT_DUMMY_PRESENTED
+    | GPU_PRESENT_PRESENTER_UNAVAILABLE;
+/// Service 79 dxg-fence: fence between kernels. Most NT calls
+/// answered Linux-side by NK; specific dxg fence crosses seat.
+/// Req 32B: ver,op(1=signal,2=wait-check),fence_id nonzero,
+/// value_lo,value_hi,flags0,res0,res1. Resp 40B: ver,size,
+/// fence_id,op,flags,completed_lo,completed_hi,event_id,res0.
+/// Honesty: no /dev/ntsync wired yet, flags say NTSYNC_SHAPE
+/// (manual-reset event shape, monotonic completed value),
+/// never real kernel NTSync. Signal regressing value fails.
+pub const SVC_DXG_FENCE: u32 = 79;
+pub const DXG_FENCE_VERSION: u32 = 1;
+pub const DXG_FENCE_REQ_SIZE: usize = 32;
+pub const DXG_FENCE_RESP_SIZE: usize = 40;
+pub const DXG_FENCE_SIGNAL: u32 = 1;
+pub const DXG_FENCE_WAIT_CHECK: u32 = 2;
+pub const DXG_FENCE_VALIDATED: u32 = 1;
+pub const DXG_FENCE_SIGNALED: u32 = 2;
+pub const DXG_FENCE_NTSYNC_SHAPE: u32 = 4;
+pub const DXG_FENCE_FLAGS_KNOWN: u32 = 7;
+/// Service 80 reg-enum: one page of subkeys or values under a
+/// guest registry key, so UE-V capture can walk a tree
+/// recursively instead of named values only (services 1/2).
+/// Next free number in the 70-99 seat block after 76-79.
+/// Request 24-byte header + key path: version=1, kind
+/// (1 subkeys, 2 values), start_index, max_count 1..=256,
+/// reserved=0, path_len, path bytes ("HKCU\Software\RustyTree";
+/// hive prefix optional, default HKLM as service 1; bare
+/// "HKCU" = hive root; unknown HK hive, empty component,
+/// leading/trailing backslash fail closed). Response 24-byte
+/// header: version, kind, start_index, returned_count, flags,
+/// reserved=0; then entries. Subkey entry: name_len u32 +
+/// name. Value entry: name_len, type (verbatim guest REG_*
+/// type), data_len, name (empty = default value), raw data
+/// exactly as stored (string NUL kept, unlike service 1).
+/// Flags: HAS_MORE (further entry probed past this page),
+/// VALIDATED. Start past end = OK with 0 returned; unknown
+/// key = STATUS_OBJECT_NAME_NOT_FOUND; a page exceeding the
+/// frame cap fails whole STATUS_BUFFER_TOO_SMALL, never a
+/// partial page. Membrane: loopback fake + harness only;
+/// PC guest run unproven (Mikal is bare-metal tester).
+pub const SVC_REG_ENUM: u32 = 80;
+pub const REG_ENUM_VERSION: u32 = 1;
+pub const REG_ENUM_HDR_SIZE: usize = 24;
+pub const REG_ENUM_SUBKEYS: u32 = 1;
+pub const REG_ENUM_VALUES: u32 = 2;
+pub const REG_ENUM_MAX_COUNT: u32 = 256;
+pub const REG_ENUM_MAX_NAME: usize = 1024;
+pub const REG_ENUM_HAS_MORE: u32 = 1;
+pub const REG_ENUM_VALIDATED: u32 = 2;
+pub const REG_ENUM_FLAGS_KNOWN: u32 = REG_ENUM_HAS_MORE | REG_ENUM_VALIDATED;
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+pub const SVC_DOTNET_ACTIVATE: u32 = 60;
+pub const SVC_DOTNET_INVOKE: u32 = 61;
+pub const SVC_DOTNET_RELEASE: u32 = 62;
+pub const SVC_DOTNET_PING: u32 = 63;
+/// Channel liveness, new in the free 70-99 block.
+pub const SVC_SEAT_PING: u32 = 70;
+/// Window list (unity/rail stub shape): empty payload, response
+/// data is "hwnd<TAB>pid<TAB>title\n" lines for visible titled
+/// guest windows. Oversize list fails closed in the guest with
+/// STATUS_BUFFER_TOO_SMALL, never truncated.
+pub const SVC_WINDOW_LIST: u32 = 71;
+/// Surface list stub: empty payload, response data is
+/// "hwnd<TAB>pid<TAB>x<TAB>y<TAB>w<TAB>h<TAB>format<TAB>shm_id
+/// <TAB>title\n" lines for the service-71 windows with real
+/// geometry. shm_id 0 = no shared buffer yet (host falls back
+/// to RAIL/dirty-rect). Oversize fails closed in the guest.
+pub const SVC_SURFACE_LIST: u32 = 72;
+/// Doorbell poll: payload version u32=1, since_seq u32 (host's
+/// last seen seq, 0 = unknown), name_len u32, event name bytes
+/// (empty = no event check). Guest hashes its service-71
+/// window list and bumps seq only on a real change, and
+/// wait-checks the named event, one round trip. Response 20
+/// bytes: seq, flags, window_count, hash, event_state (u32 LE
+/// each). Flags bit0 changed vs since_seq (re-list 71/72),
+/// bit1 event signaled, bit2 baseline (first poll this
+/// answerer lifetime). event_state 0 none / 1 not-yet /
+/// 2 signaled. Answerer restart resets seq; mismatch still
+/// sets bit0 so the host re-lists instead of going stale.
+pub const SVC_DOORBELL: u32 = 73;
+pub const DOORBELL_VERSION: u32 = 1;
+pub const DOORBELL_SIZE: usize = 20;
+pub const DOORBELL_CHANGED: u32 = 1;
+pub const DOORBELL_EVENT_SIGNALED: u32 = 2;
+pub const DOORBELL_BASELINE: u32 = 4;
+pub const DOORBELL_EVENT_NONE: u32 = 0;
+pub const DOORBELL_EVENT_NOT_YET: u32 = 1;
+pub const DOORBELL_EVENT_SIGNALED_STATE: u32 = 2;
+
+/// Parsed SVC_DOORBELL response.
+#[derive(Debug, PartialEq)]
+pub struct Doorbell {
+    pub seq: u32,
+    pub flags: u32,
+    pub window_count: u32,
+    pub hash: u32,
+    pub event_state: u32,
+}
+
+impl Doorbell {
+    pub fn changed(&self) -> bool { self.flags & DOORBELL_CHANGED != 0 }
+    pub fn baseline(&self) -> bool { self.flags & DOORBELL_BASELINE != 0 }
+    pub fn event_signaled(&self) -> bool {
+        self.event_state == DOORBELL_EVENT_SIGNALED_STATE
+    }
+}
+
+/// Parse the 20-byte doorbell response. Wrong length, seq 0
+/// (reserved for "unknown"), unknown flag bits, bad
+/// event_state, or flag/state disagreement = None, fail closed.
+pub fn parse_doorbell(data: &[u8]) -> Option<Doorbell> {
+    if data.len() != DOORBELL_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    let d = Doorbell { seq: f(0), flags: f(1), window_count: f(2),
+                       hash: f(3), event_state: f(4) };
+    if d.seq == 0
+        || d.flags & !(DOORBELL_CHANGED | DOORBELL_EVENT_SIGNALED
+                       | DOORBELL_BASELINE) != 0
+        || d.event_state > DOORBELL_EVENT_SIGNALED_STATE
+        || (d.flags & DOORBELL_EVENT_SIGNALED != 0) != d.event_signaled()
+    {
+        return None;
+    }
+    Some(d)
+}
+/// Input injection stub: 32-byte payload (version u32=1, hwnd
+/// u64, kind u32, x i32, y i32 guest screen px, code u32,
+/// flags u32), guest injects via SendInput, response u32 LE
+/// injected count. Kinds 1 move / 2 button (code L/R/M=0/1/2) /
+/// 3 wheel (code = signed delta) / 4 key (code = VK 1..255).
+/// Flags bit0 down, bit1 up (exactly one for button/key),
+/// bit2 extended key. hwnd 0 = current focus/pointer.
+pub const SVC_INPUT: u32 = 74;
+pub const INPUT_VERSION: u32 = 1;
+pub const INPUT_SIZE: usize = 32;
+pub const INPUT_MOUSE_MOVE: u32 = 1;
+pub const INPUT_MOUSE_BUTTON: u32 = 2;
+pub const INPUT_MOUSE_WHEEL: u32 = 3;
+pub const INPUT_KEY: u32 = 4;
+pub const INPUT_FLAG_DOWN: u32 = 1;
+pub const INPUT_FLAG_UP: u32 = 2;
+pub const INPUT_FLAG_EXTENDED: u32 = 4;
+
+/// One service-74 input event. code is button index, wheel
+/// delta (as i32 bits), or virtual-key, per kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InputEvent {
+    pub hwnd: u64,
+    pub kind: u32,
+    pub x: i32,
+    pub y: i32,
+    pub code: u32,
+    pub flags: u32,
+}
+
+impl InputEvent {
+    pub fn mouse_move(hwnd: u64, x: i32, y: i32) -> Self {
+        InputEvent { hwnd, kind: INPUT_MOUSE_MOVE, x, y, code: 0, flags: 0 }
+    }
+    pub fn mouse_button(hwnd: u64, x: i32, y: i32, button: u32, down: bool) -> Self {
+        InputEvent { hwnd, kind: INPUT_MOUSE_BUTTON, x, y, code: button,
+                     flags: if down { INPUT_FLAG_DOWN } else { INPUT_FLAG_UP } }
+    }
+    pub fn key(hwnd: u64, vk: u32, down: bool) -> Self {
+        InputEvent { hwnd, kind: INPUT_KEY, x: 0, y: 0, code: vk,
+                     flags: if down { INPUT_FLAG_DOWN } else { INPUT_FLAG_UP } }
+    }
+    /// Client-side validation mirroring the guest core; invalid
+    /// events never reach the wire. None = fail closed.
+    pub fn encode(&self) -> Option<[u8; INPUT_SIZE]> {
+        if !(-32768..=65535).contains(&self.x) || !(-32768..=65535).contains(&self.y) {
+            return None;
+        }
+        let ok = match self.kind {
+            INPUT_MOUSE_MOVE => self.code == 0 && self.flags == 0,
+            INPUT_MOUSE_BUTTON => self.code <= 2
+                && (self.flags == INPUT_FLAG_DOWN || self.flags == INPUT_FLAG_UP),
+            INPUT_MOUSE_WHEEL => {
+                let d = self.code as i32;
+                self.flags == 0 && d != 0 && (-12000..=12000).contains(&d)
+            }
+            INPUT_KEY => (1..=255).contains(&self.code)
+                && self.flags & !(INPUT_FLAG_DOWN | INPUT_FLAG_UP | INPUT_FLAG_EXTENDED) == 0
+                && ((self.flags & INPUT_FLAG_DOWN) != 0)
+                    != ((self.flags & INPUT_FLAG_UP) != 0),
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+        let mut out = [0u8; INPUT_SIZE];
+        out[0..4].copy_from_slice(&INPUT_VERSION.to_le_bytes());
+        out[4..12].copy_from_slice(&self.hwnd.to_le_bytes());
+        out[12..16].copy_from_slice(&self.kind.to_le_bytes());
+        out[16..20].copy_from_slice(&self.x.to_le_bytes());
+        out[20..24].copy_from_slice(&self.y.to_le_bytes());
+        out[24..28].copy_from_slice(&self.code.to_le_bytes());
+        out[28..32].copy_from_slice(&self.flags.to_le_bytes());
+        Some(out)
+    }
+}
+
+/// One parsed SVC_SURFACE_LIST line.
+#[derive(Debug, PartialEq)]
+pub struct SurfaceInfo {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub format: String,
+    pub shm_id: u64,
+    pub title: String,
+}
+
+/// Parse surface-list response data. Empty data = empty list.
+/// Any malformed line = None, fail closed: host must never
+/// compose from a half-parsed surface set.
+pub fn parse_surface_list(data: &[u8]) -> Option<Vec<SurfaceInfo>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.splitn(9, '\t').collect();
+        if f.len() != 9 {
+            return None;
+        }
+        out.push(SurfaceInfo {
+            hwnd: f[0].parse().ok()?,
+            pid: f[1].parse().ok()?,
+            x: f[2].parse().ok()?,
+            y: f[3].parse().ok()?,
+            w: f[4].parse().ok()?,
+            h: f[5].parse().ok()?,
+            format: f[6].to_string(),
+            shm_id: f[7].parse().ok()?,
+            title: f[8].to_string(),
+        });
+    }
+    Some(out)
+}
+/// Window state: 36-byte request (version u32=1, hwnd u64
+/// nonzero, op u32, x/y/w/h i32, flags u32=0), 32-byte reply
+/// (hwnd u64, state flags u32, x/y/w/h i32, pid u32). Ops:
+/// 1 query, 2 move/resize (w/h 1..=65535), 3 minimize,
+/// 4 maximize, 5 restore, 6 close (WM_CLOSE posted, reply is
+/// pre-close snapshot + CLOSING flag; app may refuse).
+/// Non-move ops carry zero geometry. Guest DWM/win32k stays
+/// authoritative (SetWindowPos no-zorder/no-activate,
+/// ShowWindow); reply is the guest's re-read real state.
+pub const SVC_WINDOW_STATE: u32 = 75;
+pub const STATE_VERSION: u32 = 1;
+pub const STATE_REQ_SIZE: usize = 36;
+pub const STATE_RESP_SIZE: usize = 32;
+pub const STATE_QUERY: u32 = 1;
+pub const STATE_MOVE_RESIZE: u32 = 2;
+pub const STATE_MINIMIZE: u32 = 3;
+pub const STATE_MAXIMIZE: u32 = 4;
+pub const STATE_RESTORE: u32 = 5;
+pub const STATE_CLOSE: u32 = 6;
+pub const STATE_FLAG_VISIBLE: u32 = 1;
+pub const STATE_FLAG_MINIMIZED: u32 = 2;
+pub const STATE_FLAG_MAXIMIZED: u32 = 4;
+pub const STATE_FLAG_FOREGROUND: u32 = 8;
+pub const STATE_FLAG_CLOSING: u32 = 16;
+
+/// Parsed SVC_WINDOW_STATE reply.
+#[derive(Debug, PartialEq)]
+pub struct WindowState {
+    pub hwnd: u64,
+    pub flags: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub pid: u32,
+}
+
+impl WindowState {
+    pub fn visible(&self) -> bool { self.flags & STATE_FLAG_VISIBLE != 0 }
+    pub fn minimized(&self) -> bool { self.flags & STATE_FLAG_MINIMIZED != 0 }
+    pub fn maximized(&self) -> bool { self.flags & STATE_FLAG_MAXIMIZED != 0 }
+    pub fn foreground(&self) -> bool { self.flags & STATE_FLAG_FOREGROUND != 0 }
+    pub fn closing(&self) -> bool { self.flags & STATE_FLAG_CLOSING != 0 }
+}
+
+/// Parse the 32-byte state reply. Wrong length, hwnd 0,
+/// unknown flag bits, or negative size = None, fail closed.
+pub fn parse_window_state(data: &[u8]) -> Option<WindowState> {
+    if data.len() != STATE_RESP_SIZE {
+        return None;
+    }
+    let u32le = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+    let i32le = |o: usize| i32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+    let s = WindowState {
+        hwnd: u64::from_le_bytes(data[0..8].try_into().unwrap()),
+        flags: u32le(8),
+        x: i32le(12), y: i32le(16), w: i32le(20), h: i32le(24),
+        pid: u32le(28),
+    };
+    if s.hwnd == 0 || s.w < 0 || s.h < 0
+        || s.flags & !(STATE_FLAG_VISIBLE | STATE_FLAG_MINIMIZED
+                       | STATE_FLAG_MAXIMIZED | STATE_FLAG_FOREGROUND
+                       | STATE_FLAG_CLOSING) != 0
+    {
+        return None;
+    }
+    Some(s)
+}
+pub const REV_NT_QUERY_VERSION: u32 = 101;
+pub const REV_DOTNET_EVENT: u32 = 103;
+
+/// Parsed SVC_GPU_QUERY_ADAPTER response.
+#[derive(Debug, PartialEq)]
+pub struct GpuAdapter {
+    pub vendor: u32,
+    pub device: u32,
+    pub wddm: (u32, u32),
+    pub vram_mb: u32,
+    pub flags: u32,
+    pub name: String,
+    pub driver: String,
+}
+
+/// Parse the 168-byte adapter struct. Wrong length = None,
+/// fail closed; name/driver are NUL-padded ASCII.
+pub fn parse_gpu_adapter(data: &[u8]) -> Option<GpuAdapter> {
+    if data.len() != ADAPTER_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    let text = |off: usize| {
+        let raw = &data[off..off + 64];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(64);
+        String::from_utf8_lossy(&raw[..end]).into_owned()
+    };
+    Some(GpuAdapter {
+        vendor: f(0),
+        device: f(1),
+        wddm: (f(6), f(7)),
+        vram_mb: f(8),
+        flags: f(9),
+        name: text(40),
+        driver: text(104),
+    })
+}
+
+/// Parsed service-76 response. Caps fields are zero unless
+/// the matching bit is in caps_known_mask.
+#[derive(Debug, PartialEq)]
+pub struct GpuAdapterCaps {
+    pub vendor: u32,
+    pub device: u32,
+    pub subsys: u32,
+    pub revision: u32,
+    pub vram_mb: u32,
+    pub wddm: (u32, u32),
+    pub flags: u32,
+    pub caps_known_mask: u32,
+    pub caps_unknown_mask: u32,
+    pub d3d_feature_level: u32,
+    pub vulkan_api_version: u32,
+    pub shader_model: u32,
+    pub ray_tracing: u32,
+    pub name: String,
+    pub driver: String,
+}
+
+impl GpuAdapterCaps {
+    pub fn cap_known(&self, cap: u32) -> bool {
+        self.caps_known_mask & cap != 0
+    }
+}
+
+/// Parse the 200-byte service-76 response, fail closed: wrong
+/// length/version/struct_size, zero vendor/device/vram, unknown
+/// flag or caps bits, known/unknown overlap, a nonzero caps
+/// value without its known bit (invented cap), ray_tracing
+/// > 1, reserved nonzero, or empty/non-printable name/driver
+/// all return None.
+pub fn parse_gpu_adapter_caps(data: &[u8]) -> Option<GpuAdapterCaps> {
+    if data.len() != GPU_CAPS_RESP_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    if f(0) != GPU_CAPS_VERSION || f(1) as usize != GPU_CAPS_RESP_SIZE {
+        return None;
+    }
+    let text = |off: usize| -> Option<String> {
+        let raw = &data[off..off + 64];
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(64);
+        if end == 0 || !raw[..end].iter().all(|&b| (0x20..=0x7e).contains(&b))
+            || raw[end..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+    };
+    let c = GpuAdapterCaps {
+        vendor: f(2), device: f(3), subsys: f(4), revision: f(5),
+        vram_mb: f(6), wddm: (f(7), f(8)), flags: f(9),
+        caps_known_mask: f(10), caps_unknown_mask: f(11),
+        d3d_feature_level: f(12), vulkan_api_version: f(13),
+        shader_model: f(14), ray_tracing: f(15),
+        name: text(72)?, driver: text(136)?,
+    };
+    let caps = [
+        (GPU_CAP_D3D_FEATURE_LEVEL, c.d3d_feature_level),
+        (GPU_CAP_VULKAN_API, c.vulkan_api_version),
+        (GPU_CAP_SHADER_MODEL, c.shader_model),
+        (GPU_CAP_RAY_TRACING, c.ray_tracing),
+    ];
+    if c.vendor == 0 || c.device == 0 || c.vram_mb == 0
+        || c.flags & !GPU_FLAGS_KNOWN != 0
+        || (c.caps_known_mask | c.caps_unknown_mask) & !GPU_CAPS_ALL != 0
+        || c.caps_known_mask & c.caps_unknown_mask != 0
+        || c.ray_tracing > 1
+        || f(16) != 0 || f(17) != 0
+        || caps.iter().any(|(bit, v)| *v != 0 && c.caps_known_mask & bit == 0)
+    {
+        return None;
+    }
+    Some(c)
+}
+
+/// Host avgpu source of truth for service 76: build the
+/// response for a requested caps_mask. Identity is the real
+/// host card shape (GTX 1060 3GB); every cap answers unknown
+/// (known mask 0, value 0) until a host probe/Vulkan query is
+/// wired in. Bad mask (0 or unknown bits) = None, fail closed.
+pub fn host_gpu_adapter_caps(caps_mask: u32) -> Option<[u8; GPU_CAPS_RESP_SIZE]> {
+    if caps_mask == 0 || caps_mask & !GPU_CAPS_ALL != 0 {
+        return None;
+    }
+    let fields: [u32; 18] = [
+        GPU_CAPS_VERSION, GPU_CAPS_RESP_SIZE as u32,
+        0x10DE, 0x1C02, 0, 0, 3072, 3, 1,
+        GPU_FLAG_HOST_PCI_IDENTITY | GPU_FLAG_HOST_ANSWERED,
+        0, caps_mask, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut out = [0u8; GPU_CAPS_RESP_SIZE];
+    for (i, v) in fields.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out[72..72 + 23].copy_from_slice(b"NVIDIA GeForce GTX 1060");
+    out[136..136 + 13].copy_from_slice(b"avgpu_umd.dll");
+    Some(out)
+}
+
+/// Host-side answerer for a service-76 request payload, for
+/// the reverse channel (guest stub asks, host avgpu answers)
+/// and the loopback fake guest. Returns (status, data);
+/// malformed payload = STATUS_INVALID_PARAMETER, no data.
+pub fn answer_gpu_adapter_caps(payload: &[u8]) -> (i32, Vec<u8>) {
+    if payload.len() != GPU_CAPS_REQ_SIZE
+        || payload[0..4] != GPU_CAPS_VERSION.to_le_bytes()
+    {
+        return (STATUS_INVALID_PARAMETER, Vec::new());
+    }
+    let mask = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    match host_gpu_adapter_caps(mask) {
+        Some(resp) => (STATUS_OK, resp.to_vec()),
+        None => (STATUS_INVALID_PARAMETER, Vec::new()),
+    }
+}
+
+
+/// One service-77 command packet: opcode + u32 payload words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuPacket {
+    pub opcode: u32,
+    pub words: Vec<u32>,
+}
+
+impl GpuPacket {
+    pub fn nop() -> Self { GpuPacket { opcode: GPU_OP_NOP, words: vec![] } }
+    pub fn clear(color_bgra: u32, depth_milli: u32, stencil: u32) -> Self {
+        GpuPacket { opcode: GPU_OP_CLEAR,
+                    words: vec![color_bgra, depth_milli, stencil, 0] }
+    }
+    pub fn draw(vertex_count: u32, instance_count: u32,
+                first_vertex: u32, first_instance: u32,
+                topology: u32) -> Self {
+        GpuPacket { opcode: GPU_OP_DRAW,
+                    words: vec![vertex_count, instance_count,
+                                first_vertex, first_instance, topology, 0] }
+    }
+    pub fn dispatch(x: u32, y: u32, z: u32) -> Self {
+        GpuPacket { opcode: GPU_OP_DISPATCH, words: vec![x, y, z] }
+    }
+    pub fn barrier(src_mask: u32, dst_mask: u32) -> Self {
+        GpuPacket { opcode: GPU_OP_BARRIER, words: vec![src_mask, dst_mask] }
+    }
+}
+
+/// FNV-1a32, same hash family as the doorbell window hash.
+pub fn gpu_submit_checksum(packet_bytes: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for &b in packet_bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+/// Validate a whole service-77 request payload. Returns
+/// (queue_id, submit_id, packet_count, packets_len, checksum)
+/// or None, fail closed: bad header, count/length mismatch,
+/// truncated/oversize packet, unknown opcode, wrong payload
+/// size for the opcode, out-of-range fields, nonzero reserved.
+pub fn validate_gpu_submit(payload: &[u8])
+    -> Option<(u32, u32, u32, u32, u32)>
+{
+    if payload.len() < GPU_SUBMIT_HDR_SIZE + 8 {
+        return None;
+    }
+    let f = |o: usize| u32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
+    let (queue_id, submit_id, count, packets_len) = (f(4), f(8), f(12), f(16));
+    if f(0) != GPU_SUBMIT_VERSION || queue_id == 0 || submit_id == 0
+        || count == 0 || count > GPU_SUBMIT_MAX_PACKETS || f(20) != 0
+        || packets_len as usize != payload.len() - GPU_SUBMIT_HDR_SIZE
+    {
+        return None;
+    }
+    let stream = &payload[GPU_SUBMIT_HDR_SIZE..];
+    let mut off = 0usize;
+    for _ in 0..count {
+        if off + 8 > stream.len() {
+            return None;
+        }
+        let g = |o: usize| u32::from_le_bytes(stream[o..o + 4].try_into().unwrap());
+        let (opcode, plen) = (g(off), g(off + 4) as usize);
+        if plen % 4 != 0 || plen > GPU_SUBMIT_MAX_PACKET_PAYLOAD as usize
+            || off + 8 + plen > stream.len()
+        {
+            return None;
+        }
+        let w = |i: usize| g(off + 8 + i * 4);
+        let ok = match opcode {
+            GPU_OP_NOP => plen == 0,
+            GPU_OP_CLEAR => plen == 16 && w(1) <= 1000 && w(2) <= 255 && w(3) == 0,
+            GPU_OP_DRAW => plen == 24
+                && (1..=16_000_000).contains(&w(0))
+                && (1..=65535).contains(&w(1))
+                && (1..=5).contains(&w(4)) && w(5) == 0,
+            GPU_OP_DISPATCH => plen == 12
+                && [w(0), w(1), w(2)].iter().all(|&v| (1..=65535).contains(&v))
+                && w(0) as u64 * w(1) as u64 * w(2) as u64 <= 16_000_000,
+            GPU_OP_BARRIER => plen == 8
+                && w(0) != 0 && w(1) != 0
+                && w(0) & !0x3F == 0 && w(1) & !0x3F == 0,
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+        off += 8 + plen;
+    }
+    if off != stream.len() {
+        return None;
+    }
+    Some((queue_id, submit_id, count, packets_len,
+          gpu_submit_checksum(stream)))
+}
+
+/// Parsed service-77 response.
+#[derive(Debug, PartialEq)]
+pub struct GpuSubmitResult {
+    pub submit_id: u32,
+    pub queue_id: u32,
+    pub validated_packets: u32,
+    pub executed_packets: u32,
+    pub flags: u32,
+    pub packet_bytes: u32,
+    pub checksum: u32,
+}
+
+impl GpuSubmitResult {
+    pub fn executor_unavailable(&self) -> bool {
+        self.flags & GPU_SUBMIT_EXECUTOR_UNAVAILABLE != 0
+    }
+    pub fn executed(&self) -> bool {
+        self.flags & GPU_SUBMIT_EXECUTED != 0
+    }
+    pub fn dummy_executed(&self) -> bool {
+        self.flags & GPU_SUBMIT_DUMMY_EXECUTED != 0
+    }
+}
+
+/// Parse the 36-byte service-77 response, fail closed: wrong
+/// length/version/struct_size, zero ids, unknown flags,
+/// missing VALIDATED, executed > validated, EXECUTED flag
+/// disagreeing with executed_packets, EXECUTOR_UNAVAILABLE
+/// alongside any execution claim, or DUMMY_EXECUTED without
+/// executed == validated all return None.
+pub fn parse_gpu_submit_result(data: &[u8]) -> Option<GpuSubmitResult> {
+    if data.len() != GPU_SUBMIT_RESP_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    if f(0) != GPU_SUBMIT_VERSION || f(1) as usize != GPU_SUBMIT_RESP_SIZE {
+        return None;
+    }
+    let r = GpuSubmitResult {
+        submit_id: f(2), queue_id: f(3),
+        validated_packets: f(4), executed_packets: f(5),
+        flags: f(6), packet_bytes: f(7), checksum: f(8),
+    };
+    if r.submit_id == 0 || r.queue_id == 0
+        || r.validated_packets == 0
+        || r.validated_packets > GPU_SUBMIT_MAX_PACKETS
+        || r.executed_packets > r.validated_packets
+        || r.flags & !GPU_SUBMIT_FLAGS_KNOWN != 0
+        || r.flags & GPU_SUBMIT_VALIDATED == 0
+        || r.executed() != (r.executed_packets > 0)
+        || (r.executor_unavailable()
+            && (r.executed_packets != 0 || r.executed()))
+        || (r.dummy_executed()
+            && r.executed_packets != r.validated_packets)
+        || (r.packet_bytes as usize) < r.validated_packets as usize * 8
+    {
+        return None;
+    }
+    Some(r)
+}
+
+/// Winlator-style dummy/software GPU: 64x64 in-memory BGRA
+/// framebuffer + state, no real GTX/Vulkan/D3D12 work.
+/// CLEAR fills the frame, DRAW raster-stubs a deterministic
+/// pixel pattern (capped at frame size), DISPATCH counts
+/// workgroups, BARRIER counts stage transitions, NOP does
+/// nothing. Exists so submits complete honestly as
+/// dummy-executed until the avgpu executor is wired.
+pub const DUMMY_GPU_WIDTH: usize = 64;
+pub const DUMMY_GPU_HEIGHT: usize = 64;
+
+#[derive(Debug, PartialEq)]
+pub struct DummyGpu {
+    pub framebuffer: Vec<u32>,
+    pub depth_milli: u32,
+    pub stencil: u32,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub barriers: u64,
+    pub pixels_written: u64,
+    pub workgroups: u64,
+    /// Service-78 presentation record: frames presented into
+    /// this dummy state, and the last one (id/dims/checksum).
+    pub presented_count: u64,
+    pub last_presented_frame_id: u32,
+    pub last_presented_width: u32,
+    pub last_presented_height: u32,
+    pub last_presented_checksum: u32,
+}
+
+impl Default for DummyGpu {
+    fn default() -> Self { Self::new() }
+}
+
+impl DummyGpu {
+    pub fn new() -> Self {
+        DummyGpu {
+            framebuffer: vec![0; DUMMY_GPU_WIDTH * DUMMY_GPU_HEIGHT],
+            depth_milli: 1000, stencil: 0, draws: 0,
+            dispatches: 0, barriers: 0, pixels_written: 0,
+            workgroups: 0, presented_count: 0,
+            last_presented_frame_id: 0, last_presented_width: 0,
+            last_presented_height: 0, last_presented_checksum: 0,
+        }
+    }
+    pub fn frame_checksum(&self) -> u32 {
+        let mut h: u32 = 2166136261;
+        for px in &self.framebuffer {
+            for b in px.to_le_bytes() {
+                h ^= b as u32;
+                h = h.wrapping_mul(16777619);
+            }
+        }
+        h
+    }
+    /// Record one presented frame in the dummy state
+    /// (service 78). No pixels move and no Wayland/Vulkan
+    /// present happens; the count and last-frame record are
+    /// the whole effect, which the answer flags as dummy.
+    pub fn present_frame(&mut self, req: &GpuPresentRequest) {
+        self.presented_count += 1;
+        self.last_presented_frame_id = req.frame_id;
+        self.last_presented_width = req.width;
+        self.last_presented_height = req.height;
+        self.last_presented_checksum = req.checksum;
+    }
+    fn execute(&mut self, opcode: u32, w: &[u32]) {
+        match opcode {
+            GPU_OP_NOP => {}
+            GPU_OP_CLEAR => {
+                for px in &mut self.framebuffer { *px = w[0]; }
+                self.depth_milli = w[1];
+                self.stencil = w[2];
+                self.pixels_written += self.framebuffer.len() as u64;
+            }
+            GPU_OP_DRAW => {
+                self.draws += 1;
+                let n = ((w[0] as u64 * w[1] as u64) as usize)
+                    .min(self.framebuffer.len());
+                for i in 0..n {
+                    let idx = (w[2] as usize + i) % self.framebuffer.len();
+                    self.framebuffer[idx] = 0xFF00_0000
+                        | ((i as u32 & 0xFF) << 8) | (w[4] & 0xFF);
+                }
+                self.pixels_written += n as u64;
+            }
+            GPU_OP_DISPATCH => {
+                self.dispatches += 1;
+                self.workgroups += w[0] as u64 * w[1] as u64 * w[2] as u64;
+            }
+            GPU_OP_BARRIER => { self.barriers += 1; }
+            _ => unreachable!("validate_gpu_submit ran first"),
+        }
+    }
+}
+
+/// Validate then dummy-execute a service-77 payload.
+/// Returns (queue_id, submit_id, validated, packets_len,
+/// packet checksum, dummy state) or None, fail closed:
+/// nothing executes unless every packet validates first.
+pub fn dummy_execute_gpu_submit(payload: &[u8])
+    -> Option<(u32, u32, u32, u32, u32, DummyGpu)>
+{
+    let (queue_id, submit_id, count, packets_len, checksum) =
+        validate_gpu_submit(payload)?;
+    let stream = &payload[GPU_SUBMIT_HDR_SIZE..];
+    let g = |o: usize| u32::from_le_bytes(stream[o..o + 4].try_into().unwrap());
+    let mut gpu = DummyGpu::new();
+    let mut off = 0usize;
+    for _ in 0..count {
+        let (opcode, plen) = (g(off), g(off + 4) as usize);
+        let words: Vec<u32> = (0..plen / 4).map(|i| g(off + 8 + i * 4)).collect();
+        gpu.execute(opcode, &words);
+        off += 8 + plen;
+    }
+    Some((queue_id, submit_id, count, packets_len, checksum, gpu))
+}
+
+/// Host-side answerer for a service-77 request payload, for
+/// the reverse channel (guest stub submits, host avgpu
+/// answers) and the loopback fake guest. Validates every
+/// packet, dummy-executes on the software GPU, and says so:
+/// executed=validated + EXECUTED + DUMMY_EXECUTED, never a
+/// claim of real GTX/Vulkan execution.
+pub fn answer_gpu_submit(payload: &[u8]) -> (i32, Vec<u8>) {
+    let Some((queue_id, submit_id, count, packets_len, checksum, _gpu)) =
+        dummy_execute_gpu_submit(payload)
+    else {
+        return (STATUS_INVALID_PARAMETER, Vec::new());
+    };
+    let fields: [u32; 9] = [
+        GPU_SUBMIT_VERSION, GPU_SUBMIT_RESP_SIZE as u32,
+        submit_id, queue_id, count, count,
+        GPU_SUBMIT_VALIDATED | GPU_SUBMIT_EXECUTED
+            | GPU_SUBMIT_DUMMY_EXECUTED,
+        packets_len, checksum,
+    ];
+    let mut out = Vec::with_capacity(GPU_SUBMIT_RESP_SIZE);
+    for v in fields {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    (STATUS_OK, out)
+}
+
+/// One service-78 present request: which dummy-executor
+/// frame, its dims/format, and its framebuffer checksum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpuPresentRequest {
+    pub frame_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub checksum: u32,
+}
+
+impl GpuPresentRequest {
+    pub fn bgra8(frame_id: u32, width: u32, height: u32,
+                 checksum: u32) -> Self {
+        GpuPresentRequest { frame_id, width, height,
+                            format: GPU_PRESENT_FORMAT_BGRA8,
+                            checksum }
+    }
+    fn valid(&self) -> bool {
+        self.frame_id != 0
+            && (1..=GPU_PRESENT_MAX_DIM).contains(&self.width)
+            && (1..=GPU_PRESENT_MAX_DIM).contains(&self.height)
+            && self.width as u64 * self.height as u64
+                <= GPU_PRESENT_MAX_PIXELS
+            && self.format == GPU_PRESENT_FORMAT_BGRA8
+            && self.checksum != 0
+    }
+    /// Client-side encode mirroring the guest core; invalid
+    /// requests never reach the wire. None = fail closed.
+    pub fn encode(&self) -> Option<[u8; GPU_PRESENT_REQ_SIZE]> {
+        if !self.valid() {
+            return None;
+        }
+        let mut out = [0u8; GPU_PRESENT_REQ_SIZE];
+        for (i, v) in [GPU_PRESENT_VERSION, self.frame_id,
+                       self.width, self.height, self.format,
+                       self.checksum, 0, 0].iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Some(out)
+    }
+}
+
+/// Validate a whole service-78 request payload. Returns the
+/// parsed request or None, fail closed: wrong length/
+/// version, zero frame_id/checksum, dims out of range or
+/// over the pixel cap, unknown format, nonzero flags/
+/// reserved.
+pub fn validate_gpu_present(payload: &[u8]) -> Option<GpuPresentRequest> {
+    if payload.len() != GPU_PRESENT_REQ_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(payload[i * 4..i * 4 + 4].try_into().unwrap());
+    if f(0) != GPU_PRESENT_VERSION || f(6) != 0 || f(7) != 0 {
+        return None;
+    }
+    let req = GpuPresentRequest {
+        frame_id: f(1), width: f(2), height: f(3),
+        format: f(4), checksum: f(5),
+    };
+    if req.valid() { Some(req) } else { None }
+}
+
+/// Parsed service-78 response.
+#[derive(Debug, PartialEq)]
+pub struct GpuPresentResult {
+    pub frame_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub presented_count: u32,
+    pub checksum: u32,
+    pub format: u32,
+}
+
+impl GpuPresentResult {
+    pub fn presenter_unavailable(&self) -> bool {
+        self.flags & GPU_PRESENT_PRESENTER_UNAVAILABLE != 0
+    }
+    pub fn presented(&self) -> bool {
+        self.flags & GPU_PRESENT_PRESENTED != 0
+    }
+    pub fn dummy_presented(&self) -> bool {
+        self.flags & GPU_PRESENT_DUMMY_PRESENTED != 0
+    }
+}
+
+/// Parse the 40-byte service-78 response, fail closed: wrong
+/// length/version/struct_size, zero frame_id/checksum, dims
+/// out of range, unknown format/flags, missing VALIDATED,
+/// PRESENTED flag disagreeing with presented_count, DUMMY
+/// without presented, PRESENTER_UNAVAILABLE alongside any
+/// presentation claim, or nonzero reserved all return None.
+pub fn parse_gpu_present_result(data: &[u8]) -> Option<GpuPresentResult> {
+    if data.len() != GPU_PRESENT_RESP_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    if f(0) != GPU_PRESENT_VERSION || f(1) as usize != GPU_PRESENT_RESP_SIZE {
+        return None;
+    }
+    let r = GpuPresentResult {
+        frame_id: f(2), width: f(3), height: f(4), flags: f(5),
+        presented_count: f(6), checksum: f(7), format: f(8),
+    };
+    if r.frame_id == 0 || r.checksum == 0
+        || !(1..=GPU_PRESENT_MAX_DIM).contains(&r.width)
+        || !(1..=GPU_PRESENT_MAX_DIM).contains(&r.height)
+        || r.width as u64 * r.height as u64 > GPU_PRESENT_MAX_PIXELS
+        || r.format != GPU_PRESENT_FORMAT_BGRA8
+        || r.flags & !GPU_PRESENT_FLAGS_KNOWN != 0
+        || r.flags & GPU_PRESENT_VALIDATED == 0
+        || r.presented() != (r.presented_count > 0)
+        || (r.dummy_presented() && !r.presented())
+        || (r.presenter_unavailable()
+            && (r.presented_count != 0 || r.presented()
+                || r.dummy_presented()))
+        || f(9) != 0
+    {
+        return None;
+    }
+    Some(r)
+}
+
+/// Host-side answerer for a service-78 request payload, for
+/// the reverse channel (guest stub presents, host avgpu
+/// answers) and the loopback fake guest. Validates first
+/// (fail closed, nothing recorded on a bad request), then
+/// records the frame in the dummy state and says so:
+/// PRESENTED + DUMMY_PRESENTED with the running
+/// presented_count, never a claim of a real Wayland/Vulkan
+/// present.
+pub fn answer_gpu_present_with_state(gpu: &mut DummyGpu,
+                                     payload: &[u8])
+    -> (i32, Vec<u8>)
+{
+    let Some(req) = validate_gpu_present(payload) else {
+        return (STATUS_INVALID_PARAMETER, Vec::new());
+    };
+    gpu.present_frame(&req);
+    let fields: [u32; 10] = [
+        GPU_PRESENT_VERSION, GPU_PRESENT_RESP_SIZE as u32,
+        req.frame_id, req.width, req.height,
+        GPU_PRESENT_VALIDATED | GPU_PRESENT_PRESENTED
+            | GPU_PRESENT_DUMMY_PRESENTED,
+        gpu.presented_count as u32, req.checksum, req.format, 0,
+    ];
+    let mut out = Vec::with_capacity(GPU_PRESENT_RESP_SIZE);
+    for v in fields {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    (STATUS_OK, out)
+}
+
+/// Stateless wrapper (fresh dummy state, presented_count=1)
+/// for callers that do not keep the framebuffer state.
+pub fn answer_gpu_present(payload: &[u8]) -> (i32, Vec<u8>) {
+    answer_gpu_present_with_state(&mut DummyGpu::new(), payload)
+}
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct DxgFenceRequest{pub op:u32,pub fence_id:u32,pub value:u64}
+impl DxgFenceRequest{
+ pub fn encode(&self)->Option<[u8;DXG_FENCE_REQ_SIZE]>{
+  if self.fence_id==0||!(DXG_FENCE_SIGNAL..=DXG_FENCE_WAIT_CHECK).contains(&self.op){return None}
+  let mut o=[0u8;32];for(i,v)in[DXG_FENCE_VERSION,self.op,self.fence_id,self.value as u32,(self.value>>32)as u32,0,0,0].iter().enumerate(){o[i*4..i*4+4].copy_from_slice(&v.to_le_bytes())}Some(o)}}
+pub fn validate_dxg_fence(p:&[u8])->Option<DxgFenceRequest>{
+ if p.len()!=32{return None}let f=|i:usize|u32::from_le_bytes(p[i*4..i*4+4].try_into().unwrap());
+ if f(0)!=1||f(5)!=0||f(6)!=0||f(7)!=0{return None}
+ let r=DxgFenceRequest{op:f(1),fence_id:f(2),value:f(3)as u64|((f(4)as u64)<<32)};
+ if r.encode().is_some(){Some(r)}else{None}}
+#[derive(Debug,PartialEq)]
+pub struct DxgFenceResult{pub fence_id:u32,pub op:u32,pub flags:u32,pub completed:u64,pub event_id:u32}
+impl DxgFenceResult{pub fn signaled(&self)->bool{self.flags&DXG_FENCE_SIGNALED!=0}
+ pub fn ntsync_shape(&self)->bool{self.flags&DXG_FENCE_NTSYNC_SHAPE!=0}}
+pub fn parse_dxg_fence_result(d:&[u8])->Option<DxgFenceResult>{
+ if d.len()!=40{return None}let f=|i:usize|u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+ if f(0)!=1||f(1)!=40||f(9)!=0{return None}
+ let r=DxgFenceResult{fence_id:f(2),op:f(3),flags:f(4),completed:f(5)as u64|((f(6)as u64)<<32),event_id:f(7)};
+ if r.fence_id==0||r.event_id!=r.fence_id||!(1..=2).contains(&r.op)||r.flags&!7!=0||r.flags&DXG_FENCE_VALIDATED==0||!r.ntsync_shape(){return None}Some(r)}
+/// Fence state: fence_id -> monotonic completed value.
+/// Shape of NTSync manual-reset event per fence value.
+#[derive(Default)]pub struct DxgFenceState{pub fences:std::collections::HashMap<u32,u64>}
+pub fn answer_dxg_fence_with_state(st:&mut DxgFenceState,p:&[u8])->(i32,Vec<u8>){
+ let Some(r)=validate_dxg_fence(p)else{return(STATUS_INVALID_PARAMETER,vec![])};
+ let cur=*st.fences.get(&r.fence_id).unwrap_or(&0);
+ if r.op==DXG_FENCE_SIGNAL&&r.value<cur{return(STATUS_INVALID_PARAMETER,vec![])}
+ let completed=if r.op==DXG_FENCE_SIGNAL{st.fences.insert(r.fence_id,r.value);r.value}else{cur};
+ let flags=DXG_FENCE_VALIDATED|DXG_FENCE_NTSYNC_SHAPE|if completed>=r.value{DXG_FENCE_SIGNALED}else{0};
+ let mut o=Vec::with_capacity(40);
+ for v in[1,40,r.fence_id,r.op,flags,completed as u32,(completed>>32)as u32,r.fence_id,0,0]{o.extend_from_slice(&v.to_le_bytes())}
+ (STATUS_OK,o)}
+pub fn answer_dxg_fence(p:&[u8])->(i32,Vec<u8>){answer_dxg_fence_with_state(&mut DxgFenceState::default(),p)}
+
+/// One service-80 entry. Subkeys: value_type 0, data empty.
+/// Values: verbatim type + raw stored data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegEnumEntry {
+    pub name: String,
+    pub value_type: u32,
+    pub data: Vec<u8>,
+}
+
+/// One service-80 page.
+#[derive(Debug, PartialEq)]
+pub struct RegEnumPage {
+    pub kind: u32,
+    pub start_index: u32,
+    pub flags: u32,
+    pub entries: Vec<RegEnumEntry>,
+}
+impl RegEnumPage {
+    pub fn has_more(&self) -> bool { self.flags & REG_ENUM_HAS_MORE != 0 }
+}
+
+/// Client-side key-path validation mirroring the guest core.
+pub fn reg_enum_path_ok(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.is_empty() || b.len() > 1024
+        || b.iter().any(|&c| c < 0x20 || c == 0x7f)
+        || path.starts_with('\\') || path.ends_with('\\')
+        || path.contains("\\\\")
+    {
+        return false;
+    }
+    let first = path.split('\\').next().unwrap_or("");
+    let up = first.to_ascii_uppercase();
+    const HIVES: [&str; 8] = ["HKLM", "HKCU", "HKCR", "HKU",
+        "HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER",
+        "HKEY_CLASSES_ROOT", "HKEY_USERS"];
+    if HIVES.contains(&up.as_str()) {
+        return true;
+    }
+    // Unknown HK hive is a bad hive, not a subkey name.
+    !(up.starts_with("HK") && (up.len() <= 4 || up.starts_with("HKEY_")))
+}
+
+/// Encode a service-80 request. None = fail closed, no wire.
+pub fn encode_reg_enum(kind: u32, start_index: u32,
+                       max_count: u32, path: &str) -> Option<Vec<u8>> {
+    if !(REG_ENUM_SUBKEYS..=REG_ENUM_VALUES).contains(&kind)
+        || max_count == 0 || max_count > REG_ENUM_MAX_COUNT
+        || !reg_enum_path_ok(path)
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(REG_ENUM_HDR_SIZE + path.len());
+    for v in [REG_ENUM_VERSION, kind, start_index, max_count, 0,
+              path.len() as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(path.as_bytes());
+    Some(out)
+}
+
+/// Validate a whole service-80 request payload (answerer
+/// side). Returns (kind, start_index, max_count, path).
+pub fn validate_reg_enum(payload: &[u8])
+    -> Option<(u32, u32, u32, String)>
+{
+    if payload.len() < REG_ENUM_HDR_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(
+        payload[i * 4..i * 4 + 4].try_into().unwrap());
+    let (kind, start, max_count, path_len) = (f(1), f(2), f(3), f(5));
+    if f(0) != REG_ENUM_VERSION || f(4) != 0 || path_len == 0
+        || payload.len() != REG_ENUM_HDR_SIZE + path_len as usize
+    {
+        return None;
+    }
+    let path = std::str::from_utf8(&payload[REG_ENUM_HDR_SIZE..]).ok()?;
+    encode_reg_enum(kind, start, max_count, path)?;
+    Some((kind, start, max_count, path.to_string()))
+}
+
+/// Parse a service-80 response page, fail closed: wrong
+/// version/kind/start echo, reserved nonzero, unknown flags,
+/// missing VALIDATED, returned > max_count, HAS_MORE without
+/// a full page, truncated/oversize entry, NUL/control or
+/// backslash in a subkey name, trailing bytes all = None.
+pub fn parse_reg_enum(data: &[u8], want_kind: u32,
+                      want_start: u32, max_count: u32)
+    -> Option<RegEnumPage>
+{
+    if data.len() < REG_ENUM_HDR_SIZE {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes(
+        data[i * 4..i * 4 + 4].try_into().unwrap());
+    let (kind, start, returned, flags) = (f(1), f(2), f(3), f(4));
+    if f(0) != REG_ENUM_VERSION || kind != want_kind
+        || start != want_start || f(5) != 0
+        || flags & !REG_ENUM_FLAGS_KNOWN != 0
+        || flags & REG_ENUM_VALIDATED == 0
+        || returned > max_count
+        || (flags & REG_ENUM_HAS_MORE != 0 && returned != max_count)
+    {
+        return None;
+    }
+    let mut off = REG_ENUM_HDR_SIZE;
+    let mut entries = Vec::new();
+    for _ in 0..returned {
+        let hdr = if kind == REG_ENUM_VALUES { 12 } else { 4 };
+        if off + hdr > data.len() {
+            return None;
+        }
+        let g = |o: usize| u32::from_le_bytes(
+            data[o..o + 4].try_into().unwrap()) as usize;
+        let name_len = g(off);
+        let (value_type, data_len) = if kind == REG_ENUM_VALUES {
+            (g(off + 4) as u32, g(off + 8))
+        } else {
+            (0, 0)
+        };
+        if name_len > REG_ENUM_MAX_NAME
+            || (kind == REG_ENUM_SUBKEYS && name_len == 0)
+            || off + hdr + name_len + data_len > data.len()
+        {
+            return None;
+        }
+        let name = std::str::from_utf8(
+            &data[off + hdr..off + hdr + name_len]).ok()?;
+        if name.bytes().any(|c| c < 0x20 || c == 0x7f)
+            || (kind == REG_ENUM_SUBKEYS && name.contains('\\'))
+        {
+            return None;
+        }
+        entries.push(RegEnumEntry {
+            name: name.to_string(),
+            value_type,
+            data: data[off + hdr + name_len
+                       ..off + hdr + name_len + data_len].to_vec(),
+        });
+        off += hdr + name_len + data_len;
+    }
+    if off != data.len() {
+        return None;
+    }
+    Some(RegEnumPage { kind, start_index: start, flags, entries })
+}
+
+/// Fake-guest answerer for service 80 (loopback tests; same
+/// in-memory tree as the C harness fake): HKCU\Software\
+/// RustyTree subkeys SeatProof/Doorbell, values ""/Seat/Count;
+/// HKLM\LXDirect value Version; HKCU root subkey Software.
+/// Unknown key = STATUS_OBJECT_NAME_NOT_FOUND, bad request =
+/// STATUS_INVALID_PARAMETER. Not a real registry.
+pub fn answer_reg_enum(payload: &[u8]) -> (i32, Vec<u8>) {
+    let Some((kind, start, max_count, path)) =
+        validate_reg_enum(payload)
+    else {
+        return (STATUS_INVALID_PARAMETER, Vec::new());
+    };
+    let up = path.to_ascii_uppercase();
+    let subkeys: &[&str];
+    let values: &[(&str, u32, &[u8])];
+    match up.as_str() {
+        "HKCU\\SOFTWARE\\RUSTYTREE" => {
+            subkeys = &["SeatProof", "Doorbell"];
+            values = &[("", REG_SZ, b"root\0"),
+                       ("Seat", REG_SZ, b"vmci\0"),
+                       ("Count", REG_DWORD, &[7, 0, 0, 0])];
+        }
+        "HKLM\\LXDIRECT" | "LXDIRECT" => {
+            subkeys = &[];
+            values = &[("Version", REG_SZ, b"10.0.19045\0")];
+        }
+        "HKCU" => {
+            subkeys = &["Software"];
+            values = &[];
+        }
+        _ => return (STATUS_OBJECT_NAME_NOT_FOUND, Vec::new()),
+    }
+    let total = if kind == REG_ENUM_SUBKEYS {
+        subkeys.len()
+    } else {
+        values.len()
+    };
+    let begin = (start as usize).min(total);
+    let end = (begin + max_count as usize).min(total);
+    let mut flags = REG_ENUM_VALIDATED;
+    if end < total {
+        flags |= REG_ENUM_HAS_MORE;
+    }
+    let mut out = Vec::new();
+    for v in [REG_ENUM_VERSION, kind, start,
+              (end - begin) as u32, flags, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for i in begin..end {
+        if kind == REG_ENUM_SUBKEYS {
+            out.extend_from_slice(
+                &(subkeys[i].len() as u32).to_le_bytes());
+            out.extend_from_slice(subkeys[i].as_bytes());
+        } else {
+            let (name, ty, data) = values[i];
+            for v in [name.len() as u32, ty, data.len() as u32] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+        }
+    }
+    (STATUS_OK, out)
+}
+
+/// vsock port the guest answerer listens on. Above the reserved
+/// range (<1024 needs privilege on Linux), fixed so host and
+/// guest agree without discovery.
+pub const SEAT_PORT: u32 = 27351;
+
+pub const AF_VSOCK: i32 = 40;
+pub const VMADDR_CID_HOST: u32 = 2;
+pub const VMADDR_CID_ANY: u32 = u32::MAX;
+
+pub const MAX_FRAME: usize = 65_536 + 1024;
+
+pub const STATUS_OK: i32 = 0;
+/// Wait-check not-yet answer. Normal, not an error.
+pub const STATUS_WAIT_TIMEOUT: i32 = 258;
+pub const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+pub const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+pub const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+#[derive(Debug, PartialEq)]
+pub enum SeatError {
+    Oversize,
+    Truncated,
+    /// Guest answered STATUS_NOT_IMPLEMENTED (unknown service).
+    UnknownService(u32),
+    /// Guest answered a nonzero NTSTATUS.
+    GuestStatus(i32),
+    /// Response frame carried a different service than requested.
+    ServiceMismatch { want: u32, got: u32 },
+    /// No complete response inside the deadline. Fail closed.
+    Timeout,
+    /// EOF from guest: VM powered off, answerer died, channel cut.
+    GuestDead,
+    Io(String),
+}
+
+impl From<io::Error> for SeatError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SeatError::Timeout,
+            io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe => SeatError::GuestDead,
+            _ => SeatError::Io(e.to_string()),
+        }
+    }
+}
+
+/// Frame: service u32 LE, payload_len u32 LE, payload.
+pub fn frame(service: u32, payload: &[u8]) -> Result<Vec<u8>, SeatError> {
+    if payload.len() > MAX_FRAME {
+        return Err(SeatError::Oversize);
+    }
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&service.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Read one frame. Oversize length is rejected before allocating
+/// the body. Clean EOF before any header byte and EOF mid-frame
+/// both mean the guest is gone.
+pub fn read_frame(r: &mut impl Read) -> Result<(u32, Vec<u8>), SeatError> {
+    let mut hdr = [0u8; 8];
+    read_exact_guest(r, &mut hdr)?;
+    let service = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    if len > MAX_FRAME {
+        return Err(SeatError::Oversize);
+    }
+    let mut body = vec![0u8; len];
+    read_exact_guest(r, &mut body)?;
+    Ok((service, body))
+}
+
+fn read_exact_guest(r: &mut impl Read, buf: &mut [u8]) -> Result<(), SeatError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => return Err(SeatError::GuestDead),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Parse the guest CID out of .vmx text: `vmci0.id = "1456032017"`.
+pub fn parse_vmx_cid(vmx: &str) -> Option<u32> {
+    for line in vmx.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("vmci0.id") {
+            let rest = rest.trim_start().strip_prefix('=')?.trim();
+            let digits = rest.trim_matches('"');
+            // VMware writes vmci0.id as a signed 32-bit decimal
+            // (e.g. "-1235632484"); the CID is the same bits as u32.
+            if let Ok(raw) = digits.parse::<i64>() {
+                let cid = raw as i32 as u32;
+                if cid > VMADDR_CID_HOST && cid != VMADDR_CID_ANY {
+                    return Some(cid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A connected seat stream, either real vsock or the loopback TCP
+/// stand-in used for container tests. Same framing on both.
+pub enum SeatStream {
+    Tcp(TcpStream),
+    #[cfg(target_os = "linux")]
+    Vsock(std::os::unix::net::UnixStream),
+}
+
+impl Read for SeatStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            SeatStream::Tcp(s) => s.read(buf),
+            #[cfg(target_os = "linux")]
+            SeatStream::Vsock(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for SeatStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            SeatStream::Tcp(s) => s.write(buf),
+            #[cfg(target_os = "linux")]
+            SeatStream::Vsock(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            SeatStream::Tcp(s) => s.flush(),
+            #[cfg(target_os = "linux")]
+            SeatStream::Vsock(s) => s.flush(),
+        }
+    }
+}
+
+impl SeatStream {
+    pub fn set_timeouts(&self, timeout: Duration) -> Result<(), SeatError> {
+        match self {
+            SeatStream::Tcp(s) => {
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))?;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            SeatStream::Vsock(s) => {
+                use std::os::unix::io::AsRawFd;
+                set_sock_timeouts(s.as_raw_fd(), timeout)
+            }
+        }
+    }
+}
+
+/// Host client. One outstanding request at a time; the seat is a
+/// synchronous question/answer channel like the ring.
+pub struct SeatClient {
+    stream: SeatStream,
+}
+
+impl SeatClient {
+    pub fn from_stream(stream: SeatStream, timeout: Duration) -> Result<Self, SeatError> {
+        stream.set_timeouts(timeout)?;
+        Ok(SeatClient { stream })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn from_vsock_stream(s: std::os::unix::net::UnixStream, timeout: Duration) -> Result<Self, SeatError> {
+        SeatClient::from_stream(SeatStream::Vsock(s), timeout)
+    }
+
+    pub fn connect_tcp_stream(s: TcpStream, timeout: Duration) -> Result<Self, SeatError> {
+        SeatClient::from_stream(SeatStream::Tcp(s), timeout)
+    }
+
+    /// Loopback TCP stand-in (container tests, same framing).
+    pub fn connect_tcp(addr: &str, timeout: Duration) -> Result<Self, SeatError> {
+        let s = TcpStream::connect(addr)?;
+        SeatClient::from_stream(SeatStream::Tcp(s), timeout)
+    }
+
+    /// Real channel: AF_VSOCK stream to (guest_cid, SEAT_PORT).
+    /// guest_cid comes from parse_vmx_cid on the VM's .vmx.
+    #[cfg(target_os = "linux")]
+    pub fn connect_vsock(guest_cid: u32, timeout: Duration) -> Result<Self, SeatError> {
+        connect_vsock_port(guest_cid, SEAT_PORT, timeout)
+    }
+
+    /// Ask one question. Returns response data (status stripped)
+    /// only on STATUS_OK; everything else fails closed.
+    pub fn call(&mut self, service: u32, payload: &[u8]) -> Result<Vec<u8>, SeatError> {
+        let req = frame(service, payload)?;
+        self.stream.write_all(&req)?;
+        let (got_service, body) = read_frame(&mut self.stream)?;
+        if got_service != service {
+            return Err(SeatError::ServiceMismatch { want: service, got: got_service });
+        }
+        if body.len() < 4 {
+            return Err(SeatError::Truncated);
+        }
+        let status = i32::from_le_bytes(body[0..4].try_into().unwrap());
+        match status {
+            STATUS_OK => Ok(body[4..].to_vec()),
+            STATUS_NOT_IMPLEMENTED => Err(SeatError::UnknownService(service)),
+            other => Err(SeatError::GuestStatus(other)),
+        }
+    }
+
+    /// Service 2: set a registry value in the guest
+    /// (RegCreateKeyEx + RegSetValueEx guest-side). Path shape
+    /// matches service 1 ("HKCU\\Software\\RustyTree\\SeatProof").
+    /// Client-side validation fail-closed: bad type, DWORD != 4
+    /// bytes, QWORD != 8, empty/NUL path never reach the wire.
+    pub fn reg_set(&mut self, path: &str, reg_type: u32, value: &[u8]) -> Result<(), SeatError> {
+        let bad = SeatError::GuestStatus(STATUS_INVALID_PARAMETER);
+        if path.is_empty() || path.len() > 1024 || path.as_bytes().contains(&0)
+            || !path.contains('\\')
+        {
+            return Err(bad);
+        }
+        match reg_type {
+            REG_SZ | REG_EXPAND_SZ | REG_BINARY | REG_MULTI_SZ => {}
+            REG_DWORD if value.len() == 4 => {}
+            REG_QWORD if value.len() == 8 => {}
+            _ => return Err(bad),
+        }
+        let mut payload = Vec::with_capacity(8 + path.len() + value.len());
+        payload.extend_from_slice(&reg_type.to_le_bytes());
+        payload.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        payload.extend_from_slice(path.as_bytes());
+        payload.extend_from_slice(value);
+        self.call(SVC_REG_SET, &payload)?;
+        Ok(())
+    }
+
+    /// Service 2 REG_SZ convenience.
+    pub fn reg_set_sz(&mut self, path: &str, value: &str) -> Result<(), SeatError> {
+        self.reg_set(path, REG_SZ, value.as_bytes())
+    }
+
+    fn check_event_name(name: &str) -> Result<(), SeatError> {
+        if name.is_empty()
+            || name.len() > MAX_EVENT_NAME
+            || !name.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+        }
+        Ok(())
+    }
+
+    /// Service 3: set the named manual-reset event in the guest.
+    pub fn event_signal(&mut self, name: &str) -> Result<(), SeatError> {
+        Self::check_event_name(name)?;
+        self.call(SVC_EVENT_SIGNAL, name.as_bytes())?;
+        Ok(())
+    }
+
+    /// Service 4: non-blocking check. Ok(true) signaled,
+    /// Ok(false) not yet (guest status 258), Err fail-closed.
+    pub fn event_wait_check(&mut self, name: &str) -> Result<bool, SeatError> {
+        Self::check_event_name(name)?;
+        match self.call(SVC_EVENT_WAIT_CHECK, name.as_bytes()) {
+            Ok(_) => Ok(true),
+            Err(SeatError::GuestStatus(STATUS_WAIT_TIMEOUT)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Service 73: doorbell poll. since_seq is the seq from the
+    /// last poll (0 first time); event_name None skips the event
+    /// half. Bad name fails client-side, bad reply fails closed.
+    pub fn doorbell(&mut self, since_seq: u32, event_name: Option<&str>)
+        -> Result<Doorbell, SeatError>
+    {
+        let name = event_name.unwrap_or("");
+        if !name.is_empty() {
+            Self::check_event_name(name)?;
+        }
+        let mut payload = Vec::with_capacity(12 + name.len());
+        payload.extend_from_slice(&DOORBELL_VERSION.to_le_bytes());
+        payload.extend_from_slice(&since_seq.to_le_bytes());
+        payload.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        let data = self.call(SVC_DOORBELL, &payload)?;
+        parse_doorbell(&data).ok_or(SeatError::Truncated)
+    }
+
+    /// Service 74: inject one input event in the guest via
+    /// SendInput. Returns injected count; invalid event or bad
+    /// guest reply fails closed.
+    pub fn input(&mut self, ev: &InputEvent) -> Result<u32, SeatError> {
+        let payload = ev
+            .encode()
+            .ok_or(SeatError::GuestStatus(STATUS_INVALID_PARAMETER))?;
+        let data = self.call(SVC_INPUT, &payload)?;
+        if data.len() != 4 {
+            return Err(SeatError::Truncated);
+        }
+        let n = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        if n == 0 || n > 16 {
+            return Err(SeatError::Truncated);
+        }
+        Ok(n)
+    }
+
+    /// Service 75: window-state op in the guest. Geometry is
+    /// only meaningful for STATE_MOVE_RESIZE and must be zero
+    /// otherwise. Invalid request fails client-side, bad or
+    /// mismatched reply (wrong hwnd, closing flag on a
+    /// non-close op) fails closed.
+    pub fn window_state(&mut self, hwnd: u64, op: u32,
+                        x: i32, y: i32, w: i32, h: i32)
+        -> Result<WindowState, SeatError>
+    {
+        let bad = SeatError::GuestStatus(STATUS_INVALID_PARAMETER);
+        let ok = hwnd != 0 && match op {
+            STATE_MOVE_RESIZE => (-32768..=65535).contains(&x)
+                && (-32768..=65535).contains(&y)
+                && (1..=65535).contains(&w)
+                && (1..=65535).contains(&h),
+            STATE_QUERY | STATE_MINIMIZE | STATE_MAXIMIZE
+            | STATE_RESTORE | STATE_CLOSE => x == 0 && y == 0 && w == 0 && h == 0,
+            _ => false,
+        };
+        if !ok {
+            return Err(bad);
+        }
+        let mut payload = [0u8; STATE_REQ_SIZE];
+        payload[0..4].copy_from_slice(&STATE_VERSION.to_le_bytes());
+        payload[4..12].copy_from_slice(&hwnd.to_le_bytes());
+        payload[12..16].copy_from_slice(&op.to_le_bytes());
+        payload[16..20].copy_from_slice(&x.to_le_bytes());
+        payload[20..24].copy_from_slice(&y.to_le_bytes());
+        payload[24..28].copy_from_slice(&w.to_le_bytes());
+        payload[28..32].copy_from_slice(&h.to_le_bytes());
+        let data = self.call(SVC_WINDOW_STATE, &payload)?;
+        let s = parse_window_state(&data).ok_or(SeatError::Truncated)?;
+        if s.hwnd != hwnd || s.closing() != (op == STATE_CLOSE) {
+            return Err(SeatError::Truncated);
+        }
+        Ok(s)
+    }
+
+    /// Service 75 query: real guest state, no change.
+    pub fn query_window_state(&mut self, hwnd: u64)
+        -> Result<WindowState, SeatError>
+    {
+        self.window_state(hwnd, STATE_QUERY, 0, 0, 0, 0)
+    }
+
+    fn check_file_path(path: &str) -> Result<(), SeatError> {
+        // Mirror guest core: drive-absolute X:\..., no ".."
+        // component, no control chars / forward slash.
+        let b = path.as_bytes();
+        let bad = SeatError::GuestStatus(STATUS_INVALID_PARAMETER);
+        if b.len() < 3 || b.len() > MAX_FILE_PATH
+            || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\'
+            || b.iter().any(|&c| c < 0x20 || c == 0x7f || c == b'/')
+            || path.split('\\').any(|c| c == "..")
+        {
+            return Err(bad);
+        }
+        Ok(())
+    }
+
+    /// Service 20: list a guest directory.
+    pub fn file_list(&mut self, path: &str) -> Result<Vec<FileEntry>, SeatError> {
+        Self::check_file_path(path)?;
+        let data = self.call(SVC_FILE_LIST, path.as_bytes())?;
+        parse_file_list(&data).ok_or(SeatError::Truncated)
+    }
+
+    /// Service 21: stat a guest path.
+    pub fn file_stat(&mut self, path: &str) -> Result<FileStat, SeatError> {
+        Self::check_file_path(path)?;
+        let data = self.call(SVC_FILE_STAT, path.as_bytes())?;
+        parse_file_stat(&data).ok_or(SeatError::Truncated)
+    }
+
+    fn file_rw_payload(offset: u64, word: u32, path: &str, data: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(16 + path.len() + data.len());
+        p.extend_from_slice(&offset.to_le_bytes());
+        p.extend_from_slice(&word.to_le_bytes());
+        p.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        p.extend_from_slice(path.as_bytes());
+        p.extend_from_slice(data);
+        p
+    }
+
+    /// Service 22: read one chunk (<= FILE_CHUNK). Short
+    /// return = EOF; loop offset += got for whole files.
+    pub fn file_read(&mut self, path: &str, offset: u64, length: u32)
+        -> Result<Vec<u8>, SeatError>
+    {
+        Self::check_file_path(path)?;
+        if length == 0 || length as usize > FILE_CHUNK {
+            return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+        }
+        self.call(SVC_FILE_READ, &Self::file_rw_payload(offset, length, path, &[]))
+    }
+
+    /// Service 23: write one chunk (<= FILE_CHUNK).
+    /// create=true truncates/creates first (offset normally 0).
+    /// Returns bytes written; short write is an error here.
+    pub fn file_write(&mut self, path: &str, offset: u64, data: &[u8], create: bool)
+        -> Result<u32, SeatError>
+    {
+        Self::check_file_path(path)?;
+        if data.len() > FILE_CHUNK {
+            return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+        }
+        let flags = if create { FILE_FLAG_CREATE } else { 0 };
+        let resp = self.call(SVC_FILE_WRITE,
+                             &Self::file_rw_payload(offset, flags, path, data))?;
+        if resp.len() != 4 {
+            return Err(SeatError::Truncated);
+        }
+        let n = u32::from_le_bytes(resp[0..4].try_into().unwrap());
+        if n as usize != data.len() {
+            return Err(SeatError::Truncated);
+        }
+        Ok(n)
+    }
+
+    /// Service 76: host avgpu adapter identity + caps.
+    /// Bad mask fails client-side; malformed or caps-lying
+    /// reply (unknown mask not covering the request) fails
+    /// closed.
+    pub fn gpu_adapter_caps(&mut self, caps_mask: u32)
+        -> Result<GpuAdapterCaps, SeatError>
+    {
+        if caps_mask == 0 || caps_mask & !GPU_CAPS_ALL != 0 {
+            return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+        }
+        let mut payload = [0u8; GPU_CAPS_REQ_SIZE];
+        payload[0..4].copy_from_slice(&GPU_CAPS_VERSION.to_le_bytes());
+        payload[4..8].copy_from_slice(&caps_mask.to_le_bytes());
+        let data = self.call(SVC_GPU_ADAPTER_CAPS, &payload)?;
+        let c = parse_gpu_adapter_caps(&data).ok_or(SeatError::Truncated)?;
+        if (c.caps_known_mask | c.caps_unknown_mask) & caps_mask != caps_mask {
+            return Err(SeatError::Truncated);
+        }
+        Ok(c)
+    }
+
+    /// Service 77: submit command packets for host avgpu
+    /// execution. Client-side encode + validate; reply must
+    /// echo queue/submit ids, validated count, packet bytes
+    /// and checksum exactly, else fail closed. Today the
+    /// honest answer is dummy-executed (Winlator-style
+    /// software GPU), never real GTX/Vulkan execution.
+    pub fn gpu_submit(&mut self, queue_id: u32, submit_id: u32,
+                      packets: &[GpuPacket])
+        -> Result<GpuSubmitResult, SeatError>
+    {
+        let bad = SeatError::GuestStatus(STATUS_INVALID_PARAMETER);
+        if queue_id == 0 || submit_id == 0 || packets.is_empty()
+            || packets.len() > GPU_SUBMIT_MAX_PACKETS as usize
+        {
+            return Err(bad);
+        }
+        let mut stream = Vec::new();
+        for p in packets {
+            stream.extend_from_slice(&p.opcode.to_le_bytes());
+            stream.extend_from_slice(&((p.words.len() * 4) as u32).to_le_bytes());
+            for w in &p.words {
+                stream.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut payload = Vec::with_capacity(GPU_SUBMIT_HDR_SIZE + stream.len());
+        for v in [GPU_SUBMIT_VERSION, queue_id, submit_id,
+                  packets.len() as u32, stream.len() as u32, 0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let checksum = gpu_submit_checksum(&stream);
+        payload.extend_from_slice(&stream);
+        if validate_gpu_submit(&payload).is_none() {
+            return Err(bad);
+        }
+        let data = self.call(SVC_GPU_SUBMIT, &payload)?;
+        let r = parse_gpu_submit_result(&data).ok_or(SeatError::Truncated)?;
+        if r.queue_id != queue_id || r.submit_id != submit_id
+            || r.validated_packets as usize != packets.len()
+            || r.packet_bytes as usize != stream.len()
+            || r.checksum != checksum
+        {
+            return Err(SeatError::Truncated);
+        }
+        Ok(r)
+    }
+
+    /// Service 78: present one dummy-executor frame (BGRA8).
+    /// Client-side encode + validate; reply must echo frame
+    /// id, dims, format and checksum exactly, else fail
+    /// closed. Today the honest answer is dummy-presented
+    /// (recorded in dummy framebuffer state), never a real
+    /// Wayland/Vulkan present.
+    pub fn gpu_present(&mut self, frame_id: u32, width: u32,
+                       height: u32, checksum: u32)
+        -> Result<GpuPresentResult, SeatError>
+    {
+        let req = GpuPresentRequest::bgra8(frame_id, width,
+                                           height, checksum);
+        let payload = req.encode()
+            .ok_or(SeatError::GuestStatus(STATUS_INVALID_PARAMETER))?;
+        let data = self.call(SVC_GPU_PRESENT, &payload)?;
+        let r = parse_gpu_present_result(&data)
+            .ok_or(SeatError::Truncated)?;
+        if r.frame_id != frame_id || r.width != width
+            || r.height != height || r.checksum != checksum
+            || r.format != GPU_PRESENT_FORMAT_BGRA8
+        {
+            return Err(SeatError::Truncated);
+        }
+        Ok(r)
+    }
+
+    pub fn dxg_fence(&mut self,op:u32,fence_id:u32,value:u64)->Result<DxgFenceResult,SeatError>{
+        let req=DxgFenceRequest{op,fence_id,value};
+        let payload=req.encode().ok_or(SeatError::GuestStatus(STATUS_INVALID_PARAMETER))?;
+        let data=self.call(SVC_DXG_FENCE,&payload)?;
+        let r=parse_dxg_fence_result(&data).ok_or(SeatError::Truncated)?;
+        if r.fence_id!=fence_id||r.op!=op{return Err(SeatError::Truncated)}Ok(r)}
+    /// Service 80: one page of subkeys/values under a guest
+    /// registry key. Bad kind/count/path fails client-side;
+    /// malformed or echo-mismatched reply fails closed.
+    pub fn reg_enum(&mut self, kind: u32, path: &str,
+                    start_index: u32, max_count: u32)
+        -> Result<RegEnumPage, SeatError>
+    {
+        let payload = encode_reg_enum(kind, start_index, max_count, path)
+            .ok_or(SeatError::GuestStatus(STATUS_INVALID_PARAMETER))?;
+        let data = self.call(SVC_REG_ENUM, &payload)?;
+        parse_reg_enum(&data, kind, start_index, max_count)
+            .ok_or(SeatError::Truncated)
+    }
+
+    /// Service 80 whole-key walk: page until HAS_MORE clears.
+    /// Bounded (4096 pages); a page claiming HAS_MORE with no
+    /// entries is a lie and fails closed, never loops forever.
+    pub fn reg_enum_all(&mut self, kind: u32, path: &str)
+        -> Result<Vec<RegEnumEntry>, SeatError>
+    {
+        let mut out = Vec::new();
+        let mut start = 0u32;
+        for _ in 0..4096 {
+            let page = self.reg_enum(kind, path, start, REG_ENUM_MAX_COUNT)?;
+            let n = page.entries.len() as u32;
+            let more = page.has_more();
+            out.extend(page.entries);
+            if !more {
+                return Ok(out);
+            }
+            if n == 0 {
+                return Err(SeatError::Truncated);
+            }
+            start += n;
+        }
+        Err(SeatError::Truncated)
+    }
+
+    pub fn ping(&mut self) -> Result<(), SeatError> {
+        let data = self.call(SVC_SEAT_PING, b"rt-seat")?;
+        if data == b"rt-seat" {
+            Ok(())
+        } else {
+            Err(SeatError::Truncated)
+        }
+    }
+}
+
+/// Answerer side, shared by the fake guest in tests and (later)
+/// the real guest answerer shape: handler returns (status, data);
+/// unknown services must return STATUS_NOT_IMPLEMENTED.
+pub fn serve_connection(
+    stream: &mut SeatStream,
+    handler: &mut impl FnMut(u32, &[u8]) -> (i32, Vec<u8>),
+) -> Result<(), SeatError> {
+    loop {
+        let (service, payload) = match read_frame(stream) {
+            Ok(f) => f,
+            // Host hung up between frames: clean end of session.
+            Err(SeatError::GuestDead) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let (status, data) = handler(service, &payload);
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(&status.to_le_bytes());
+        body.extend_from_slice(&data);
+        let resp = frame(service, &body)?;
+        stream.write_all(&resp)?;
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod vsock_sys {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct SockaddrVm {
+        pub svm_family: u16,
+        pub svm_reserved1: u16,
+        pub svm_port: u32,
+        pub svm_cid: u32,
+        pub svm_flags: u8,
+        pub svm_zero: [u8; 3],
+    }
+
+    #[repr(C)]
+    pub struct Timeval {
+        pub tv_sec: i64,
+        pub tv_usec: i64,
+    }
+
+    extern "C" {
+        pub fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        pub fn connect(fd: i32, addr: *const c_void, len: u32) -> i32;
+        pub fn setsockopt(fd: i32, level: i32, name: i32, val: *const c_void, len: u32) -> i32;
+        pub fn close(fd: i32) -> i32;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_sock_timeouts(fd: i32, timeout: Duration) -> Result<(), SeatError> {
+    const SOL_SOCKET: i32 = 1;
+    const SO_RCVTIMEO: i32 = 20;
+    const SO_SNDTIMEO: i32 = 21;
+    let tv = vsock_sys::Timeval {
+        tv_sec: timeout.as_secs() as i64,
+        tv_usec: timeout.subsec_micros() as i64,
+    };
+    for name in [SO_RCVTIMEO, SO_SNDTIMEO] {
+        let rc = unsafe {
+            vsock_sys::setsockopt(
+                fd,
+                SOL_SOCKET,
+                name,
+                &tv as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<vsock_sys::Timeval>() as u32,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn connect_vsock_port(guest_cid: u32, port: u32, timeout: Duration) -> Result<SeatClient, SeatError> {
+    use std::os::unix::io::FromRawFd;
+    const SOCK_STREAM: i32 = 1;
+    if guest_cid <= VMADDR_CID_HOST {
+        return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    }
+    let fd = unsafe { vsock_sys::socket(AF_VSOCK, SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // Timeouts before connect so a dead guest cannot hang the host.
+    if let Err(e) = set_sock_timeouts(fd, timeout) {
+        unsafe { vsock_sys::close(fd) };
+        return Err(e);
+    }
+    let addr = vsock_sys::SockaddrVm {
+        svm_family: AF_VSOCK as u16,
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: guest_cid,
+        svm_flags: 0,
+        svm_zero: [0; 3],
+    };
+    let rc = unsafe {
+        vsock_sys::connect(
+            fd,
+            &addr as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<vsock_sys::SockaddrVm>() as u32,
+        )
+    };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        unsafe { vsock_sys::close(fd) };
+        // Refused/reset on connect = no answerer = guest not ready.
+        return Err(match e.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset => {
+                SeatError::GuestDead
+            }
+            _ => e.into(),
+        });
+    }
+    // UnixStream is only an fd owner here; the fd is a vsock.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    SeatClient::from_stream(SeatStream::Vsock(stream), timeout)
+}

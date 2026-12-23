@@ -1,0 +1,34 @@
+# nk-stack.toml — SDD-NK-UEV-WINE-001 Appendix B.1 defaults.
+# Every value below is already the built-in default; edit as needed.
+# Unknown sections/keys are errors.
+
+[qemu]
+binary = "qemu-system-x86_64"
+ovmf_code = "/usr/share/OVMF/OVMF_CODE.fd"
+ovmf_vars = "/var/lib/nk-stack/OVMF_VARS.fd"
+win_disk = "/var/lib/nk-stack/win10.img"
+esp_disk = "/var/lib/nk-stack/esp.img"
+memory_mb = 4096
+smp = 4
+serial_log = "/var/log/nk-stack/serial.log"
+# state_dir = "/var/lib/nk-stack"
+
+[virtiofs]
+# binary = "virtiofsd"
+# Container proof 2026-12-22: extracted virtiofsd 1.10.0, e.g.
+# binary = "/home/hatch/workspace/nk-tools/rootfs/usr/libexec/virtiofsd"
+# shared_dir = "/home/hatch/workspace/nk-share"
+socket = "/tmp/nk-virtiofs.sock"
+shared_dir = "/srv/nk-share"
+cache = "auto"
+sandbox = "chroot"
+
+[prefix]
+path = "/srv/nk-share/wineprefix"
+mono_version = "9.0.0"
+mono_install = "shared"
+runtime_path_guest = "Z:\\wineprefix\\share\\wine\\mono\\wine-mono-9.0.0"
+
+[profile]
+user_hive_template = "/var/lib/nk-stack/templates/user.hiv"
+virtual_store_dir = "/var/lib/nk-stack/profiles"

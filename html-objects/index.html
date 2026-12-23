@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RustyTree Object Tree</title>
+<style>
+  body { background:#000; color:#e8e8e8; font:14px system-ui, sans-serif; margin:0; }
+  header { background:linear-gradient(#8a9a5b,#5c6b3c); color:#fff; padding:10px 16px;
+           display:flex; align-items:center; gap:10px; }
+  header b { font-size:16px; }
+  main { display:grid; grid-template-columns:1fr 1fr; gap:12px; padding:12px; }
+  section { border:1px solid #333; border-radius:8px; padding:12px; background:#0a0a0a; }
+  h2 { margin:0 0 8px; font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:#a8bc7a; }
+  ul { margin:0; padding-left:18px; font-family:ui-monospace, monospace; }
+  button { background:#1c2413; color:#d8e6b8; border:1px solid #5c6b3c; border-radius:6px;
+           padding:6px 10px; margin:2px; cursor:pointer; }
+  button:hover { background:#2a361b; }
+  #log { font-family:ui-monospace, monospace; white-space:pre-wrap; min-height:120px; }
+</style>
+</head>
+<body>
+<header><span aria-hidden="true">🌳</span><b>RustyTree</b><span>Object Tree — HTML/JS branch</span></header>
+<main>
+  <section>
+    <h2>Named objects</h2>
+    <ul id="tree"></ul>
+    <div>
+      <button id="add-device">Create device</button>
+      <button id="add-event">Create event</button>
+      <button id="set-event">Set event</button>
+      <button id="close-last">Close last handle</button>
+    </div>
+  </section>
+  <section>
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+<script type="module">
+import { ObjectManager, STATUS } from "../js-objects/rustytree-objects.js";
+
+const om = new ObjectManager();
+const handles = [];
+let counter = 0;
+let lastEvent = null;
+const tree = document.getElementById("tree");
+const log = document.getElementById("log");
+const say = (line) => { log.textContent += line + "\n"; };
+
+function render() {
+  tree.innerHTML = "";
+  for (const name of om.listNames()) {
+    const li = document.createElement("li");
+    li.textContent = name;
+    tree.appendChild(li);
+  }
+  if (!tree.children.length) tree.innerHTML = "<li>(empty)</li>";
+}
+
+// Seed the same shape as the NK driver pod proof.
+handles.push(om.create("Driver", "\\Driver\\RustyEcho"));
+handles.push(om.create("Device", "\\Device\\RustyEcho0", { driver: "\\Driver\\RustyEcho" }));
+say("seeded \\Driver\\RustyEcho + \\Device\\RustyEcho0");
+render();
+
+document.getElementById("add-device").onclick = () => {
+  const name = `\\Device\\RustyEcho${++counter}`;
+  handles.push(om.create("Device", name));
+  say("created " + name);
+  render();
+};
+document.getElementById("add-event").onclick = () => {
+  const name = `\\BaseNamedObjects\\PaintDone${++counter}`;
+  lastEvent = om.createEvent(name);
+  handles.push(lastEvent);
+  say("created event " + name + ", waiting…");
+  om.wait(lastEvent, 10000).then((s) =>
+    say("event wait -> 0x" + s.toString(16).padStart(8, "0")));
+  render();
+};
+document.getElementById("set-event").onclick = () => {
+  if (lastEvent) { om.setEvent(lastEvent); say("event set"); }
+};
+document.getElementById("close-last").onclick = () => {
+  const h = handles.pop();
+  if (!h) return;
+  try {
+    const q = om.query(h);
+    if (q.name) om.makeTemporary(h);
+    om.close(h);
+    say("closed " + (q.name ?? q.type));
+  } catch (e) {
+    say("close failed: " + e.message);
+  }
+  render();
+};
+</script>
+</body>
+</html>

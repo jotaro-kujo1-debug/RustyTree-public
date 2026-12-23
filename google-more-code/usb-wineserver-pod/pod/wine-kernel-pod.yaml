@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: usb-wine-kernel
+  labels:
+    app: usb-wine-kernel
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+  containers:
+    - name: wineserver-kernel
+      image: localhost/usb-wine-kernel:latest
+      env:
+        - name: WINEPREFIX
+          value: /wineprefix
+        - name: WINEARCH
+          value: win64
+        - name: WINEDEBUG
+          value: -all
+      volumeMounts:
+        - name: usb-wineprefix
+          mountPath: /wineprefix
+        - name: usb-runtime
+          mountPath: /usb-runtime
+        - name: usb-apps
+          mountPath: /apps
+  volumes:
+    - name: usb-wineprefix
+      hostPath:
+        path: __USB_MOUNT__/wineprefix
+        type: Directory
+    - name: usb-runtime
+      hostPath:
+        path: __USB_MOUNT__/runtime
+        type: Directory
+    - name: usb-apps
+      hostPath:
+        path: __USB_MOUNT__/apps
+        type: Directory

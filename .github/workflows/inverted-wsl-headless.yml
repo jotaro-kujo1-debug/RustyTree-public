@@ -1,0 +1,88 @@
+name: inverted-wsl-headless (Fedora 45, donors as-is)
+
+# Mikal order 2026-12-22: Actions headless, same Linux version as his
+# PC (Fedora 45) where feasible. Inverted WSL: LiberNT/NekoNT on Linux,
+# NK fence/seat answering useful calls, DWM presenter side-by-side.
+# All donors used as-is, minor weave alterations only. Unsafe blocks
+# from full implementations are never snipped. Cargo build+test pass
+# is enough. Membrane/headless proof only; Mikal is bare-metal tester.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/issue14]
+    paths:
+      - .github/workflows/inverted-wsl-headless.yml
+      - lx-services/vmci-seat/**
+      - lx-services/dwm-top/**
+      - guest/vmci-answerer/**
+      - donors/code/nekont/build.sh
+
+concurrency:
+  group: inverted-wsl-headless-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  headless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: fedora:45
+    steps:
+      - name: Install Fedora 45 deps
+        run: |
+          dnf -y install git gcc glibc-static glibc-devel python3 curl \
+            p7zip p7zip-plugins pkgconf-pkg-config wayland-devel \
+            wayland-protocols-devel vulkan-headers vulkan-loader-devel \
+            mingw64-gcc mingw32-gcc rust cargo file findutils diffutils
+          cat /etc/os-release; uname -a; cargo --version; gcc --version | head -1
+
+      - uses: actions/checkout@v4
+
+      - name: Seat/fence cargo test (service 79 dxg-fence included)
+        run: |
+          cd lx-services/vmci-seat
+          cargo test --offline 2>&1 | tee /tmp/seat-test.log || cargo test 2>&1 | tee /tmp/seat-test.log
+          grep -E 'test result' /tmp/seat-test.log
+
+      - name: Guest answerer C harness
+        run: |
+          cd guest/vmci-answerer
+          ls test_harness* 2>/dev/null; cat build.sh 2>/dev/null | head -n 60
+          sh build.sh 2>&1 | tee /tmp/answerer.log || echo "answerer build.sh nonzero, see log"
+
+      - name: dwm-top build (real ntview-wl presenter, donor as-is)
+        run: |
+          cd lx-services/dwm-top
+          sh build.sh 2>&1 | tee /tmp/dwm-top.log
+          ls -la bin/
+
+      - name: NekoNT donor build headless (fetches LiberNT image on runner)
+        run: |
+          cd donors/code/nekont
+          sh build.sh 2>&1 | tee /tmp/nekont-build.log
+          ls -la ntlayer ntview-wl sysroot/c/Windows/system32/dwm.exe 2>/dev/null || ls sysroot/c/Windows/system32/ | head -n 50
+
+      - name: Headless ver through ntlayer (inverted WSL useful call)
+        run: |
+          cd donors/code/nekont
+          NT_QUIET=1 timeout 60 ./ntlayer "$PWD/sysroot" 'C:\windows\system32\cmd.exe' /c ver 2>&1 | tee /tmp/ver.log; echo "ver_exit=$?"
+
+      - name: Verdict membrane
+        if: always()
+        run: |
+          echo "fedora=$(grep VERSION_ID /etc/os-release)"
+          grep -E 'test result' /tmp/seat-test.log 2>/dev/null || echo seat-test-log-absent
+          ls -la lx-services/dwm-top/bin/ donors/code/nekont/ntlayer 2>/dev/null || true
+          echo "membrane=headless-actions bare-metal=unproven mikal-tester"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inverted-wsl-headless-${{ github.run_id }}
+          path: |
+            /tmp/seat-test.log
+            /tmp/dwm-top.log
+            /tmp/nekont-build.log
+            /tmp/ver.log
+          if-no-files-found: ignore

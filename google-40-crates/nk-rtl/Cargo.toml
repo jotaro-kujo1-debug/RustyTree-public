@@ -1,0 +1,11 @@
+[package]
+name = "nk-rtl"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nk-pod = { path = "../nk-pod" }
+nk-ntabi = { path = "../nk-ntabi" }
+nk-nls = { path = "../nk-nls" }
+nk-pe = { path = "../nk-pe" }
+

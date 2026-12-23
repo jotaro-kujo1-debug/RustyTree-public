@@ -32,7 +32,7 @@ typedef HWND (WINAPI *toggle_fn)(int, BOOL);
 typedef void (WINAPI *init_managers_fn)(BOOL);
 typedef void (WINAPI *wait_init_fn)(void);
 
-static HWND g_progman, g_tray, g_menu;
+static HWND g_progman, g_tray, g_menu, g_clock, g_defview;
 static toggle_fn g_toggle;
 static int g_win_w = 1280, g_win_h = 720;
 
@@ -120,6 +120,520 @@ static void toggle_menu(void)
     }
 }
 
+static LRESULT WINAPI clock_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_PAINT || m == WM_ERASEBKGND) {
+        HDC dc = GetDC(h); RECT r; GetClientRect(h,&r);
+        HBRUSH b = CreateSolidBrush(RGB(107,130,74));
+        FillRect(dc,&r,b); DeleteObject(b);
+        SYSTEMTIME st; GetLocalTime(&st);
+        wchar_t buf[32];
+        wsprintfW(buf, L"%02u:%02u", st.wHour, st.wMinute);
+        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
+        DrawTextW(dc,buf,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        ReleaseDC(h,dc);
+        if (m == WM_PAINT) { PAINTSTRUCT ps; BeginPaint(h,&ps); EndPaint(h,&ps); }
+        return 1;
+    }
+    return DefWindowProcW(h,m,w,l);
+}
+static const wchar_t *g_icon_target[8];
+static HWND g_icons[8];
+static HICON g_icon_img[8];
+static int g_icon_count, g_icon_sel = -1;
+static int g_drag_id = -1, g_dragging;
+static POINT g_drag_start, g_drag_origin;
+static void icon_select(int id, int focus)
+{
+    int old = g_icon_sel; g_icon_sel = id;
+    if (old >= 0 && g_icons[old]) InvalidateRect(g_icons[old], NULL, TRUE);
+    if (id >= 0 && g_icons[id]) {
+        InvalidateRect(g_icons[id], NULL, TRUE);
+        if (focus) SetFocus(g_icons[id]);
+    }
+    diag("desktop icon selected", id);
+}
+/* Folder window (2026-12-21, Mikal voice report: desktop
+   folder double-click does nothing). Root cause: Home target
+   C:\users\mikal went to ShellExecuteW "open" with no working
+   Explorer association in the LiberNT root (explorer.exe
+   asserts before Progman), so the click died silently.
+   Glue fix in this host, same process/session/root: a real
+   folder window listing the real directory (FindFirstFileW),
+   double-click navigates into subfolders / opens files via
+   ShellExecuteW, Backspace goes up, Esc closes. No fake
+   contents: empty folder says so, missing folder errors. */
+#define RT_FOLDER_MAX 512
+#define RT_FOLDER_ROW_H 24
+#define RT_FOLDER_HDR_H 34
+typedef struct { wchar_t name[MAX_PATH]; int is_dir; } folder_entry;
+typedef struct {
+    wchar_t path[MAX_PATH];
+    folder_entry entries[RT_FOLDER_MAX];
+    int count, sel;
+} folder_state;
+static HWND g_folder;
+static int folder_entry_cmp(const void *a, const void *b)
+{
+    const folder_entry *ea = a, *eb = b;
+    if (ea->is_dir != eb->is_dir) return eb->is_dir - ea->is_dir;
+    return _wcsicmp(ea->name, eb->name);
+}
+static void folder_load(HWND h, folder_state *fs)
+{
+    wchar_t pat[MAX_PATH];
+    fs->count = 0; fs->sel = -1;
+    wsprintfW(pat, L"%s\\*", fs->path);
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(pat, &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") ||
+                !wcscmp(fd.cFileName, L"..")) continue;
+            if (fs->count >= RT_FOLDER_MAX) break;
+            folder_entry *e = &fs->entries[fs->count++];
+            wcsncpy(e->name, fd.cFileName, MAX_PATH - 1);
+            e->name[MAX_PATH - 1] = 0;
+            e->is_dir = (fd.dwFileAttributes &
+                         FILE_ATTRIBUTE_DIRECTORY) != 0;
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    qsort(fs->entries, fs->count, sizeof(folder_entry),
+          folder_entry_cmp);
+    SetWindowTextW(h, fs->path);
+    fprintf(stderr, "[shell-host] folder window path=%ls count=%d err=%lu\n",
+            fs->path, fs->count, (unsigned long)GetLastError());
+    for (int i = 0; i < fs->count && i < 40; i++)
+        fprintf(stderr, "[shell-host] folder entry %d %s %ls\n", i,
+                fs->entries[i].is_dir ? "dir" : "file",
+                fs->entries[i].name);
+    fflush(stderr);
+    InvalidateRect(h, NULL, TRUE);
+}
+static void folder_open_entry(HWND h, folder_state *fs, int idx)
+{
+    if (idx < 0 || idx >= fs->count) return;
+    wchar_t full[MAX_PATH];
+    wsprintfW(full, L"%s\\%s", fs->path, fs->entries[idx].name);
+    fprintf(stderr, "[shell-host] folder open entry %ls dir=%d\n",
+            full, fs->entries[idx].is_dir); fflush(stderr);
+    if (fs->entries[idx].is_dir) {
+        wcsncpy(fs->path, full, MAX_PATH - 1);
+        fs->path[MAX_PATH - 1] = 0;
+        folder_load(h, fs);
+        SetTimer(g_tray,16,600,NULL);
+    } else {
+        HINSTANCE r = ShellExecuteW(NULL, L"open", full, NULL, NULL,
+                                    SW_SHOWNORMAL);
+        diag("folder entry ShellExecute result",
+             (long long)(LONG_PTR)r);
+    }
+}
+static void folder_up(HWND h, folder_state *fs)
+{
+    wchar_t *slash = wcsrchr(fs->path, L'\\');
+    if (!slash || slash == fs->path) return;
+    if (slash[-1] == L':') slash[1] = 0; /* keep C:\ */
+    else *slash = 0;
+    folder_load(h, fs);
+}
+static LRESULT WINAPI folder_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    folder_state *fs =
+        (folder_state *)(LONG_PTR)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (m == WM_PAINT && fs) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT r; GetClientRect(h, &r);
+        FillRect(dc, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        RECT hdr = {0, 0, r.right, RT_FOLDER_HDR_H};
+        HBRUSH hb = CreateSolidBrush(RGB(107,130,74)); /* Luna Olive */
+        FillRect(dc, &hdr, hb); DeleteObject(hb);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255,255,255));
+        RECT ht = {8, 0, r.right - 8, RT_FOLDER_HDR_H};
+        DrawTextW(dc, fs->path, -1, &ht,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SetTextColor(dc, RGB(0,0,0));
+        if (!fs->count) {
+            RECT et = {12, RT_FOLDER_HDR_H + 10, r.right - 12,
+                       RT_FOLDER_HDR_H + 34};
+            DrawTextW(dc, L"(empty folder)", -1, &et, DT_LEFT);
+        }
+        for (int i = 0; i < fs->count; i++) {
+            int y = RT_FOLDER_HDR_H + i * RT_FOLDER_ROW_H;
+            if (y > r.bottom) break;
+            if (i == fs->sel) {
+                RECT sr = {0, y, r.right, y + RT_FOLDER_ROW_H};
+                HBRUSH sb = CreateSolidBrush(RGB(0,51,153));
+                FillRect(dc, &sr, sb); DeleteObject(sb);
+                SetTextColor(dc, RGB(255,255,255));
+            } else SetTextColor(dc, RGB(0,0,0));
+            RECT ir = {10, y + 4, 26, y + RT_FOLDER_ROW_H - 4};
+            HBRUSH ib = CreateSolidBrush(fs->entries[i].is_dir
+                ? RGB(230,190,80) : RGB(170,170,170));
+            FillRect(dc, &ir, ib); DeleteObject(ib);
+            RECT tr = {34, y, r.right - 8, y + RT_FOLDER_ROW_H};
+            DrawTextW(dc, fs->entries[i].name, -1, &tr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                      DT_END_ELLIPSIS);
+        }
+        EndPaint(h, &ps); return 0;
+    }
+    if ((m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) && fs) {
+        int y = (short)HIWORD(l);
+        int idx = (y - RT_FOLDER_HDR_H) / RT_FOLDER_ROW_H;
+        if (y >= RT_FOLDER_HDR_H && idx >= 0 && idx < fs->count) {
+            fs->sel = idx; SetFocus(h);
+            InvalidateRect(h, NULL, TRUE);
+            diag("folder entry selected", idx);
+            if (m == WM_LBUTTONDBLCLK) folder_open_entry(h, fs, idx);
+        }
+        return 0;
+    }
+    if (m == WM_KEYDOWN && fs) {
+        if (w == VK_RETURN) { folder_open_entry(h, fs, fs->sel); return 0; }
+        if (w == VK_BACK) { folder_up(h, fs); return 0; }
+        if (w == VK_ESCAPE) { DestroyWindow(h); return 0; }
+        if (w == VK_DOWN && fs->sel + 1 < fs->count) fs->sel++;
+        if (w == VK_UP && fs->sel > 0) fs->sel--;
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    }
+    if (m == WM_CLOSE) { DestroyWindow(h); return 0; }
+    if (m == WM_DESTROY) {
+        if (g_folder == h) g_folder = NULL;
+        free(fs); SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        diag("folder window closed", 1);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void open_folder(const wchar_t *path)
+{
+    DWORD attrs = GetFileAttributesW(path);
+    fprintf(stderr, "[shell-host] open folder %ls attrs=0x%lx err=%lu\n",
+            path, (unsigned long)attrs, (unsigned long)GetLastError());
+    fflush(stderr);
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        diag("open folder: not a directory", 0);
+        return;
+    }
+    folder_state *fs = calloc(1, sizeof *fs);
+    if (!fs) return;
+    wcsncpy(fs->path, path, MAX_PATH - 1);
+    /* Trim trailing slash except drive root C:\ */
+    size_t n = wcslen(fs->path);
+    while (n > 3 && fs->path[n-1] == L'\\') fs->path[--n] = 0;
+    fs->sel = -1;
+    HWND h = CreateWindowExW(0, L"RustyTreeFolder", fs->path,
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE, 180, 70, 760, 520,
+        NULL, NULL, GetModuleHandleW(NULL), NULL);
+    diag("folder window hwnd", (long long)(LONG_PTR)h);
+    if (!h) { free(fs); return; }
+    SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)fs);
+    g_folder = h;
+    folder_load(h, fs);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    SetFocus(h);
+    UpdateWindow(h);
+    /* Stale-paint band over new windows (PC tearing report):
+       repaint pulses so contents paint over it. */
+    SetTimer(g_tray,16,600,NULL);
+}
+/* LiberNT explorer first (Mikal 2026-12-21: genuine Microsoft
+   explorer opening is tripping him out; use LiberNT explorer
+   explicitly, never KDE/Dolphin, never silent MS fallback).
+   Proven 2026-12-21 container: C:\\Windows\\explorer.exe in
+   this root IS LiberNT (sha256 matches seed), and it asserts
+   sdk\\lib\\atl\\atlwin.h:1210 ::IsWindow(hWnd) standalone,
+   with folder arg, /n, and with this shell host present.
+   Wire: launch it explicitly, auto-click Ignore on its
+   assertion dialog (same NT_SESSION), watch for a real
+   CabinetWClass/ExploreWClass folder window; only if none
+   paints, open the shell-host folder window and log loudly. */
+static wchar_t g_pending_folder[MAX_PATH];
+static int g_explorer_polls;
+static BOOL CALLBACK explorer_enum_cb(HWND h, LPARAM lp)
+{
+    wchar_t cls[128]={0}, txt[256]={0};
+    GetClassNameW(h,cls,127); GetWindowTextW(h,txt,255);
+    if (!wcscmp(cls,L"CabinetWClass") || !wcscmp(cls,L"ExploreWClass")) {
+        *(HWND*)lp = h; return FALSE;
+    }
+    if (wcsstr(txt,L"ReactOS") || wcsstr(txt,L"Assertion")) {
+        HWND btn = FindWindowExW(h,NULL,L"Button",L"Ignore");
+        if (!btn) btn = FindWindowExW(h,NULL,NULL,L"&Ignore");
+        fprintf(stderr,"[shell-host] explorer assertion dialog hwnd=%p class=%ls title=%ls ignore=%p\n",
+                (void*)h,cls,txt,(void*)btn); fflush(stderr);
+        if (btn) SendMessageW(btn,BM_CLICK,0,0);
+    }
+    return TRUE;
+}
+static void open_folder_explorer(const wchar_t *path)
+{
+    /* Default folder opener (2026-12-21, proven membrane):
+       real LiberNT CabinetWClass via browseui in this shell
+       process. Root causes fixed: Progman registered
+       SetShellWindow + Winlogon Shell=shell-host (explorer
+       no longer StartWithDesktop ignoring path),
+       InitCommonControlsEx (ReBarWindow32 class), ShellWindows
+       + MenuBand CLSID registrations (80040154).
+       RT_EXPLORER_ARGS=<args> probes explorer.exe child;
+       RT_FOLDER_FALLBACK=1 forces shell-host folder window.
+       No cabinet in 40 polls -> shell-host fallback, logged. */
+    { char ea[128]={0};
+      BOOL probe_exe = GetEnvironmentVariableA("RT_EXPLORER_ARGS",ea,sizeof ea)
+          && ea[0] && strcmp(ea,"browseui");
+      char fb[8]={0};
+      if (GetEnvironmentVariableA("RT_FOLDER_FALLBACK",fb,sizeof fb)
+          && fb[0]=='1') { open_folder(path); return; }
+      if (!probe_exe) {
+        /* Direct browseui cabinet in shell process:
+           SHOpenNewFrame (browseui ordinal 103) ->
+           SHOpenFolderWindow -> BrowserThreadProc ->
+           CShellBrowser BrowseObject -> CabinetWClass. */
+        typedef HRESULT (WINAPI *open_frame_fn)(void*,void*,long,DWORD);
+        typedef void* (WINAPI *il_create_fn)(LPCWSTR);
+        HMODULE bu=LoadLibraryW(L"browseui.dll");
+        HMODULE sh=LoadLibraryW(L"shell32.dll");
+        open_frame_fn open_frame=bu?(open_frame_fn)(void*)
+            GetProcAddress(bu,MAKEINTRESOURCEA(103)):NULL;
+        il_create_fn il_create=sh?(il_create_fn)(void*)
+            GetProcAddress(sh,"ILCreateFromPathW"):NULL;
+        void *pidl=il_create?il_create(path):NULL;
+        if (!pidl && path[0]==L':' && path[1]==L':') {
+            /* ILCreateFromPathW returns NULL for ::{CLSID}
+               namespace (proven paint leg pidl=0 hr=0, no
+               window). SHParseDisplayName is the documented
+               shell-namespace parse. RustyTree glue only. */
+            typedef HRESULT (WINAPI *parse_fn)(LPCWSTR,void*,void**,ULONG,ULONG*);
+            parse_fn parse=sh?(parse_fn)(void*)
+                GetProcAddress(sh,"SHParseDisplayName"):NULL;
+            ULONG attr=0; HRESULT phr=parse?parse(path,NULL,&pidl,0,&attr):E_FAIL; /* psfgaoOut must be non-NULL (Wine/ReactOS SHParseDisplayName E_INVALIDARG otherwise, proven) */
+            fprintf(stderr,"[shell-host] SHParseDisplayName %ls pidl=%p hr=0x%lx\n",
+                    path,pidl,(unsigned long)phr); fflush(stderr);
+            if (!pidl) {
+                /* CSIDL_CONTROLS=3: virtual folder containing
+                   icons for Control Panel applications. */
+                typedef HRESULT (WINAPI *csidl_fn)(HWND,int,void**);
+                csidl_fn csidl=sh?(csidl_fn)(void*)GetProcAddress(
+                    sh,"SHGetSpecialFolderLocation"):NULL;
+                HRESULT chr=csidl?csidl(NULL,3,&pidl):E_FAIL;
+                fprintf(stderr,"[shell-host] SHGetSpecialFolderLocation CSIDL_CONTROLS pidl=%p hr=0x%lx\n",
+                        pidl,(unsigned long)chr); fflush(stderr);
+            }
+        }
+        HRESULT hr=open_frame?open_frame(pidl,NULL,-1,1):E_FAIL;
+        fprintf(stderr,"[shell-host] browseui direct cabinet path=%ls bu=%p open_frame=%p pidl=%p hr=0x%lx err=%lu\n",
+                path,(void*)bu,(void*)open_frame,pidl,(unsigned long)hr,
+                (unsigned long)GetLastError()); fflush(stderr);
+        wcsncpy(g_pending_folder,path,MAX_PATH-1);
+        g_pending_folder[MAX_PATH-1]=0;
+        g_explorer_polls=0;
+        SetTimer(g_tray,15,700,NULL);
+        return;
+      } }
+    wcsncpy(g_pending_folder,path,MAX_PATH-1);
+    g_pending_folder[MAX_PATH-1]=0;
+    /* Spawn on a thread: CreateProcess of probe/explorer can
+       block on session init while this WndProc holds the
+       shell loop (proven 2026-12-21: parent stuck, probe
+       child already looping). Probe child shares session
+       arena via NT_SESSION_FD inheritance; separate ntlayer
+       tree sees zero windows. */
+    extern DWORD WINAPI explorer_spawn_thread(LPVOID);
+    HANDLE th=CreateThread(NULL,0,explorer_spawn_thread,NULL,0,NULL);
+    if (th) CloseHandle(th);
+    g_explorer_polls=0;
+    SetTimer(g_tray,15,700,NULL);
+}
+DWORD WINAPI explorer_spawn_thread(LPVOID unused)
+{
+    (void)unused;
+    SetEnvironmentVariableA("RT_EXPLORER_IGNORE","1");
+    STARTUPINFOW psi; PROCESS_INFORMATION ppi;
+    memset(&psi,0,sizeof psi); psi.cb=sizeof psi;
+    memset(&ppi,0,sizeof ppi);
+    BOOL pok=CreateProcessW(L"C:\\RustyTree\\shell-host.exe",
+        L"\"C:\\RustyTree\\shell-host.exe\"",NULL,NULL,
+        FALSE,0,NULL,NULL,&psi,&ppi);
+    fprintf(stderr,"[shell-host] explorer-ignore probe child ok=%d pid=%lu err=%lu\n",
+            pok,(unsigned long)ppi.dwProcessId,
+            (unsigned long)GetLastError()); fflush(stderr);
+    if (ppi.hProcess) CloseHandle(ppi.hProcess);
+    if (ppi.hThread) CloseHandle(ppi.hThread);
+    SetEnvironmentVariableA("RT_EXPLORER_IGNORE",NULL);
+    wchar_t cmd[MAX_PATH+128];
+    /* RT_EXPLORER_ARGS probe override: %s = folder path. */
+    char ea[128]={0};
+    if (GetEnvironmentVariableA("RT_EXPLORER_ARGS",ea,sizeof ea) && ea[0]) {
+        wchar_t fmt[160]; MultiByteToWideChar(CP_ACP,0,ea,-1,fmt,160);
+        wsprintfW(cmd,L"\"C:\\Windows\\explorer.exe\" %s",fmt);
+        /* substitute %s placeholder manually */
+        wchar_t *ph=wcsstr(cmd,L"%s");
+        if (ph) { wchar_t tail[MAX_PATH+128];
+            wcsncpy(tail,ph+2,MAX_PATH+127); tail[MAX_PATH+127]=0;
+            *ph=0; wcsncat(cmd,g_pending_folder,MAX_PATH+127);
+            wcsncat(cmd,tail,MAX_PATH+127); }
+    } else
+        wsprintfW(cmd,L"\"C:\\Windows\\explorer.exe\" /n,\"%s\"",g_pending_folder);
+    fprintf(stderr,"[shell-host] explorer cmd=%ls\n",cmd); fflush(stderr);
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    memset(&si,0,sizeof si); si.cb=sizeof si; memset(&pi,0,sizeof pi);
+    BOOL ok=CreateProcessW(L"C:\\Windows\\explorer.exe",cmd,NULL,NULL,
+                           FALSE,0,NULL,NULL,&si,&pi);
+    fprintf(stderr,"[shell-host] LiberNT explorer explicit launch path=%ls ok=%d pid=%lu err=%lu\n",
+            g_pending_folder,ok,(unsigned long)pi.dwProcessId,
+            (unsigned long)GetLastError()); fflush(stderr);
+    if (pi.hProcess) {
+        DWORD wr=WaitForSingleObject(pi.hProcess,45000);
+        DWORD ec=0; GetExitCodeProcess(pi.hProcess,&ec);
+        fprintf(stderr,"[shell-host] explorer child wait=%lu exit=%lu\n",
+                (unsigned long)wr,(unsigned long)ec); fflush(stderr);
+        CloseHandle(pi.hProcess);
+    }
+    if (pi.hThread) CloseHandle(pi.hThread);
+    return 0;
+}
+static void icon_launch(int id)
+{
+    const wchar_t *target = (id>=0 && id<8) ? g_icon_target[id] : NULL;
+    fprintf(stderr,"[shell-host] desktop icon launch id=%d target=%ls\n",
+            id, target?target:L"(null)"); fflush(stderr);
+    if (!target) return;
+    DWORD attrs = GetFileAttributesW(target);
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        open_folder_explorer(target);
+        return;
+    }
+    if (wcsstr(target,L"explorer.exe")) {
+        open_folder_explorer(L"C:\\");
+        return;
+    }
+    if (wcsstr(target,L"control.exe")) {
+        /* Classic-view cabinet route (2026-12-21): control.exe
+           opens category DUI view; its top band tears in
+           LiberNT win32k buffered-DC blit (heal x3, child
+           invalidate, WM_SIZE, ForceClassicControlPanel=1
+           all proven ignored/no-heal). Icons view is a
+           different shell namespace CLSID
+           {21EC2020-3AEA-1069-A2DD-08002B30309D} ("always
+           Icons view"; category is {26EE0668-...}), painted
+           by browseui cabinet listview, same clean path as
+           folder cabinet. Route dblclick there via
+           SHOpenNewFrame; no-cabinet fallback opens
+           control.exe category view, logged, never silent. */
+        fprintf(stderr,"[shell-host] control panel classic cabinet route ::{21EC2020-3AEA-1069-A2DD-08002B30309D}\n");
+        fflush(stderr);
+        open_folder_explorer(
+          L"::{21EC2020-3AEA-1069-A2DD-08002B30309D}");
+        return;
+    }
+    HINSTANCE r = ShellExecuteW(NULL,L"open",target,NULL,NULL,SW_SHOWNORMAL);
+    diag("desktop icon ShellExecute result",(long long)(LONG_PTR)r);
+}
+static LRESULT WINAPI icon_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    int id = (int)(LONG_PTR)GetWindowLongPtrW(h,GWLP_USERDATA);
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h,&ps); RECT r; GetClientRect(h,&r);
+        FillRect(dc,&r,(HBRUSH)GetStockObject(BLACK_BRUSH));
+        if (id == g_icon_sel) {
+            HBRUSH b=CreateSolidBrush(RGB(0,51,153));
+            RECT sr={2,2,r.right-2,r.bottom-2}; FillRect(dc,&sr,b); DeleteObject(b);
+            DrawFocusRect(dc,&sr);
+        }
+        if (id>=0 && id<8 && g_icon_img[id])
+            DrawIconEx(dc,(r.right-32)/2,4,g_icon_img[id],32,32,0,NULL,DI_NORMAL);
+        else {
+            RECT ir={(r.right-32)/2,4,(r.right+32)/2,36};
+            HBRUSH ib=CreateSolidBrush(RGB(107,130,74));
+            FillRect(dc,&ir,ib); DeleteObject(ib);
+        }
+        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
+        wchar_t txt[64]={0}; GetWindowTextW(h,txt,63);
+        RECT tr={2,40,r.right-2,r.bottom-2};
+        DrawTextW(dc,txt,-1,&tr,DT_CENTER|DT_WORDBREAK|DT_END_ELLIPSIS);
+        EndPaint(h,&ps); return 0;
+    }
+    if (m == WM_LBUTTONDOWN) {
+        icon_select(id,1); SetCapture(h);
+        g_drag_id=id; g_dragging=0;
+        g_drag_start.x=(short)LOWORD(l); g_drag_start.y=(short)HIWORD(l);
+        RECT wr; GetWindowRect(h,&wr);
+        POINT p={wr.left,wr.top}; ScreenToClient(GetParent(h),&p);
+        g_drag_origin=p;
+        diag("desktop icon click id",id); return 0;
+    }
+    if (m == WM_MOUSEMOVE && g_drag_id==id && (w & MK_LBUTTON)) {
+        int dx=(short)LOWORD(l)-g_drag_start.x;
+        int dy=(short)HIWORD(l)-g_drag_start.y;
+        if (!g_dragging && (dx*dx+dy*dy >= 16)) {
+            g_dragging=1; diag("desktop icon drag start id",id);
+        }
+        if (g_dragging) {
+            RECT pr,wr; GetClientRect(GetParent(h),&pr); GetWindowRect(h,&wr);
+            int nw=wr.right-wr.left, nh=wr.bottom-wr.top;
+            int nx=g_drag_origin.x+dx, ny=g_drag_origin.y+dy;
+            if (nx<0) nx=0; if (ny<0) ny=0;
+            if (nx>pr.right-nw) nx=pr.right-nw;
+            if (ny>pr.bottom-nh) ny=pr.bottom-nh;
+            SetWindowPos(h,HWND_TOP,nx,ny,0,0,SWP_NOSIZE|SWP_SHOWWINDOW);
+            InvalidateRect(GetParent(h),NULL,TRUE);
+        }
+        return 0;
+    }
+    if (m == WM_LBUTTONUP) {
+        if (GetCapture()==h) ReleaseCapture();
+        RECT wr; GetWindowRect(h,&wr);
+        fprintf(stderr,"[shell-host] desktop icon %s id=%d rect=%ld,%ld-%ld,%ld\n",
+          g_dragging?"drag end":"click up",id,wr.left,wr.top,wr.right,wr.bottom);
+        fflush(stderr); g_drag_id=-1; g_dragging=0; return 0;
+    }
+    if (m == WM_LBUTTONDBLCLK) { icon_select(id,1); icon_launch(id); return 0; }
+    if (m == WM_RBUTTONDOWN) { icon_select(id,1); return 0; }
+    if (m == WM_CONTEXTMENU) {
+        icon_select(id,1);
+        POINT p={(short)LOWORD(l),(short)HIWORD(l)};
+        if (p.x==-1 && p.y==-1) { RECT wr; GetWindowRect(h,&wr); p.x=wr.left+20; p.y=wr.top+20; }
+        HMENU menu=CreatePopupMenu();
+        AppendMenuW(menu,MF_STRING,1,L"Open");
+        AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+        AppendMenuW(menu,MF_STRING,2,L"Properties");
+        diag("desktop icon context menu id",id);
+        int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,h,NULL);
+        DestroyMenu(menu);
+        diag("desktop icon context command",cmd);
+        if (cmd==1) icon_launch(id);
+        return 0;
+    }
+    if (m == WM_KEYDOWN) {
+        if (w==VK_RETURN) { icon_launch(id); return 0; }
+        int next=id;
+        if (w==VK_DOWN) next=id+1;
+        if (w==VK_UP) next=id-1;
+        if (next!=id && next>=0 && next<g_icon_count) icon_select(next,1);
+        return 0;
+    }
+    if (m == WM_SETFOCUS || m == WM_KILLFOCUS) { InvalidateRect(h,NULL,TRUE); return 0; }
+    return DefWindowProcW(h,m,w,l);
+}
+static LRESULT WINAPI defview_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_ERASEBKGND) {
+        RECT r; GetClientRect(h,&r);
+        FillRect((HDC)w,&r,(HBRUSH)GetStockObject(BLACK_BRUSH)); return 1;
+    }
+    if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN) {
+        icon_select(-1,0); SetFocus(h); diag("desktop empty click deselect",1); return 0;
+    }
+    return DefWindowProcW(h,m,w,l);
+}
 static LRESULT WINAPI progman_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_ERASEBKGND) {
@@ -128,6 +642,24 @@ static LRESULT WINAPI progman_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 1;
     }
     if (m == WM_CLOSE) { PostQuitMessage(0); return 0; }
+    /* browseui SHCreateFromDesktop (no /SEPARATE): finds
+       shell window (this Progman, SetShellWindow above),
+       posts WM_EXPLORER_OPEN_NEW_WINDOW (WM_USER+11) with
+       shared packet; desktop owner calls browseui
+       SHOnCWMCommandLine -> SHOpenFolderWindow -> cabinet
+       thread. Same handler as ReactOS CProxyDesktop. */
+    if (m == WM_USER+11) {
+        typedef BOOL (WINAPI *on_cwm_fn)(HANDLE);
+        HMODULE bu = LoadLibraryW(L"browseui.dll");
+        on_cwm_fn on_cwm = bu ? (on_cwm_fn)(void*)
+            GetProcAddress(bu,"SHOnCWMCommandLine") : NULL;
+        BOOL r = on_cwm ? on_cwm((HANDLE)l) : FALSE;
+        fprintf(stderr,"[shell-host] WM_EXPLORER_OPEN_NEW_WINDOW browseui=%p on_cwm=%p r=%d err=%lu\n",
+                (void*)bu,(void*)on_cwm,r,(unsigned long)GetLastError());
+        fflush(stderr);
+        return 0;
+    }
+    if (m == WM_USER+13) return TRUE; /* WM_EXPLORER_1037 */
     if (m == WM_SIZE && g_tray) {
         RECT r; GetClientRect(h, &r);
         POINT p = {0, r.bottom - 40};
@@ -138,6 +670,97 @@ static LRESULT WINAPI progman_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+
+/* Paint heal (2026-12-21): LiberNT win32k resize invalidate
+   misses the top band of app windows (Control Panel sparse
+   streak rows, persistent; scan-out itself torn, publish
+   A/B identical). The app repaints only what was invalidated,
+   so the shell watches top-level app windows: new or
+   resized -> after a settle tick, force whole client +
+   children invalid and let the app's own paint fill it.
+   Glue only, no fake pixels. */
+static struct { HWND h; RECT r; int pending; } g_heal[32];
+static BOOL WINAPI heal_enum_cb(HWND h, LPARAM lp)
+{
+    if (h == g_progman || h == g_tray || h == g_menu
+        || h == g_defview) return TRUE;
+    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    LONG style = GetWindowLongW(h, GWL_STYLE);
+    /* Control Panel/cabinet windows are shell children of
+       Progman (SHCreateFromDesktop), not top-level: lp=1
+       (EnumChildWindows) allows large direct children. */
+    if ((style & WS_CHILD) && !lp) return TRUE;
+    if ((style & WS_CHILD) && GetParent(h) != g_progman
+        && GetParent(h) != g_defview) return TRUE;
+    wchar_t cls[64] = {0}; GetClassNameW(h, cls, 63);
+    if (wcsstr(cls, L"OpenShell") || wcsstr(cls, L"CMenuContainer")
+        || !wcscmp(cls, L"Progman") || !wcscmp(cls, L"Shell_TrayWnd")
+        || !wcscmp(cls, L"RustyTreeDesktopIcon"))
+        return TRUE;
+    RECT r; if (!GetWindowRect(h, &r)) return TRUE;
+    if (r.right - r.left < 80 || r.bottom - r.top < 60) return TRUE;
+    int slot = -1;
+    for (int i = 0; i < 32; i++) {
+        if (g_heal[i].h == h) { slot = i; break; }
+        if (slot < 0 && !g_heal[i].h) slot = i;
+    }
+    if (slot < 0) return TRUE;
+    if (g_heal[slot].h != h
+        || memcmp(&g_heal[slot].r, &r, sizeof r)) {
+        g_heal[slot].h = h; g_heal[slot].r = r;
+        g_heal[slot].pending = 6; /* settle, redraw x3 */
+        fprintf(stderr,"[shell-host] paint heal track hwnd=%p class=%ls rect=%ld,%ld-%ld,%ld\n",
+          (void*)h,cls,r.left,r.top,r.right,r.bottom); fflush(stderr);
+    }
+    return TRUE;
+}
+
+static void paint_heal_tick(void)
+{
+    EnumWindows(heal_enum_cb, 0);
+    /* No EnumChildWindows(Progman): proven paint leg it
+       blocks the heal thread once Control11Frame exists
+       (win32k child walk vs busy app thread). Cabinet /
+       Control windows are top-level in this session. */
+    for (int i = 0; i < 32; i++) {
+        if (!g_heal[i].h) continue;
+        if (!IsWindow(g_heal[i].h)) { g_heal[i].h = NULL; continue; }
+        if (g_heal[i].pending > 0 && --g_heal[i].pending % 2 == 0) {
+            /* No SetWindowPos / RDW_UPDATENOW here: proven
+               paint leg both block cross-process on the
+               busy app thread. Async invalidate only. */
+            RECT cr; GetClientRect(g_heal[i].h, &cr);
+            PostMessageW(g_heal[i].h, WM_SIZE, SIZE_RESTORED,
+                MAKELPARAM(cr.right, cr.bottom));
+            BOOL r = RedrawWindow(g_heal[i].h, NULL, NULL,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            /* ALLCHILDREN alone proven not enough (paint leg:
+               top band stayed torn): invalidate each child
+               explicitly, async. */
+            { HWND c = NULL; int n = 0;
+              while ((c = FindWindowExW(g_heal[i].h, c, NULL, NULL))
+                     && n++ < 64)
+                  RedrawWindow(c, NULL, NULL,
+                      RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            }
+            fprintf(stderr,
+              "[shell-host] paint heal redraw hwnd=%p r=%d err=%lu\n",
+              (void*)g_heal[i].h, r, (unsigned long)GetLastError());
+            fflush(stderr);
+        }
+    }
+}
+
+/* Heal on its own thread: shell startup enumeration and
+   app modal loops can block the tray message loop for
+   seconds (proven paint leg), timers then never fire. */
+static DWORD WINAPI paint_heal_thread(LPVOID unused)
+{
+    (void)unused;
+    Sleep(15000); /* let OpenShell menu init finish first */
+    for (;;) { Sleep(700); paint_heal_tick(); }
+    return 0;
+}
 static LRESULT WINAPI tray_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_ERASEBKGND) {
@@ -150,7 +773,115 @@ static LRESULT WINAPI tray_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         
         return 1;
     }
-    if (m == WM_TIMER && w == 1) { KillTimer(h, 1); toggle_menu(); return 0; }
+    if (m == WM_TIMER && w == 1) { KillTimer(h, 1); toggle_menu();
+        char lt[8]={0};
+        if (GetEnvironmentVariableA("RT_MENU_LAUNCH_TEST",lt,sizeof lt) && lt[0]=='1' && g_menu) {
+            /* Polish test: real keyboard path into menu.
+               Down x N + Enter launches highlighted item;
+               caller screenshots launched app / menu closed. */
+            int downs = lt[1] ? atoi(lt+1) : 1; if (downs<1) downs=1;
+            SetForegroundWindow(g_menu);
+            for (int i=0;i<downs;i++) {
+                PostMessageW(g_menu, WM_KEYDOWN, VK_DOWN, 0);
+                PostMessageW(g_menu, WM_KEYUP, VK_DOWN, 0);
+            }
+            PostMessageW(g_menu, WM_KEYDOWN, VK_RETURN, 0);
+            PostMessageW(g_menu, WM_KEYUP, VK_RETURN, 0);
+            diag("menu launch test keys posted downs", downs);
+        }
+        return 0; }
+    if (m == WM_TIMER && w == 2) {
+        if (g_clock) { InvalidateRect(g_clock,NULL,TRUE); UpdateWindow(g_clock); }
+        return 0; }
+    if (m == WM_TIMER && w == 10) {
+        KillTimer(h,10);
+        /* Real message path: select Notepad, drag Home, then
+           context menu; timer 11 escapes menu, 12 dblclicks. */
+        if (g_icons[2]) {
+            SendMessageW(g_icons[2],WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(44,20));
+            SendMessageW(g_icons[2],WM_LBUTTONUP,0,MAKELPARAM(44,20));
+        }
+        if (g_icons[1]) {
+            SendMessageW(g_icons[1],WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(44,20));
+            SendMessageW(g_icons[1],WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(164,60));
+            SendMessageW(g_icons[1],WM_LBUTTONUP,0,MAKELPARAM(164,60));
+            icon_select(1,1);
+        }
+        SetTimer(h,11,9000,NULL);
+        if (g_icons[1]) {
+            RECT wr; GetWindowRect(g_icons[1],&wr);
+            SendMessageW(g_icons[1],WM_CONTEXTMENU,0,MAKELPARAM(wr.left+44,wr.top+20));
+        }
+        return 0;
+    }
+    if (m == WM_TIMER && w == 11) {
+        KillTimer(h,11); diag("icon test escape context menu",1);
+        keybd_event(VK_ESCAPE,0,0,0); keybd_event(VK_ESCAPE,0,KEYEVENTF_KEYUP,0);
+        SetTimer(h,12,1000,NULL); return 0;
+    }
+    if (m == WM_TIMER && w == 12) {
+        KillTimer(h,12);
+        if (g_icons[2]) SendMessageW(g_icons[2],WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(44,20));
+        diag("icon test complete",1); return 0;
+    }
+    if (m == WM_TIMER && w == 13) {
+        KillTimer(h,13);
+        /* Folder test: real dblclick message on Home icon. */
+        if (g_icons[1]) SendMessageW(g_icons[1],WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(44,20));
+        diag("folder test home dblclick sent",1);
+        SetTimer(h,14,6500,NULL); return 0;
+    }
+    if (m == WM_TIMER && w == 14) {
+        KillTimer(h,14);
+        /* Navigate: dblclick Documents row in folder window. */
+        folder_state *fs = g_folder ? (folder_state *)(LONG_PTR)
+            GetWindowLongPtrW(g_folder,GWLP_USERDATA) : NULL;
+        int idx=-1;
+        if (fs) for (int i=0;i<fs->count;i++)
+            if (!_wcsicmp(fs->entries[i].name,L"Documents")) idx=i;
+        diag("folder test documents row",idx);
+        if (g_folder && idx>=0)
+            SendMessageW(g_folder,WM_LBUTTONDBLCLK,MK_LBUTTON,
+                MAKELPARAM(60,RT_FOLDER_HDR_H+idx*RT_FOLDER_ROW_H+10));
+        diag("folder test complete",1); return 0;
+    }
+    if (m == WM_TIMER && w == 15) {
+        HWND found=NULL;
+        EnumWindows(explorer_enum_cb,(LPARAM)&found);
+        if (found) {
+            KillTimer(h,15);
+            diag("LiberNT explorer folder window hwnd",(long long)(LONG_PTR)found);
+            SetForegroundWindow(found);
+            return 0;
+        }
+        if (++g_explorer_polls >= 40) {
+            KillTimer(h,15);
+            fprintf(stderr,"[shell-host] LiberNT explorer no CabinetWClass folder window after %d polls (assert woven off, standalone shell desktop paints; in-session /n,path creates no cabinet); opening shell-host folder window for %ls (not Microsoft explorer, not KDE)\n",
+                    g_explorer_polls,g_pending_folder); fflush(stderr);
+            if (g_pending_folder[0]==L':' && g_pending_folder[1]==L':') {
+                fprintf(stderr,"[shell-host] classic cabinet no window; fallback control.exe category view (DUI tear known)\n");
+                fflush(stderr);
+                ShellExecuteW(NULL,L"open",
+                  L"C:\\Windows\\system32\\control.exe",
+                  NULL,NULL,SW_SHOWNORMAL);
+            } else open_folder(g_pending_folder);
+        }
+        return 0;
+    }
+    if (m == WM_TIMER && w == 16) {
+        static int pulses;
+        if (g_folder) { InvalidateRect(g_folder,NULL,TRUE); UpdateWindow(g_folder); }
+        if (++pulses >= 8) { KillTimer(h,16); pulses=0; }
+        return 0;
+    }
+    if (m == WM_TIMER && w == 17) { paint_heal_tick(); return 0; }
+    if (m == WM_TIMER && w == 18) {
+        KillTimer(h,18);
+        /* Paint test: real dblclick message on Control Panel. */
+        if (g_icons[4]) SendMessageW(g_icons[4],WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(44,20));
+        diag("paint test control panel dblclick sent",1);
+        return 0;
+    }
     if (m == WM_LBUTTONDOWN && LOWORD(l) < 90) { toggle_menu(); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
@@ -188,6 +919,12 @@ static void seed_openshell(void)
         char fb[8] = {0};
         int force = GetEnvironmentVariableA("RT_FORCE_SEED", fb, sizeof fb)
                     && fb[0] == '1';
+        /* Partial first-run state (MenuStyle seeded, skin/items
+           not yet) poisons menu: hwnd=0, StartMenuDLL segv
+           (fresh root 2026-12-20). Full-seed when SkinC1 absent. */
+        DWORD sksz = 0;
+        LONG skr = RegQueryValueExW(k, L"SkinC1", NULL, NULL, NULL, &sksz);
+        if (r == ERROR_SUCCESS && skr != ERROR_SUCCESS) force = 1;
         if (r == ERROR_SUCCESS && !force) {
             /* MenuStyle present: keep user style/skin, but still
                seed paint-critical values below (animation/glass/
@@ -841,8 +1578,80 @@ static void load_openshell(void)
     }
 }
 
+/* Explorer assertion probe (2026-12-21): LiberNT explorer
+   asserts atlwin.h:1210 ::IsWindow(hWnd) in SubclassWindow
+   (toolbar/tooltip subclass, ReactOS CORE-18016 shape) and
+   its modal dialog stalls the shell-host message loop, so
+   auto-Ignore from inside shell-host never fires. This
+   probe runs as a SEPARATE process in the same NT_SESSION:
+   poll EnumWindows, click Ignore on the assertion dialog,
+   report the real CabinetWClass/ExploreWClass folder
+   window when it paints. RT_EXPLORER_IGNORE=1. */
+static HWND g_probe_cabinet;
+static int g_probe_ignored;
+static BOOL CALLBACK probe_enum_cb(HWND h, LPARAM lp)
+{
+    (void)lp;
+    wchar_t cls[128]={0}, txt[256]={0};
+    GetClassNameW(h,cls,127); GetWindowTextW(h,txt,255);
+    if (!wcscmp(cls,L"CabinetWClass") || !wcscmp(cls,L"ExploreWClass")) {
+        g_probe_cabinet = h;
+        fprintf(stderr,"[explorer-probe] folder window hwnd=%p class=%ls title=%ls\n",
+                (void*)h,cls,txt); fflush(stderr);
+        return FALSE;
+    }
+    if (wcsstr(txt,L"ReactOS") || wcsstr(txt,L"Assertion")) {
+        HWND btn = FindWindowExW(h,NULL,L"Button",L"Ignore");
+        if (!btn) btn = FindWindowExW(h,NULL,NULL,L"&Ignore");
+        fprintf(stderr,"[explorer-probe] assertion dialog hwnd=%p class=%ls title=%ls ignore=%p\n",
+                (void*)h,cls,txt,(void*)btn); fflush(stderr);
+        if (btn) {
+            /* BM_CLICK cross-process did not dismiss (proven
+               2026-12-21); WM_COMMAND/IDIGNORE to dialog. */
+            BOOL r = PostMessageW(h,WM_COMMAND,IDIGNORE,(LPARAM)btn);
+            BOOL r2 = PostMessageW(btn,BM_CLICK,0,0);
+            BOOL r3 = PostMessageW(btn,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(10,10));
+            BOOL r4 = PostMessageW(btn,WM_LBUTTONUP,0,MAKELPARAM(10,10));
+            fprintf(stderr,"[explorer-probe] ignore ctrlid=%d post cmd=%d bmclick=%d down=%d up=%d err=%lu\n",
+                    GetDlgCtrlID(btn),r,r2,r3,r4,
+                    (unsigned long)GetLastError());
+            fflush(stderr);
+            g_probe_ignored++;
+        }
+    }
+    return TRUE;
+}
+static BOOL CALLBACK probe_dump_cb(HWND h, LPARAM lp)
+{
+    (void)lp;
+    wchar_t cls[128]={0}, txt[256]={0}; DWORD pid=0;
+    GetClassNameW(h,cls,127); GetWindowTextW(h,txt,255);
+    GetWindowThreadProcessId(h,&pid);
+    fprintf(stderr,"[explorer-probe] win hwnd=%p pid=%lu vis=%d class=%ls title=%ls\n",
+            (void*)h,(unsigned long)pid,IsWindowVisible(h),cls,txt);
+    return TRUE;
+}
+static int explorer_ignore_probe(void)
+{
+    for (int i=0;i<120 && !g_probe_cabinet;i++) {
+        EnumWindows(probe_enum_cb,0);
+        if (!g_probe_cabinet && i%10==9) {
+            fprintf(stderr,"[explorer-probe] window dump poll=%d\n",i);
+            EnumWindows(probe_dump_cb,0); fflush(stderr);
+        }
+        if (!g_probe_cabinet) Sleep(500);
+    }
+    fprintf(stderr,"[explorer-probe] done cabinet=%p ignored=%d\n",
+            (void*)g_probe_cabinet,g_probe_ignored); fflush(stderr);
+    return g_probe_cabinet ? 0 : 2;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
+    char ei[8]={0};
+    if (GetEnvironmentVariableA("RT_EXPLORER_IGNORE",ei,sizeof ei)
+        && ei[0]=='1')
+        return explorer_ignore_probe();
     WNDCLASSW pc = {0}, tc = {0};
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
@@ -867,8 +1676,77 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     diag("windowed width", g_win_w);
     diag("windowed height", g_win_h);
     diag("fullscreen explicit", fullscreen);
+    /* Seat wire (2026-12-21): one-root seat_probe asks the
+       rt-google-glue seat over $ROOT/session/seat.sock before
+       launch and splices the answer into this session's env
+       (NTENV_RT_SEAT_*). Log what the session actually got;
+       absent = seat leg did not run, named plainly. */
+    char seat_api[128] = {0}, seat_src[128] = {0};
+    if (GetEnvironmentVariableA("RT_SEAT_APISET", seat_api, sizeof seat_api)
+        && seat_api[0]) {
+        GetEnvironmentVariableA("RT_SEAT_SOURCE", seat_src, sizeof seat_src);
+        fprintf(stderr, "[shell-host] seat answer apiset=%s source=%s\n",
+                seat_api, seat_src[0] ? seat_src : "unknown");
+    } else {
+        fprintf(stderr, "[shell-host] seat answer absent (seat leg not run)\n");
+    }
+    /* Trap-path seat wire (2026-12-21): when RT_SEAT_TRAP=1 in
+       session env, ask the two NT services ntlayer dispatch
+       routes to the seat on ST_NOTIMPL (power capabilities,
+       token BNO isolation). Real queries from this Windows
+       process; status logged either way, gate off = no call. */
+    {
+        char trap[8] = {0};
+        if (GetEnvironmentVariableA("RT_SEAT_TRAP", trap, sizeof trap)
+            && trap[0] == '1') {
+            HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+            typedef LONG (WINAPI *NtPowerInformationFn)(int, void *, ULONG, void *, ULONG);
+            typedef LONG (WINAPI *NtQueryInformationTokenFn)(HANDLE, int, void *, ULONG, ULONG *);
+            NtPowerInformationFn pNtPower = ntdll ? (NtPowerInformationFn)
+                GetProcAddress(ntdll, "NtPowerInformation") : NULL;
+            NtQueryInformationTokenFn pNtToken = ntdll ? (NtQueryInformationTokenFn)
+                GetProcAddress(ntdll, "NtQueryInformationToken") : NULL;
+            unsigned char caps[76] = {0};
+            LONG pst = pNtPower ? pNtPower(4, NULL, 0, caps, sizeof caps) : -1;
+            fprintf(stderr, "[shell-host] NtPowerInformation(4) status=%#lx SystemS5=%u\n",
+                    (unsigned long)pst, caps[7]);
+            HANDLE tok = NULL;
+            unsigned char bno[16] = {0};
+            ULONG retlen = 0;
+            LONG tst = -1;
+            if (pNtToken && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+                tst = pNtToken(tok, 44, bno, sizeof bno, &retlen);
+                CloseHandle(tok);
+            }
+            fprintf(stderr, "[shell-host] NtQueryInformationToken(44) status=%#lx retlen=%lu isolation=%u\n",
+                    (unsigned long)tst, (unsigned long)retlen, bno[8]);
+        }
+    }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    /* Classic Control Panel icon view: category DUI paint
+       top band tears in LiberNT win32k (proven paint leg,
+       async invalidate + WM_SIZE do not heal it); icon
+       listview paint path is clean (folder/devmgmt).
+       Policy: HKCU Policies\Explorer
+       ForceClassicControlPanel=1 (Microsoft ADMX). */
+    seed_dword(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+        L"ForceClassicControlPanel", 1);
+    /* browseui cabinet toolbar needs comctl32 classes
+       (ReBarWindow32/ToolbarWindow32/StatusBar): without
+       InitCommonControlsEx cabinet Create fails
+       "Class ReBarWindow32 not found" (proven 2026-12-21).
+       Explorer desktop path calls InitCommonControls;
+       folder thread does not. */
+    { typedef struct { DWORD dwSize; DWORD dwICC; } iccex;
+      typedef BOOL (WINAPI *icc_fn)(const iccex*);
+      HMODULE cc=LoadLibraryW(L"comctl32.dll");
+      icc_fn icc=cc?(icc_fn)(void*)GetProcAddress(cc,"InitCommonControlsEx"):NULL;
+      iccex i={sizeof i,0x0000FFFF}; /* all ICC_* classes */
+      BOOL r=icc?icc(&i):FALSE;
+      fprintf(stderr,"[shell-host] InitCommonControlsEx comctl32=%p r=%d err=%lu\n",
+              (void*)cc,r,(unsigned long)GetLastError()); fflush(stderr); }
     pc.lpfnWndProc = progman_proc;
     pc.hInstance = inst;
     pc.lpszClassName = L"Progman";
@@ -889,6 +1767,18 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         kc.lpszClassName = kids[i];
         RegisterClassW(&kc);
     }
+    { WNDCLASSW dc2={0}; dc2.lpfnWndProc=defview_proc; dc2.hInstance=inst;
+      dc2.lpszClassName=L"SHELLDLL_DefView"; dc2.style=CS_DBLCLKS;
+      UnregisterClassW(L"SHELLDLL_DefView",inst); RegisterClassW(&dc2); }
+    { WNDCLASSW cc={0}; cc.lpfnWndProc=clock_proc; cc.hInstance=inst;
+      cc.lpszClassName=L"TrayClockWClass"; RegisterClassW(&cc);
+      WNDCLASSW ic={0}; ic.lpfnWndProc=icon_proc; ic.hInstance=inst;
+      ic.lpszClassName=L"RustyTreeDesktopIcon"; ic.style=CS_DBLCLKS;
+      RegisterClassW(&ic);
+      WNDCLASSW fc={0}; fc.lpfnWndProc=folder_proc; fc.hInstance=inst;
+      fc.lpszClassName=L"RustyTreeFolder"; fc.style=CS_DBLCLKS;
+      fc.hCursor=LoadCursorW(NULL,(LPCWSTR)IDC_ARROW);
+      RegisterClassW(&fc); }
     /* Caption + close box: escape is obvious, no trap. */
     g_progman = CreateWindowExW(0, L"Progman", L"RustyTree",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, g_win_w, g_win_h,
@@ -899,9 +1789,33 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     /* Explorer-shaped children Open-Shell's FindTaskBar /
        menu placement dereference: DefView on Progman, Start
        button + rebar + task list + tray notify on the tray. */
-    CreateWindowExW(0, L"SHELLDLL_DefView", NULL,
+    g_defview = CreateWindowExW(0, L"SHELLDLL_DefView", NULL,
         WS_CHILD | WS_VISIBLE, 0, 0, g_win_w, g_win_h - 40,
         g_progman, NULL, inst, NULL);
+    /* Black desktop icons, left column, real launch targets.
+       Labels/targets only; no fake app semantics. */
+    { static const struct { const wchar_t *label,*target; } icons[] = {
+        {L"Recycle Bin", L"C:\\Windows\\explorer.exe"},
+        {L"Home", L"C:\\users\\mikal"},
+        {L"Notepad", L"C:\\Windows\\system32\\notepad.exe"},
+        {L"Task Manager", L"C:\\Windows\\system32\\taskmgr.exe"},
+        {L"Control Panel", L"C:\\Windows\\system32\\control.exe"},
+      };
+      static const int shell_idx[5]={31,3,0,0,0};
+      g_icon_count=5;
+      for (int i=0;i<5;i++) {
+        g_icon_target[i]=icons[i].target;
+        HICON big=NULL,small=NULL;
+        if (shell_idx[i]) ExtractIconExW(L"C:\\Windows\\system32\\shell32.dll",shell_idx[i],&big,&small,1);
+        else ExtractIconExW(icons[i].target,0,&big,&small,1);
+        g_icon_img[i]=big?big:small;
+        diag("desktop icon image",g_icon_img[i]?1:0);
+        HWND ih=CreateWindowExW(0,L"RustyTreeDesktopIcon",icons[i].label,
+          WS_CHILD|WS_VISIBLE|WS_TABSTOP,12,12+i*88,88,84,g_defview,NULL,inst,NULL);
+        g_icons[i]=ih;
+        SetWindowLongPtrW(ih,GWLP_USERDATA,(LONG_PTR)i);
+        diag("desktop icon hwnd",(long long)(LONG_PTR)ih);
+      } }
     CreateWindowExW(0, L"Button", L"start",
         WS_CHILD | WS_VISIBLE, 6, 2, 96, 36,
         g_tray, NULL, inst, NULL);
@@ -911,10 +1825,41 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     CreateWindowExW(0, L"MSTaskSwWClass", NULL,
         WS_CHILD | WS_VISIBLE, 108, 0, g_win_w - 308, 40,
         g_tray, NULL, inst, NULL);
-    CreateWindowExW(0, L"TrayNotifyWnd", NULL,
+    HWND notify = CreateWindowExW(0, L"TrayNotifyWnd", NULL,
         WS_CHILD | WS_VISIBLE, g_win_w - 200, 0, 200, 40,
         g_tray, NULL, inst, NULL);
+    /* Real clock child: Shell_TrayWnd>TrayNotifyWnd>
+       TrayClockWClass (documented hierarchy). */
+    g_clock = CreateWindowExW(0, L"TrayClockWClass", NULL,
+        WS_CHILD | WS_VISIBLE, 124, 0, 72, 40, notify, NULL, inst, NULL);
+    diag("TrayClockWClass hwnd",(long long)(LONG_PTR)g_clock);
+    SetTimer(g_tray, 2, 1000, NULL);
+    { HANDLE th = CreateThread(NULL,0,paint_heal_thread,NULL,0,NULL);
+      if (th) CloseHandle(th); }
     diag("Progman hwnd", (long long)(LONG_PTR)g_progman);
+    /* LiberNT explorer folder wire (ReactOS explorer.cpp):
+       bExplorerIsShell = GetShellWindow()==NULL &&
+       Winlogon Shell contains explorer.exe. Unregistered
+       Progman => explorer StartWithDesktop, folder arg
+       ignored, no CabinetWClass (proven 2026-12-21).
+       Register this Progman as shell window and name
+       shell-host as Winlogon Shell: explorer then takes
+       StartWithCommandLine -> SHCreateFromDesktop. */
+    { typedef BOOL (WINAPI *set_shell_fn)(HWND);
+      typedef BOOL (WINAPI *set_shell_ex_fn)(HWND,HWND);
+      HMODULE u32 = GetModuleHandleW(L"user32.dll");
+      set_shell_fn set_shell = u32 ? (set_shell_fn)(void*)
+          GetProcAddress(u32,"SetShellWindow") : NULL;
+      set_shell_ex_fn set_shell_ex = u32 ? (set_shell_ex_fn)(void*)
+          GetProcAddress(u32,"SetShellWindowEx") : NULL;
+      BOOL r1 = set_shell ? set_shell(g_progman) : FALSE;
+      BOOL r2 = set_shell_ex ? set_shell_ex(g_progman,g_tray) : FALSE;
+      fprintf(stderr,"[shell-host] SetShellWindow r=%d SetShellWindowEx r=%d GetShellWindow=%p progman=%p err=%lu\n",
+              r1,r2,(void*)GetShellWindow(),(void*)g_progman,
+              (unsigned long)GetLastError()); fflush(stderr); }
+    seed_sz(HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+        L"Shell", L"C:\\RustyTree\\shell-host.exe");
     diag("Shell_TrayWnd hwnd", (long long)(LONG_PTR)g_tray);
     ShowWindow(g_progman, SW_SHOW);
     ShowWindow(g_tray, SW_SHOW);
@@ -923,6 +1868,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     UpdateWindow(g_progman);
     UpdateWindow(g_tray);
 
+    { char it[8]={0};
+      if (GetEnvironmentVariableA("RT_ICON_TEST",it,sizeof it) && it[0]=='1') {
+          diag("icon test armed",1); SetTimer(g_tray,10,2500,NULL);
+      }
+      if (GetEnvironmentVariableA("RT_FOLDER_TEST",it,sizeof it) && it[0]=='1') {
+          diag("folder test armed",1); SetTimer(g_tray,13,2500,NULL);
+      }
+      if (GetEnvironmentVariableA("RT_CONTROL_TEST",it,sizeof it) && it[0]=='1') {
+          diag("paint test armed",1); SetTimer(g_tray,18,3000,NULL);
+      } }
     seed_openshell();
     probe_enumeration();
     patch_bind_handler();

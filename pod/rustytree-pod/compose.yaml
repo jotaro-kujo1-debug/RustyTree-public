@@ -1,0 +1,63 @@
+# RustyTree Pod — own compose, authored in this repo. No GUI edits this file.
+# Every setting that matters is a visible line here. Diff before apply.
+name: rustytree-pod
+services:
+  windows:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/rustytree-pod:1
+    container_name: rustytree-pod
+    environment:
+      # Disk size is fixed here. Changing it is a reviewed diff plus a
+      # manual qemu-img resize. Scripts never resize or recreate data.img.
+      RT_POD_DISK_SIZE: "64G"
+      RT_POD_RAM: "8G"
+      RT_POD_CPUS: "8"
+      # Fresh install is OFF unless pod.sh up --fresh sets it for one run.
+      RT_POD_FRESH: "0"
+      RT_SEAT_SOCK: "/run/rt-seat/seat.sock"
+      # One-root profile share: QEMU user-net SMB of /profile, guest sees
+      # \\10.0.2.4\qemu. Guest-only NAT, nothing listens on the host/LAN.
+      # Set "0" to turn the share off (guest junctions then point nowhere).
+      RT_POD_PROFILE_SMB: "1"
+      # Host-as-LXSS ring: QEMU ivshmem device backed by the session ring
+      # file (/run/rt-seat/lx-ring.bin, same file the host lx-direct seat
+      # serves). Guest sees a PCI shared-memory BAR; ring v2 lives at
+      # offset 0. No socket, no port. Set "0" to remove the device.
+      RT_POD_LX_RING: "1"
+      # Doorbell interrupt gate, DEFAULT OFF. "1" asks entrypoint for
+      # ivshmem-doorbell (vectors=2: 0 dispatch, 1 reverse) via the
+      # ivshmem-server Unix socket in the seat dir. If that socket is
+      # absent, entrypoint FAILS CLOSED to ivshmem-plain + polling:
+      # never a half-configured device, ring head/tail stays truth.
+      # No sidecar service here on purpose: gate off = no server runs.
+      RT_POD_LX_DOORBELL: "${RT_POD_LX_DOORBELL:-0}"
+      RT_POD_LX_DOORBELL_VECTORS: "${RT_POD_LX_DOORBELL_VECTORS:-2}"
+      RT_POD_LX_IVSHMEM_SOCK: "/run/rt-seat/lx-ivshmem.sock"
+      # Venus/Venera gate: RT_POD_VENUS=1 pod.sh up. Needs /dev/dri
+      # below + host NVIDIA Vulkan libs visible in container.
+      RT_POD_VENUS: "${RT_POD_VENUS:-0}"
+      RT_POD_BAR: "${RT_POD_BAR:-bottom}"
+    volumes:
+      # Named storage. Printed by every pod.sh command. Never anonymous.
+      - ${RT_POD_STORAGE:-${HOME}/.local/share/rustytree-pod/storage}:/storage:Z
+      # Seat socket directory shared from the one-root session.
+      - ${RT_SEAT_DIR:-${HOME}/.local/share/rustytree/root/session}:/run/rt-seat:Z
+      # One-root profile: the ONE real copy of Documents/Desktop/etc.
+      # Guest folders junction here (guest/junctions.cmd). No sync.
+      - ${RT_PROFILE_DIR:-${HOME}/.local/share/rustytree/root/users/mikal}:/profile:Z
+    ports:
+      # Fixed loopback ports. No random host ports, ever.
+      - "127.0.0.1:8005:3389/tcp"   # RDP
+      - "127.0.0.1:8007:8006/tcp"   # noVNC screen
+    devices:
+      - /dev/kvm
+      - /dev/dri
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - label=disable
+    stop_grace_period: 2m
+    restart: "no"

@@ -1,0 +1,53 @@
+# lx-doorbell compose FRAGMENT — prototype only, NOT merged.
+# Lane B 2026-12-21. Do not paste into pod/rustytree-pod/compose.yaml
+# until: seat speaks ivshmem client protocol, guest driver is PnP/MSI,
+# entrypoint reads RT_POD_LX_DOORBELL. Fragment alone changes nothing.
+#
+# Shape if adopted:
+#   ivshmem-server (sidecar, same seat dir) owns the 1M shm and the
+#   Unix socket; QEMU connects via chardev socket; host seat connects
+#   as a second ivshmem client (peer), rings guest via eventfd,
+#   wakes on its own receive eventfds. No TCP/UDP port anywhere,
+#   no wildcard bind; socket lives in the seat session dir.
+#
+# QEMU args entrypoint would add when RT_POD_LX_DOORBELL=1
+# (replacing ivshmem-plain,memdev=lxring + memory-backend-file):
+#   -chardev socket,path=/run/rt-seat/lx-ivshmem.sock,id=lxdb
+#   -device ivshmem-doorbell,chardev=lxdb,vectors=2
+# vectors=2: 0 = dispatch ready, 1 = reverse-channel ready.
+# Server must start before QEMU; seat client before or after QEMU,
+# peer IDs published in ring header (not fixed connect order).
+services:
+  lx-ivshmem-server:
+    # Prototype: same pod image (QEMU contrib ivshmem-server if the
+    # image ships it; verify on PC, Debian qemu-utils may not).
+    # If absent, build contrib/ivshmem-server into the image as a
+    # reviewed Containerfile diff. Do not pull a third-party image.
+    image: localhost/rustytree-pod:1
+    container_name: rustytree-lx-ivshmem-server
+    # -S unix socket, -m shm name/path, -l size (1M, power of two,
+    # ring v2 69632 at offset 0), -n vectors. Foreground, no daemon.
+    entrypoint:
+      - ivshmem-server
+      - -F
+      - -S
+      - /run/rt-seat/lx-ivshmem.sock
+      - -m
+      - /run/rt-seat/lx-ring.bin
+      - -l
+      - "1048576"
+      - -n
+      - "2"
+    volumes:
+      - ${RT_SEAT_DIR:-${HOME}/.local/share/rustytree/root/session}:/run/rt-seat:Z
+    # No ports. No devices. Server death = doorbell death only;
+    # ring polling fallback in seat+guest stays the truth.
+    restart: "no"
+  windows:
+    environment:
+      # Gate, default off. Entrypoint must refuse doorbell mode if
+      # the server socket is absent (fail closed to plain/polling,
+      # never half-configured device).
+      RT_POD_LX_DOORBELL: "0"
+      RT_POD_LX_DOORBELL_VECTORS: "2"
+      RT_POD_LX_IVSHMEM_SOCK: "/run/rt-seat/lx-ivshmem.sock"

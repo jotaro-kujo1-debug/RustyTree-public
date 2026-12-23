@@ -1,0 +1,12 @@
+[package]
+name = "lx-files"
+version = "0.1.0"
+edition = "2021"
+description = "File service over the lx-direct ring: open/read/write/close forwarded to the one-root profile"
+
+# Detached workspace, std-only, builds offline. No dependency on
+# lx-direct on purpose: the seat owner wires dispatch arms 6-9 to
+# FileService::dispatch (same signature as SeatState::dispatch);
+# the client side takes a transport closure so production passes
+# lx_direct::call and tests pass the dispatch directly.
+[workspace]

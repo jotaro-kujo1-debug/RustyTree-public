@@ -1,0 +1,15 @@
+[package]
+name = "norn-cache"
+version = "0.1.0"
+edition = "2021"
+description = "Norn frequency/promotion cache for the lx-direct seat: provisional cached answers for pure queries only, generation invalidation on any state change"
+license = "GPL-3.0-or-later"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+
+# No dependencies. The seat (lx-direct) is not edited by this lane;
+# integration is one wrap call around SeatState::dispatch, shown in
+# README.md. Service numbers mirror lx-direct/src/lib.rs constants.

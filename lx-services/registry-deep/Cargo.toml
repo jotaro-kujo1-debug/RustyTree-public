@@ -1,0 +1,15 @@
+[package]
+name = "lx-registry-deep"
+version = "0.1.0"
+edition = "2021"
+description = "Deep registry service over the lx-direct ring: enum keys/values, chunked query/set, delete, notify-change, on the vendored nk-registry Hive"
+
+# Detached workspace. Depends on the same vendored nk-registry the
+# lx-direct seat brain uses (jgarzik/nk, MIT), renamed rt-* the
+# same way. No dependency on lx-direct: seat owner wires dispatch
+# arms 20-28 to RegistryDeep::dispatch (same signature as
+# SeatState::dispatch); client takes a transport closure.
+[workspace]
+
+[dependencies]
+rt-nk-registry = { package = "nk-registry", path = "../../third_party/nk-registry" }

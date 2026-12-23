@@ -1,0 +1,5 @@
+[workspace]
+resolver = "2"
+members = ["rt-pod", "rt-apps", "rt-agent", "rt-bridge"]
+# Detached from the parent repo workspace, same shape as rt-google-glue.
+# Std-only: no network crates, nothing to fetch, builds offline.

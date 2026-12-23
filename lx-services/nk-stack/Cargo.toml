@@ -1,0 +1,18 @@
+[package]
+name = "nk-stack"
+version = "0.1.0"
+edition = "2021"
+description = "NK + UE-V + Wine Mono host orchestration (SDD-NK-UEV-WINE-001 Phase 6): QEMU/virtiofsd argv, Wine prefix plan, profile lock/snapshot, REGF provisioning"
+
+# Detached workspace, like lx-services/vmci-seat and registry-deep.
+# Std-only except the vendored nk-registry (jgarzik/nk, MIT) path dep
+# registry-deep already uses: its save::save writes real REGF v1.5
+# bytes and manifest::parse/apply reads NK's own overlay manifest
+# format. Glue only; donor code untouched. Builds offline.
+[workspace]
+
+[dependencies]
+rt-nk-registry = { package = "nk-registry", path = "../../third_party/nk-registry" }
+# Sibling lx-services crate: per-exe Microsoft shim (SDB) matching
+# feeding the launch plan below. Glue only, std-only, offline.
+appcompat-shims = { path = "../appcompat-shims" }

@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""RustyTree USB desktop shell.
+
+Black desktop (never white), icons left, Luna Olive taskbar shape,
+windowed by default. Grouped txt save from Google MORE rounds
+(new signed-out thread, not the original page).
+"""
+import os
+import subprocess
+import sys
+
+try:
+    import tkinter as tk
+except ImportError:  # headless syntax/test environments
+    tk = None
+
+from apps import APPS, launch
+
+
+class Desktop:
+    def __init__(self, root):
+        self.root = root
+        root.title("RustyTree")
+        root.geometry("1280x720")  # windowed, never fullscreen trap
+        root.configure(bg="black")
+        self.canvas = tk.Canvas(root, bg="black", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._icons()
+        self._taskbar()
+
+    def _icons(self):
+        y = 16
+        for name, _cmd in APPS:
+            btn = tk.Button(
+                self.canvas, text=name, bg="black", fg="white",
+                activebackground="#3a6ea5", relief="flat", anchor="w",
+                command=lambda n=name: launch(n),
+            )
+            self.canvas.create_window(16, y, anchor="nw", window=btn, width=120)
+            y += 56
+
+    def _taskbar(self):
+        bar = tk.Frame(self.root, bg="#7a8a3a", height=36)  # Luna Olive
+        bar.pack(side="bottom", fill="x")
+        tk.Button(bar, text="start", bg="#3c7a2e", fg="white",
+                  relief="flat", command=self._start_menu).pack(side="left")
+        self.clock = tk.Label(bar, bg="#7a8a3a", fg="white")
+        self.clock.pack(side="right", padx=8)
+        self._tick()
+
+    def _tick(self):
+        import time
+        self.clock.config(text=time.strftime("%I:%M %p"))
+        self.root.after(1000, self._tick)
+
+    def _start_menu(self):
+        menu = tk.Menu(self.root, tearoff=0)
+        for name, _cmd in APPS:
+            menu.add_command(label=name, command=lambda n=name: launch(n))
+        menu.tk_popup(8, self.root.winfo_height() - 240)
+
+
+def main():
+    if tk is None:
+        print("desktop: tkinter unavailable, headless ok")
+        return 0
+    root = tk.Tk()
+    Desktop(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

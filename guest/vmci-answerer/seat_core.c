@@ -1,0 +1,1079 @@
+/* seat_core.c — portable framing + dispatch. See seat_core.h. */
+#include "seat_core.h"
+
+#include <string.h>
+
+static uint32_t get_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void put_u32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff);
+    p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+
+/* Winlator-style dummy/software GPU state, shared by
+ * service 77 (submit dummy-executes into the framebuffer)
+ * and service 78 (present records the frame here). Static
+ * so presented_count/last-frame persist across frames for
+ * the answerer lifetime; no real GTX/Vulkan/Wayland work. */
+static uint32_t dummy_fb[64 * 64];
+static uint32_t dummy_depth_milli = 1000, dummy_stencil;
+static uint64_t dummy_pixels, dummy_workgroups;
+static uint32_t dummy_draws, dummy_dispatches, dummy_barriers;
+static uint32_t dummy_presented_count;
+static uint32_t dummy_last_frame_id, dummy_last_width;
+static uint32_t dummy_last_height, dummy_last_checksum;
+
+static int ci_equal_n(const char *a, const char *b, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 'a' + 'A');
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 'a' + 'A');
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+/* Parse registry payload into hive/subkey/value. Payload is raw
+ * bytes, no NUL terminator (host test shape: "LXDirect\Version").
+ * Returns STATUS_OK or STATUS_INVALID_PARAMETER. */
+static int32_t parse_reg_path(const uint8_t *payload, size_t len,
+                              enum seat_hive *hive,
+                              char *subkey, size_t subkey_cap,
+                              char *value, size_t value_cap)
+{
+    static const struct { const char *prefix; enum seat_hive hive; } hives[] = {
+        { "HKEY_LOCAL_MACHINE\\", SEAT_HIVE_HKLM },
+        { "HKEY_CURRENT_USER\\", SEAT_HIVE_HKCU },
+        { "HKEY_CLASSES_ROOT\\", SEAT_HIVE_HKCR },
+        { "HKEY_USERS\\", SEAT_HIVE_HKU },
+        { "HKLM\\", SEAT_HIVE_HKLM },
+        { "HKCU\\", SEAT_HIVE_HKCU },
+        { "HKCR\\", SEAT_HIVE_HKCR },
+        { "HKU\\", SEAT_HIVE_HKU },
+    };
+    size_t i, start = 0, last_bs;
+    int found_bs = 0;
+
+    if (len == 0 || len > 1024)
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < len; i++)
+        if (payload[i] == 0)
+            return STATUS_INVALID_PARAMETER;
+
+    *hive = SEAT_HIVE_HKLM;
+    for (i = 0; i < sizeof(hives) / sizeof(hives[0]); i++) {
+        size_t plen = strlen(hives[i].prefix);
+        if (len > plen && ci_equal_n((const char *)payload,
+                                     hives[i].prefix, plen)) {
+            *hive = hives[i].hive;
+            start = plen;
+            break;
+        }
+    }
+
+    /* Split at last backslash: subkey \ value name. A trailing
+     * backslash means the default value (empty name). No backslash
+     * at all is not a path\value shape: fail closed. */
+    last_bs = 0;
+    for (i = start; i < len; i++) {
+        if (payload[i] == '\\') {
+            last_bs = i;
+            found_bs = 1;
+        }
+    }
+    if (!found_bs || last_bs == start)
+        return STATUS_INVALID_PARAMETER;
+
+    if (last_bs - start >= subkey_cap || len - last_bs - 1 >= value_cap)
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(subkey, payload + start, last_bs - start);
+    subkey[last_bs - start] = '\0';
+    memcpy(value, payload + last_bs + 1, len - last_bs - 1);
+    value[len - last_bs - 1] = '\0';
+    return STATUS_OK;
+}
+
+/* Parse a service-80 key path (no value split): hive prefix
+ * optional (default HKLM, as service 1), bare hive = root
+ * (subkey ""). Unknown HK/HKEY hive, empty component,
+ * leading/trailing backslash, NUL/control all fail closed:
+ * enumeration must never silently walk the wrong tree. */
+static int32_t parse_reg_key_path(const uint8_t *payload, size_t len,
+                                  enum seat_hive *hive,
+                                  char *subkey, size_t subkey_cap)
+{
+    static const struct { const char *name; enum seat_hive hive; } hives[] = {
+        { "HKEY_LOCAL_MACHINE", SEAT_HIVE_HKLM },
+        { "HKEY_CURRENT_USER", SEAT_HIVE_HKCU },
+        { "HKEY_CLASSES_ROOT", SEAT_HIVE_HKCR },
+        { "HKEY_USERS", SEAT_HIVE_HKU },
+        { "HKLM", SEAT_HIVE_HKLM },
+        { "HKCU", SEAT_HIVE_HKCU },
+        { "HKCR", SEAT_HIVE_HKCR },
+        { "HKU", SEAT_HIVE_HKU },
+    };
+    size_t i, start = 0, comp;
+    if (len == 0 || len > 1024)
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < len; i++)
+        if (payload[i] < 0x20 || payload[i] == 0x7f)
+            return STATUS_INVALID_PARAMETER;
+    if (payload[0] == '\\' || payload[len - 1] == '\\')
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i + 1 < len; i++)
+        if (payload[i] == '\\' && payload[i + 1] == '\\')
+            return STATUS_INVALID_PARAMETER;
+    *hive = SEAT_HIVE_HKLM;
+    comp = 0;
+    while (comp < len && payload[comp] != '\\')
+        comp++;
+    for (i = 0; i < sizeof(hives) / sizeof(hives[0]); i++) {
+        if (comp == strlen(hives[i].name) &&
+            ci_equal_n((const char *)payload, hives[i].name, comp)) {
+            *hive = hives[i].hive;
+            start = comp == len ? len : comp + 1;
+            break;
+        }
+    }
+    if (start == 0 && comp >= 3 &&
+        ci_equal_n((const char *)payload, "HK", 2) &&
+        (comp <= 4 || ci_equal_n((const char *)payload, "HKEY_", 5)))
+        return STATUS_INVALID_PARAMETER; /* bad hive, not a subkey */
+    if (len - start >= subkey_cap)
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(subkey, payload + start, len - start);
+    subkey[len - start] = '\0';
+    return STATUS_OK;
+}
+
+static int32_t parse_file_path(const uint8_t *payload, size_t len,
+                               char *path)
+{
+    /* Drive-absolute only: X:\\... No NUL/control, no ".."
+     * component, no forward slash (NT spelling only, so the
+     * windows-boot table has one canonical spelling). */
+    size_t i;
+    if (len < 3 || len > SEAT_MAX_FILE_PATH)
+        return STATUS_INVALID_PARAMETER;
+    if (!((payload[0] >= 'A' && payload[0] <= 'Z') ||
+          (payload[0] >= 'a' && payload[0] <= 'z')) ||
+        payload[1] != ':' || payload[2] != '\\')
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < len; i++) {
+        if (payload[i] < 0x20 || payload[i] == 0x7f ||
+            payload[i] == '/')
+            return STATUS_INVALID_PARAMETER;
+        if (payload[i] == '.' && i + 1 < len && payload[i + 1] == '.' &&
+            (i == 0 || payload[i - 1] == '\\') &&
+            (i + 2 == len || payload[i + 2] == '\\'))
+            return STATUS_INVALID_PARAMETER;
+    }
+    memcpy(path, payload, len);
+    path[len] = '\0';
+    return STATUS_OK;
+}
+
+int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
+                      size_t payload_len,
+                      seat_reg_lookup_fn reg_lookup, void *reg_ctx,
+                      seat_reg_set_fn reg_set, void *reg_set_ctx,
+                      seat_window_list_fn window_list, void *win_ctx,
+                      seat_surface_list_fn surface_list, void *surf_ctx,
+                      seat_event_fn event, void *event_ctx,
+                      seat_spawn_fn spawn, void *spawn_ctx,
+                      seat_input_fn input, void *input_ctx, seat_file_fn file, void *file_ctx,
+                      seat_state_fn state, void *state_ctx,
+                      seat_reg_enum_fn reg_enum, void *reg_enum_ctx,
+                      uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    *out_len = 0;
+    switch (service) {
+    case SVC_SEAT_PING:
+        if (payload_len > out_cap)
+            return STATUS_BUFFER_TOO_SMALL;
+        memcpy(out, payload, payload_len);
+        *out_len = payload_len;
+        return STATUS_OK;
+    case SVC_REG_QUERY: {
+        enum seat_hive hive;
+        char subkey[1024], value[512];
+        int32_t st = parse_reg_path(payload, payload_len, &hive,
+                                    subkey, sizeof(subkey),
+                                    value, sizeof(value));
+        if (st != STATUS_OK)
+            return st;
+        if (!reg_lookup)
+            return STATUS_NOT_IMPLEMENTED;
+        return reg_lookup(reg_ctx, hive, subkey, value,
+                          out, out_cap, out_len);
+    }
+    case SVC_REG_SET: {
+        /* type u32 LE, path_len u32 LE, path, raw value bytes.
+         * Validate everything before the registry layer: a bad
+         * frame writes nothing. */
+        enum seat_hive hive;
+        char subkey[1024], value[512];
+        uint32_t type, path_len;
+        const uint8_t *data;
+        size_t data_len;
+        int32_t st;
+        if (payload_len < 8)
+            return STATUS_INVALID_PARAMETER;
+        type = get_u32le(payload);
+        path_len = get_u32le(payload + 4);
+        if (path_len == 0 || (size_t)path_len > payload_len - 8)
+            return STATUS_INVALID_PARAMETER;
+        switch (type) {
+        case SEAT_REG_SZ: case SEAT_REG_EXPAND_SZ:
+        case SEAT_REG_BINARY: case SEAT_REG_MULTI_SZ:
+            break;
+        case SEAT_REG_DWORD:
+            if (payload_len - 8 - path_len != 4)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_REG_QWORD:
+            if (payload_len - 8 - path_len != 8)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
+        }
+        st = parse_reg_path(payload + 8, path_len, &hive,
+                            subkey, sizeof(subkey),
+                            value, sizeof(value));
+        if (st != STATUS_OK)
+            return st;
+        if (!reg_set)
+            return STATUS_NOT_IMPLEMENTED;
+        data = payload + 8 + path_len;
+        data_len = payload_len - 8 - path_len;
+        /* String types: ensure trailing NUL (RegSetValueEx wants
+         * it counted). Copy when missing; frame cap bounds it. */
+        if ((type == SEAT_REG_SZ || type == SEAT_REG_EXPAND_SZ ||
+             type == SEAT_REG_MULTI_SZ) &&
+            (data_len == 0 || data[data_len - 1] != 0)) {
+            static uint8_t buf[SEAT_MAX_FRAME];
+            if (data_len + 1 > sizeof(buf))
+                return STATUS_BUFFER_TOO_SMALL;
+            memcpy(buf, data, data_len);
+            buf[data_len] = 0;
+            return reg_set(reg_set_ctx, hive, subkey, value, type,
+                           buf, data_len + 1);
+        }
+        return reg_set(reg_set_ctx, hive, subkey, value, type,
+                       data, data_len);
+    }
+    case SVC_REG_ENUM: {
+        /* Service 80: one page of subkeys or values under a
+         * key, for recursive UE-V capture. Everything is
+         * validated before the registry layer; entries are
+         * sanity-checked as they are packed and a page that
+         * does not fit fails whole (no partial page the host
+         * could mistake for complete, same rule as 71/72). */
+        enum seat_hive hive;
+        char subkey[1025];
+        static char name[SEAT_REG_ENUM_MAX_NAME + 1];
+        static uint8_t data[SEAT_MAX_FRAME];
+        uint32_t kind, start, max_count, returned = 0, flags;
+        size_t off = SEAT_REG_ENUM_HDR_SIZE, path_len;
+        int32_t st;
+        if (payload_len < SEAT_REG_ENUM_HDR_SIZE ||
+            get_u32le(payload) != SEAT_REG_ENUM_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        kind = get_u32le(payload + 4);
+        start = get_u32le(payload + 8);
+        max_count = get_u32le(payload + 12);
+        path_len = get_u32le(payload + 20);
+        if ((kind != SEAT_REG_ENUM_SUBKEYS &&
+             kind != SEAT_REG_ENUM_VALUES) ||
+            max_count == 0 || max_count > SEAT_REG_ENUM_MAX_COUNT ||
+            get_u32le(payload + 16) != 0 ||
+            path_len == 0 ||
+            payload_len != SEAT_REG_ENUM_HDR_SIZE + path_len)
+            return STATUS_INVALID_PARAMETER;
+        st = parse_reg_key_path(payload + SEAT_REG_ENUM_HDR_SIZE,
+                                path_len, &hive,
+                                subkey, sizeof(subkey));
+        if (st != STATUS_OK)
+            return st;
+        if (!reg_enum)
+            return STATUS_NOT_IMPLEMENTED;
+        if (out_cap < SEAT_REG_ENUM_HDR_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        flags = SEAT_REG_ENUM_VALIDATED;
+        while (returned < max_count) {
+            size_t name_len = 0, data_len = 0, entry;
+            uint32_t type = 0, i;
+            size_t hdr = kind == SEAT_REG_ENUM_VALUES ? 12 : 4;
+            if (off + hdr > out_cap)
+                return STATUS_BUFFER_TOO_SMALL;
+            st = reg_enum(reg_enum_ctx, hive, subkey, kind,
+                          start + returned, name, sizeof(name) - 1,
+                          &name_len, &type, data, sizeof(data),
+                          &data_len);
+            if (st == STATUS_NO_MORE_ENTRIES)
+                break;
+            if (st != STATUS_OK)
+                return st; /* incl. BUFFER_TOO_SMALL: whole page */
+            if (name_len > SEAT_REG_ENUM_MAX_NAME ||
+                data_len > SEAT_MAX_FRAME ||
+                (kind == SEAT_REG_ENUM_SUBKEYS &&
+                 (name_len == 0 || type != 0 || data_len != 0)))
+                return STATUS_BUFFER_TOO_SMALL; /* layer lied */
+            for (i = 0; i < name_len; i++)
+                if (name[i] < 0x20 || name[i] == 0x7f ||
+                    (kind == SEAT_REG_ENUM_SUBKEYS && name[i] == '\\'))
+                    return STATUS_BUFFER_TOO_SMALL;
+            entry = hdr + name_len +
+                    (kind == SEAT_REG_ENUM_VALUES ? data_len : 0);
+            if (off + entry > out_cap)
+                return STATUS_BUFFER_TOO_SMALL;
+            if (kind == SEAT_REG_ENUM_VALUES && data_len > 0)
+                memcpy(out + off + hdr + name_len, data, data_len);
+            put_u32le(out + off, (uint32_t)name_len);
+            if (kind == SEAT_REG_ENUM_VALUES) {
+                put_u32le(out + off + 4, type);
+                put_u32le(out + off + 8, (uint32_t)data_len);
+            }
+            memcpy(out + off + hdr, name, name_len);
+            off += entry;
+            returned++;
+        }
+        if (returned == max_count) {
+            /* Probe one past the page so HAS_MORE is a fact,
+             * not a guess. A too-big next entry still proves
+             * existence; any other error fails the page. */
+            size_t name_len = 0, data_len = 0;
+            uint32_t type = 0;
+            static uint8_t probe[1];
+            st = reg_enum(reg_enum_ctx, hive, subkey, kind,
+                          start + returned, name, sizeof(name) - 1,
+                          &name_len, &type, probe, 0, &data_len);
+            if (st == STATUS_OK || st == STATUS_BUFFER_TOO_SMALL)
+                flags |= SEAT_REG_ENUM_HAS_MORE;
+            else if (st != STATUS_NO_MORE_ENTRIES)
+                return st;
+        }
+        put_u32le(out, SEAT_REG_ENUM_VERSION);
+        put_u32le(out + 4, kind);
+        put_u32le(out + 8, start);
+        put_u32le(out + 12, returned);
+        put_u32le(out + 16, flags);
+        put_u32le(out + 20, 0);
+        *out_len = off;
+        return STATUS_OK;
+    }
+    case SVC_EVENT_SIGNAL:
+    case SVC_EVENT_WAIT_CHECK: {
+        /* Named manual-reset event in the guest. Name bytes, no
+         * NUL, printable ASCII (backslash allowed: Global\...).
+         * Anything else fails closed before the event layer. */
+        char name[SEAT_MAX_EVENT_NAME + 1];
+        size_t i;
+        if (payload_len == 0 || payload_len > SEAT_MAX_EVENT_NAME)
+            return STATUS_INVALID_PARAMETER;
+        for (i = 0; i < payload_len; i++)
+            if (payload[i] < 0x20 || payload[i] > 0x7e)
+                return STATUS_INVALID_PARAMETER;
+        if (!event)
+            return STATUS_NOT_IMPLEMENTED;
+        memcpy(name, payload, payload_len);
+        name[payload_len] = '\0';
+        return event(event_ctx, service == SVC_EVENT_SIGNAL, name);
+    }
+    case SVC_CREATE_PROCESS: {
+        /* Mutable NUL-terminated copy: CreateProcessA may write
+         * into its command-line buffer. Validation first, spawn
+         * only on a clean command line. */
+        static char cmdline[SEAT_MAX_CMDLINE + 1];
+        size_t i;
+        int32_t st;
+        if (payload_len == 0 || payload_len > SEAT_MAX_CMDLINE)
+            return STATUS_INVALID_PARAMETER;
+        for (i = 0; i < payload_len; i++)
+            if (payload[i] == 0)
+                return STATUS_INVALID_PARAMETER;
+        if (!spawn)
+            return STATUS_NOT_IMPLEMENTED;
+        memcpy(cmdline, payload, payload_len);
+        cmdline[payload_len] = '\0';
+        st = spawn(spawn_ctx, cmdline, out, out_cap, out_len);
+        if (st != STATUS_OK)
+            *out_len = 0; /* error carries no pid text */
+        else if (*out_len == 0 || *out_len > out_cap) {
+            *out_len = 0;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        return st;
+    }
+    case SVC_WINDOW_LIST:
+    case SVC_SURFACE_LIST: {
+        /* 71 = window identity lines, 72 = same windows with
+         * surface geometry/format/shm_id metadata (stub: shm_id
+         * 0 until shared buffers land). Same fail-closed rules. */
+        seat_window_list_fn lister =
+            service == SVC_SURFACE_LIST ? surface_list : window_list;
+        void *lister_ctx =
+            service == SVC_SURFACE_LIST ? surf_ctx : win_ctx;
+        int32_t st;
+        if (payload_len != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!lister)
+            return STATUS_NOT_IMPLEMENTED;
+        st = lister(lister_ctx, out, out_cap, out_len);
+        if (st != STATUS_OK) {
+            *out_len = 0; /* no partial list, ever */
+            return st;
+        }
+        if (*out_len > out_cap) {
+            *out_len = 0;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        return STATUS_OK;
+    }
+
+    case SVC_DOORBELL: {
+        /* Doorbell poll: window-change sequence + named-event
+         * state in one round trip, so the host compositor can
+         * sleep-poll cheaply and only re-list 71/72 when bit0
+         * says the guest desktop actually changed. State lives
+         * for the answerer lifetime (one host, one connection
+         * at a time, same as the frame buffers). Everything is
+         * validated before the window/event layers run. */
+        static uint8_t win_buf[SEAT_MAX_FRAME];
+        static uint32_t last_hash = 0, seq = 0;
+        static int have_baseline = 0;
+        uint32_t since_seq, name_len, hash, count, flags;
+        uint32_t event_state = SEAT_DOORBELL_EVENT_NONE;
+        size_t win_len = 0, i;
+        int32_t st;
+        if (payload_len < 12 ||
+            get_u32le(payload) != SEAT_DOORBELL_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        since_seq = get_u32le(payload + 4);
+        name_len = get_u32le(payload + 8);
+        if (name_len > SEAT_MAX_EVENT_NAME ||
+            payload_len != 12 + (size_t)name_len)
+            return STATUS_INVALID_PARAMETER;
+        for (i = 0; i < name_len; i++)
+            if (payload[12 + i] < 0x20 || payload[12 + i] > 0x7e)
+                return STATUS_INVALID_PARAMETER;
+        if (!window_list || (name_len > 0 && !event))
+            return STATUS_NOT_IMPLEMENTED;
+        if (out_cap < SEAT_DOORBELL_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        st = window_list(win_ctx, win_buf, sizeof(win_buf), &win_len);
+        if (st != STATUS_OK)
+            return st; /* no seq bump on a failed list */
+        if (win_len > sizeof(win_buf))
+            return STATUS_BUFFER_TOO_SMALL;
+        /* FNV-1a over the exact list bytes the host would get
+         * from service 71: title/pid/hwnd change = hash change. */
+        hash = 2166136261u;
+        count = 0;
+        for (i = 0; i < win_len; i++) {
+            hash ^= win_buf[i];
+            hash *= 16777619u;
+            if (win_buf[i] == '\n')
+                count++;
+        }
+        flags = 0;
+        if (!have_baseline) {
+            have_baseline = 1;
+            seq = 1;
+            flags |= SEAT_DOORBELL_BASELINE;
+        } else if (hash != last_hash) {
+            seq++;
+            if (seq == 0)
+                seq = 1; /* wrap: 0 stays "unknown" */
+        }
+        last_hash = hash;
+        if (since_seq != seq)
+            flags |= SEAT_DOORBELL_CHANGED;
+        if (name_len > 0) {
+            char name[SEAT_MAX_EVENT_NAME + 1];
+            memcpy(name, payload + 12, name_len);
+            name[name_len] = '\0';
+            st = event(event_ctx, 0, name);
+            if (st == STATUS_OK) {
+                event_state = SEAT_DOORBELL_EVENT_SIGNALED_STATE;
+                flags |= SEAT_DOORBELL_EVENT_SIGNALED;
+            } else if (st == STATUS_WAIT_TIMEOUT) {
+                event_state = SEAT_DOORBELL_EVENT_NOT_YET;
+            } else {
+                return st;
+            }
+        }
+        put_u32le(out, seq);
+        put_u32le(out + 4, flags);
+        put_u32le(out + 8, count);
+        put_u32le(out + 12, hash);
+        put_u32le(out + 16, event_state);
+        *out_len = SEAT_DOORBELL_SIZE;
+        return STATUS_OK;
+    }
+    case SVC_INPUT: {
+        /* Host -> guest input, SendInput in the guest. Fixed
+         * 32-byte event, everything validated here so a bad
+         * frame never reaches the input layer. */
+        struct seat_input_event ev;
+        uint32_t injected = 0;
+        int32_t st;
+        if (payload_len != SEAT_INPUT_SIZE ||
+            get_u32le(payload) != SEAT_INPUT_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        ev.hwnd = (uint64_t)get_u32le(payload + 4) |
+                  ((uint64_t)get_u32le(payload + 8) << 32);
+        ev.kind = get_u32le(payload + 12);
+        ev.x = (int32_t)get_u32le(payload + 16);
+        ev.y = (int32_t)get_u32le(payload + 20);
+        ev.code = get_u32le(payload + 24);
+        ev.flags = get_u32le(payload + 28);
+        if (ev.x < -32768 || ev.x > 65535 ||
+            ev.y < -32768 || ev.y > 65535)
+            return STATUS_INVALID_PARAMETER;
+        switch (ev.kind) {
+        case SEAT_INPUT_MOUSE_MOVE:
+            if (ev.code != 0 || ev.flags != 0)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_MOUSE_BUTTON:
+            if (ev.code > 2 ||
+                (ev.flags != SEAT_INPUT_FLAG_DOWN &&
+                 ev.flags != SEAT_INPUT_FLAG_UP))
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_MOUSE_WHEEL: {
+            int32_t delta = (int32_t)ev.code;
+            if (ev.flags != 0 || delta == 0 ||
+                delta < -12000 || delta > 12000)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        }
+        case SEAT_INPUT_KEY:
+            if (ev.code < 1 || ev.code > 255 ||
+                (ev.flags & ~(SEAT_INPUT_FLAG_DOWN |
+                              SEAT_INPUT_FLAG_UP |
+                              SEAT_INPUT_FLAG_EXTENDED)) != 0 ||
+                ((ev.flags & SEAT_INPUT_FLAG_DOWN) != 0) ==
+                ((ev.flags & SEAT_INPUT_FLAG_UP) != 0))
+                return STATUS_INVALID_PARAMETER;
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (!input)
+            return STATUS_NOT_IMPLEMENTED;
+        if (out_cap < 4)
+            return STATUS_BUFFER_TOO_SMALL;
+        st = input(input_ctx, &ev, &injected);
+        if (st != STATUS_OK)
+            return st;
+        if (injected == 0 || injected > 16)
+            return STATUS_BUFFER_TOO_SMALL; /* no fake success */
+        put_u32le(out, injected);
+        *out_len = 4;
+        return STATUS_OK;
+    }
+    case SVC_WINDOW_STATE: {
+        /* Host mirrors/requests, guest DWM decides: validate
+         * the whole fixed frame here so a bad request never
+         * touches a real window. Response is the guest's
+         * re-read state, sanity-checked before it goes out:
+         * wrong hwnd / negative size / unknown flags from the
+         * layer = fail closed, never a fake mirror. */
+        struct seat_state_req req;
+        struct seat_window_state ws;
+        int32_t st;
+        if (payload_len != SEAT_STATE_REQ_SIZE ||
+            get_u32le(payload) != SEAT_STATE_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        req.hwnd = (uint64_t)get_u32le(payload + 4) |
+                   ((uint64_t)get_u32le(payload + 8) << 32);
+        req.op = get_u32le(payload + 12);
+        req.x = (int32_t)get_u32le(payload + 16);
+        req.y = (int32_t)get_u32le(payload + 20);
+        req.w = (int32_t)get_u32le(payload + 24);
+        req.h = (int32_t)get_u32le(payload + 28);
+        if (req.hwnd == 0 || get_u32le(payload + 32) != 0)
+            return STATUS_INVALID_PARAMETER;
+        switch (req.op) {
+        case SEAT_STATE_MOVE_RESIZE:
+            if (req.x < -32768 || req.x > 65535 ||
+                req.y < -32768 || req.y > 65535 ||
+                req.w < 1 || req.w > 65535 ||
+                req.h < 1 || req.h > 65535)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_STATE_QUERY:
+        case SEAT_STATE_MINIMIZE:
+        case SEAT_STATE_MAXIMIZE:
+        case SEAT_STATE_RESTORE:
+        case SEAT_STATE_CLOSE:
+            if (req.x != 0 || req.y != 0 || req.w != 0 || req.h != 0)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (!state)
+            return STATUS_NOT_IMPLEMENTED;
+        if (out_cap < SEAT_STATE_RESP_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        memset(&ws, 0, sizeof(ws));
+        st = state(state_ctx, &req, &ws);
+        if (st != STATUS_OK)
+            return st;
+        if (ws.hwnd != req.hwnd || ws.w < 0 || ws.h < 0 ||
+            (ws.flags & ~SEAT_STATE_FLAGS_KNOWN) != 0 ||
+            ((ws.flags & SEAT_STATE_FLAG_CLOSING) != 0) !=
+                (req.op == SEAT_STATE_CLOSE))
+            return STATUS_BUFFER_TOO_SMALL; /* no fake mirror */
+        put_u32le(out, (uint32_t)ws.hwnd);
+        put_u32le(out + 4, (uint32_t)(ws.hwnd >> 32));
+        put_u32le(out + 8, ws.flags);
+        put_u32le(out + 12, (uint32_t)ws.x);
+        put_u32le(out + 16, (uint32_t)ws.y);
+        put_u32le(out + 20, (uint32_t)ws.w);
+        put_u32le(out + 24, (uint32_t)ws.h);
+        put_u32le(out + 28, ws.pid);
+        *out_len = SEAT_STATE_RESP_SIZE;
+        return STATUS_OK;
+    }
+    case SVC_GPU_QUERY_ADAPTER: {
+        /* Adapter identity, guest view: Linux host owns the
+         * GTX 1060 (3GB, device 0x1C02), avgpu shape driver.
+         * Same 168-byte struct as lx-direct gpu_dispatch so host
+         * pieces parse one shape. Identity only for now; DX
+         * packet split across the seat comes later. */
+        static const uint32_t fields[10] = {
+            0x10DEu, /* vendor NVIDIA */
+            0x1C02u, /* device GTX 1060 3GB */
+            0,       /* subsys */
+            0,       /* revision */
+            0x4E544C59u, /* luid_lo, container-proven identity */
+            0,       /* luid_hi */
+            3, 1,    /* wddm 3.1 */
+            3072,    /* vram_mb */
+            SEAT_GPU_FLAG_HOST_PCI_IDENTITY,
+        };
+        static const char name[] = "NVIDIA GeForce GTX 1060";
+        static const char driver[] = "avgpu_umd.dll";
+        size_t i;
+        if (payload_len != 4 || get_u32le(payload) != SEAT_GPU_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        if (out_cap < SEAT_ADAPTER_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        memset(out, 0, SEAT_ADAPTER_SIZE);
+        for (i = 0; i < 10; i++)
+            put_u32le(out + i * 4, fields[i]);
+        memcpy(out + 40, name, sizeof(name) - 1);
+        memcpy(out + 104, driver, sizeof(driver) - 1);
+        *out_len = SEAT_ADAPTER_SIZE;
+        return STATUS_OK;
+    }
+    case SVC_GPU_ADAPTER_CAPS: {
+        /* Service 76: host avgpu identity + caps. Identity
+         * matches service 30 (GTX 1060 3GB); caps all unknown
+         * (known mask 0, values 0, requested bits echoed in
+         * unknown mask) until a host probe/Vulkan query is
+         * wired into the seat. Never invent a feature level. */
+        static const char name[] = "NVIDIA GeForce GTX 1060";
+        static const char driver[] = "avgpu_umd.dll";
+        uint32_t mask;
+        uint32_t fields[18];
+        size_t i;
+        if (payload_len != SEAT_GPU_CAPS_REQ_SIZE ||
+            get_u32le(payload) != SEAT_GPU_CAPS_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        mask = get_u32le(payload + 4);
+        if (mask == 0 || (mask & ~SEAT_GPU_CAPS_ALL) != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (out_cap < SEAT_GPU_CAPS_RESP_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        memset(fields, 0, sizeof(fields));
+        fields[0] = SEAT_GPU_CAPS_VERSION;
+        fields[1] = SEAT_GPU_CAPS_RESP_SIZE;
+        fields[2] = 0x10DEu; /* vendor NVIDIA */
+        fields[3] = 0x1C02u; /* device GTX 1060 3GB */
+        fields[6] = 3072;    /* vram_mb */
+        fields[7] = 3;       /* wddm_major */
+        fields[8] = 1;       /* wddm_minor */
+        fields[9] = SEAT_GPU_FLAG_HOST_PCI_IDENTITY |
+                    SEAT_GPU_FLAG_HOST_ANSWERED;
+        fields[10] = 0;      /* caps_known_mask: none yet */
+        fields[11] = mask;   /* caps_unknown_mask */
+        /* fields[12..17]: caps values + reserved, all zero */
+        memset(out, 0, SEAT_GPU_CAPS_RESP_SIZE);
+        for (i = 0; i < 18; i++)
+            put_u32le(out + i * 4, fields[i]);
+        memcpy(out + 72, name, sizeof(name) - 1);
+        memcpy(out + 136, driver, sizeof(driver) - 1);
+        *out_len = SEAT_GPU_CAPS_RESP_SIZE;
+        return STATUS_OK;
+    }
+    case SVC_GPU_SUBMIT: {
+        /* Service 77: validate every command packet first
+         * (fail closed, nothing executes on a bad packet),
+         * then dummy-execute on a Winlator-style software
+         * GPU: static 64x64 BGRA framebuffer + state, CLEAR
+         * fills, DRAW raster-stubs a capped pixel pattern,
+         * DISPATCH counts workgroups, BARRIER counts stage
+         * transitions. Answer says dummy: executed=count +
+         * EXECUTED + DUMMY_EXECUTED, never a claim of real
+         * GTX/Vulkan execution. Checksum echoes the exact
+         * packet stream. */
+        uint32_t queue_id, submit_id, count, packets_len, i;
+        uint32_t checksum = 2166136261u;
+        size_t off;
+        if (payload_len < SEAT_GPU_SUBMIT_HDR_SIZE + 8 ||
+            get_u32le(payload) != SEAT_GPU_SUBMIT_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        queue_id = get_u32le(payload + 4);
+        submit_id = get_u32le(payload + 8);
+        count = get_u32le(payload + 12);
+        packets_len = get_u32le(payload + 16);
+        if (queue_id == 0 || submit_id == 0 || count == 0 ||
+            count > SEAT_GPU_SUBMIT_MAX_PACKETS ||
+            get_u32le(payload + 20) != 0 ||
+            (size_t)packets_len != payload_len - SEAT_GPU_SUBMIT_HDR_SIZE)
+            return STATUS_INVALID_PARAMETER;
+        off = SEAT_GPU_SUBMIT_HDR_SIZE;
+        for (i = 0; i < count; i++) {
+            uint32_t opcode, plen;
+            const uint8_t *w;
+            int ok = 0;
+            if (off + 8 > payload_len)
+                return STATUS_INVALID_PARAMETER;
+            opcode = get_u32le(payload + off);
+            plen = get_u32le(payload + off + 4);
+            if (plen % 4 != 0 ||
+                plen > SEAT_GPU_SUBMIT_MAX_PACKET_PAYLOAD ||
+                off + 8 + (size_t)plen > payload_len)
+                return STATUS_INVALID_PARAMETER;
+            w = payload + off + 8;
+            switch (opcode) {
+            case SEAT_GPU_OP_NOP:
+                ok = plen == 0;
+                break;
+            case SEAT_GPU_OP_CLEAR:
+                ok = plen == 16 && get_u32le(w + 4) <= 1000 &&
+                     get_u32le(w + 8) <= 255 && get_u32le(w + 12) == 0;
+                break;
+            case SEAT_GPU_OP_DRAW:
+                ok = plen == 24 &&
+                     get_u32le(w) >= 1 && get_u32le(w) <= 16000000u &&
+                     get_u32le(w + 4) >= 1 && get_u32le(w + 4) <= 65535 &&
+                     get_u32le(w + 16) >= 1 && get_u32le(w + 16) <= 5 &&
+                     get_u32le(w + 20) == 0;
+                break;
+            case SEAT_GPU_OP_DISPATCH:
+                ok = plen == 12 &&
+                     get_u32le(w) >= 1 && get_u32le(w) <= 65535 &&
+                     get_u32le(w + 4) >= 1 && get_u32le(w + 4) <= 65535 &&
+                     get_u32le(w + 8) >= 1 && get_u32le(w + 8) <= 65535 &&
+                     (uint64_t)get_u32le(w) * get_u32le(w + 4) *
+                         get_u32le(w + 8) <= 16000000u;
+                break;
+            case SEAT_GPU_OP_BARRIER:
+                ok = plen == 8 && get_u32le(w) != 0 &&
+                     get_u32le(w + 4) != 0 &&
+                     (get_u32le(w) & ~0x3Fu) == 0 &&
+                     (get_u32le(w + 4) & ~0x3Fu) == 0;
+                break;
+            default:
+                ok = 0;
+                break;
+            }
+            if (!ok)
+                return STATUS_INVALID_PARAMETER;
+            off += 8 + (size_t)plen;
+        }
+        if (off != payload_len)
+            return STATUS_INVALID_PARAMETER;
+        /* Second pass: dummy-execute, validation already passed. */
+        off = SEAT_GPU_SUBMIT_HDR_SIZE;
+        for (i = 0; i < count; i++) {
+            uint32_t opcode = get_u32le(payload + off);
+            uint32_t plen = get_u32le(payload + off + 4);
+            const uint8_t *w = payload + off + 8;
+            uint32_t k;
+            switch (opcode) {
+            case SEAT_GPU_OP_CLEAR:
+                for (k = 0; k < 64u * 64u; k++)
+                    dummy_fb[k] = get_u32le(w);
+                dummy_depth_milli = get_u32le(w + 4);
+                dummy_stencil = get_u32le(w + 8);
+                dummy_pixels += 64u * 64u;
+                break;
+            case SEAT_GPU_OP_DRAW: {
+                uint64_t n = (uint64_t)get_u32le(w) * get_u32le(w + 4);
+                if (n > 64u * 64u)
+                    n = 64u * 64u;
+                for (k = 0; k < n; k++)
+                    dummy_fb[(get_u32le(w + 8) + k) % (64u * 64u)] =
+                        0xFF000000u | ((k & 0xFFu) << 8) |
+                        (get_u32le(w + 16) & 0xFFu);
+                dummy_draws++;
+                dummy_pixels += n;
+                break;
+            }
+            case SEAT_GPU_OP_DISPATCH:
+                dummy_dispatches++;
+                dummy_workgroups += (uint64_t)get_u32le(w) *
+                    get_u32le(w + 4) * get_u32le(w + 8);
+                break;
+            case SEAT_GPU_OP_BARRIER:
+                dummy_barriers++;
+                break;
+            default: /* NOP */
+                break;
+            }
+            off += 8 + (size_t)plen;
+        }
+        (void)dummy_fb; (void)dummy_depth_milli; (void)dummy_stencil;
+        (void)dummy_pixels; (void)dummy_workgroups;
+        (void)dummy_draws; (void)dummy_dispatches;
+        (void)dummy_barriers;
+        if (out_cap < SEAT_GPU_SUBMIT_RESP_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        for (off = SEAT_GPU_SUBMIT_HDR_SIZE; off < payload_len; off++) {
+            checksum ^= payload[off];
+            checksum *= 16777619u;
+        }
+        memset(out, 0, SEAT_GPU_SUBMIT_RESP_SIZE);
+        put_u32le(out, SEAT_GPU_SUBMIT_VERSION);
+        put_u32le(out + 4, SEAT_GPU_SUBMIT_RESP_SIZE);
+        put_u32le(out + 8, submit_id);
+        put_u32le(out + 12, queue_id);
+        put_u32le(out + 16, count); /* validated_packets */
+        put_u32le(out + 20, count); /* executed_packets: dummy */
+        put_u32le(out + 24, SEAT_GPU_SUBMIT_VALIDATED |
+                                SEAT_GPU_SUBMIT_EXECUTED |
+                                SEAT_GPU_SUBMIT_DUMMY_EXECUTED);
+        put_u32le(out + 28, packets_len);
+        put_u32le(out + 32, checksum);
+        *out_len = SEAT_GPU_SUBMIT_RESP_SIZE;
+        return STATUS_OK;
+    }
+    case SVC_GPU_PRESENT: {
+        /* Service 78: validate the present request first
+         * (fail closed, nothing recorded on a bad request),
+         * then record the frame in the dummy framebuffer
+         * state shared with service 77. Answer says dummy:
+         * PRESENTED + DUMMY_PRESENTED + running count, never
+         * a claim of a real Wayland/Vulkan present. */
+        uint32_t frame_id, width, height, format, checksum;
+        if (payload_len != SEAT_GPU_PRESENT_REQ_SIZE ||
+            get_u32le(payload) != SEAT_GPU_PRESENT_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        frame_id = get_u32le(payload + 4);
+        width = get_u32le(payload + 8);
+        height = get_u32le(payload + 12);
+        format = get_u32le(payload + 16);
+        checksum = get_u32le(payload + 20);
+        if (frame_id == 0 || checksum == 0 ||
+            width == 0 || width > SEAT_GPU_PRESENT_MAX_DIM ||
+            height == 0 || height > SEAT_GPU_PRESENT_MAX_DIM ||
+            (uint64_t)width * height >
+                SEAT_GPU_PRESENT_MAX_PIXELS ||
+            format != SEAT_GPU_PRESENT_FORMAT_BGRA8 ||
+            get_u32le(payload + 24) != 0 ||
+            get_u32le(payload + 28) != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (out_cap < SEAT_GPU_PRESENT_RESP_SIZE)
+            return STATUS_BUFFER_TOO_SMALL;
+        dummy_presented_count++;
+        dummy_last_frame_id = frame_id;
+        dummy_last_width = width;
+        dummy_last_height = height;
+        dummy_last_checksum = checksum;
+        (void)dummy_last_frame_id; (void)dummy_last_width;
+        (void)dummy_last_height; (void)dummy_last_checksum;
+        memset(out, 0, SEAT_GPU_PRESENT_RESP_SIZE);
+        put_u32le(out, SEAT_GPU_PRESENT_VERSION);
+        put_u32le(out + 4, SEAT_GPU_PRESENT_RESP_SIZE);
+        put_u32le(out + 8, frame_id);
+        put_u32le(out + 12, width);
+        put_u32le(out + 16, height);
+        put_u32le(out + 20, SEAT_GPU_PRESENT_VALIDATED |
+                                SEAT_GPU_PRESENT_PRESENTED |
+                                SEAT_GPU_PRESENT_DUMMY_PRESENTED);
+        put_u32le(out + 24, dummy_presented_count);
+        put_u32le(out + 28, checksum);
+        put_u32le(out + 32, format);
+        /* out + 36: reserved, zero */
+        *out_len = SEAT_GPU_PRESENT_RESP_SIZE;
+        return STATUS_OK;
+    }
+    case SVC_DXG_FENCE: {
+        static uint32_t fence_ids[64]; static uint64_t fence_vals[64];
+        uint32_t op,id; uint64_t value,completed; int slot=-1,i;
+        if(payload_len!=SEAT_DXG_FENCE_REQ_SIZE||get_u32le(payload)!=1)return STATUS_INVALID_PARAMETER;
+        op=get_u32le(payload+4);id=get_u32le(payload+8);
+        value=(uint64_t)get_u32le(payload+12)|((uint64_t)get_u32le(payload+16)<<32);
+        if(id==0||(op!=1&&op!=2)||get_u32le(payload+20)||get_u32le(payload+24)||get_u32le(payload+28))return STATUS_INVALID_PARAMETER;
+        for(i=0;i<64;i++){if(fence_ids[i]==id){slot=i;break;}if(fence_ids[i]==0&&slot<0)slot=i;}
+        if(slot<0)return STATUS_BUFFER_TOO_SMALL;
+        if(fence_ids[slot]!=id){fence_ids[slot]=id;fence_vals[slot]=0;}
+        if(op==1&&value<fence_vals[slot])return STATUS_INVALID_PARAMETER;
+        if(op==1)fence_vals[slot]=value;
+        completed=fence_vals[slot];
+        if(out_cap<SEAT_DXG_FENCE_RESP_SIZE)return STATUS_BUFFER_TOO_SMALL;
+        memset(out,0,40);put_u32le(out,1);put_u32le(out+4,40);
+        put_u32le(out+8,id);put_u32le(out+12,op);
+        put_u32le(out+16,SEAT_DXG_FENCE_VALIDATED|SEAT_DXG_FENCE_NTSYNC_SHAPE|(completed>=value?SEAT_DXG_FENCE_SIGNALED:0));
+        put_u32le(out+20,(uint32_t)completed);put_u32le(out+24,(uint32_t)(completed>>32));
+        put_u32le(out+28,id);*out_len=40;return STATUS_OK;
+    }
+    case SVC_FILE_LIST:
+    case SVC_FILE_STAT: {
+        struct seat_file_op op;
+        int32_t st;
+        memset(&op, 0, sizeof(op));
+        op.kind = service == SVC_FILE_LIST ? SEAT_FILE_LIST
+                                           : SEAT_FILE_STAT;
+        st = parse_file_path(payload, payload_len, op.path);
+        if (st != STATUS_OK)
+            return st;
+        if (!file)
+            return STATUS_NOT_IMPLEMENTED;
+        st = file(file_ctx, &op, out, out_cap, out_len);
+        if (st != STATUS_OK)
+            *out_len = 0;
+        return st;
+    }
+    case SVC_FILE_READ:
+    case SVC_FILE_WRITE: {
+        /* offset u64, length|flags u32, path_len u32, path,
+         * [write data]. Chunk cap keeps one frame = one chunk;
+         * host loops for bigger files. Validate all first. */
+        struct seat_file_op op;
+        uint32_t path_len, word;
+        int32_t st;
+        if (payload_len < 16)
+            return STATUS_INVALID_PARAMETER;
+        memset(&op, 0, sizeof(op));
+        op.offset = (uint64_t)get_u32le(payload) |
+                    ((uint64_t)get_u32le(payload + 4) << 32);
+        word = get_u32le(payload + 8);
+        path_len = get_u32le(payload + 12);
+        if (path_len == 0 || (size_t)path_len > payload_len - 16)
+            return STATUS_INVALID_PARAMETER;
+        st = parse_file_path(payload + 16, path_len, op.path);
+        if (st != STATUS_OK)
+            return st;
+        if (service == SVC_FILE_READ) {
+            op.kind = SEAT_FILE_READ;
+            op.length = word;
+            if (word == 0 || word > SEAT_FILE_CHUNK ||
+                payload_len != 16 + (size_t)path_len)
+                return STATUS_INVALID_PARAMETER;
+        } else {
+            op.kind = SEAT_FILE_WRITE;
+            op.flags = word;
+            op.data = payload + 16 + path_len;
+            op.data_len = payload_len - 16 - path_len;
+            if ((word & ~SEAT_FILE_FLAG_CREATE) != 0 ||
+                op.data_len > SEAT_FILE_CHUNK)
+                return STATUS_INVALID_PARAMETER;
+        }
+        if (!file)
+            return STATUS_NOT_IMPLEMENTED;
+        st = file(file_ctx, &op, out, out_cap, out_len);
+        if (st != STATUS_OK)
+            *out_len = 0;
+        return st;
+    }
+    default:
+        return STATUS_NOT_IMPLEMENTED;
+    }
+}
+
+/* Read exactly len bytes. 1 = ok, 0 = clean EOF before first byte,
+ * -1 = EOF mid-buffer or IO error. */
+static int read_exact(seat_read_fn read_fn, void *ctx,
+                      uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+    while (got < len) {
+        int n = read_fn(ctx, buf + got, len - got);
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            return got == 0 ? 0 : -1;
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+int seat_serve(seat_read_fn read_fn, seat_write_fn write_fn, void *io_ctx,
+               seat_reg_lookup_fn reg_lookup, void *reg_ctx,
+               seat_reg_set_fn reg_set, void *reg_set_ctx,
+               seat_window_list_fn window_list, void *win_ctx,
+               seat_surface_list_fn surface_list, void *surf_ctx,
+               seat_event_fn event, void *event_ctx,
+               seat_spawn_fn spawn, void *spawn_ctx,
+               seat_input_fn input, void *input_ctx,
+               seat_file_fn file, void *file_ctx,
+               seat_state_fn state, void *state_ctx,
+               seat_reg_enum_fn reg_enum, void *reg_enum_ctx)
+{
+    /* Static-sized buffers: one connection at a time, no alloc,
+     * oversize rejected from the header before body is read. */
+    static uint8_t payload[SEAT_MAX_FRAME];
+    static uint8_t resp_data[SEAT_MAX_FRAME];
+    uint8_t hdr[8];
+
+    for (;;) {
+        int r = read_exact(read_fn, io_ctx, hdr, sizeof(hdr));
+        uint32_t service, len;
+        size_t out_len = 0;
+        int32_t status;
+        uint8_t out_hdr[8], status_bytes[4];
+
+        if (r == 0)
+            return 0; /* host hung up between frames: clean end */
+        if (r < 0)
+            return -1;
+        service = get_u32le(hdr);
+        len = get_u32le(hdr + 4);
+        if (len > SEAT_MAX_FRAME)
+            return -1; /* oversize: fail closed, no response */
+        if (len > 0 && read_exact(read_fn, io_ctx, payload, len) != 1)
+            return -1;
+
+        /* Response payload is status + data and must itself fit
+         * the frame cap, so data gets MAX-4. */
+        status = seat_dispatch(service, payload, len,
+                               reg_lookup, reg_ctx,
+                               reg_set, reg_set_ctx,
+                               window_list, win_ctx,
+                               surface_list, surf_ctx,
+                               event, event_ctx,
+                               spawn, spawn_ctx,
+                               input, input_ctx, file, file_ctx, state, state_ctx,
+                               reg_enum, reg_enum_ctx,
+                               resp_data, SEAT_MAX_FRAME - 4, &out_len);
+        if (out_len > SEAT_MAX_FRAME - 4) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            out_len = 0;
+        }
+        put_u32le(out_hdr, service);
+        put_u32le(out_hdr + 4, (uint32_t)(4 + out_len));
+        put_u32le(status_bytes, (uint32_t)status);
+        if (write_fn(io_ctx, out_hdr, 8) != 0 ||
+            write_fn(io_ctx, status_bytes, 4) != 0 ||
+            (out_len > 0 && write_fn(io_ctx, resp_data, out_len) != 0))
+            return -1;
+    }
+}

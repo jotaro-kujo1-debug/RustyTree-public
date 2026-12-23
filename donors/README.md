@@ -1,6 +1,6 @@
 # Donors fused registry
 
-36 donors. Fuse first, license grading after (Mikal 2026-12-18). Private repo only.
+40 donors. Fuse first, license grading after (Mikal 2026-12-18). Private repo only.
 
 - [Wine](wine.md) — adapted (see CREDITS.md)
 - [Proton](proton.md) — adapted_batch1 (authority donor_* modules; live grant/trace in nk-om probe)
@@ -38,3 +38,7 @@
 - [MobtgZhang/nt61-core](mobtgzhang-nt61-core.md) — adapted (see CREDITS.md)
 - [tieline (crates.io)](tieline-crates-io.md) — adapted_batch1 (authority donor_* modules; live grant/trace in nk-om probe)
 - [aurora-silicon aurora-proton 11.9-2](aurora-silicon-aurora-proton-11-9-2.md) — adapted_batch1 (authority donor_* modules; live grant/trace in nk-om probe)
+- [stakach/userspace-ntos](stakach-userspace-ntos.md) — donor_candidate_main_root_pending_desktop_proof
+- [Bottles](bottles.md) — pattern only, launcher manifest woven
+- [cl91/NeptuneOS](cl91-neptuneos.md) — donor_candidate_driver_tenant_pattern
+- [libracoder/kiri](libracoder-kiri.md) — donor_candidate_pod_spawner

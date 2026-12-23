@@ -1,0 +1,14 @@
+[package]
+name = "rustytree-nk-driver-pod"
+version = "0.1.0"
+edition = "2021"
+description = "NK Executive process + isolated driver process (NeptuneOS pattern on Linux): IRP-shaped requests over a descriptor ring seam, driver crash completes pending IRPs with error and respawns"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+nk-object = { path = "../third_party/nk-object" }
+
+[profile.release]
+panic = "abort"

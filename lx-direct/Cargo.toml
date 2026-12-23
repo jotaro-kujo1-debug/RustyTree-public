@@ -1,0 +1,23 @@
+[package]
+name = "lx-direct"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+
+# Seat brain: same vendored NK crates (jgarzik/nk @d629c20, MIT) the
+# rt-google-glue seat answers with, renamed rt-* the same way.
+[dependencies]
+rt-nk-registry = { package = "nk-registry", path = "../third_party/nk-registry" }
+rt-nk-object = { package = "nk-object", path = "../third_party/nk-object" }
+# lx-services wave crates, wired into seat dispatch (integration
+# lane 1/8). Window/gpu prototypes were Python; ported in
+# src/services.rs. Files/security/norn-cache link as crates.
+lx-files = { path = "../lx-services/files" }
+lx-security = { path = "../lx-services/security" }
+norn-cache = { path = "../lx-services/norn-cache" }
+lx-stdio = { path = "../lx-services/stdio" }
+lx-registry-deep = { path = "../lx-services/registry-deep" }

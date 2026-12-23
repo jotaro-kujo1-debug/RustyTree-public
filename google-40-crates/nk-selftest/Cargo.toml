@@ -1,0 +1,13 @@
+[package]
+name = "nk-selftest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nk-ntabi = { path = "../nk-ntabi" }
+nk-security = { path = "../nk-security" }
+nk-object = { path = "../nk-object" }
+nk-memory = { path = "../nk-memory" }
+nk-process = { path = "../nk-process" }
+nk-registry = { path = "../nk-registry" }
+nk-alpc = { path = "../nk-alpc" }

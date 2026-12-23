@@ -1,0 +1,10 @@
+[package]
+name = "appcompat-shims"
+version = "0.1.0"
+edition = "2021"
+description = "Microsoft application-compatibility shim database (SDB) parser, per-executable fix matcher, and AppCompatFlags Layers parser for RustyTree (membrane, std-only)"
+
+# Detached workspace, std-only: no external deps, nothing to fetch.
+[workspace]
+
+[dependencies]

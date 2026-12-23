@@ -1,0 +1,9 @@
+#!/bin/bash
+# Boot the USB image in QEMU for a screenshot test.
+set -euo pipefail
+IMG="${1:-rustytree-usb.img}"
+QEMU="${QEMU:-qemu-system-x86_64}"
+[ -f "$IMG" ] || { echo "missing image: $IMG" >&2; exit 1; }
+exec "$QEMU" -m 2048 -smp 2 \
+  -drive "file=$IMG,format=raw,if=virtio" \
+  -display gtk -vga virtio

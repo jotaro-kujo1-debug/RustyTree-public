@@ -1,0 +1,11 @@
+[package]
+name = "uev-probe"
+version = "0.1.0"
+edition = "2021"
+description = "UE-V genuine-binary import probe: parse PE imports, cross-reference NK ledger export surface (membrane, std-only)"
+
+# Detached workspace, std-only: no external deps, nothing to fetch.
+# Same shape as lx-services/nk-uev. Intended home: lx-services/uev-probe.
+[workspace]
+
+[dependencies]

@@ -1,0 +1,10 @@
+[package]
+name = "nk-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nk-pod = { path = "../nk-pod" }
+nk-ntabi = { path = "../nk-ntabi" }
+nk-memory = { path = "../nk-memory" }
+nk-process = { path = "../nk-process" }

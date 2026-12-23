@@ -1,0 +1,16 @@
+#!/bin/bash
+# Flash the image to a USB stick. Destructive: explicit device + confirm.
+set -euo pipefail
+IMG="${1:?usage: flash_usb.sh IMAGE /dev/sdX}"
+DEV="${2:?usage: flash_usb.sh IMAGE /dev/sdX}"
+[ -f "$IMG" ] || { echo "missing image: $IMG" >&2; exit 1; }
+[ -b "$DEV" ] || { echo "not a block device: $DEV" >&2; exit 1; }
+case "$DEV" in
+  /dev/sda|/dev/nvme0n1) echo "refusing system disk $DEV" >&2; exit 1 ;;
+esac
+lsblk "$DEV"
+read -r -p "Write $IMG to $DEV, erasing it? Type yes: " answer
+[ "$answer" = "yes" ] || { echo "aborted"; exit 1; }
+sudo dd if="$IMG" of="$DEV" bs=4M status=progress conv=fsync
+sync
+echo "flashed $IMG -> $DEV"

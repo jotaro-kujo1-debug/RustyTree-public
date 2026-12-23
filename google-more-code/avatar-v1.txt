@@ -1,0 +1,16 @@
+Google MORE code box summary — nt-norn/src/avatar.rs (v1)
+Source: Google AI Mode MORE rounds, 2026-12-21. This is a design summary
+of the received copy box, not the exact source text. Superseded on the
+page by avatar v2 (animated Razor scooter); v1 kept here as received.
+
+Design received:
+- egui procedural avatar of Oliver (Oliver Tree): drawn with egui
+  painter shapes, no image assets.
+- Signature look: jacket, bowl haircut, shades (sunglasses).
+- Mood colors driven by Norn brain chemicals: pain shifts the palette
+  toward hurt/red tones, reward toward happy/bright tones.
+- Complete-looking egui drawing code in the copy box; depends on
+  eframe/egui, which nt-norn deliberately does not take as a dependency
+  (std-only brain). Avatar rendering stays a UI-layer piece, not woven
+  into the brain crate.
+No jealous Clippy.

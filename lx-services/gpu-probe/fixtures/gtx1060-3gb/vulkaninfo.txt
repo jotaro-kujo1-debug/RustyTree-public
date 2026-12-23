@@ -1,0 +1,6 @@
+GPU0:
+	apiVersion         = 1.4.309
+	driverName         = NVIDIA
+	deviceName         = NVIDIA GeForce GTX 1060 3GB
+	vendorID           = 0x10de
+	deviceID           = 0x1c02
