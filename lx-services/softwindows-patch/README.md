@@ -90,3 +90,21 @@ ldstub/swap, FP load/store/fpop/fbcc.
 Test: `python3 test_entry_exec.py` PASS=24 (own synthetic ELFs).
 Limits: subset translation, guest loops hit the step cap exact,
 no driver ready, not fully built.
+
+## Wine donor records (wine_donor.py)
+
+Seam answerers wired to Wine DLL donor records: user32/kernel32/
+gdi32 export tables parsed at runtime by own PE32+ parser (donor
+binaries never committed), probe exports CreateWindowExW /
+CreateFileW / BitBlt verified present, seam call routes guest
+shim -> Wine donor record -> semantics owner (win32k-window /
+nk-object-registry / kwin-qt-present), guest resumes eax.
+Unknown export / no Wine donor (ntdll) fail closed, guest not
+resumed. Container Wine proof leg: own mingw probe loads Wine
+user32/kernel32/gdi32, resolves the three probe exports, calls
+GetTickCount/GetCurrentProcessId/CreateCompatibleDC/DeleteDC/
+GetSystemMetrics live. Test: `python3 test_wine_donor.py`
+PASS=12 (wine leg SKIP labelled where Wine absent).
+Limits: donor records + seam routing, Wine answers its own DLLs,
+NK/win32k truth still ours to wire; no driver ready, not fully
+built.
