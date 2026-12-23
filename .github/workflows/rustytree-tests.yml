@@ -74,7 +74,7 @@ jobs:
           cd lx-services/lx-flip
           sh build.sh 2>&1 | tee /tmp/lxflip.log
           grep -E 'PASS lx-flip' /tmp/lxflip.log
-          grep -E 'mingw driver skeleton compile ok' /tmp/lxflip.log
+          grep -E 'mingw driver object compile ok' /tmp/lxflip.log
           grep -E 'PASS lx-agent' /tmp/lxflip.log
           grep -E 'mingw guest agent exe compile ok' /tmp/lxflip.log
           grep -E 'lxbar: 17 checks, 0 failures' /tmp/lxflip.log
