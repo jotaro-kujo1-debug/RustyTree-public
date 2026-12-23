@@ -92,4 +92,5 @@ jobs:
         run: |
           echo "SKIP dotnet-talk: needs Wine + Wine Mono 9.0.0 prefix; proven container membrane 636edce round-trip 209B byte-identical"
           echo "SKIP wrk-arm hive-load: needs Microsoft WRK donor + genuine SYSTEM hive, local-only never committed; proven container membrane b98a90a Select Current=1"
+          echo "SKIP wrk-arm cm-parse-key: needs Microsoft WRK donor + genuine SYSTEM hive, local-only never committed; proven container membrane CmpParseKey Select/Setup/ControlSet001\\Control + cache hit, missing=0xc0000034"
           echo "membrane=headless-actions bare-metal=unproven mikal-tester"

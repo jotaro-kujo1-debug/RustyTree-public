@@ -1,8 +1,9 @@
 #!/bin/bash
 # Link WRK cm parse/query arm: cmindex.o+cmvalue.o+cmname.o on hive*.o,
 # own stubs only. Donor local/read-only, never committed. Membrane.
-# Also probes full CmpParseKey (cmparse.o) closure: link attempt is
-# expected to fail; undefined-symbol count/list is the exact blocker.
+# Also probes full CmpParseKey (cmparse.o) closure WITHOUT the
+# cm-parse-key shims: expected to fail. Full closure with shims
+# is build-cm-parse-key.sh (linked, Wine PASS).
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WRK="${WRK:-$HOME/workspace/donors/wrk/WRK-v1.2}"

@@ -29,8 +29,8 @@ STUB0(CmpMapThisBin) STUB0(CmpPinCmView) STUB0(CmpPrefetchHiveFile)
 STUB0(CmpRebuildSecurityCache) STUB0(CmpReferenceHiveView)
 STUB0(CmpReleaseGlobalQuota) STUB0(CmpTouchView) STUB0(CmpUnPinCmView)
 STUB0(CmpUnmapCmView) STUB0(CmpUnmapCmViewSurroundingOffset)
-STUB0(CmpUpdateSystemHiveHysteresis) STUB0(ExfAcquirePushLockExclusive)
-STUB0(ExfReleasePushLock) STUB0(IoSetThreadHardErrorMode)
+STUB0(CmpUpdateSystemHiveHysteresis)
+STUB0(IoSetThreadHardErrorMode)
 STUB0(KeSignalGateBoostPriority) STUB0(KiAcquireGuardedMutex)
 STUB0(KiCheckForKernelApcDelivery)
 /* RTL bitmap: real, over ULONG words */
@@ -77,3 +77,17 @@ static LONG_ my_RtlCompareUnicodeString(USTR_ *a, USTR_ *b, BOOLEAN ci){
     if(na==nb) return 0; return na<nb?-1:1;}
 PVOID __imp_RtlUpcaseUnicodeChar=(PVOID)my_RtlUpcaseUnicodeChar;
 PVOID __imp_RtlCompareUnicodeString=(PVOID)my_RtlCompareUnicodeString;
+
+/* Push locks: real single-thread state in the lock word.
+ * Low 16 bits = shared depth, high 16 bits = exclusive depth.
+ * Release drops exclusive first, then shared; total depth is
+ * what must balance. Not SMP: membrane is one thread. */
+void ExitProcess(unsigned long);
+typedef unsigned long long *PLOCKWORD;
+void ExfAcquirePushLockShared(PLOCKWORD l){ *l += 1; }
+void ExfAcquirePushLockExclusive(PLOCKWORD l){ *l += 0x10000; }
+void ExfReleasePushLock(PLOCKWORD l){
+    if (*l >= 0x10000) *l -= 0x10000;
+    else if (*l > 0) *l -= 1;
+    else ExitProcess(4); /* release of unheld push lock: loud */
+}
