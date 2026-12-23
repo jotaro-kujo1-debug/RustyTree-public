@@ -140,7 +140,8 @@ def main():
 
     check(not re.search(r"\b(TODO|FIXME|XXX|PLACEHOLDER)\b", inf),
           "no placeholder tokens")
-    check("NOT generated" in inf and "ready to test" in inf,
+    check("generated and test-signed in the container only" in inf
+          and "ready to test" in inf,
           "catalog/not-ready membrane label present")
 
     if failures:
@@ -149,7 +150,7 @@ def main():
         print(f"check_inf: {checks - len(failures)}/{checks} PASS")
         return 1
     print(f"check_inf: {checks}/{checks} PASS "
-          "(INF text only; no catalog, no guest PnP start)")
+          "(INF text only; catalog container-only, no guest PnP start)")
     return 0
 
 

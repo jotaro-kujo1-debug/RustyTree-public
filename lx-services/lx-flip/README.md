@@ -93,7 +93,8 @@ nothing here cuts that down.
   service and no device-interface GUID and reads no parameters
   (`reg_path` unused), so INF defines the service/binary name
   and carries no AddReg and no invented GUID. CatalogFile
-  `rt_lxcore.cat` is named but NOT generated/signed here.
+  `rt_lxcore.cat` is generated/test-signed in container
+  only (below), never committed.
   Checker (wired into build.sh) parses the INF and asserts
   VEN/DEV, service==binary stem, referenced sections exist,
   CopyFiles source in SourceDisksFiles, tokens defined, no
@@ -113,15 +114,49 @@ nothing here cuts that down.
   Image has no absolute relocations (RIP-relative + RVA
   tables; RELOCS_STRIPPED clear), so the reloc directory is
   empty. Linked in container only: never loaded anywhere, no
-  catalog, no signature, no guest PnP start.
+  embedded signature, no guest PnP start.
+- `make_cat.py` + `check_cat.py` (wired into build.sh) —
+  own-code MakeCat equivalent + test signing, gate step (2).
+  Builds an unsigned PKCS#7 SignedData whose content is a
+  Microsoft CTL (content type 1.3.6.1.4.1.311.10.1,
+  subjectUsage catalog-list 311.12.1.1, listIdentifier
+  `rt_lxcore.cat`, subjectAlgorithm SHA-256, OSAttr
+  NameValue header extension `2:6.0` per the Microsoft
+  MakeCat CDF example), one subject per member with
+  identifier = member hash, NameValue `File` attribute,
+  MemberInfo (311.12.2.2, SIP subject GUID, certversion
+  0x200), and SpcIndirectDataContent: INF flat SHA-256;
+  .sys Authenticode SHA-256 (checksum + certificate-table
+  entry omitted, SizeOfHeaders/SUM_OF_BYTES_HASHED rules,
+  extra data zero-padded to 8-byte file size) plus
+  SpcPeImageData page hashes (header page = SizeOfHeaders
+  minus the 12 omitted bytes padded to 4084; section pages
+  4096-byte raw chunks zero-padded; zero terminator).
+  Ephemeral RSA-2048 test certificate (openssl, codeSigning
+  EKU) and catalog live in /tmp only, regenerated per run,
+  never committed; osslsigncode signs the catalog content
+  (it cannot generate a catalog). `check_cat.py` parses the
+  DER by hand and asserts structure, member hashes/page
+  hashes recomputed from the actual files, embedded cert ==
+  test cert, messageDigest == SHA-256 of CTL content bytes
+  (MS CTL quirk), RSA signature verifies, tamper cases
+  detected: 34/34 PASS. Independent check in build.sh:
+  `osslsigncode verify` on the catalog and
+  `osslsigncode verify -catalog` on the .sys both succeed
+  ("File is signed in catalog"). Container only: driver
+  never loaded, no guest, TESTSIGNING trust + PnP start
+  unproven.
 
 ## Test-signing gate (stock guest)
 INF alone does not make the driver ready to test. A stock
 Windows guest loads only production-signed kernel drivers;
-this package has no catalog and no signature. Gate, in order:
+this package's catalog is test-signed in container only
+and no guest trusts it yet. Gate, in order:
 (1) build/link `rt_lxcore.sys` — DONE in container (mingw link
 to /tmp, check_sys 45/45, unsigned, never loaded), (2) generate catalog over
-INF+SYS and self-sign it with a test certificate, (3) guest
+INF+SYS and self-sign it with a test certificate — DONE in
+container (/tmp only, check_cat 34/34, osslsigncode catalog
+verify ok, never loaded), (3) guest
 with TESTSIGNING enabled and that certificate trusted — which
 requires Secure Boot disabled (Microsoft: TESTSIGNING requires
 disabling Secure Boot; preproduction WHQL signing is the
@@ -149,9 +184,12 @@ x86-64, native subsystem, entry DriverEntry RVA 0x1b50,
 imports 19: ntoskrnl.exe 18 + HAL.dll 1, no exports, unsigned),
 mingw agent exe PE32+ compile ok (/tmp only).
 INF checker 43/43 PASS (container text validation only).
+Catalog: make_cat + check_cat 34/34 PASS, osslsigncode verify
+catalog + verify -catalog .sys ok (test cert/catalog /tmp
+only, ephemeral, never committed).
 Did not run: driver load (never, anywhere), PnP start in a guest,
-actual ivshmem BAR mapping, catalog generation/signing, pico
-provider registration, agent exe in any guest, guest/PC
+actual ivshmem BAR mapping, TESTSIGNING guest trust/install,
+pico provider registration, agent exe in any guest, guest/PC
 anything. Window input recorded only, no injection claimed.
 Sources: QEMU ivshmem-spec (BAR0 regs/BAR1 MSI-X/BAR2 shared,
 1af4:1110); Microsoft Learn INF AddService directive (flag 2 =
@@ -159,10 +197,19 @@ function driver, exactly one associated service, ServiceType/
 StartType/ErrorControl/ServiceBinary required), INF sections
 (Version/Manufacturer/Models/DDInstall/DDInstall.Services,
 SourceDisksNames/Files, DestinationDirs dirid 12 = drivers),
-System class GUID, preproduction/TESTSIGNING + Secure Boot.
-Remaining: test-signed catalog + TESTSIGNING guest
-PnP start proof (LiberNT service-load route has no BAR), pico
-registration, then Mikal go-ahead PC run with driver + agent.
-Driver is NOT ready for Mikal to test yet: .sys linked and INF
-validated in container only, unsigned, no catalog, no guest
+System class GUID, preproduction/TESTSIGNING + Secure Boot;
+catalog format: Microsoft Learn MakeCat/CDF + CTL creation,
+MS-OSHARED SpcIndirectDataContent, MS-CAESO CTL structure via
+signify docs, osslsigncode cat.c (content type, NameValue
+shape, messageDigest over CTL content), Authenticode PE spec
+hash steps, page-hash form verified empirically against
+osslsigncode -ph and its catalog verification. Unresolved:
+whether a stock guest accepts this catalog under TESTSIGNING
+(MemberInfo2 attribute omitted, OSAttr 2:6.0) — gate steps
+(3)-(4) decide that, not container checks.
+Remaining: TESTSIGNING guest PnP start proof (LiberNT
+service-load route has no BAR), pico registration, then
+Mikal go-ahead PC run with driver + agent.
+Driver is NOT ready for Mikal to test yet: .sys linked, INF
+validated, catalog test-signed in container only, no guest
 PnP start proven. Not fully built.

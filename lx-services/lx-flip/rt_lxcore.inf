@@ -4,7 +4,8 @@
 ; FDO, IRP_MN_START_DEVICE maps the BAR2 shared-memory ring.
 ; MEMBRANE LABEL, exact: this INF is written and mechanically
 ; validated in the container only. The catalog named below is
-; NOT generated and NOT signed here; no driver package has been
+; generated and test-signed in the container only (/tmp, never
+; committed; make_cat.py); no driver package has been
 ; installed and no guest PnP start has run. A stock guest needs
 ; test-signing on plus a self-signed catalog (Secure Boot off
 ; for TESTSIGNING), or the LiberNT service-load route, which

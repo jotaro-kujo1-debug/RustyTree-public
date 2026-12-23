@@ -42,6 +42,25 @@ if command -v "$MINGW" >/dev/null 2>&1; then
         -lntoskrnl -lhal -lgcc
     python3 check_sys.py /tmp/rt_lxcore.sys
     echo "mingw rt_lxcore.sys link ok (/tmp only, unsigned, not loaded)"
+    # Test-signed catalog over INF+SYS (gate step 2): own-code
+    # MakeCat equivalent + ephemeral test cert + osslsigncode
+    # signing, all /tmp only, never committed, driver never
+    # loaded. TESTSIGNING guest + PnP start are later steps.
+    if command -v osslsigncode >/dev/null 2>&1 \
+        && command -v openssl >/dev/null 2>&1 \
+        && python3 -c 'import cryptography' >/dev/null 2>&1; then
+        python3 make_cat.py
+        python3 check_cat.py
+        osslsigncode verify -CAfile /tmp/rt_testsign.crt \
+            -in /tmp/rt_lxcore.cat >/tmp/rt_cat_verify.txt 2>&1
+        osslsigncode verify -CAfile /tmp/rt_testsign.crt \
+            -catalog /tmp/rt_lxcore.cat -in /tmp/rt_lxcore.sys \
+            >/tmp/rt_cat_member.txt 2>&1
+        grep -q "File is signed in catalog" /tmp/rt_cat_member.txt
+        echo "test-signed catalog ok (/tmp only, osslsigncode catalog verify ok, not loaded)"
+    else
+        echo "SKIP catalog generation: osslsigncode/openssl/cryptography absent"
+    fi
     "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 \
         -o /tmp/rt_lxagent.exe rt_lxagent.c rt_lxflip.c
     echo "mingw guest agent exe compile ok (/tmp only, not run/committed)"
