@@ -1,0 +1,19 @@
+[package]
+name = "seat-clipboard-wayland"
+version = "0.1.0"
+edition = "2021"
+description = "Host Wayland data-control bridge for svc85 seat clipboard: portable core + optional wlr-data-control binding, fail-closed (membrane)"
+
+# Detached workspace, like lx-services/seat-clipboard.
+# Default build is std-only own code (portable core). The real
+# Wayland protocol arm is behind the `wayland` feature so the
+# membrane/default build stays dependency-free and offline.
+[workspace]
+
+[dependencies]
+seat-clipboard = { path = "../seat-clipboard" }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
+
+[features]
+wayland = ["dep:wayland-client", "dep:wayland-protocols-wlr"]

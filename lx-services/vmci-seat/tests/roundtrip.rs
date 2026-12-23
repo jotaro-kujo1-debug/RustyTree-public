@@ -1173,3 +1173,69 @@ fn clipboard_round_trip() {
     assert!(parse_clipboard_result(&lie3).is_none());
     assert!(parse_clipboard_result(&good[..good.len() - 1]).is_none());
 }
+
+#[test]
+fn svc85_host_wayland_selection_same_state() {
+    // Host Wayland data-control bridge drives the same svc85
+    // state the guest wire answers from: one clipboard truth.
+    let mut st = ClipboardState::default();
+    let (status, _) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("arm", 1, "mikal", ""));
+    assert_eq!(status, STATUS_OK);
+    let out = st.host_selection_changed(
+        1, "mikal", 10, &["text/plain;charset=utf-8"]).unwrap();
+    assert_eq!(format!("{out:?}"), "Advertised { generation: 1 }");
+    // Guest wire sees the host advertisement, established=0.
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("request", 1, "mikal",
+            "format=cf-unicodetext\ngeneration=1\n"));
+    assert_eq!(status, STATUS_OK);
+    let r = parse_clipboard_result(&data).unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.generation, r.formats_count), (1, 1));
+    // Host supply answers the guest ticket in the same state.
+    assert_eq!(st.host_supply_text(1, "mikal", b"host text").unwrap(), 20);
+    assert!(st.clipboard.rendered(
+        seat_clipboard::Format::UnicodeText).is_some());
+    // Duplicate host sequence deduped; unknown MIME refused
+    // whole; generation does not move on either.
+    let out = st.host_selection_changed(
+        1, "mikal", 10, &["text/plain"]).unwrap();
+    assert_eq!(format!("{out:?}"), "Deduped { generation: 1 }");
+    assert!(st.host_selection_changed(
+        1, "mikal", 11, &["text/html"]).is_err());
+    assert_eq!(st.clipboard.generation(), 1);
+    assert!(!st.host.established());
+}
+
+#[test]
+fn svc85_guest_supply_offered_to_host() {
+    // Guest advertise/supply over the svc85 wire, host send
+    // answered from that same state (delayed render first).
+    let mut st = ClipboardState::default();
+    let _ = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("arm", 1, "mikal", ""));
+    let _ = answer_clipboard_with_state(&mut st, &clipboard_payload(
+        "advertise", 1, "mikal", "formats=cf-unicodetext\n"));
+    let first = st.answer_host_send(
+        1, "mikal", "text/plain;charset=utf-8").unwrap();
+    let ticket = match first {
+        seat_clipboard_wayland::HostSend::RenderRequested {
+            ticket, generation } => {
+            assert_eq!(generation, 1);
+            ticket
+        }
+        other => panic!("expected RenderRequested, got {other:?}"),
+    };
+    let hex: String = "guest text".encode_utf16().chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes).map(|b| format!("{b:02x}")).collect();
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("supply", 1, "mikal",
+            &format!("ticket={ticket}\ndata-hex={hex}\n")));
+    assert_eq!(status, STATUS_OK);
+    assert!(parse_clipboard_result(&data).unwrap().accepted);
+    assert_eq!(
+        st.answer_host_send(1, "mikal", "text/plain;charset=utf-8").unwrap(),
+        seat_clipboard_wayland::HostSend::Bytes(b"guest text".to_vec()));
+    assert!(!st.host.established());
+}

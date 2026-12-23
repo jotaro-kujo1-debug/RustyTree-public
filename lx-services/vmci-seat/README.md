@@ -237,10 +237,13 @@ answerer speaks 85 with the full clipboard state machine
 refusal/render shape, proven Rust<->C in guest
 cross_e2e.sh (portable + Wine legs) and the guest harness.
 Membrane loopback transport only; NOT in the seat-listen-tcp
-ledger; no guest agent clipboard listener (next seam, then
-host Wayland data-control, then CF_HDROP <-> text/uri-list),
-no host Wayland/X11/Windows clipboard read or written,
-guest run unproven.
+ledger; guest agent clipboard listener + real guest change
+source wired guest-side (opt-in), host Wayland data-control
+bridge (seat-clipboard-wayland) wired into ClipboardState
+beside the one svc85 state, membrane exact -- no real
+compositor round-trip proven, no host clipboard read or
+written on a real session, guest run unproven. Next seam:
+CF_HDROP <-> text/uri-list.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

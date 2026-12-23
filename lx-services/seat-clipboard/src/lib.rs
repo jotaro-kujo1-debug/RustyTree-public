@@ -359,6 +359,15 @@ impl SeatClipboard {
             .find(|p| p.format == format && p.generation == self.generation)
     }
 
+    /// The one outstanding delayed-render ticket, if any.
+    /// Read-only snapshot for bridge arms (host Wayland
+    /// data-control) that answer the ticket from the other
+    /// side of the seat; supplying still goes through
+    /// `supply_render` semantics exactly.
+    pub fn pending_ticket(&self) -> Option<RenderTicket> {
+        self.pending
+    }
+
     /// Always false in the membrane: no real clipboard, guest
     /// agent, or PC/VM is touched by this crate, ever.
     pub fn established(&self) -> bool {

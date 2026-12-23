@@ -688,8 +688,11 @@ pub const SVC_CLIPBOARD: u32 = 85;
 /// appear in replies, only lengths. Membrane: loopback seat
 /// transport + membrane answerer; the guest C answerer
 /// speaks the same svc85 wire (cross_e2e Rust<->C), guest
-/// agent clipboard listener and host Wayland data-control
-/// are not wired yet (next seam).
+/// agent clipboard listener is wired guest-side; the host
+/// Wayland data-control bridge (seat-clipboard-wayland)
+/// drives this same state from the host side, membrane
+/// exact, established still always 0 until a real
+/// compositor round-trip is proven.
 pub const CLIPBOARD_MAX: usize = MAX_FRAME;
 pub const CLIPBOARD_HDR_SIZE: usize = 24;
 
@@ -746,7 +749,51 @@ pub fn parse_clipboard_result(d: &[u8]) -> Option<ClipboardResult> {
 /// supply is one clipboard on one seat, bound to the one
 /// session+user that armed it.
 #[derive(Default)]
-pub struct ClipboardState { pub clipboard: seat_clipboard::SeatClipboard }
+pub struct ClipboardState {
+    pub clipboard: seat_clipboard::SeatClipboard,
+    /// Host Wayland data-control bridge metadata beside the
+    /// one svc85 state (no second clipboard truth): host
+    /// selection changes advertise through `clipboard`, a
+    /// guest supply is offered to the host from `clipboard`.
+    pub host: seat_clipboard_wayland::HostWaylandBridge,
+}
+
+impl ClipboardState {
+    /// Host selection changed: advertise through the same
+    /// svc85 state a guest advertise would move.
+    pub fn host_selection_changed(
+        &mut self, session: u32, user: &str, sequence: u64, mimes: &[&str],
+    ) -> seat_clipboard_wayland::Result<seat_clipboard_wayland::SelectionOutcome> {
+        self.host.host_selection_changed(
+            &mut self.clipboard, session, user, sequence, mimes)
+    }
+
+    /// Host selection cleared through the same svc85 state.
+    pub fn host_selection_cleared(
+        &mut self, session: u32, user: &str, sequence: u64,
+    ) -> seat_clipboard_wayland::Result<seat_clipboard_wayland::SelectionOutcome> {
+        self.host.host_selection_cleared(
+            &mut self.clipboard, session, user, sequence)
+    }
+
+    /// Host offer bytes answer the outstanding guest ticket.
+    pub fn host_supply_text(
+        &mut self, session: u32, user: &str, bytes: &[u8],
+    ) -> seat_clipboard_wayland::Result<usize> {
+        self.host.host_supply_text(
+            &mut self.clipboard, session, user, bytes)
+    }
+
+    /// Host send request answered from the guest supply in
+    /// the same svc85 state (delayed-render ticket if the
+    /// guest has advertised but not supplied yet).
+    pub fn answer_host_send(
+        &mut self, session: u32, user: &str, mime: &str,
+    ) -> seat_clipboard_wayland::Result<seat_clipboard_wayland::HostSend> {
+        self.host.answer_host_send(
+            &mut self.clipboard, session, user, mime)
+    }
+}
 
 pub fn answer_clipboard_with_state(
     st: &mut ClipboardState, payload: &[u8],
