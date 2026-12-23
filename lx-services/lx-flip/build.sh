@@ -1,8 +1,8 @@
 #!/bin/sh
 # lx-flip membrane build: Linux test runs + mingw driver/agent
-# cross-compile. Driver object-only, agent exe to /tmp only;
-# neither loaded/run in a guest, binaries never committed.
-# PC proof = Mikal go-ahead.
+# cross-compile. Driver links to /tmp/rt_lxcore.sys, agent exe to
+# /tmp only; neither loaded/run in a guest, binaries never
+# committed. PC proof = Mikal go-ahead.
 set -eu
 cd "$(dirname "$0")"
 CC=${CC:-gcc}
@@ -26,7 +26,22 @@ if command -v "$MINGW" >/dev/null 2>&1; then
         -c rt_lxring.c -o /tmp/rt_lxring_mingw.o
     "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 -DRT_LXFLIP_KERNEL \
         -c rt_lxbar.c -o /tmp/rt_lxbar_mingw.o
-    echo "mingw driver skeleton compile ok (object only, not linked/loaded)"
+    echo "mingw driver object compile ok"
+    # Link rt_lxcore.sys: native subsystem, DriverEntry entry, no
+    # CRT, kernel imports only (ntoskrnl/hal import libs from mingw;
+    # ___chkstk_ms static from libgcc). /tmp only, never committed,
+    # never loaded; catalog/signing/PnP are later gate steps.
+    "$MINGW" -nostdlib -shared -o /tmp/rt_lxcore.sys \
+        /tmp/rt_lxcore_drv.o /tmp/rt_lxflip_mingw.o \
+        /tmp/rt_lxring_mingw.o /tmp/rt_lxbar_mingw.o \
+        -Wl,--subsystem,native -Wl,--entry,DriverEntry \
+        -Wl,--exclude-all-symbols -Wl,--enable-reloc-section \
+        -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va \
+        -Wl,--major-os-version,6 -Wl,--minor-os-version,1 \
+        -Wl,--major-subsystem-version,6 -Wl,--minor-subsystem-version,1 \
+        -lntoskrnl -lhal -lgcc
+    python3 check_sys.py /tmp/rt_lxcore.sys
+    echo "mingw rt_lxcore.sys link ok (/tmp only, unsigned, not loaded)"
     "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 \
         -o /tmp/rt_lxagent.exe rt_lxagent.c rt_lxflip.c
     echo "mingw guest agent exe compile ok (/tmp only, not run/committed)"

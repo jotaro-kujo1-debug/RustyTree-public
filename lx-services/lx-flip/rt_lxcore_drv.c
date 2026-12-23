@@ -2,7 +2,10 @@
  * Own code. Presents \\.\lxcore to the guest; dispatch forwards to
  * host seat via ivshmem ring. Guest thinks host is its LXCore.
  *
- * MEMBRANE LABEL, exact: this cross-compiles with mingw DDK headers.
+ * MEMBRANE LABEL, exact: this cross-compiles with mingw DDK headers
+ * and links as rt_lxcore.sys in the container (build.sh, /tmp only,
+ * check_sys.py 45/45: native subsystem, entry DriverEntry, imports
+ * ntoskrnl.exe 18 + HAL.dll 1, unsigned, no catalog).
  * It has NEVER loaded in any guest. BAR2 mapping is now wired:
  * PnP AddDevice attaches to the ivshmem PDO, IRP_MN_START_DEVICE
  * picks the one shared-memory memory resource (rt_lxbar.c, fail

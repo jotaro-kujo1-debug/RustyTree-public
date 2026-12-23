@@ -98,13 +98,29 @@ nothing here cuts that down.
   VEN/DEV, service==binary stem, referenced sections exist,
   CopyFiles source in SourceDisksFiles, tokens defined, no
   placeholders: 43/43 PASS. Text validation only, not InfVerif.
+- Linked `rt_lxcore.sys` (build.sh, mingw, `/tmp` only, never
+  committed): the four driver objects link `-nostdlib -shared`,
+  native subsystem, `--entry DriverEntry`, no exports, OS/
+  subsystem version 6.1, DYNAMIC_BASE/NX/HIGH_ENTROPY_VA,
+  imports only from mingw `libntoskrnl.a`/`libhal.a`
+  (`___chkstk_ms` static from libgcc). `check_sys.py` (wired
+  into build.sh) parses the PE and asserts machine x86-64,
+  PE32+, subsystem 1, entry RVA == DriverEntry symbol, no
+  exports, no security directory (unsigned), no W+X section,
+  and the exact import set: `ntoskrnl.exe` 18 symbols
+  (Io/Ke/Mm/Po/Rtl calls + memcpy/memset), `HAL.dll` 1
+  (KeStallExecutionProcessor), nothing else: 45/45 PASS.
+  Image has no absolute relocations (RIP-relative + RVA
+  tables; RELOCS_STRIPPED clear), so the reloc directory is
+  empty. Linked in container only: never loaded anywhere, no
+  catalog, no signature, no guest PnP start.
 
 ## Test-signing gate (stock guest)
 INF alone does not make the driver ready to test. A stock
 Windows guest loads only production-signed kernel drivers;
 this package has no catalog and no signature. Gate, in order:
-(1) build/link `rt_lxcore.sys` (today: mingw object compile
-only, never linked as a .sys here), (2) generate catalog over
+(1) build/link `rt_lxcore.sys` — DONE in container (mingw link
+to /tmp, check_sys 45/45, unsigned, never loaded), (2) generate catalog over
 INF+SYS and self-sign it with a test certificate, (3) guest
 with TESTSIGNING enabled and that certificate trusted — which
 requires Secure Boot disabled (Microsoft: TESTSIGNING requires
@@ -127,8 +143,10 @@ codes 3/4/5/6, bounded idle) + BAR selection 17 checks PASS
 (doorbell/plain shapes pick BAR2, exact/under ring size, regs
 only, ambiguous two-large, ro/wo/unaligned/zero excluded,
 MemoryLarge 40/48/64 decode, null/empty invalid), mingw
-driver+core+ring+bar object compile ok (-Werror clean, imports
-MmMapIoSpace/MmUnmapIoSpace/IoAttachDeviceToDeviceStack present),
+driver+core+ring+bar object compile ok (-Werror clean), mingw
+link rt_lxcore.sys to /tmp ok + check_sys 45/45 PASS (PE32+
+x86-64, native subsystem, entry DriverEntry RVA 0x1b50,
+imports 19: ntoskrnl.exe 18 + HAL.dll 1, no exports, unsigned),
 mingw agent exe PE32+ compile ok (/tmp only).
 INF checker 43/43 PASS (container text validation only).
 Did not run: driver load (never, anywhere), PnP start in a guest,
@@ -142,9 +160,9 @@ StartType/ErrorControl/ServiceBinary required), INF sections
 (Version/Manufacturer/Models/DDInstall/DDInstall.Services,
 SourceDisksNames/Files, DestinationDirs dirid 12 = drivers),
 System class GUID, preproduction/TESTSIGNING + Secure Boot.
-Remaining: link .sys, test-signed catalog + TESTSIGNING guest
+Remaining: test-signed catalog + TESTSIGNING guest
 PnP start proof (LiberNT service-load route has no BAR), pico
 registration, then Mikal go-ahead PC run with driver + agent.
-Driver is NOT ready for Mikal to test yet: INF written and
-validated in container only, no guest PnP start proven. Not
-fully built.
+Driver is NOT ready for Mikal to test yet: .sys linked and INF
+validated in container only, unsigned, no catalog, no guest
+PnP start proven. Not fully built.
