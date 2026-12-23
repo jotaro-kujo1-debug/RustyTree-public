@@ -320,17 +320,22 @@ LOUD(SeUnlockSubjectContext)
 LOUD(SeValidSecurityDescriptor)
 
 LOUD(CmpBuildSecurityCellMappingArray)
+#ifndef RT_CM_RENAME_REAL
+/* Rename lane defines RT_CM_RENAME_REAL and links the own
+ * helpers in cm-rename-shims.c (real CmRenameKey reaches
+ * them). */
 LOUD(CmpCheckKeyAccess)
-LOUD(CmpCleanUpKCBCacheTable)
 LOUD(CmpComputeKcbConvKey)
 LOUD(CmpDereferenceNameControlBlockWithLock)
-LOUD(CmpDestroySecurityCache)
 LOUD(CmpDoAccessCheckOnSubtree)
 LOUD(CmpGetNameControlBlock)
 LOUD(CmpInsertKeyHash)
-LOUD(CmpRebuildKcbCache)
 LOUD(CmpRemoveKeyHash)
 LOUD(CmpSearchForOpenSubKeys)
+#endif
+LOUD(CmpCleanUpKCBCacheTable)
+LOUD(CmpDestroySecurityCache)
+LOUD(CmpRebuildKcbCache)
 LOUD(CmpSearchKeyControlBlockTree)
 
 PVOID __imp_RtlAddAccessAllowedAce = (PVOID)rt_loud;
