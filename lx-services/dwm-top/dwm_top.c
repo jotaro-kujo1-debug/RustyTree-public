@@ -36,6 +36,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #define W 640
 #define H 480
@@ -60,7 +61,25 @@ static atomic_int writer_done;
  * leg with the same pixel checks. Out-of-bounds input is
  * rejected with no state change. Input here is a deterministic
  * scripted sequence in the harness: scripted-input membrane, no
- * real Wayland input claim. */
+ * real Wayland input claim.
+ *
+ * Programs submenu (RT_MENU_PROGRAMS=1, helper required): the
+ * presenter queries the real discovery path (helper
+ * --list-programs, fork/exec, no shell) before the present
+ * loop and renders the discovered entries in a submenu panel
+ * beside the start menu, 10 rows per page (page follows the
+ * scripted RT_MENU_PROGRAM_INDEX, default 0; names over 26
+ * chars clip with a '>' marker, counted in the status line,
+ * the full name still launches). Clicking PROGRAMS opens the
+ * submenu; clicking a rendered row records that exact entry
+ * and, after the loop, launches it via helper --program
+ * '<relative name>' (fork/exec argv, never shell-quoted, so
+ * quotes/$() in a discovered name are inert) through the same
+ * fenced lnk-parse/launch-plan/seat svc5 default-deny path.
+ * Empty discovery renders NO PROGRAMS, refused/malformed
+ * discovery renders REFUSED + reason; either, or a scripted
+ * index with no rendered row, selects nothing and spawns
+ * nothing. LOG OFF/SHUT DOWN and conf items are unchanged. */
 #define MENU_W 380
 #define MENU_H 320
 #define MENU_X 0
@@ -75,6 +94,54 @@ static int intent_item = -1, intent_count = 0;
 static int script_item = 2; /* SETTINGS; RT_MENU_INTENT_ITEM overrides */
 static int opens = 0, closes = 0, oob_rejected = 0;
 static unsigned char gen_menu[NFRAMES + 1]; /* menu state per published seq */
+
+/* Programs submenu state: filled from helper --list-programs
+ * before the writer thread starts, read-only afterwards. */
+#define SUB_X (MENU_X + MENU_W)
+#define SUB_W 240
+#define SUB_Y MENU_Y
+#define SUB_H MENU_H
+#define SUB_HEADER 32
+#define SUB_ROW_H 26
+#define SUB_ROWS 10
+#define SUB_CLIP 26 /* rendered chars per row, '>' marks clipping */
+#define PROG_MAX 256
+static int prog_mode = 0;
+static int prog_state = 0; /* 0 listed, 1 refused */
+static char prog_entries[PROG_MAX][161];
+static int prog_count = 0, prog_skipped = 0;
+static char prog_reason[64] = "";
+static int script_prog_index = 0;
+static atomic_int submenu_open;
+static int submenu_opens = 0, intent_prog = -1;
+static unsigned char gen_submenu[NFRAMES + 1];
+
+static int prog_page(void)
+{
+    if (prog_state == 0 && script_prog_index < prog_count)
+        return script_prog_index / SUB_ROWS;
+    return 0;
+}
+static int prog_pages(void)
+{
+    return prog_count ? (prog_count + SUB_ROWS - 1) / SUB_ROWS : 1;
+}
+static int prog_rendered(void)
+{
+    int left;
+    if (prog_state != 0)
+        return 0;
+    left = prog_count - prog_page() * SUB_ROWS;
+    return left > SUB_ROWS ? SUB_ROWS : (left > 0 ? left : 0);
+}
+static int prog_clipped(void)
+{
+    int n = 0, base = prog_page() * SUB_ROWS;
+    for (int i = 0; i < prog_rendered(); i++)
+        if ((int)strlen(prog_entries[base + i]) > SUB_CLIP)
+            n++;
+    return n;
+}
 
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
 {
@@ -94,9 +161,11 @@ static void set_menu(int open)
 {
     if (atomic_load(&menu_open) == open) return;
     atomic_store(&menu_open, open);
-    if (open) opens++; else closes++;
+    if (open) opens++;
+    else { closes++; atomic_store(&submenu_open, 0); }
 }
-/* returns: -1 rejected OOB, 0 no-op/close-outside, 1 toggled, 2 intent */
+/* returns: -1 rejected OOB, 0 no-op/close-outside, 1 toggled,
+ * 2 intent, 3 submenu opened */
 static int shell_pointer(int x, int y)
 {
     if (x < 0 || x >= W || y < 0 || y >= H) { oob_rejected++; return -1; }
@@ -105,7 +174,29 @@ static int shell_pointer(int x, int y)
         return 1;
     }
     if (atomic_load(&menu_open)) {
+        if (atomic_load(&submenu_open) &&
+            in_rect(x, y, SUB_X, SUB_Y, SUB_W, SUB_H)) {
+            /* Rendered row selects that exact discovered entry;
+             * empty/refused/blank rows select nothing, spawn
+             * nothing, submenu stays open for Esc/outside. */
+            int row = (y - SUB_Y - SUB_HEADER) / SUB_ROW_H;
+            int idx = prog_page() * SUB_ROWS + row;
+            if (y >= SUB_Y + SUB_HEADER && row < prog_rendered() &&
+                idx < prog_count) {
+                intent_prog = idx; intent_count++;
+                set_menu(0);
+                return 2;
+            }
+            return 0;
+        }
         int it = item_at(x, y);
+        if (it == 0 && prog_mode) { /* PROGRAMS opens submenu */
+            if (!atomic_load(&submenu_open)) {
+                atomic_store(&submenu_open, 1);
+                submenu_opens++;
+            }
+            return 3;
+        }
         if (it >= 0) { /* record intent only; never spawn */
             intent_item = it; intent_count++;
             set_menu(0);
@@ -121,11 +212,15 @@ static int shell_key(int key) /* Esc closes */
     return 0;
 }
 
-/* tiny 3x5 label font, only glyphs the item labels need */
+/* tiny 3x5 label font: item labels plus the glyphs discovered
+ * Programs entry names need (rendered uppercase, display only;
+ * the launched name stays exact). Unknown bytes render '?'. */
 static const char *glyph(char c)
 {
+    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
     switch (c) {
     case 'A': return ".#.#.#####.##.#";
+    case 'B': return "##.#.###.#.###.";
     case 'C': return ".###..#..#...##";
     case 'D': return "##.#.##.##.###.";
     case 'E': return "####..##.#..###";
@@ -133,17 +228,49 @@ static const char *glyph(char c)
     case 'G': return ".###..#.##.#.#.";
     case 'H': return "#.##.#####.##.#";
     case 'I': return "###.#..#..#.###";
+    case 'J': return "..#..#..##.#.#.";
+    case 'K': return "#.##.###.#.##.#";
     case 'L': return "#..#..#..#..###";
     case 'M': return "#.########.##.#";
     case 'N': return "#.########.##.#";
     case 'O': return ".#.#.##.##.#.#.";
     case 'P': return "##.#.###.#..#..";
+    case 'Q': return ".#.#.##.###..##";
     case 'R': return "##.#.###.#.##.#";
     case 'S': return ".###...#...###.";
     case 'T': return "###.#..#..#..#.";
     case 'U': return "#.##.##.##.####";
+    case 'V': return "#.##.##.##.#.#.";
     case 'W': return "#.##.##.#####.#";
-    default:  return "...............";
+    case 'X': return "#.##.#.#.#.##.#";
+    case 'Y': return "#.##.#.#..#..#.";
+    case 'Z': return "###..#.#.#..###";
+    case '0': return "###.#.##.##.###";
+    case '1': return ".#.##..#..#.###";
+    case '2': return "##...#.#.#..###";
+    case '3': return "##...#.#...###.";
+    case '4': return "#.##.####..#..#";
+    case '5': return "####..##....##.";
+    case '6': return ".###..##.#.#.#.";
+    case '7': return "###..#.#..#..#.";
+    case '8': return ".#.#.#.#.#.#.#.";
+    case '9': return ".#.#.#.##..###.";
+    case '/': return "..#..#.#.#..#..";
+    case '.': return "............#..";
+    case '-': return "......###......";
+    case '_': return "............###";
+    case '\'': return ".#..#..........";
+    case '>': return "#...#...#.#.#..";
+    case '?': return "##...#.#....#..";
+    case ':': return "....#.....#....";
+    case '+': return "....#.###.#....";
+    case '(': return "..#.#..#..#...#";
+    case ')': return "#...#..#..#.#..";
+    case '&': return ".#.#.#.#.#.#.##";
+    case ',': return "..........#.#..";
+    case '!': return ".#..#..#.....#.";
+    case ' ': return "...............";
+    default:  return "##...#.#....#.."; /* '?' */
     }
 }
 
@@ -168,7 +295,22 @@ static void draw_label(unsigned *fb, int x, int y, const char *t, unsigned c)
     }
 }
 
-static void compose(unsigned *fb, unsigned s, int menu)
+/* Label clipped to maxchars with a trailing '>' when clipped:
+ * the panel never pretends a long name fits whole. */
+static void draw_label_clip(unsigned *fb, int x, int y, const char *t,
+                            int maxchars, unsigned c)
+{
+    char buf[64];
+    int n = (int)strlen(t);
+    if (n <= maxchars) { draw_label(fb, x, y, t, c); return; }
+    if (maxchars > (int)sizeof buf - 1) maxchars = (int)sizeof buf - 1;
+    memcpy(buf, t, maxchars - 1);
+    buf[maxchars - 1] = '>';
+    buf[maxchars] = 0;
+    draw_label(fb, x, y, buf, c);
+}
+
+static void compose(unsigned *fb, unsigned s, int menu, int submenu)
 {
     int wx = 40 + (int)(s % 120);
     rect(fb, 0, 0, W, H, 0x000000);          /* black desktop */
@@ -187,6 +329,41 @@ static void compose(unsigned *fb, unsigned s, int menu)
                 rect(fb, ix, iy, MENU_W / 2, (MENU_H - 40) / 4,
                      col ? 0x4c5e33 : 0x27331a);
             draw_label(fb, ix + 16, iy + 28, item_label[it], 0xd8e6c0);
+        }
+    }
+    if (menu && submenu) { /* Programs submenu, dark Olive */
+        rect(fb, SUB_X, SUB_Y, SUB_W, SUB_H, 0x35451f);
+        rect(fb, SUB_X, SUB_Y, SUB_W, SUB_HEADER, 0x3f5526);
+        rect(fb, SUB_X, SUB_Y, SUB_W, 2, 0x6b7c3f);
+        rect(fb, SUB_X, SUB_Y + SUB_H - 2, SUB_W, 2, 0x6b7c3f);
+        rect(fb, SUB_X + SUB_W - 2, SUB_Y, 2, SUB_H, 0x6b7c3f);
+        draw_label(fb, SUB_X + 12, SUB_Y + 11, "PROGRAMS", 0xd8e6c0);
+        if (prog_state != 0) {
+            draw_label(fb, SUB_X + 12, SUB_Y + SUB_HEADER + 8,
+                       "REFUSED", 0xd8e6c0);
+            draw_label_clip(fb, SUB_X + 12,
+                            SUB_Y + SUB_HEADER + SUB_ROW_H + 8,
+                            prog_reason, SUB_CLIP, 0xd8e6c0);
+        } else if (prog_count == 0) {
+            draw_label(fb, SUB_X + 12, SUB_Y + SUB_HEADER + 8,
+                       "NO PROGRAMS", 0xd8e6c0);
+        } else {
+            int base = prog_page() * SUB_ROWS;
+            for (int i = 0; i < prog_rendered(); i++) {
+                int ry = SUB_Y + SUB_HEADER + i * SUB_ROW_H;
+                if (i & 1)
+                    rect(fb, SUB_X, ry, SUB_W, SUB_ROW_H, 0x2e3a1e);
+                draw_label_clip(fb, SUB_X + 12, ry + 8,
+                                prog_entries[base + i], SUB_CLIP,
+                                0xd8e6c0);
+            }
+            if (prog_pages() > 1) {
+                char pg[32];
+                snprintf(pg, sizeof pg, "PAGE %d/%d",
+                         prog_page() + 1, prog_pages());
+                draw_label(fb, SUB_X + 12, SUB_Y + SUB_H - 16, pg,
+                           0xd8e6c0);
+            }
         }
     }
     rect(fb, 0, H - 40, W, 40, 0x6b7c3f);    /* Luna Olive taskbar */
@@ -218,15 +395,40 @@ static void *writer(void *arg)
         case 130: shell_pointer(45, H - 20); break;
         case 170: shell_pointer(600, 100); break;
         case 200: shell_pointer(45, H - 20); break;
-        case 215: shell_pointer(
-                      MENU_X + (script_item / 4) * (MENU_W / 2) + 40,
-                      MENU_Y + 40 + (script_item % 4) * ((MENU_H - 40) / 4) + 10);
+        case 210: if (prog_mode) /* PROGRAMS item opens submenu */
+                      shell_pointer(MENU_X + 40, MENU_Y + 40 + 10);
+                  break;
+        case 215: if (prog_mode) {
+                      /* Click the rendered row for the scripted
+                       * index; empty/refused click its label row,
+                       * out-of-range clicks below the rendered
+                       * rows: neither selects nor spawns. */
+                      if (prog_state == 0 && prog_count > 0 &&
+                          script_prog_index >= prog_count)
+                          shell_pointer(SUB_X + 40, SUB_Y + SUB_H - 8);
+                      else {
+                          int row = (prog_state == 0 && prog_count > 0)
+                                        ? script_prog_index % SUB_ROWS
+                                        : 0;
+                          shell_pointer(SUB_X + 40,
+                                        SUB_Y + SUB_HEADER +
+                                            row * SUB_ROW_H + 10);
+                      }
+                  } else
+                      shell_pointer(
+                          MENU_X + (script_item / 4) * (MENU_W / 2) + 40,
+                          MENU_Y + 40 + (script_item % 4) *
+                                           ((MENU_H - 40) / 4) + 10);
+                  break;
+        case 220: if (prog_mode && atomic_load(&menu_open))
+                      shell_key(27); /* empty/refused/out-of-range */
                   break;
         case 225: shell_pointer(45, H - 20); break;
         case 235: shell_key(27); break;
         }
         gen_menu[s] = (unsigned char)atomic_load(&menu_open);
-        compose(back, s, gen_menu[s]);
+        gen_submenu[s] = (unsigned char)atomic_load(&submenu_open);
+        compose(back, s, gen_menu[s], gen_submenu[s]);
         atomic_fetch_add_explicit(&seq, 1, memory_order_acq_rel); /* odd */
         memcpy(shared_fb, back, sizeof shared_fb);
         atomic_fetch_add_explicit(&seq, 1, memory_order_release); /* even */
@@ -271,6 +473,121 @@ static int64_t now_ns(void)
     return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
+/* Query real discovery: fork/exec helper --list-programs (no
+ * shell), parse exact status line. Any malformation is a
+ * refused submenu (rendered REFUSED malformed-list), never a
+ * guessed or partial list. */
+static void load_programs(const char *helper)
+{
+    static char buf[65536];
+    char *lines[PROG_MAX + 2];
+    int nlines = 0, overflow = 0, status = 0;
+    size_t used = 0;
+    int fds[2];
+    pid_t pid;
+
+    prog_state = 1;
+    snprintf(prog_reason, sizeof prog_reason, "malformed-list");
+    if (pipe(fds) != 0)
+        return;
+    pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], 1);
+        close(fds[0]);
+        close(fds[1]);
+        execl(helper, helper, "--list-programs", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) { close(fds[0]); return; }
+    for (;;) {
+        char chunk[4096];
+        ssize_t r = read(fds[0], chunk, sizeof chunk);
+        if (r < 0) { overflow = 1; break; }
+        if (r == 0) break;
+        if (used + (size_t)r < sizeof buf) {
+            memcpy(buf + used, chunk, (size_t)r);
+            used += (size_t)r;
+        } else
+            overflow = 1; /* keep draining, refuse whole */
+    }
+    close(fds[0]);
+    if (waitpid(pid, &status, 0) < 0 || overflow ||
+        !WIFEXITED(status))
+        return;
+    buf[used] = 0;
+    if (used == 0 || buf[used - 1] != '\n')
+        return;
+    for (char *p = buf; *p; ) {
+        char *nl = strchr(p, '\n');
+        if (!nl || nlines > PROG_MAX)
+            return;
+        *nl = 0;
+        lines[nlines++] = p;
+        p = nl + 1;
+    }
+    if (nlines < 1)
+        return;
+    {
+        const char *last = lines[nlines - 1];
+        int count = -1, skipped = -1, consumed = 0;
+        if (sscanf(last,
+                   "menu-launch status=programs-listed count=%d "
+                   "skipped=%d spawned=0%n",
+                   &count, &skipped, &consumed) == 2 &&
+            consumed == (int)strlen(last)) {
+            if (WEXITSTATUS(status) != 0 || count != nlines - 1 ||
+                count < 0 || count > PROG_MAX || skipped < 0)
+                return;
+            for (int i = 0; i < count; i++) {
+                size_t n = strlen(lines[i]);
+                if (n < 1 || n > 160)
+                    return;
+                for (size_t j = 0; j < n; j++) {
+                    unsigned char ch = (unsigned char)lines[i][j];
+                    if (ch < 32 || ch == 127 || ch == '\\')
+                        return;
+                }
+                memcpy(prog_entries[i], lines[i], n + 1);
+            }
+            prog_count = count;
+            prog_skipped = skipped;
+            prog_state = 0;
+            prog_reason[0] = 0;
+            return;
+        }
+    }
+    {
+        const char *pre = "menu-launch status=programs-refused reason=";
+        const char *last = lines[nlines - 1];
+        size_t plen = strlen(pre);
+        if (nlines == 1 && WEXITSTATUS(status) == 2 &&
+            strncmp(last, pre, plen) == 0) {
+            const char *r = last + plen;
+            size_t n = strcspn(r, " ");
+            int ok = n > 0 && n < sizeof prog_reason &&
+                     strcmp(r + n, " spawned=0") == 0;
+            /* too-many-entries carries limit/discovered/skipped
+             * fields before spawned=0; accept that exact shape */
+            if (!ok && n > 0 && n < sizeof prog_reason) {
+                int a, b, c, consumed = 0;
+                ok = sscanf(r + n,
+                            " limit=%d discovered=%d skipped=%d "
+                            "spawned=0%n", &a, &b, &c, &consumed) == 3 &&
+                     consumed == (int)strlen(r + n);
+            }
+            for (size_t i = 0; ok && i < n; i++)
+                if (!((r[i] >= 'a' && r[i] <= 'z') ||
+                      (r[i] >= '0' && r[i] <= '9') || r[i] == '-'))
+                    ok = 0;
+            if (ok) {
+                memcpy(prog_reason, r, n);
+                prog_reason[n] = 0;
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *out = argc > 1 ? argv[1] : "dwm-top.ppm";
@@ -289,6 +606,32 @@ int main(int argc, char **argv)
         }
     }
 
+    const char *helper = getenv("RT_MENU_LAUNCH_HELPER");
+    const char *eprog = getenv("RT_MENU_PROGRAMS");
+    if (eprog) {
+        if (strcmp(eprog, "1") != 0) {
+            fprintf(stderr, "RT_MENU_PROGRAMS %s not 1\n", eprog);
+            return 1;
+        }
+        if (!helper || !*helper) {
+            fprintf(stderr, "RT_MENU_PROGRAMS=1 but "
+                            "RT_MENU_LAUNCH_HELPER unset; refusing\n");
+            return 1;
+        }
+        prog_mode = 1;
+        const char *eidx = getenv("RT_MENU_PROGRAM_INDEX");
+        if (eidx) {
+            char *end = NULL;
+            long v = strtol(eidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_MENU_PROGRAM_INDEX %s bad\n", eidx);
+                return 1;
+            }
+            script_prog_index = (int)v;
+        }
+        load_programs(helper);
+    }
+
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
         perror("pthread_create");
@@ -298,6 +641,7 @@ int main(int argc, char **argv)
     static unsigned front[W * H], expect[W * H];
     long presented = 0, torn = 0, retries = 0, coalesced = 0;
     long menu_px = -1, menu_diff_px = -1, restored_diff_px = -1;
+    long submenu_px = -1, submenu_diff_px = -1, entry_text_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -328,13 +672,30 @@ int main(int argc, char **argv)
         presented++;
 
         /* tear check: presented pixels must be exactly one published seq */
-        compose(expect, gen, gen_menu[gen]);
+        compose(expect, gen, gen_menu[gen], gen_submenu[gen]);
         if (checksum(front) != checksum(expect))
             torn++;
+        if (gen_submenu[gen] && submenu_px < 0) {
+            /* submenu panel non-black, distinct from same seq
+             * menu-only, entry/label text pixels in row area */
+            static unsigned nosub[W * H];
+            compose(nosub, gen, 1, 0);
+            submenu_px = submenu_diff_px = entry_text_px = 0;
+            for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
+                for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
+                    if (front[j * W + i]) submenu_px++;
+                    if (front[j * W + i] != nosub[j * W + i])
+                        submenu_diff_px++;
+                    if (j >= SUB_Y + SUB_HEADER &&
+                        j < SUB_Y + SUB_HEADER + SUB_ROWS * SUB_ROW_H &&
+                        front[j * W + i] == 0xd8e6c0)
+                        entry_text_px++;
+                }
+        }
         if (gen_menu[gen] && menu_px < 0) {
             /* menu region non-black + distinct from same seq closed */
             static unsigned closed[W * H];
-            compose(closed, gen, 0);
+            compose(closed, gen, 0, 0);
             menu_px = menu_diff_px = 0;
             for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
                 for (int i = MENU_X; i < MENU_X + MENU_W; i++) {
@@ -345,10 +706,11 @@ int main(int argc, char **argv)
         }
         if (!gen_menu[gen] && gen > 235 && restored_diff_px < 0) {
             static unsigned closed[W * H];
-            compose(closed, gen, 0);
+            compose(closed, gen, 0, 0);
             restored_diff_px = 0;
             for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
-                for (int i = MENU_X; i < MENU_X + MENU_W; i++)
+                for (int i = MENU_X;
+                     i < MENU_X + MENU_W + (prog_mode ? SUB_W : 0); i++)
                     if (front[j * W + i] != closed[j * W + i])
                         restored_diff_px++;
         }
@@ -394,11 +756,36 @@ int main(int argc, char **argv)
            intent_item >= 0 ? item_label[intent_item] : "none",
            intent_count, oob_rejected, menu_px, menu_diff_px,
            restored_diff_px);
-    int menu_ok = opens == 4 && closes == 4 &&
+    if (prog_mode)
+        printf("programs state=%s count=%d skipped=%d reason=%s "
+               "index=%d page=%d pages=%d rendered=%d clipped=%d "
+               "submenu_opens=%d submenu_px=%ld submenu_diff_px=%ld "
+               "entry_text_px=%ld selected='%s'\n",
+               prog_state ? "refused" : "listed", prog_count,
+               prog_skipped, prog_state ? prog_reason : "none",
+               script_prog_index, prog_page() + 1, prog_pages(),
+               prog_rendered(), prog_clipped(), submenu_opens,
+               submenu_px, submenu_diff_px, entry_text_px,
+               intent_prog >= 0 ? prog_entries[intent_prog] : "none");
+    int menu_ok;
+    if (prog_mode) {
+        int want_intent = prog_state == 0 && prog_count > 0 &&
+                          script_prog_index < prog_count;
+        menu_ok = opens == 4 && closes == 4 && oob_rejected == 1 &&
+                  menu_px > 100000 && menu_diff_px > 50000 &&
+                  restored_diff_px == 0 && !atomic_load(&menu_open) &&
+                  !atomic_load(&submenu_open) && submenu_opens == 1 &&
+                  submenu_px > 50000 && submenu_diff_px > 50000 &&
+                  entry_text_px > 0 && intent_item == -1 &&
+                  intent_count == (want_intent ? 1 : 0) &&
+                  intent_prog == (want_intent ? script_prog_index : -1);
+    } else {
+        menu_ok = opens == 4 && closes == 4 &&
                   intent_item == script_item &&
                   intent_count == 1 && oob_rejected == 1 &&
                   menu_px > 100000 && menu_diff_px > 50000 &&
                   restored_diff_px == 0 && !atomic_load(&menu_open);
+    }
     printf("%s\n", menu_ok ? "PASS start-menu scripted input"
                             : "FAIL start-menu");
     /* Intent -> launch seam: recorded label to the own-code helper
@@ -406,8 +793,39 @@ int main(int argc, char **argv)
      * Label comes from the constant table, no quoting hazard.
      * Unset helper = intent-only, exactly the previous behavior. */
     int launch_ok = 1;
-    const char *helper = getenv("RT_MENU_LAUNCH_HELPER");
-    if (helper && *helper) {
+    if (prog_mode && intent_prog < 0) {
+        /* Empty/refused/out-of-range: rendered honest state,
+         * helper launch never called, nothing spawned. */
+        printf("menu-launch launch_skipped reason=%s spawned=0\n",
+               prog_state ? "programs-refused"
+                          : (prog_count == 0 ? "programs-empty"
+                                             : "index-out-of-range"));
+    } else if (prog_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            /* fork/exec argv: discovered name is one exact
+             * argument, never shell-quoted or evaluated. */
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--program",
+                      prog_entries[intent_prog], (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "program='%s'\n",
+                   helper_rc, expect, prog_entries[intent_prog]);
+            launch_ok = helper_rc == expect;
+        }
+    } else if (helper && *helper) {
         const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
         if (!eexpect || intent_item < 0) {
             printf("menu-launch helper set but %s; refusing to guess\n",

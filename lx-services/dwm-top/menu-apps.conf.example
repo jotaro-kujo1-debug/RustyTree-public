@@ -97,4 +97,7 @@
 #   excluded counted in skipped=M. No create root or bad
 #   RT_PROFILE_USER = programs-refused; bad program name =
 #   bad-program-name; undiscovered = unknown-program.
-#   Presenter submenu rendering is not done yet.
+#   Presenter submenu (dwm_top RT_MENU_PROGRAMS=1) renders
+#   the discovered list; selecting a row launches it via
+#   --program. Empty/refused discovery renders that state
+#   and spawns nothing.

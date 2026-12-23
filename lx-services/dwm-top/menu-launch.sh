@@ -155,7 +155,9 @@
 # entry (including one excluded above) refuses
 # status=unknown-program; both exit 2, nothing spawned.
 # LOG OFF / SHUT DOWN and conf-mapped items are unchanged.
-# Presenter submenu rendering of this list is not done here.
+# Presenter submenu: dwm_top (RT_MENU_PROGRAMS=1) renders
+# this list in a submenu panel and launches the selected
+# rendered row via --program (fork/exec argv, no shell).
 #
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else

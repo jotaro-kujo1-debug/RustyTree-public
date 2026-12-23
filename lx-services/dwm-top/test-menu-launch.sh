@@ -828,5 +828,141 @@ direct SETTINGS
 ok $? "conf-mapped SETTINGS still launches argc=0 (regression)"
 stop_seat
 
+# 46+ Programs submenu in the presenter: dwm_top queries the
+# real --list-programs discovery, renders entries in the
+# submenu panel (pixel-checked, torn=0), scripted click on a
+# rendered row launches that exact entry via --program ->
+# lnk-parse -> launch-plan -> seat svc5. Cap fixture from
+# leg 44 removed so discovery lists the leg-38 set again:
+# accessories/notepad Alpha Both DataApp Shared Zebra.
+rm -rf "$SM/Cap"
+start_seat "rt-settings.exe"
+progleg() { # $1 scripted rendered-entry index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${PROG_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${PROG_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'programs|menu-launch|presenter|PASS|FAIL'
+}
+
+# 46 rendered Shared (index 4) launches per-user shortcut exact
+progleg 4
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=listed count=6 skipped=5 .*index=4 page=1 pages=1 rendered=6 clipped=0 submenu_opens=1 .*entry_text_px=[1-9][0-9]* selected='Shared'" \
+  && echo "$out" | grep -q "status=launched program='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "submenu rendered count=6, Shared row launched exit_code=7 torn=0"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "submenu Shared child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 47 rendered accessories/notepad (index 0) launches that entry
+progleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "selected='accessories/notepad'" \
+  && grep -q '^argv1=/user-notepad$' "$MARKER" \
+  && grep -q '^RT_SHOW=normal$' "$MARKER"
+ok $? "submenu accessories/notepad row launched per-user shadow (marker)"
+
+# 48 empty discovery renders NO PROGRAMS, spawns nothing
+mkdir -p "$TMP/empty-root"
+PROG_ROOT="$TMP/empty-root" progleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=listed count=0 .*rendered=0 .*entry_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'launch_skipped reason=programs-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "submenu empty discovery rendered, launch_skipped, no spawn"
+
+# 49 refused discovery renders REFUSED + reason, spawns nothing
+PROG_USER='a/b' progleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=refused count=0 .*reason=bad-profile-user .*entry_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'launch_skipped reason=programs-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "submenu refused discovery rendered bad-profile-user, no spawn"
+
+# 50 scripted index past the rendered list selects/spawns nothing
+progleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=listed count=6 .*index=99 .*rendered=6 .*selected='none'" \
+  && echo "$out" | grep -q 'launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "submenu index 99 out-of-range rendered list, no spawn"
+
+# 51 paging: 18 entries, index 15 renders page 2 and launches
+i=1; while [ $i -le 12 ]; do
+  write_lnk "$PD/Page$(printf '%02d' $i).lnk" \
+    'C:\Windows\System32\rt-settings.exe' "/page$(printf '%02d' $i)" __NONE__ 1
+  i=$((i+1))
+done
+progleg 15
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=listed count=18 .*index=15 page=2 pages=2 rendered=8 .*selected='Page12'" \
+  && grep -q '^argv1=/page12$' "$MARKER"
+ok $? "submenu page 2 rendered=8, Page12 row launched (marker)"
+rm -f "$PD"/Page*.lnk
+
+# 52 long name clips in panel (counted) but launches whole
+write_lnk "$PD/A Very Long Program Name Indeed.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/longname' __NONE__ 1
+progleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=7 .*rendered=7 clipped=1 .*selected='A Very Long Program Name Indeed'" \
+  && grep -q '^argv1=/longname$' "$MARKER"
+ok $? "submenu long name clipped=1 rendered, full name launched (marker)"
+rm -f "$PD/A Very Long Program Name Indeed.lnk"
+
+# 53 quote/dollar name is one inert argv, never shell-evaluated
+write_lnk "$PD/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/quoted' __NONE__ 1
+progleg 4
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "submenu quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$PD/O'Brien \$(touch pwn).lnk"
+
+# 54 SHUT DOWN main item unchanged after submenu legs
+printf 'SETTINGS=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing (no marker)"
+stop_seat
+
+# 55 malformed discovery output renders REFUSED, spawns nothing
+printf '#!/bin/sh\necho garbage-not-a-list\n' > "$TMP/bad-helper.sh"
+chmod +x "$TMP/bad-helper.sh"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'launch_skipped reason=programs-refused spawned=0'
+ok $? "submenu malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 56 too-many-entries refusal (extra status fields) renders too
+mkdir -p "$SM/Cap"
+i=1; while [ $i -le 257 ]; do : > "$SM/Cap/Cap$i.lnk"; i=$((i+1)); done
+progleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "programs state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'launch_skipped reason=programs-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "submenu too-many-entries rendered REFUSED, no spawn"
+rm -rf "$SM/Cap"
+
+# 57 programs mode without helper refuses to guess a list
+out=$(RT_MENU_PROGRAMS=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_MENU_PROGRAMS=1 without helper refuses rc=1"
+
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"
 [ $FAIL = 0 ]
