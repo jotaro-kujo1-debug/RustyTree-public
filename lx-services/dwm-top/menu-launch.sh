@@ -8,7 +8,10 @@
 #   PROGRAMS DOCUMENTS SETTINGS SEARCH HELP RUN LOG OFF SHUT DOWN
 #        menu-launch.sh --list-programs
 #        menu-launch.sh --program '<relative name>' [-- args...]
-#   (Programs discovery, below; no menu-apps.conf mapping needed.)
+#        menu-launch.sh --list-desktop
+#        menu-launch.sh --desktop-item '<name>' [-- args...]
+#   (Programs/Desktop discovery, below; no menu-apps.conf
+#   mapping needed or consulted.)
 #
 # Flow, fail closed at every gate, nothing spawned unless all pass:
 #   unknown label            -> status=unknown-item          exit 2
@@ -159,6 +162,57 @@
 # this list in a submenu panel and launches the selected
 # rendered row via --program (fork/exec argv, no shell).
 #
+# Desktop discovery: a real Windows desktop shows the
+# profile's Desktop shortcuts, per-user merged over Public,
+# as icons in a left column; activating one launches it.
+#   --list-desktop prints one discovered entry per line
+#   (display name, basename minus .lnk; Desktop is flat, so
+#   no subfolder paths), same deterministic ASCII
+#   case-insensitive sort, then:
+#     menu-launch status=desktop-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and parses no shortcut.
+#   --desktop-item '<name>' launches that discovered
+#   shortcut through the exact same fenced .lnk path as
+#   --program above (target/args/"Start in"/"Run:" from the
+#   shortcut, launch-plan + seat svc5 default-deny
+#   unchanged, CLI args append after shortcut args; no
+#   conf consulted). Name matching is ASCII
+#   case-insensitive and a trailing .lnk is optional; a
+#   name carrying a path separator is bad-desktop-name
+#   (Desktop entries are flat).
+# Sources, inside $RT_LX_CREATE_ROOT only (no root =
+# status=desktop-refused reason=no-create-root, exit 2),
+# merged with shadowing by name (ASCII case-insensitive,
+# winning entry keeps its casing):
+#   1. per-user (only when $RT_PROFILE_USER is set, same
+#      validation as Programs; set-but-bad refuses whole
+#      desktop-refused reason=bad-profile-user):
+#      Users\<user>\Desktop
+#   2. public: Users\Public\Desktop
+# Flat only, matching Windows: .lnk files directly in a
+# Desktop folder (extension case-insensitive); other files
+# ignored; a subfolder (which Windows would show as a
+# folder icon, out of scope here) is never descended and
+# counts once in skipped=M, so .lnks inside it are neither
+# listed nor launchable. A missing source folder
+# contributes nothing. Same fail-closed exclusions as
+# Programs, counted in skipped=M, never silent: symlinked
+# .lnk/subfolder never followed, control-char/backslash
+# names, names or guest .lnk paths over 160 bytes, a
+# source root resolving outside the create root (counts
+# once, contributes nothing). More than 256 candidate
+# shortcuts (pre-merge) refuses whole with no entries
+# printed (desktop-refused reason=too-many-entries),
+# never truncated. An empty/absolute/drive/dotdot/control/
+# separator desktop name refuses status=bad-desktop-name;
+# a clean name with no discovered entry (including one
+# excluded above) refuses status=unknown-desktop-item;
+# both exit 2, nothing spawned.
+# Presenter icons: dwm_top (RT_DESKTOP_ICONS=1) renders
+# this list as icon tiles in a left column on the black
+# desktop and launches the clicked icon via --desktop-item
+# (fork/exec argv, no shell).
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
 # /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
@@ -229,6 +283,11 @@ walk_programs() {
       continue
     fi
     if [ -d "$p" ]; then
+      # Desktop is flat: a subfolder is a folder icon (out
+      # of scope), never descended, counted once in skipped.
+      if [ "$DISC_KIND" = desktop ]; then
+        PROG_SKIPPED=$((PROG_SKIPPED+1)); continue
+      fi
       if has_control "$name"; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
       case "$name" in *\\*) PROG_SKIPPED=$((PROG_SKIPPED+1)); continue ;; esac
       if [ $(($3 + 1)) -gt 4 ]; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
@@ -268,13 +327,14 @@ scan_programs_source() {
     esac
   fi
 }
-discover_programs() {
+DISC_KIND=programs
+discover_entries() {
   if [ -z "${RT_LX_CREATE_ROOT:-}" ]; then
-    echo "menu-launch status=programs-refused reason=no-create-root spawned=0"; exit 2
+    echo "menu-launch status=$DISC_KIND-refused reason=no-create-root spawned=0"; exit 2
   fi
   PROG_ROOT_P=$(cd "$RT_LX_CREATE_ROOT" 2>/dev/null && pwd -P)
   if [ -z "$PROG_ROOT_P" ]; then
-    echo "menu-launch status=programs-refused reason=no-create-root spawned=0"; exit 2
+    echo "menu-launch status=$DISC_KIND-refused reason=no-create-root spawned=0"; exit 2
   fi
   if [ "${RT_PROFILE_USER+x}" = x ]; then
     u=$RT_PROFILE_USER
@@ -289,20 +349,32 @@ discover_programs() {
       CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) bad_user=1 ;;
     esac
     if [ "$bad_user" = 1 ]; then
-      echo "menu-launch status=programs-refused reason=bad-profile-user spawned=0"; exit 2
+      echo "menu-launch status=$DISC_KIND-refused reason=bad-profile-user spawned=0"; exit 2
     fi
-    scan_programs_source \
-      "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
-      "C:\\Users\\$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs" 1
+    if [ "$DISC_KIND" = desktop ]; then
+      scan_programs_source \
+        "$PROG_ROOT_P/Users/$u/Desktop" \
+        "C:\\Users\\$u\\Desktop" 1
+    else
+      scan_programs_source \
+        "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
+        "C:\\Users\\$u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs" 1
+    fi
   fi
-  scan_programs_source \
-    "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
-    'C:\ProgramData\Microsoft\Windows\Start Menu\Programs' 2
-  scan_programs_source \
-    "$PROG_ROOT_P/Users/Public/Start Menu/Programs" \
-    'C:\Users\Public\Start Menu\Programs' 3
+  if [ "$DISC_KIND" = desktop ]; then
+    scan_programs_source \
+      "$PROG_ROOT_P/Users/Public/Desktop" \
+      'C:\Users\Public\Desktop' 2
+  else
+    scan_programs_source \
+      "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
+      'C:\ProgramData\Microsoft\Windows\Start Menu\Programs' 2
+    scan_programs_source \
+      "$PROG_ROOT_P/Users/Public/Start Menu/Programs" \
+      'C:\Users\Public\Start Menu\Programs' 3
+  fi
   if [ "$PROG_CANDIDATES" -gt 256 ]; then
-    echo "menu-launch status=programs-refused reason=too-many-entries limit=256 discovered=$PROG_CANDIDATES skipped=$PROG_SKIPPED spawned=0"
+    echo "menu-launch status=$DISC_KIND-refused reason=too-many-entries limit=256 discovered=$PROG_CANDIDATES skipped=$PROG_SKIPPED spawned=0"
     exit 2
   fi
   if [ -n "$PROG_RECORDS" ]; then
@@ -318,23 +390,30 @@ discover_programs() {
 MODE=item
 PROG_FIELD=""
 case "${1:-}" in
---list-programs)
+--list-programs|--list-desktop)
+  [ "$1" = --list-desktop ] && DISC_KIND=desktop
   if [ $# -ne 1 ]; then
-    echo "menu-launch status=programs-refused reason=unexpected-args spawned=0"; exit 2
+    echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
   fi
-  discover_programs
+  discover_entries
   if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
-  echo "menu-launch status=programs-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
+  echo "menu-launch status=$DISC_KIND-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
   exit 0 ;;
---program)
+--program|--desktop-item)
   MODE=program
+  [ "$1" = --desktop-item ] && DISC_KIND=desktop
   if [ $# -lt 2 ]; then
-    echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"; exit 2
+    if [ "$DISC_KIND" = desktop ]; then
+      echo "menu-launch status=desktop-refused reason=missing-desktop-name spawned=0"
+    else
+      echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"
+    fi
+    exit 2
   fi
   PROG_INPUT=$2; shift 2
   if [ $# -gt 0 ]; then
     if [ "$1" = "--" ]; then shift; else
-      echo "menu-launch status=programs-refused reason=unexpected-args spawned=0"; exit 2
+      echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
     fi
   fi
   # Remaining "$@" are child args, appended after the
@@ -357,23 +436,43 @@ case "${1:-}" in
     esac
     if [ -z "$prog_bad" ]; then
       slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
-      [ "$slashes" -gt 4 ] && prog_bad=too-deep
+      if [ "$DISC_KIND" = desktop ]; then
+        # Flat: any separator is a path, not a desktop name.
+        [ "$slashes" -gt 0 ] && prog_bad=bad-component
+      else
+        [ "$slashes" -gt 4 ] && prog_bad=too-deep
+      fi
     fi
   fi
   if [ -n "$prog_bad" ]; then
-    echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"; exit 2
+    if [ "$DISC_KIND" = desktop ]; then
+      echo "menu-launch status=bad-desktop-name reason=$prog_bad spawned=0"
+    else
+      echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"
+    fi
+    exit 2
   fi
-  discover_programs
+  discover_entries
   MATCH=$(printf '%s\n' "$PROG_ENTRIES" \
     | awk -F "$PROG_TAB" -v want="$(lower_ascii "$PROG_REL")" \
         '$1 == want { print; exit }')
   if [ -z "$MATCH" ]; then
-    echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"; exit 2
+    if [ "$DISC_KIND" = desktop ]; then
+      echo "menu-launch status=unknown-desktop-item desktop='$PROG_REL' spawned=0"
+    else
+      echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"
+    fi
+    exit 2
   fi
   PROG_DISPLAY=$(printf '%s' "$MATCH" | cut -f3)
   EXE=$(printf '%s' "$MATCH" | cut -f4)
-  PROG_FIELD=" program='$PROG_DISPLAY'"
-  NORM=PROGRAMS
+  if [ "$DISC_KIND" = desktop ]; then
+    PROG_FIELD=" desktop='$PROG_DISPLAY'"
+    NORM=DESKTOP
+  else
+    PROG_FIELD=" program='$PROG_DISPLAY'"
+    NORM=PROGRAMS
+  fi
   PROFILE_ARGS=""; PROFILE_N=0; RAW_CWD=""
   ;;
 *)

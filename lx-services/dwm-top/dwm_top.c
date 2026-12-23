@@ -79,7 +79,26 @@ static atomic_int writer_done;
  * Empty discovery renders NO PROGRAMS, refused/malformed
  * discovery renders REFUSED + reason; either, or a scripted
  * index with no rendered row, selects nothing and spawns
- * nothing. LOG OFF/SHUT DOWN and conf items are unchanged. */
+ * nothing. LOG OFF/SHUT DOWN and conf items are unchanged.
+ *
+ * Desktop icons (RT_DESKTOP_ICONS=1, helper required): the
+ * presenter queries real Desktop discovery (helper
+ * --list-desktop, fork/exec, no shell) before the present
+ * loop and renders the discovered shortcuts as icon tiles
+ * with labels in a left column on the black desktop (icons
+ * left, desktop never white; columns wrap right after 6
+ * rows, at most 42 tiles rendered; names over 9 chars clip
+ * with a '>' marker, counted, the full name still
+ * launches). The scripted RT_DESKTOP_ICON_INDEX click
+ * (menu closed, as on a real desktop) records that exact
+ * entry and, after the loop, launches it via helper
+ * --desktop-item '<name>' (fork/exec argv, quotes/$()
+ * inert) through the same fenced lnk-parse/launch-plan/
+ * seat svc5 default-deny path. Empty discovery renders no
+ * icons; refused/malformed renders REFUSED + reason at the
+ * top-left; either, or a scripted index with no rendered
+ * tile, selects nothing and spawns nothing. May combine
+ * with RT_MENU_PROGRAMS=1 (both selections launch). */
 #define MENU_W 380
 #define MENU_H 320
 #define MENU_X 0
@@ -143,6 +162,47 @@ static int prog_clipped(void)
     return n;
 }
 
+/* Desktop icon state: filled from helper --list-desktop
+ * before the writer thread starts, read-only afterwards. */
+#define TILE_X0 8
+#define TILE_Y0 8
+#define TILE_W 80
+#define TILE_H 64
+#define TILE_STEP_X 88
+#define TILE_STEP_Y 72
+#define TILE_ROWS 6
+#define TILE_COLS 7
+#define TILE_MAX (TILE_ROWS * TILE_COLS)
+#define TILE_CLIP 9 /* rendered label chars, '>' marks clipping */
+static int desk_mode = 0;
+static int desk_state = 0; /* 0 listed, 1 refused */
+static char desk_entries[PROG_MAX][161];
+static int desk_count = 0, desk_skipped = 0;
+static char desk_reason[64] = "";
+static int script_desk_index = 0;
+static int intent_desk = -1;
+static int desk_suppress = 0; /* pixel-diff compose only */
+
+static int desk_rendered(void)
+{
+    if (desk_state != 0)
+        return 0;
+    return desk_count > TILE_MAX ? TILE_MAX : desk_count;
+}
+static int desk_clipped(void)
+{
+    int n = 0;
+    for (int i = 0; i < desk_rendered(); i++)
+        if ((int)strlen(desk_entries[i]) > TILE_CLIP)
+            n++;
+    return n;
+}
+static void tile_pos(int idx, int *x, int *y)
+{
+    *x = TILE_X0 + (idx / TILE_ROWS) * TILE_STEP_X;
+    *y = TILE_Y0 + (idx % TILE_ROWS) * TILE_STEP_Y;
+}
+
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
 {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
@@ -163,6 +223,19 @@ static void set_menu(int open)
     atomic_store(&menu_open, open);
     if (open) opens++;
     else { closes++; atomic_store(&submenu_open, 0); }
+}
+static int icon_at(int x, int y)
+{
+    if (!desk_mode || desk_state != 0 || x < TILE_X0 || y < TILE_Y0)
+        return -1;
+    int col = (x - TILE_X0) / TILE_STEP_X;
+    int row = (y - TILE_Y0) / TILE_STEP_Y;
+    if (col >= TILE_COLS || row >= TILE_ROWS ||
+        (x - TILE_X0) % TILE_STEP_X >= TILE_W ||
+        (y - TILE_Y0) % TILE_STEP_Y >= TILE_H)
+        return -1;
+    int idx = col * TILE_ROWS + row;
+    return idx < desk_rendered() ? idx : -1;
 }
 /* returns: -1 rejected OOB, 0 no-op/close-outside, 1 toggled,
  * 2 intent, 3 submenu opened */
@@ -203,6 +276,14 @@ static int shell_pointer(int x, int y)
             return 2;
         }
         set_menu(0); /* click outside closes */
+        return 0;
+    }
+    /* Desktop icon click, menu closed only (the menu covers
+     * the left column while open, as on a real desktop). */
+    int ic = icon_at(x, y);
+    if (ic >= 0) {
+        intent_desk = ic; intent_count++;
+        return 2;
     }
     return 0;
 }
@@ -317,6 +398,34 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu)
     rect(fb, wx, 40, 400, 300, 0x202830);    /* DWM window surface */
     rect(fb, wx, 40, 400, 28, 0x3a6ea5);     /* title bar */
     rect(fb, wx + 20, 90, 200, 20, 0xffffff);/* content */
+    if (desk_mode && !desk_suppress) {
+        /* Desktop icons, left column on the black desktop.
+         * Drawn over the synthetic sliding window so the
+         * tiles the scripted click hits are the tiles shown;
+         * the start menu still overlays them. Empty = bare
+         * black desktop, refused = REFUSED + reason panel. */
+        if (desk_state != 0) {
+            rect(fb, TILE_X0, TILE_Y0, 176, TILE_H, 0x141c0c);
+            rect(fb, TILE_X0, TILE_Y0, 176, 2, 0x6b7c3f);
+            rect(fb, TILE_X0, TILE_Y0 + TILE_H - 2, 176, 2, 0x6b7c3f);
+            draw_label(fb, TILE_X0 + 8, TILE_Y0 + 10, "REFUSED",
+                       0xd8e6c0);
+            draw_label_clip(fb, TILE_X0 + 8, TILE_Y0 + 30,
+                            desk_reason, 20, 0xd8e6c0);
+        } else {
+            for (int i = 0; i < desk_rendered(); i++) {
+                int tx, ty;
+                tile_pos(i, &tx, &ty);
+                rect(fb, tx, ty, TILE_W, TILE_H, 0x141c0c);
+                rect(fb, tx, ty, TILE_W, 2, 0x6b7c3f);
+                rect(fb, tx, ty + TILE_H - 2, TILE_W, 2, 0x6b7c3f);
+                rect(fb, tx + 24, ty + 6, 32, 32, 0x3a6ea5);
+                rect(fb, tx + 32, ty + 14, 16, 16, 0xd8e6c0);
+                draw_label_clip(fb, tx + 4, ty + 46,
+                                desk_entries[i], TILE_CLIP, 0xd8e6c0);
+            }
+        }
+    }
     if (menu) { /* two-column Olive start menu, dark, no white */
         rect(fb, MENU_X, MENU_Y, MENU_W / 2, MENU_H, 0x2e3a1e);
         rect(fb, MENU_X + MENU_W / 2, MENU_Y, MENU_W / 2, MENU_H, 0x55663a);
@@ -414,7 +523,9 @@ static void *writer(void *arg)
                                         SUB_Y + SUB_HEADER +
                                             row * SUB_ROW_H + 10);
                       }
-                  } else
+                  } else if (desk_mode)
+                      shell_pointer(600, 100); /* close: desktop next */
+                  else
                       shell_pointer(
                           MENU_X + (script_item / 4) * (MENU_W / 2) + 40,
                           MENU_Y + 40 + (script_item % 4) *
@@ -422,6 +533,24 @@ static void *writer(void *arg)
                   break;
         case 220: if (prog_mode && atomic_load(&menu_open))
                       shell_key(27); /* empty/refused/out-of-range */
+                  if (desk_mode) {
+                      /* Click the rendered tile for the scripted
+                       * index (menu closed by now); empty/refused
+                       * click the first tile slot / REFUSED
+                       * panel, out-of-range clicks empty desktop:
+                       * neither selects nor spawns. */
+                      if (desk_state == 0 && desk_count > 0 &&
+                          script_desk_index < desk_rendered()) {
+                          int tx, ty;
+                          tile_pos(script_desk_index, &tx, &ty);
+                          shell_pointer(tx + TILE_W / 2,
+                                        ty + TILE_H / 2);
+                      } else if (desk_state == 0 && desk_count > 0)
+                          shell_pointer(W - 20, 100);
+                      else
+                          shell_pointer(TILE_X0 + TILE_W / 2,
+                                        TILE_Y0 + TILE_H / 2);
+                  }
                   break;
         case 225: shell_pointer(45, H - 20); break;
         case 235: shell_key(27); break;
@@ -473,11 +602,14 @@ static int64_t now_ns(void)
     return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
 }
 
-/* Query real discovery: fork/exec helper --list-programs (no
- * shell), parse exact status line. Any malformation is a
- * refused submenu (rendered REFUSED malformed-list), never a
- * guessed or partial list. */
-static void load_programs(const char *helper)
+/* Query real discovery: fork/exec helper --list-programs /
+ * --list-desktop (no shell), parse exact status line. Any
+ * malformation is a refused list (rendered REFUSED
+ * malformed-list), never a guessed or partial list. */
+static void load_list(const char *helper, const char *flag,
+                      const char *kind, char (*entries)[161],
+                      int *count_out, int *skipped_out,
+                      int *state_out, char *reason_out)
 {
     static char buf[65536];
     char *lines[PROG_MAX + 2];
@@ -486,8 +618,8 @@ static void load_programs(const char *helper)
     int fds[2];
     pid_t pid;
 
-    prog_state = 1;
-    snprintf(prog_reason, sizeof prog_reason, "malformed-list");
+    *state_out = 1;
+    snprintf(reason_out, 64, "malformed-list");
     if (pipe(fds) != 0)
         return;
     pid = fork();
@@ -495,7 +627,7 @@ static void load_programs(const char *helper)
         dup2(fds[1], 1);
         close(fds[0]);
         close(fds[1]);
-        execl(helper, helper, "--list-programs", (char *)NULL);
+        execl(helper, helper, flag, (char *)NULL);
         _exit(127);
     }
     close(fds[1]);
@@ -531,10 +663,11 @@ static void load_programs(const char *helper)
     {
         const char *last = lines[nlines - 1];
         int count = -1, skipped = -1, consumed = 0;
-        if (sscanf(last,
-                   "menu-launch status=programs-listed count=%d "
-                   "skipped=%d spawned=0%n",
-                   &count, &skipped, &consumed) == 2 &&
+        char fmt[96];
+        snprintf(fmt, sizeof fmt,
+                 "menu-launch status=%s-listed count=%%d "
+                 "skipped=%%d spawned=0%%n", kind);
+        if (sscanf(last, fmt, &count, &skipped, &consumed) == 2 &&
             consumed == (int)strlen(last)) {
             if (WEXITSTATUS(status) != 0 || count != nlines - 1 ||
                 count < 0 || count > PROG_MAX || skipped < 0)
@@ -545,31 +678,34 @@ static void load_programs(const char *helper)
                     return;
                 for (size_t j = 0; j < n; j++) {
                     unsigned char ch = (unsigned char)lines[i][j];
-                    if (ch < 32 || ch == 127 || ch == '\\')
+                    if (ch < 32 || ch == 127 || ch == '\\' ||
+                        (strcmp(kind, "desktop") == 0 && ch == '/'))
                         return;
                 }
-                memcpy(prog_entries[i], lines[i], n + 1);
+                memcpy(entries[i], lines[i], n + 1);
             }
-            prog_count = count;
-            prog_skipped = skipped;
-            prog_state = 0;
-            prog_reason[0] = 0;
+            *count_out = count;
+            *skipped_out = skipped;
+            *state_out = 0;
+            reason_out[0] = 0;
             return;
         }
     }
     {
-        const char *pre = "menu-launch status=programs-refused reason=";
+        char pre[80];
+        snprintf(pre, sizeof pre,
+                 "menu-launch status=%s-refused reason=", kind);
         const char *last = lines[nlines - 1];
         size_t plen = strlen(pre);
         if (nlines == 1 && WEXITSTATUS(status) == 2 &&
             strncmp(last, pre, plen) == 0) {
             const char *r = last + plen;
             size_t n = strcspn(r, " ");
-            int ok = n > 0 && n < sizeof prog_reason &&
+            int ok = n > 0 && n < 64 &&
                      strcmp(r + n, " spawned=0") == 0;
             /* too-many-entries carries limit/discovered/skipped
              * fields before spawned=0; accept that exact shape */
-            if (!ok && n > 0 && n < sizeof prog_reason) {
+            if (!ok && n > 0 && n < 64) {
                 int a, b, c, consumed = 0;
                 ok = sscanf(r + n,
                             " limit=%d discovered=%d skipped=%d "
@@ -581,8 +717,8 @@ static void load_programs(const char *helper)
                       (r[i] >= '0' && r[i] <= '9') || r[i] == '-'))
                     ok = 0;
             if (ok) {
-                memcpy(prog_reason, r, n);
-                prog_reason[n] = 0;
+                memcpy(reason_out, r, n);
+                reason_out[n] = 0;
             }
         }
     }
@@ -629,7 +765,35 @@ int main(int argc, char **argv)
             }
             script_prog_index = (int)v;
         }
-        load_programs(helper);
+        load_list(helper, "--list-programs", "programs",
+                  prog_entries, &prog_count, &prog_skipped,
+                  &prog_state, prog_reason);
+    }
+    const char *edesk = getenv("RT_DESKTOP_ICONS");
+    if (edesk) {
+        if (strcmp(edesk, "1") != 0) {
+            fprintf(stderr, "RT_DESKTOP_ICONS %s not 1\n", edesk);
+            return 1;
+        }
+        if (!helper || !*helper) {
+            fprintf(stderr, "RT_DESKTOP_ICONS=1 but "
+                            "RT_MENU_LAUNCH_HELPER unset; refusing\n");
+            return 1;
+        }
+        desk_mode = 1;
+        const char *eidx = getenv("RT_DESKTOP_ICON_INDEX");
+        if (eidx) {
+            char *end = NULL;
+            long v = strtol(eidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_DESKTOP_ICON_INDEX %s bad\n", eidx);
+                return 1;
+            }
+            script_desk_index = (int)v;
+        }
+        load_list(helper, "--list-desktop", "desktop",
+                  desk_entries, &desk_count, &desk_skipped,
+                  &desk_state, desk_reason);
     }
 
     pthread_t th;
@@ -642,6 +806,7 @@ int main(int argc, char **argv)
     long presented = 0, torn = 0, retries = 0, coalesced = 0;
     long menu_px = -1, menu_diff_px = -1, restored_diff_px = -1;
     long submenu_px = -1, submenu_diff_px = -1, entry_text_px = -1;
+    long icon_px = -1, icon_diff_px = -1, icon_text_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -690,6 +855,27 @@ int main(int argc, char **argv)
                         j < SUB_Y + SUB_HEADER + SUB_ROWS * SUB_ROW_H &&
                         front[j * W + i] == 0xd8e6c0)
                         entry_text_px++;
+                }
+        }
+        if (desk_mode && icon_px < 0 && !gen_menu[gen] &&
+            !gen_submenu[gen]) {
+            /* icon tiles/labels (or REFUSED panel) distinct
+             * from the same seq with icons suppressed; empty
+             * discovery must diff exactly 0 */
+            static unsigned noicon[W * H];
+            desk_suppress = 1;
+            compose(noicon, gen, 0, 0);
+            desk_suppress = 0;
+            icon_px = icon_diff_px = icon_text_px = 0;
+            for (int j = 0; j < H - 40; j++)
+                for (int i = 0; i < W; i++) {
+                    if (front[j * W + i] != noicon[j * W + i]) {
+                        icon_diff_px++;
+                        if (front[j * W + i])
+                            icon_px++;
+                        if (front[j * W + i] == 0xd8e6c0)
+                            icon_text_px++;
+                    }
                 }
         }
         if (gen_menu[gen] && menu_px < 0) {
@@ -767,18 +953,46 @@ int main(int argc, char **argv)
                prog_rendered(), prog_clipped(), submenu_opens,
                submenu_px, submenu_diff_px, entry_text_px,
                intent_prog >= 0 ? prog_entries[intent_prog] : "none");
+    if (desk_mode)
+        printf("desktop state=%s count=%d skipped=%d reason=%s "
+               "index=%d rendered=%d clipped=%d icon_px=%ld "
+               "icon_diff_px=%ld icon_text_px=%ld selected='%s'\n",
+               desk_state ? "refused" : "listed", desk_count,
+               desk_skipped, desk_state ? desk_reason : "none",
+               script_desk_index, desk_rendered(), desk_clipped(),
+               icon_px, icon_diff_px, icon_text_px,
+               intent_desk >= 0 ? desk_entries[intent_desk] : "none");
     int menu_ok;
-    if (prog_mode) {
-        int want_intent = prog_state == 0 && prog_count > 0 &&
-                          script_prog_index < prog_count;
+    if (prog_mode || desk_mode) {
+        int want_prog = prog_mode && prog_state == 0 &&
+                        prog_count > 0 &&
+                        script_prog_index < prog_count;
+        int want_desk = desk_mode && desk_state == 0 &&
+                        desk_count > 0 &&
+                        script_desk_index < desk_rendered();
         menu_ok = opens == 4 && closes == 4 && oob_rejected == 1 &&
                   menu_px > 100000 && menu_diff_px > 50000 &&
                   restored_diff_px == 0 && !atomic_load(&menu_open) &&
-                  !atomic_load(&submenu_open) && submenu_opens == 1 &&
-                  submenu_px > 50000 && submenu_diff_px > 50000 &&
-                  entry_text_px > 0 && intent_item == -1 &&
-                  intent_count == (want_intent ? 1 : 0) &&
-                  intent_prog == (want_intent ? script_prog_index : -1);
+                  !atomic_load(&submenu_open) && intent_item == -1 &&
+                  intent_count == (want_prog ? 1 : 0) +
+                                      (want_desk ? 1 : 0) &&
+                  intent_prog == (want_prog ? script_prog_index : -1) &&
+                  intent_desk == (want_desk ? script_desk_index : -1);
+        if (prog_mode)
+            menu_ok = menu_ok && submenu_opens == 1 &&
+                      submenu_px > 50000 && submenu_diff_px > 50000 &&
+                      entry_text_px > 0;
+        if (desk_mode) {
+            if (desk_state != 0)
+                menu_ok = menu_ok && icon_diff_px > 0 &&
+                          icon_text_px > 0;
+            else if (desk_count == 0)
+                menu_ok = menu_ok && icon_diff_px == 0 &&
+                          icon_text_px == 0;
+            else
+                menu_ok = menu_ok && icon_px > 0 &&
+                          icon_diff_px > 0 && icon_text_px > 0;
+        }
     } else {
         menu_ok = opens == 4 && closes == 4 &&
                   intent_item == script_item &&
@@ -793,6 +1007,8 @@ int main(int argc, char **argv)
      * Label comes from the constant table, no quoting hazard.
      * Unset helper = intent-only, exactly the previous behavior. */
     int launch_ok = 1;
+    /* fork/exec argv launch of one discovered entry: the name
+     * is one exact argument, never shell-quoted or evaluated. */
     if (prog_mode && intent_prog < 0) {
         /* Empty/refused/out-of-range: rendered honest state,
          * helper launch never called, nothing spawned. */
@@ -807,8 +1023,6 @@ int main(int argc, char **argv)
                    "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
             launch_ok = 0;
         } else {
-            /* fork/exec argv: discovered name is one exact
-             * argument, never shell-quoted or evaluated. */
             pid_t pid = fork();
             int status = 0, helper_rc = -1;
             if (pid == 0) {
@@ -823,9 +1037,40 @@ int main(int argc, char **argv)
             printf("menu-launch helper_rc=%d expect_rc=%d "
                    "program='%s'\n",
                    helper_rc, expect, prog_entries[intent_prog]);
-            launch_ok = helper_rc == expect;
+            launch_ok = launch_ok && helper_rc == expect;
         }
-    } else if (helper && *helper) {
+    }
+    if (desk_mode && intent_desk < 0) {
+        printf("menu-launch desktop_launch_skipped reason=%s "
+               "spawned=0\n",
+               desk_state ? "desktop-refused"
+                          : (desk_count == 0 ? "desktop-empty"
+                                             : "index-out-of-range"));
+    } else if (desk_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--desktop-item",
+                      desk_entries[intent_desk], (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "desktop='%s'\n",
+                   helper_rc, expect, desk_entries[intent_desk]);
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
+    if (!prog_mode && !desk_mode && helper && *helper) {
         const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
         if (!eexpect || intent_item < 0) {
             printf("menu-launch helper set but %s; refusing to guess\n",
@@ -842,7 +1087,7 @@ int main(int argc, char **argv)
             int expect = atoi(eexpect);
             printf("menu-launch helper_rc=%d expect_rc=%d item=%s\n",
                    helper_rc, expect, item_label[intent_item]);
-            launch_ok = helper_rc == expect;
+            launch_ok = launch_ok && helper_rc == expect;
         }
     }
     int ok = torn == 0 && presented > 0 && last_gen == NFRAMES && menu_ok &&

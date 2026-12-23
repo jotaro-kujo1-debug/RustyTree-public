@@ -964,5 +964,226 @@ echo "$out"
 [ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
 ok $? "RT_MENU_PROGRAMS=1 without helper refuses rc=1"
 
+# 58+ Desktop discovery: profile Desktop folders (per-user
+# Users\<user>\Desktop merged over Users\Public\Desktop,
+# flat .lnk only) discovered, rendered as left-column icons
+# by the presenter, clicked icon launches through the same
+# fenced .lnk path, no menu-apps.conf consulted.
+start_seat "rt-settings.exe"
+UD="$ROOT/Users/mikal/Desktop"
+PDESK="$ROOT/Users/Public/Desktop"
+mkdir -p "$UD/SubFolder" "$PDESK"
+write_lnk "$UD/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/desk-user "two words"' 'C:\Users' 7
+write_lnk "$PDESK/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/desk-public' __NONE__ 1
+write_lnk "$PDESK/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/desk-zebra' __NONE__ 1
+write_lnk "$UD/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/desk-alpha' __NONE__ 1
+write_lnk "$UD/SubFolder/Inner.lnk" 'C:\Windows\System32\rt-settings.exe' '/inner' __NONE__ 1
+echo not-a-shortcut > "$PDESK/notes.txt"
+ln -s "$TMP/outside.lnk" "$PDESK/Escape.lnk"
+write_lnk "$PDESK/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$PDESK/Back\\Slash.lnk" 'C:\Windows\System32\rt-settings.exe' '/backslash' __NONE__ 1
+write_lnk "$PDESK/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+
+# 58 merged flat list exact: per-user Shared shadows Public,
+# notes.txt ignored, subfolder + symlink + control +
+# backslash + 170-byte names excluded skipped=5 exact
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-desktop 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "Alpha
+Shared
+Zebra
+menu-launch status=desktop-listed count=3 skipped=5 spawned=0" ]
+ok $? "list-desktop merged flat exact count=3 skipped=5 (shadow/subfolder/non-lnk/symlink/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-desktop spawned nothing (no marker)"
+
+# 59 discovered Shared launches the per-user shortcut (not
+# Public /desk-public): args/Start-in/Run from its .lnk,
+# CLI appends, exit 7 reaped, no conf consulted (prog()
+# points RT_MENU_APPS at a missing file)
+prog --desktop-item Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched desktop='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "desktop-item Shared launched per-user shortcut profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/desk-user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "desktop-item Shared child exact: cwd=Start-in RT_SHOW=minimized argv user+CLI (marker)"
+
+# 60 case + .lnk suffix normalize to the same per-user entry
+prog --desktop-item 'SHARED.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched desktop='Shared'" \
+  && grep -q '^argv1=/desk-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "desktop-item SHARED.lnk normalized, per-user shadow launched (marker)"
+
+# 61 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder excluded
+prog --desktop-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-desktop-item desktop='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown desktop item unknown-desktop-item rc=2 no spawn"
+prog --desktop-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-desktop-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator desktop name bad-desktop-name bad-component rc=2 no spawn"
+prog --desktop-item '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-desktop-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot desktop name bad-desktop-name escapes-root rc=2 no spawn"
+prog --desktop-item 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-desktop-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive desktop name bad-desktop-name absolute rc=2 no spawn"
+prog --desktop-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-desktop-item desktop='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk desktop item unknown-desktop-item rc=2 no spawn (never followed)"
+prog --desktop-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-desktop-item desktop='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .lnk desktop item unknown-desktop-item rc=2 no spawn (flat, not descended)"
+
+# 62 bad profile user / no create root refuse whole
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-desktop 2>&1); rc=$?
+echo "$out"
+out2=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-desktop 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=desktop-refused reason=bad-profile-user' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=desktop-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER / no root desktop-refused rc=2"
+
+# 63 entry cap exact: 4 candidates + 257 = 261 > 256 refuses
+# whole, no entries printed, never silent truncation
+i=1; while [ $i -le 257 ]; do : > "$PDESK/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-desktop 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=desktop-refused reason=too-many-entries limit=256 discovered=261 skipped=5 spawned=0" ]
+ok $? "desktop cap desktop-refused too-many-entries discovered=261 no entries rc=2"
+rm -f "$PDESK"/Cap*.lnk
+
+# 64+ desktop icons in the presenter: dwm_top queries the
+# real --list-desktop discovery, renders icon tiles in a
+# left column on the black desktop (pixel-checked, torn=0),
+# scripted click on a rendered tile launches that exact
+# entry via --desktop-item -> fenced .lnk path.
+deskleg() { # $1 scripted rendered-icon index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${DESK_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${DESK_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'desktop|menu-launch|presenter|PASS|FAIL'
+}
+
+# 64 rendered Shared icon (index 1) launches per-user exact
+deskleg 1
+[ $rc = 0 ] && echo "$out" | grep -q "desktop state=listed count=3 skipped=5 .*index=1 rendered=3 clipped=0 icon_px=[1-9][0-9]* icon_diff_px=[1-9][0-9]* icon_text_px=[1-9][0-9]* selected='Shared'" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "desktop icons rendered count=3, Shared tile launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/desk-user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "desktop Shared icon child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 65 empty discovery renders no icons, spawns nothing
+DESK_ROOT="$TMP/empty-root" deskleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "desktop state=listed count=0 .*rendered=0 .*icon_diff_px=0 icon_text_px=0 selected='none'" \
+  && echo "$out" | grep -q 'desktop_launch_skipped reason=desktop-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "desktop empty discovery bare desktop, launch_skipped, no spawn"
+
+# 66 refused discovery renders REFUSED + reason, spawns nothing
+DESK_USER='a/b' deskleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "desktop state=refused count=0 .*reason=bad-profile-user .*icon_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'desktop_launch_skipped reason=desktop-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "desktop refused discovery rendered bad-profile-user, no spawn"
+
+# 67 scripted index past the rendered icons selects/spawns nothing
+deskleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "desktop state=listed count=3 .*index=99 rendered=3 .*selected='none'" \
+  && echo "$out" | grep -q 'desktop_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "desktop index 99 out-of-range rendered icons, no spawn"
+
+# 68 long label clips on the tile (counted) but launches whole
+write_lnk "$PDESK/A Very Long Desktop Name.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/desk-long' __NONE__ 1
+deskleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=4 .*rendered=4 clipped=1 .*selected='A Very Long Desktop Name'" \
+  && grep -q '^argv1=/desk-long$' "$MARKER"
+ok $? "desktop long label clipped=1 rendered, full name launched (marker)"
+rm -f "$PDESK/A Very Long Desktop Name.lnk"
+
+# 69 quote/dollar name is one inert argv, never shell-evaluated
+write_lnk "$PDESK/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/desk-quoted' __NONE__ 1
+deskleg 1
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/desk-quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "desktop quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$PDESK/O'Brien \$(touch pwn).lnk"
+
+# 70 malformed discovery output renders REFUSED, spawns nothing
+out=$(RT_DESKTOP_ICONS=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'desktop|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "desktop state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'desktop_launch_skipped reason=desktop-refused spawned=0'
+ok $? "desktop malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 71 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$PDESK/Cap$i.lnk"; i=$((i+1)); done
+deskleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "desktop state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'desktop_launch_skipped reason=desktop-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "desktop too-many-entries rendered REFUSED, no spawn"
+rm -f "$PDESK"/Cap*.lnk
+
+# 72 desktop mode without helper refuses to guess a list
+out=$(RT_DESKTOP_ICONS=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_DESKTOP_ICONS=1 without helper refuses rc=1"
+
+# 73 regressions after desktop legs: LOG OFF intent-only,
+# Programs discovery list unchanged exact
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after desktop legs (no marker)"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-programs 2>&1); rc=$?
+[ $rc = 0 ] && [ "$out" = "accessories/notepad
+Alpha
+Both
+DataApp
+Shared
+Zebra
+menu-launch status=programs-listed count=6 skipped=5 spawned=0" ]
+ok $? "list-programs unchanged after desktop legs count=6 skipped=5 (regression)"
+stop_seat
+
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"
 [ $FAIL = 0 ]
