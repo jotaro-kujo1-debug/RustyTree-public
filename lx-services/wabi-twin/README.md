@@ -73,3 +73,11 @@ Membrane only. Not Wabi source/binaries, not whole Twin, not
 Win16/32 run, no genuine Microsoft DLL call, not PC proof,
 no driver ready, not fully built. Next: NK/win32k real answers
 behind user/kernel/gdi thunk records, genuine upper DLL call.
+
+Wabi ELF binaries are NOT in this public repo. Provide your own
+if you find them: https://archive.org/details/Wabi_2.0_for_Solaris_2_Sunsoft_1995
+(WABI_2_0.ISO, Wabi 2.0 Solaris 2) and
+https://archive.org/details/solaris_1.0_desktop_sparc_x86
+(contains Wabi 2.1). ELF pieces inside: SUNWwabi bin/wabiprog
+(main, SPARC+x86 ELF32) and bin/emuprog (translator).
+Commercial license, reference only.
