@@ -29,7 +29,8 @@
  *  - Delayed close: not implemented; KCBs clean up immediately
  *    at refcount 0 (DelayedCloseIndex stays at the not-queued
  *    sentinel), so no negative-cache retention across opens.
- *  - SeSinglePrivilegeCheck: FALSE (no privilege held here).
+ *  - SeSinglePrivilegeCheck: KernelMode TRUE (donor), UserMode
+ *    FALSE (no token here, no fake grant).
  * Donor local/read-only, never committed. Membrane only: not PC
  * proof, not NK guest proof. */
 #include "cmp.h"
@@ -482,8 +483,12 @@ HANDLE PsGetCurrentProcessId(VOID) {
     return (HANDLE)(ULONG_PTR)GetCurrentProcessId();
 }
 BOOLEAN SeSinglePrivilegeCheck(LUID privilege, KPROCESSOR_MODE mode) {
-    (void)privilege; (void)mode;
-    return FALSE;
+    /* Donor semantics: a KernelMode caller holds the
+     * privilege (NtUnloadKey's BACKUP_RESTORE open and
+     * CmLoadKey's restore check rely on it); UserMode has
+     * no token in this membrane, so never granted. */
+    (void)privilege;
+    return mode == KernelMode ? TRUE : FALSE;
 }
 static NTSTATUS rt_RtlAppendUnicodeStringToString(
     PUNICODE_STRING dst, PUNICODE_STRING src) {

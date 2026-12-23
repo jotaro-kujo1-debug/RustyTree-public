@@ -268,16 +268,26 @@ ULONG_PTR rt_loud(void) { ExitProcess(6); return 0; }
  * to the loud exit. */
 #define LOUD(n) __asm__(".globl " #n "\n" #n ": jmp rt_loud\n");
 LOUD(CmpAddToDelayedClose)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpAddToHiveFileList)
+#endif
 LOUD(CmpAllocateKeyControlBlock)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpCmdHiveClose)
+#endif
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpCmdHiveOpen)
+#endif
 LOUD(CmpCopyKeyPartial)
 LOUD(CmpDelayDerefKeyControlBlock)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpDestroyHive)
+#endif
 LOUD(CmpDestroyTemporaryHive)
 LOUD(CmpDoQueueLateUnloadWorker)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpDropFileObjectForHive)
+#endif
 #ifndef RT_CM_VALUE_REAL
 /* Value set/query lane defines RT_CM_VALUE_REAL and links the
  * own WIN64-branch CmpFindValueByNameFromCache in
@@ -290,15 +300,23 @@ LOUD(CmpFlushNotify)
 #endif
 LOUD(CmpForceForceFlush)
 LOUD(CmpFreeKeyControlBlock)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpGetHiveName)
+#endif
 LOUD(CmpHoldLazyFlush)
 LOUD(CmpInitializeDelayedCloseTable)
 LOUD(CmpKCBLockForceAcquireAllowed)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpLinkHiveToMaster)
+#endif
 LOUD(CmpOverwriteHive)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpRemoveFromHiveFileList)
+#endif
 LOUD(CmpRunDownDelayDerefKCBEngine)
+#ifndef RT_CM_LOAD_REAL
 LOUD(CmpSetGlobalQuotaAllowed)
+#endif
 LOUD(CmpShiftHiveFreeBins)
 LOUD(CmpSwitchStorageAndRebuildMappings)
 LOUD(CmpTraceRoutine)
@@ -318,8 +336,12 @@ LOUD(MmUnsecureVirtualMemory)
 #ifndef RT_CM_SECURITY_REAL
 LOUD(ObAssignObjectSecurityDescriptor)
 #endif
+#ifndef RT_CM_LOAD_REAL
 LOUD(ObOpenObjectByName)
+#endif
+#ifndef RT_CM_LOAD_REAL
 LOUD(ObReferenceObjectByHandle)
+#endif
 #ifndef RT_CM_NOTIFY_REAL
 LOUD(ObReferenceObjectSafe)
 #endif
@@ -331,7 +353,9 @@ LOUD(SeAccessCheck)
 #ifndef RT_CM_NOTIFY_REAL
 LOUD(SeCaptureSubjectContext)
 #endif
+#ifndef RT_CM_LOAD_REAL
 LOUD(SeCreateClientSecurity)
+#endif
 #ifndef RT_CM_SECURITY_REAL
 LOUD(SeLockSubjectContext)
 #endif
@@ -344,7 +368,9 @@ LOUD(SeReleaseSubjectContext)
 #ifndef RT_CM_SECURITY_REAL
 LOUD(SeSetSecurityDescriptorInfo)
 #endif
+#ifndef RT_CM_LOAD_REAL
 LOUD(SeTokenType)
+#endif
 #ifndef RT_CM_SECURITY_REAL
 LOUD(SeUnlockSubjectContext)
 #endif
@@ -390,7 +416,9 @@ PVOID __imp_RtlCreateAcl = (PVOID)rt_loud;
 PVOID __imp_RtlCreateSecurityDescriptor = (PVOID)rt_loud;
 #endif
 PVOID __imp_RtlEqualUnicodeString = (PVOID)rt_loud;
+#ifndef RT_CM_LOAD_REAL
 PVOID __imp_RtlFreeUnicodeString = (PVOID)rt_loud;
+#endif
 #ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlGetAce = (PVOID)rt_loud;
 #endif
@@ -409,7 +437,9 @@ PVOID __imp_RtlSetDaclSecurityDescriptor = (PVOID)rt_loud;
 #ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlSubAuthoritySid = (PVOID)rt_loud;
 #endif
+#ifndef RT_CM_LOAD_REAL
 PVOID __imp_ZwClose = (PVOID)rt_loud;
+#endif
 
 /* Zeroed data referenced by unreached TU-mates. */
 LIST_ENTRY CmpHiveListHead;

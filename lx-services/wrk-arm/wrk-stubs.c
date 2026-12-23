@@ -31,7 +31,10 @@ ULONG rt_lazy_flush_calls;
 VOID CmpLazyFlush(VOID){ rt_lazy_flush_calls++; }
 STUB0(CmCheckRegistry)
 STUB0(CmpDereferenceHiveView)
-STUB0(CmpDereferenceHiveViewWithLock) STUB0(CmpDestroyHiveViewList)
+STUB0(CmpDereferenceHiveViewWithLock)
+#ifndef RT_CM_LOAD_REAL
+STUB0(CmpDestroyHiveViewList)
+#endif
 STUB0(CmpDoFileSetSize) STUB0(CmpFileWriteThroughCache)
 STUB0(CmpFreeCmView) STUB0(CmpLogError) STUB0(CmpMapCmView)
 STUB0(CmpMapThisBin) STUB0(CmpPinCmView) STUB0(CmpPrefetchHiveFile)

@@ -69,7 +69,7 @@ lld-link /map:"$OUT/cm-notify-test.map" /subsystem:console /entry:main /out:"$OU
   "$OUT/cm-enum-delete-shims-value.o" \
   "$OUT/cm-create-shims-freekey.o" \
   "$OUT/cm-parse-key-shims-callback.o" "$OUT/wrk-stubs.o" \
-  $CM $HIVE /libpath:/usr/x86_64-w64-mingw32/lib libkernel32.a
+  $CM $HIVE /libpath:${MINGW_LIB:-/usr/x86_64-w64-mingw32/lib} libkernel32.a
 ls -la "$OUT/cm-notify-test.exe"
 echo "cm-notify closure: LINKED (0 undefined)"
 if [ "${1:-}" = "--no-run" ]; then exit 0; fi
