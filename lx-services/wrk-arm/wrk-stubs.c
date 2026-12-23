@@ -61,3 +61,19 @@ PVOID __imp_DbgPrintEx=(PVOID)my_DbgPrintEx;
 PVOID __imp_ZwFlushBuffersFile=(PVOID)my_ZwStub;
 PVOID __imp_ZwQueryInformationFile=(PVOID)my_ZwStub;
 PVOID __imp_ZwQueryVolumeInformationFile=(PVOID)my_ZwStub;
+/* RTL unicode helpers cmname/cmindex/cmvalue reference: real ASCII
+ * upcase + compare (registry names here are ASCII; non-ASCII passes
+ * through unchanged, compare stays exact for those code units). */
+typedef unsigned short WCHAR_; typedef long LONG_;
+static WCHAR_ my_RtlUpcaseUnicodeChar(WCHAR_ c){
+    if(c>='a'&&c<='z') return (WCHAR_)(c-'a'+'A'); return c;}
+typedef struct { unsigned short Length; unsigned short MaximumLength;
+                 WCHAR_ *Buffer; } USTR_;
+static LONG_ my_RtlCompareUnicodeString(USTR_ *a, USTR_ *b, BOOLEAN ci){
+    ULONG i, na=a->Length/2, nb=b->Length/2, n=na<nb?na:nb;
+    for(i=0;i<n;i++){ WCHAR_ ca=a->Buffer[i], cb=b->Buffer[i];
+        if(ci){ ca=my_RtlUpcaseUnicodeChar(ca); cb=my_RtlUpcaseUnicodeChar(cb); }
+        if(ca!=cb) return (LONG_)ca-(LONG_)cb; }
+    if(na==nb) return 0; return na<nb?-1:1;}
+PVOID __imp_RtlUpcaseUnicodeChar=(PVOID)my_RtlUpcaseUnicodeChar;
+PVOID __imp_RtlCompareUnicodeString=(PVOID)my_RtlCompareUnicodeString;
