@@ -7,8 +7,10 @@
 # loads a driver, or commits binaries: staging is /tmp only.
 #
 # Members: rt_lxcore.inf/.sys/.cat, rt_testsign.cer (public
-# DER cert only, private key NEVER packaged), install.ps1,
-# verify.ps1, rollback.ps1, MANIFEST.txt (SHA-256 per file).
+# DER cert only, private key NEVER packaged), rt_lxprobe.exe
+# (gate step (4) device/IOCTL/ring probe, container-built,
+# never run in a guest), install.ps1, verify.ps1,
+# rollback.ps1, MANIFEST.txt (SHA-256 per file).
 # Fail closed: any missing input, missing osslsigncode, or
 # catalog verify failure aborts before MANIFEST is written.
 import hashlib
@@ -19,8 +21,8 @@ import sys
 
 STAGE = "/tmp/rt_lxcore-pkg"
 MEMBERS = ["rt_lxcore.inf", "rt_lxcore.sys", "rt_lxcore.cat",
-           "rt_testsign.cer", "install.ps1", "verify.ps1",
-           "rollback.ps1"]
+           "rt_testsign.cer", "rt_lxprobe.exe", "install.ps1",
+           "verify.ps1", "rollback.ps1"]
 
 
 def fail(msg):
@@ -43,6 +45,7 @@ def main(argv):
         "rt_lxcore.inf": os.path.join(here, "rt_lxcore.inf"),
         "rt_lxcore.sys": "/tmp/rt_lxcore.sys",
         "rt_lxcore.cat": "/tmp/rt_lxcore.cat",
+        "rt_lxprobe.exe": "/tmp/rt_lxprobe.exe",
         "install.ps1": os.path.join(here, "install.ps1"),
         "verify.ps1": os.path.join(here, "verify.ps1"),
         "rollback.ps1": os.path.join(here, "rollback.ps1"),

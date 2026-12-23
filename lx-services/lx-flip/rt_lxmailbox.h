@@ -8,6 +8,8 @@
 
 #include <stdint.h>
 
+#define RT_LX_FN_QUERY_INSTANCE   0x802u
+#define RT_LX_FN_DISPATCH         0x803u
 #define RT_LX_FN_REGISTER_AGENT   0x805u
 #define RT_LX_FN_GET_PENDING      0x806u
 #define RT_LX_FN_COMPLETE_PENDING 0x807u

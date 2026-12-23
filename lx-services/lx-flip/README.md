@@ -45,7 +45,8 @@ nothing here cuts that down.
   guest semantics at both ends are still labelled stubs with
   minimal in-memory state, transport round-trip is real.
 - `rt_lxmailbox.h` — mailbox wire shape shared verbatim by
-  driver skeleton and agent exe: function codes 0x805 register /
+  driver skeleton, agent exe, and probe exe: function codes
+  0x802 query-instance / 0x803 dispatch / 0x805 register /
   0x806 get-pending / 0x807 complete / 0x808 unregister,
   rt_dispatch_req/resp payload 512.
 - `rt_lxagent.{h,c}` — guest agent exe, real guest-side speaker
@@ -63,6 +64,23 @@ nothing here cuts that down.
 - `test_lxagent.c` — membrane harness: identical agent core vs
   labelled in-process mailbox stub (queue + captured responses,
   build/spawn stub providers). NOT driver, NOT guest.
+- `rt_lxprobe.{h,c}` — guest probe exe for gate step (4), so
+  verify can prove more than PnP state: opens `\\.\lxcore`, one
+  bounded attempt each (no retries; wait bound is the driver's
+  ring poll caps) at IOCTL query-instance 0x802 then dispatch
+  0x803 carrying number 0x802 (same seat-ping through the
+  generic dispatch path), METHOD_BUFFERED req/resp, dispatch
+  status in resp.status. Exact RT_LXPROBE_* lines distinguish
+  open fail (gle), IOCTL fail (gle / short bytes), ring/host
+  timeout status, other fail-closed status (e.g.
+  NOT_IMPLEMENTED while BAR2 unmapped), malformed out_len, and
+  real reply; exit codes 0 ok / 2 open / 3 ioctl / 4 ring
+  timeout / 5 fail-closed / 6 malformed / 7 bad args. Portable
+  core over injected open/IOCTL/close providers, rt_lxagent
+  pattern; Windows main CreateFileA/DeviceIoControl.
+  `test_lxprobe.c` harness vs labelled in-process stub: 9
+  checks. Probe built + harness in container only, never run
+  in a guest.
 - `rt_lxbar.{h,c}` — portable BAR selection from a PnP translated
   resource list. QEMU ivshmem facts: BAR0 256-byte registers,
   BAR1 MSI-X (doorbell only), BAR2 shared memory. Candidate =
@@ -159,13 +177,16 @@ container (/tmp only, check_cat 34/34, osslsigncode catalog
 verify ok, never loaded). Staging for step (3) — DONE in
 container: `stage_pkg.py` (wired into build.sh) assembles
 `/tmp/rt_lxcore-pkg` (INF/SYS/CAT, public-only DER
-`rt_testsign.cer`, `install.ps1`/`verify.ps1`/`rollback.ps1`,
-`MANIFEST.txt` SHA-256 per member; catalog osslsigncode-
-verified before staging, private key never packaged) and
-`check_pkg.py` asserts exact member set, manifest hashes,
-no private-key material, packaged cert == catalog embedded
-cert, staged payloads byte-identical to build outputs,
-script fail-closed markers, tamper detection: 59/59 PASS.
+`rt_testsign.cer`, `rt_lxprobe.exe`, `install.ps1`/
+`verify.ps1`/`rollback.ps1`, `MANIFEST.txt` SHA-256 per
+member; catalog osslsigncode-verified before staging, private
+key never packaged) and `check_pkg.py` asserts exact member
+set, manifest hashes, no private-key material, packaged cert
+== catalog embedded cert, staged payloads byte-identical to
+build outputs, script fail-closed markers, tamper detection:
+64/64 PASS. verify.ps1 step 6 runs the packaged probe and
+fails unless it prints RT_LXPROBE_OK with exit 0, reporting
+its exact lines/exit either way.
 Guest scripts are written, not run (no pwsh in container;
 `check_ps1.py` static lex/balance 21/21 PASS incl. mutation
 self-tests, not a PowerShell parse; guest run is the proof).
@@ -190,23 +211,29 @@ get/complete/unregister x4, 0x900 build 26300, 0x901 pid 7000,
 codes 3/4/5/6, bounded idle) + BAR selection 17 checks PASS
 (doorbell/plain shapes pick BAR2, exact/under ring size, regs
 only, ambiguous two-large, ro/wo/unaligned/zero excluded,
-MemoryLarge 40/48/64 decode, null/empty invalid), mingw
+MemoryLarge 40/48/64 decode, null/empty invalid) + probe
+harness 9 checks PASS (real reply query+dispatch, open gle=2,
+ioctl gle=87, short bytes, ring timeout, fail-closed
+NOT_IMPLEMENTED at dispatch, malformed out_len, bad args;
+exit codes 0/2/3/4/5/6/7 vs labelled stub transport), mingw
 driver+core+ring+bar object compile ok (-Werror clean), mingw
 link rt_lxcore.sys to /tmp ok + check_sys 45/45 PASS (PE32+
 x86-64, native subsystem, entry DriverEntry RVA 0x1b50,
 imports 19: ntoskrnl.exe 18 + HAL.dll 1, no exports, unsigned),
-mingw agent exe PE32+ compile ok (/tmp only).
+mingw agent + probe exe PE32+ compile ok (/tmp only, probe
+staged into package, neither run in a guest).
 INF checker 43/43 PASS (container text validation only).
 Catalog: make_cat + check_cat 34/34 PASS, osslsigncode verify
 catalog + verify -catalog .sys ok (test cert/catalog /tmp
 only, ephemeral, never committed).
-Package staging: stage_pkg + check_pkg 59/59 PASS
-(/tmp/rt_lxcore-pkg, 7 members + MANIFEST.txt; install/
-verify/rollback ps1 written, not run anywhere).
+Package staging: stage_pkg + check_pkg 64/64 PASS
+(/tmp/rt_lxcore-pkg, 8 members + MANIFEST.txt incl.
+rt_lxprobe.exe; install/verify/rollback ps1 written, not run
+anywhere, verify probe step not run anywhere).
 Did not run: driver load (never, anywhere), PnP start in a guest,
 actual ivshmem BAR mapping, TESTSIGNING guest trust/install,
-pico provider registration, agent exe in any guest, guest/PC
-anything. Window input recorded only, no injection claimed.
+pico provider registration, agent or probe exe in any guest,
+guest/PC anything. Window input recorded only, no injection claimed.
 Sources: QEMU ivshmem-spec (BAR0 regs/BAR1 MSI-X/BAR2 shared,
 1af4:1110); Microsoft Learn INF AddService directive (flag 2 =
 function driver, exactly one associated service, ServiceType/

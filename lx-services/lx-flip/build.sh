@@ -1,8 +1,8 @@
 #!/bin/sh
-# lx-flip membrane build: Linux test runs + mingw driver/agent
-# cross-compile. Driver links to /tmp/rt_lxcore.sys, agent exe to
-# /tmp only; neither loaded/run in a guest, binaries never
-# committed. PC proof = Mikal go-ahead.
+# lx-flip membrane build: Linux test runs + mingw driver/agent/
+# probe cross-compile. Driver links to /tmp/rt_lxcore.sys, agent
+# and probe exes to /tmp only; none loaded/run in a guest,
+# binaries never committed. PC proof = Mikal go-ahead.
 set -eu
 cd "$(dirname "$0")"
 CC=${CC:-gcc}
@@ -16,6 +16,9 @@ MINGW=${MINGW:-x86_64-w64-mingw32-gcc}
 "$CC" -std=c11 -Wall -Wextra -Werror -O2 \
     -o /tmp/test_lxbar test_lxbar.c rt_lxbar.c rt_lxflip.c rt_lxring.c
 /tmp/test_lxbar
+"$CC" -std=c11 -Wall -Wextra -Werror -O2 \
+    -o /tmp/test_lxprobe test_lxprobe.c rt_lxprobe.c rt_lxflip.c
+/tmp/test_lxprobe
 python3 check_inf.py
 python3 check_ps1.py
 if command -v "$MINGW" >/dev/null 2>&1; then
@@ -43,6 +46,13 @@ if command -v "$MINGW" >/dev/null 2>&1; then
         -lntoskrnl -lhal -lgcc
     python3 check_sys.py /tmp/rt_lxcore.sys
     echo "mingw rt_lxcore.sys link ok (/tmp only, unsigned, not loaded)"
+    # Guest probe exe for gate step (4): opens \\.\lxcore, issues
+    # query-instance/dispatch IOCTLs, exact RT_LXPROBE_* lines and
+    # exit codes. Compiled before staging so stage_pkg can package
+    # it. /tmp only, never run in a guest, never committed.
+    "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 \
+        -o /tmp/rt_lxprobe.exe rt_lxprobe.c rt_lxflip.c
+    echo "mingw guest probe exe compile ok (/tmp only, not run/committed)"
     # Test-signed catalog over INF+SYS (gate step 2): own-code
     # MakeCat equivalent + ephemeral test cert + osslsigncode
     # signing, all /tmp only, never committed, driver never

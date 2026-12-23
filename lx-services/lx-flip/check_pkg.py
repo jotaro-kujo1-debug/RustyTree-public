@@ -18,8 +18,8 @@ import check_cat  # parse() DER walker, main() guarded
 
 STAGE = "/tmp/rt_lxcore-pkg"
 MEMBERS = ["rt_lxcore.inf", "rt_lxcore.sys", "rt_lxcore.cat",
-           "rt_testsign.cer", "install.ps1", "verify.ps1",
-           "rollback.ps1"]
+           "rt_testsign.cer", "rt_lxprobe.exe", "install.ps1",
+           "verify.ps1", "rollback.ps1"]
 CHECKS = []
 
 
@@ -119,6 +119,9 @@ def main():
           == open("/tmp/rt_lxcore.sys", "rb").read())
     check("staged cat == /tmp build cat",
           cat == open("/tmp/rt_lxcore.cat", "rb").read())
+    check("staged probe exe == /tmp build probe exe",
+          open(os.path.join(STAGE, "rt_lxprobe.exe"), "rb").read()
+          == open("/tmp/rt_lxprobe.exe", "rb").read())
     # Guest scripts: required fail-closed checks + markers.
     scripts = {n: open(os.path.join(STAGE, n)).read()
                for n in ("install.ps1", "verify.ps1",
@@ -137,7 +140,9 @@ def main():
             "pnputil.exe /enum-drivers", "VEN_1AF4&DEV_1110",
             "Get-PnpDevice", "Get-Service -Name 'rt_lxcore'",
             "CreateFileW", "\\\\.\\lxcore",
-            "RT_LXCORE_DEVICE_OPEN_OK", "RT_LXCORE_VERIFY_FAIL",
+            "RT_LXCORE_DEVICE_OPEN_OK", "rt_lxprobe.exe",
+            "RT_LXPROBE_OK", "RT_LXCORE_PROBE_EXIT",
+            "RT_LXCORE_VERIFY_FAIL",
             "RT_LXCORE_VERIFY_OK"],
         "rollback.ps1": [
             "WindowsBuiltInRole]::Administrator",

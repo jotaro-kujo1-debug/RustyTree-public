@@ -4,8 +4,11 @@
 # Fail closed: collects every failure, prints
 # RT_LXCORE_VERIFY_FAIL lines, exits nonzero if any check
 # fails. RT_LXCORE_VERIFY_OK only when all checks pass.
-# Device-open test only: the ring round-trip itself is the
-# guest agent exe's job, not this script's.
+# Device-open test plus rt_lxprobe.exe (same package dir):
+# probe opens \\.\lxcore and issues query-instance/dispatch
+# IOCTLs, so its RT_LXPROBE_* lines + exit code distinguish
+# open fail / IOCTL fail / ring timeout / fail-closed status /
+# real ring reply. Probe nonzero exit fails verify.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -74,6 +77,31 @@ if ($handle -eq [IntPtr]::new(-1)) {
     Check 'device-open' $true '\\.\lxcore opened'
     Write-Host 'RT_LXCORE_DEVICE_OPEN_OK'
     [void][RtLxcore.Native]::CloseHandle($handle)
+}
+
+# 6. Run rt_lxprobe.exe from this package dir; report its exact
+# output lines and exit code. RT_LXPROBE_OK + exit 0 is the only
+# pass: open/IOCTL/ring-timeout/fail-closed outcomes all fail.
+$probe = Join-Path $PSScriptRoot 'rt_lxprobe.exe'
+Check 'probe-exe-present' (Test-Path -LiteralPath $probe) $probe
+if (Test-Path -LiteralPath $probe) {
+    $probeOut = @()
+    $probeExit = -1
+    try {
+        $probeOut = @(& $probe)
+        $probeExit = $LASTEXITCODE
+    } catch {
+        Write-Host "RT_LXCORE_PROBE_EXCEPTION $($_.Exception.Message)"
+    }
+    foreach ($line in $probeOut) {
+        Write-Host $line
+    }
+    Write-Host "RT_LXCORE_PROBE_EXIT exit=$probeExit"
+    Check 'probe-exit-ok' ($probeExit -eq 0) `
+        "rt_lxprobe.exe exit=$probeExit (2 open, 3 ioctl, 4 ring timeout, 5 fail-closed, 6 malformed)"
+    Check 'probe-ring-reply-ok' `
+        (($probeOut -join "`n") -match '(?m)^RT_LXPROBE_OK\s*$') `
+        'RT_LXPROBE_OK line from rt_lxprobe.exe'
 }
 
 if ($failures.Count -gt 0) {
