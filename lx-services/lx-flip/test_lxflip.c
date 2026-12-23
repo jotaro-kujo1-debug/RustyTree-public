@@ -83,6 +83,59 @@ static rt_status stub_send(void *ctx, uint32_t service,
     return RT_STATUS_SUCCESS;
 }
 
+/* Guest STUB for reverse channel: labelled stub, in-memory.
+ * Answers NT-only query / interop create / window input shapes.
+ * NOT guest NT, NOT LiberNT, NOT PC. */
+struct guest_stub {
+    uint32_t next_pid;
+    uint64_t last_window;
+    uint32_t last_win_type;
+    int32_t last_x, last_y;
+};
+static rt_status guest_handle(void *ctx, uint32_t number,
+                              const uint64_t args[6],
+                              const uint8_t *in, uint32_t in_len,
+                              uint8_t *out, uint32_t out_cap,
+                              uint32_t *out_len, int64_t *result)
+{
+    struct guest_stub *g = ctx;
+    (void)args;
+    *out_len = 0;
+    *result = 0;
+    switch (number) {
+    case RT_REV_NT_QUERY: /* payload query name, answer build */
+        if (in_len < 5 || memcmp(in, "build", 5) != 0)
+            return RT_STATUS_NOT_IMPLEMENTED;
+        if (out_cap < 4)
+            return RT_STATUS_BUFFER_TOO_SMALL;
+        { uint32_t build = 26300; memcpy(out, &build, 4); }
+        *out_len = 4;
+        *result = 26300;
+        return RT_STATUS_SUCCESS;
+    case RT_REV_CREATE_PROCESS: /* interop: payload exe path */
+        if (!in_len)
+            return RT_STATUS_INVALID_PARAMETER;
+        *result = (int64_t)(g->next_pid++);
+        return RT_STATUS_SUCCESS;
+    case RT_REV_WINDOW_INPUT: {
+        struct rt_window_input ev;
+        if (in_len != sizeof(ev))
+            return RT_STATUS_INVALID_PARAMETER;
+        memcpy(&ev, in, sizeof(ev));
+        if (ev.type < RT_WIN_CONFIGURE || ev.type > RT_WIN_KEY)
+            return RT_STATUS_INVALID_PARAMETER;
+        g->last_window = ev.window;
+        g->last_win_type = ev.type;
+        g->last_x = ev.x;
+        g->last_y = ev.y;
+        *result = (int64_t)ev.type;
+        return RT_STATUS_SUCCESS;
+    }
+    default:
+        return RT_STATUS_NOT_IMPLEMENTED;
+    }
+}
+
 static int fails;
 #define CHECK(cond, name) do { \
     if (cond) printf("ok %s\n", name); \
@@ -159,6 +212,82 @@ int main(void)
     st = routines.dispatch_exception(&flip, 0xC0000005);
     CHECK(st == RT_STATUS_NOT_IMPLEMENTED, "exception dispatch not wired, honest");
 
+    /* Reverse channel seat->guest, both planes, fail-closed. */
+    {
+        struct guest_stub guest = { .next_pid = 7000 };
+        struct rt_window_input ev;
+        uint32_t build = 0;
+
+        st = rt_lxflip_reverse_dispatch(&flip, RT_REV_NT_QUERY, args,
+                                        (const uint8_t *)"build", 6,
+                                        out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_NOT_IMPLEMENTED,
+              "reverse no guest handler fails closed");
+
+        rt_lxflip_set_guest_handler(&flip, guest_handle, &guest);
+
+        st = rt_lxflip_reverse_dispatch(&flip, RT_REV_NT_QUERY, args,
+                                        (const uint8_t *)"build", 6,
+                                        out, sizeof(out), &out_len, &result);
+        if (out_len == 4) memcpy(&build, out, 4);
+        CHECK(st == 0 && result == 26300 && build == 26300,
+              "reverse NT query control -> guest build 26300");
+
+        st = rt_lxflip_reverse_dispatch(&flip, RT_REV_CREATE_PROCESS, args,
+                                        (const uint8_t *)"notepad.exe", 11,
+                                        out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && result == 7000,
+              "reverse interop create-process control -> guest pid");
+
+        memset(&ev, 0, sizeof(ev));
+        ev.type = RT_WIN_POINTER;
+        ev.window = 0x10002;
+        ev.x = 640; ev.y = 480; ev.code = 1; ev.state = 1;
+        st = rt_lxflip_reverse_dispatch(&flip, RT_REV_WINDOW_INPUT, args,
+                                        (const uint8_t *)&ev, sizeof(ev),
+                                        out, sizeof(out), &out_len, &result);
+        CHECK(st == 0 && guest.last_window == 0x10002 &&
+              guest.last_win_type == RT_WIN_POINTER &&
+              guest.last_x == 640 && guest.last_y == 480,
+              "reverse window input data -> guest pointer 640,480");
+
+        ev.type = 99;
+        st = rt_lxflip_reverse_dispatch(&flip, RT_REV_WINDOW_INPUT, args,
+                                        (const uint8_t *)&ev, sizeof(ev),
+                                        out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_INVALID_PARAMETER,
+              "reverse bad window type rejected by guest stub");
+
+        st = rt_lxflip_reverse_dispatch(&flip, RT_REV_WINDOW_INPUT, args,
+                                        (const uint8_t *)&ev, 8,
+                                        out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_INVALID_PARAMETER,
+              "reverse short window payload rejected core-side");
+
+        st = rt_lxflip_reverse_dispatch(&flip, 0x9FF, args, NULL, 0,
+                                        out, sizeof(out), &out_len, &result);
+        CHECK(st == RT_STATUS_NOT_IMPLEMENTED && result == 0 && out_len == 0,
+              "reverse unknown 0x9ff fails closed NOT_IMPLEMENTED");
+
+        CHECK(rt_lxflip_plane(RT_LX_CREATE_PROCESS, 0) == RT_PLANE_CONTROL &&
+              rt_lxflip_plane(RT_LX_REG_QUERY, 0) == RT_PLANE_DATA &&
+              rt_lxflip_plane(RT_REV_CREATE_PROCESS, 1) == RT_PLANE_CONTROL &&
+              rt_lxflip_plane(RT_REV_WINDOW_INPUT, 1) == RT_PLANE_DATA &&
+              rt_lxflip_plane(0x8FF, 0) == RT_PLANE_UNKNOWN &&
+              rt_lxflip_plane(RT_LX_CREATE_PROCESS, 1) == RT_PLANE_UNKNOWN,
+              "planes separate control/data, direction-scoped");
+    }
+
+    printf("fwd dispatches=%llu unknown=%llu control=%llu data=%llu\n",
+           (unsigned long long)flip.dispatches,
+           (unsigned long long)flip.unknown,
+           (unsigned long long)flip.fwd_control,
+           (unsigned long long)flip.fwd_data);
+    printf("rev dispatches=%llu unknown=%llu control=%llu data=%llu\n",
+           (unsigned long long)flip.rev_dispatches,
+           (unsigned long long)flip.rev_unknown,
+           (unsigned long long)flip.rev_control,
+           (unsigned long long)flip.rev_data);
     printf("dispatches=%llu unknown=%llu threads=%llu/%llu process_exits=%llu\n",
            (unsigned long long)flip.dispatches,
            (unsigned long long)flip.unknown,

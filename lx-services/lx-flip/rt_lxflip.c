@@ -55,6 +55,10 @@ rt_status rt_lxflip_dispatch(struct rt_lxflip *self, uint32_t number,
         self->unknown++;
         return RT_STATUS_NOT_IMPLEMENTED; /* fail closed, no fake success */
     }
+    if (rt_lxflip_plane(number, 0) == RT_PLANE_CONTROL)
+        self->fwd_control++;
+    else
+        self->fwd_data++;
 
     for (i = 0; i < 6; i++) {
         uint64_t v = args[i];
@@ -116,4 +120,81 @@ void rt_lxflip_init(struct rt_lxflip *self, rt_seat_send_fn send, void *ctx,
         routines_out->thread_exit = rt_thread_exit;
         routines_out->process_exit = rt_process_exit;
     }
+}
+
+uint32_t rt_lxflip_plane(uint32_t number, int reverse)
+{
+    if (reverse) {
+        switch (number) {
+        case RT_REV_NT_QUERY:
+        case RT_REV_CREATE_PROCESS: return RT_PLANE_CONTROL;
+        case RT_REV_WINDOW_INPUT:   return RT_PLANE_DATA;
+        default:                    return RT_PLANE_UNKNOWN;
+        }
+    }
+    switch (number) {
+    case RT_LX_CREATE_PROCESS:
+    case RT_LX_QUERY_INSTANCE: return RT_PLANE_CONTROL;
+    case RT_LX_REG_QUERY:
+    case RT_LX_REG_SET:
+    case RT_LX_EVENT_SIGNAL:
+    case RT_LX_EVENT_WAIT_CHECK:
+    case RT_LX_REG_ENUM:       return RT_PLANE_DATA;
+    default:                   return RT_PLANE_UNKNOWN;
+    }
+}
+
+void rt_lxflip_set_guest_handler(struct rt_lxflip *self,
+                                 rt_guest_handle_fn handle, void *ctx)
+{
+    if (!self)
+        return;
+    self->guest_handle = handle;
+    self->guest_ctx = ctx;
+}
+
+/* Reverse channel seat->guest: symbiosis NT-facing half.
+ * Control plane (NT query, interop create-process) and data
+ * plane (window input) dispatch through separate plane counts;
+ * unknown numbers and unregistered guest handler fail closed. */
+rt_status rt_lxflip_reverse_dispatch(struct rt_lxflip *self, uint32_t number,
+                                     const uint64_t args[6],
+                                     const uint8_t *in, uint32_t in_len,
+                                     uint8_t *out, uint32_t out_cap,
+                                     uint32_t *out_len, int64_t *result)
+{
+    uint32_t plane;
+    rt_status st;
+
+    if (!self || !args || !out_len || !result)
+        return RT_STATUS_INVALID_PARAMETER;
+    if (in_len > RT_MAX_PAYLOAD || (in_len && !in))
+        return RT_STATUS_INVALID_PARAMETER;
+    if (number == RT_REV_WINDOW_INPUT &&
+        in_len != sizeof(struct rt_window_input))
+        return RT_STATUS_INVALID_PARAMETER;
+    *out_len = 0;
+    *result = 0;
+    self->rev_dispatches++;
+
+    plane = rt_lxflip_plane(number, 1);
+    if (plane == RT_PLANE_UNKNOWN) {
+        self->rev_unknown++;
+        return RT_STATUS_NOT_IMPLEMENTED; /* fail closed */
+    }
+    if (!self->guest_handle)
+        return RT_STATUS_NOT_IMPLEMENTED; /* no guest agent yet, honest */
+    if (plane == RT_PLANE_CONTROL)
+        self->rev_control++;
+    else
+        self->rev_data++;
+
+    st = self->guest_handle(self->guest_ctx, number, args, in, in_len,
+                            out, out_cap, out_len, result);
+    if (*out_len > out_cap) { /* handler lied about length */
+        *out_len = 0;
+        *result = 0;
+        return RT_STATUS_BUFFER_TOO_SMALL;
+    }
+    return st;
 }

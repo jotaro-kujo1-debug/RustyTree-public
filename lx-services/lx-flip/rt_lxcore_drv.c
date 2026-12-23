@@ -26,6 +26,11 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define RT_IOCTL_LX_DISPATCH \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+/* Reverse channel seat->guest (symbiosis): guest agent polls /
+ * receives NT query, interop create, window input via this IOCTL.
+ * No guest handler registered yet in skeleton: core fails closed. */
+#define RT_IOCTL_LX_REVERSE_DISPATCH \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 struct rt_dispatch_req {
     uint32_t number;
@@ -79,7 +84,9 @@ static NTSTATUS RtDispatch(PDEVICE_OBJECT dev, PIRP irp)
 
         if (code == RT_IOCTL_LX_CREATE_PROCESS) number = RT_LX_CREATE_PROCESS;
         else if (code == RT_IOCTL_LX_QUERY_INSTANCE) number = RT_LX_QUERY_INSTANCE;
-        else if (code == RT_IOCTL_LX_DISPATCH && in_len >= sizeof(*req))
+        else if ((code == RT_IOCTL_LX_DISPATCH ||
+                  code == RT_IOCTL_LX_REVERSE_DISPATCH) &&
+                 in_len >= sizeof(*req))
             number = req->number;
 
         if (number && in_len >= sizeof(*req) && out_len >= sizeof(*resp)) {
@@ -87,10 +94,15 @@ static NTSTATUS RtDispatch(PDEVICE_OBJECT dev, PIRP irp)
             struct rt_dispatch_req local = *req;
             uint32_t olen = 0;
             int64_t result = 0;
-            rt_status st = g_routines.system_call_dispatch(
-                &g_flip, number, local.args, local.payload,
-                local.in_len <= sizeof(local.payload) ? local.in_len : 0,
-                resp->payload, sizeof(resp->payload), &olen, &result);
+            rt_status st = (code == RT_IOCTL_LX_REVERSE_DISPATCH)
+                ? rt_lxflip_reverse_dispatch(
+                      &g_flip, number, local.args, local.payload,
+                      local.in_len <= sizeof(local.payload) ? local.in_len : 0,
+                      resp->payload, sizeof(resp->payload), &olen, &result)
+                : g_routines.system_call_dispatch(
+                      &g_flip, number, local.args, local.payload,
+                      local.in_len <= sizeof(local.payload) ? local.in_len : 0,
+                      resp->payload, sizeof(resp->payload), &olen, &result);
             resp->status = st;
             resp->result = result;
             resp->out_len = olen;

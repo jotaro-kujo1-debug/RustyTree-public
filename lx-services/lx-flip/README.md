@@ -16,17 +16,28 @@ rejected, wrapper wins).
   reg/event/enum marshal (number,args[6],payload) to real vmci-seat
   service ids 5/70/1/2/3/4/80. Unknown fails closed
   STATUS_NOT_IMPLEMENTED, no fake success.
-- `test_lxflip.c` — membrane test vs in-process seat **stub**
-  (labelled stub, minimal in-memory semantics, real service ids).
+- Reverse channel seat->guest (symbiosis NT-facing half):
+  0x900 NT-only query + 0x901 interop create-process (control
+  plane, LXSS Manager/interop shape), 0x902 window input
+  configure/close/focus/pointer/key (data plane, lxwin shape).
+  Control/data planes separate tables + counters, direction-scoped.
+  Unknown either direction, or no guest handler registered:
+  fail closed STATUS_NOT_IMPLEMENTED. Handler length lies rejected.
+- `test_lxflip.c` — membrane test vs in-process seat **stub** +
+  guest **stub** (labelled stubs, minimal in-memory semantics,
+  real service ids).
 - `rt_lxcore_drv.c` — guest WDM skeleton: DriverEntry,
   `\Device\lxcore` + `\\.\lxcore` symlink, IOCTL create/query/
-  dispatch into same core. ivshmem BAR mapping is a named stub
-  returning NOT_IMPLEMENTED.
+  dispatch + reverse-dispatch into same core. ivshmem BAR mapping
+  is a named stub returning NOT_IMPLEMENTED; no guest handler
+  registered in skeleton, reverse fails closed there.
 
 ## Membrane label, exact
-Ran: Linux test 11 checks PASS, mingw driver object compile ok.
+Ran: Linux test 18 checks PASS (fwd 9 dispatches control2/data6/
+unknown1; rev 6 control2/data2/unknown1), mingw driver object
+compile ok.
 Did not run: driver load (never, anywhere), ivshmem ring transport,
-pico provider registration, guest/PC anything.
+pico provider registration, guest agent, guest/PC anything.
 Remaining gap to guest load: PnP AddDevice + START_DEVICE BAR
 resource parse, INF + test-signing (Secure Boot off shape), ring
 slot/doorbell transport replacing stub, then Mikal go-ahead PC run.
