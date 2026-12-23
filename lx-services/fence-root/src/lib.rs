@@ -198,12 +198,13 @@ pub const FENCE_ARM_MAX: usize = 16384;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArmStep { pub name: &'static str, pub primitive: &'static str, pub nk_status: &'static str, pub ok: bool }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArmResult { pub steps: Vec<ArmStep>, pub unwound: Vec<&'static str>, pub established: bool }
+pub struct ArmResult { pub steps: Vec<ArmStep>, pub unwound: Vec<&'static str>, pub established: bool, pub refusal: Option<String> }
 impl ArmResult {
     pub fn render(&self) -> String {
         let mut s = String::new();
         for st in &self.steps { s.push_str(&format!("arm step {} {} nk={} {}\n", st.name, st.primitive, st.nk_status, if st.ok {"ok"} else {"FAILED"})); }
         for u in &self.unwound { s.push_str(&format!("arm unwind {u}\n")); }
+        if let Some(r) = &self.refusal { s.push_str(&format!("arm refusal {r}\n")); }
         s.push_str(&format!("arm established={} (membrane stub NK; actual NK guest mount unproven)\n", self.established));
         s
     }
@@ -254,16 +255,25 @@ impl StubNkArm {
         if dirs.is_empty() || links.is_empty() || get("process-tag ").is_none() || get("token ").is_none() {
             return Err("fence-arm: incomplete plan (fail closed)".into());
         }
-        let mut res = ArmResult { steps: vec![], unwound: vec![], established: false };
+        let mut res = ArmResult { steps: vec![], unwound: vec![], established: false, refusal: None };
         for (name, prim, status, _undo) in STEPS {
             let dup = match name {
-                "mount" => self.mounted.contains(&key),
+                // One root/session/shell/profile: once a fence
+                // is established, any second establish is a
+                // second root, same plan or not (guest
+                // seat_core.c svc81 semantics). Partial failure
+                // unwinds to empty, so retry after unwind is
+                // still allowed; nothing was established.
+                "mount" => !self.mounted.is_empty(),
                 "dirs" => dirs.iter().any(|d| self.dirs.contains(d)),
                 "symlinks" => links.iter().any(|d| self.symlinks.contains(d)),
                 "tag" => self.tags.contains(&ipc),
                 _ => self.tokens.contains(&ipc),
             };
             if dup || self.fail_at == Some(name) {
+                if dup && name == "mount" {
+                    res.refusal = Some("duplicate/second fence establish refused: one root/session/shell/profile, fence arm already established by this answerer (fail closed)".into());
+                }
                 res.steps.push(ArmStep{name, primitive:prim, nk_status:status, ok:false});
                 // Unwind completed steps in reverse.
                 for (n,_,_,undo) in STEPS.iter().rev() {

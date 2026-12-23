@@ -335,8 +335,10 @@ pub fn parse_fence_establish_result(d: &[u8]) -> Option<FenceEstablishResult> {
 }
 
 /// Answerer state for svc81: the stub NK arm, persistent across
-/// calls so a duplicate establish fails on the mounted hive
-/// instead of silently re-establishing.
+/// calls so any second establish (same or different root)
+/// fails at mount instead of silently re-establishing or
+/// stacking a second root/session/shell/profile; same
+/// one-fence-per-lifetime semantics as guest seat_core.c.
 #[derive(Default)]
 pub struct FenceEstablishState { pub arm: fence_root::StubNkArm }
 
@@ -2270,8 +2272,9 @@ pub fn serve_connection(
 /// and svc81 fence-establish (plus svc70 ping echo), everything
 /// else STATUS_NOT_IMPLEMENTED. State persists across calls and
 /// across connections, so a second logon arm hits the
-/// single-session guard and a duplicate fence-establish fails
-/// on the mounted hive, exactly as one long-lived seat would.
+/// single-session guard and any second fence-establish (same
+/// or different root) is refused, exactly as one long-lived
+/// seat with one root/session/shell/profile would.
 /// Membrane: this is the stub NK arm shape, not an NK guest;
 /// established=true here proves the wire round-trip only.
 #[derive(Default)]

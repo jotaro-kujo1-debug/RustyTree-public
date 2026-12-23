@@ -187,3 +187,36 @@ fn tcp_timeout_fail_closed() {
     assert_eq!(err, SeatError::Timeout);
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn second_fence_root_refused_over_tcp() {
+    // svc81 one-root semantics over the real socket: first
+    // fence establishes on the stub seat; a second establish
+    // for a different user/box/session travels back as
+    // established=false with the refusal record (exact counts
+    // 0/1/0, guest seat_core.c dup shape), never a second
+    // root. State persists across a fresh connection too.
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    assert!(client.fence_establish(&fence_payload()).unwrap().established);
+    let other = {
+        let t = String::from_utf8(fence_payload()[4..].to_vec()).unwrap()
+            .replace("mikal", "other")
+            .replace("oldgame", "newgame")
+            .replace("Session_1", "Session_2")
+            .replace("session=1", "session=2");
+        let mut v = FENCE_ESTABLISH_VERSION.to_le_bytes().to_vec();
+        v.extend_from_slice(t.as_bytes());
+        v
+    };
+    let r = client.fence_establish(&other).unwrap();
+    assert!(!r.established);
+    assert_eq!((r.steps_ok, r.steps_total, r.unwound), (0, 1, 0));
+    assert!(r.text.contains("arm refusal duplicate/second fence establish refused"));
+    assert!(r.text.contains("one root/session/shell/profile"));
+    drop(client);
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.fence_establish(&other).unwrap();
+    assert!(!r.established);
+    assert_eq!((r.steps_ok, r.steps_total, r.unwound), (0, 1, 0));
+}

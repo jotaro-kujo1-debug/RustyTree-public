@@ -54,3 +54,37 @@ fn arm_establishes_ordered_and_unwinds_on_partial_failure() {
     assert!(arm2.establish(b"").is_err());
     assert!(arm2.establish(&[9,0,0,0,65]).is_err());
 }
+
+#[test]
+fn second_root_refused_retry_after_unwind_allowed() {
+    // One root/session/shell/profile: after a fence is
+    // established, a second establish for a different
+    // user/box/session is a second root and is refused at
+    // mount, established=false, first fence untouched. Same
+    // semantics as guest seat_core.c svc81 (any second
+    // establish refused), so host membrane and guest wire
+    // answers agree instead of drifting.
+    let p1 = fence_root::plan("mikal", "oldgame", 1, "/tmp/profile").unwrap();
+    let p2 = fence_root::plan("other", "newgame", 2, "/tmp/profile").unwrap();
+    let mut arm = fence_root::StubNkArm::default();
+    assert!(arm.establish(&fence_root::encode_arm_request(&p1).unwrap()).unwrap().established);
+    let r = arm.establish(&fence_root::encode_arm_request(&p2).unwrap()).unwrap();
+    assert!(!r.established);
+    assert_eq!(r.steps.len(), 1);
+    assert_eq!(r.steps[0].name, "mount");
+    assert!(!r.steps[0].ok);
+    assert!(r.unwound.is_empty());
+    assert!(r.refusal.as_deref().unwrap().contains("one root/session/shell/profile"));
+    assert!(r.render().contains("arm refusal duplicate/second fence establish refused"));
+    assert!(r.render().contains("arm established=false"));
+    assert_eq!(arm.mounted, vec![p1.key_root.clone()]);
+    assert_eq!(arm.tags, vec![p1.ipc_root.clone()]);
+
+    // Partial failure unwound cleanly established nothing:
+    // retrying the same plan after the fault clears succeeds.
+    let mut arm2 = fence_root::StubNkArm { fail_at: Some("token"), ..Default::default() };
+    let payload = fence_root::encode_arm_request(&p1).unwrap();
+    assert!(!arm2.establish(&payload).unwrap().established);
+    arm2.fail_at = None;
+    assert!(arm2.establish(&payload).unwrap().established);
+}
