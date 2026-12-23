@@ -82,6 +82,40 @@ nothing here cuts that down.
   stop/surprise-remove/remove unmap (global cleared first, ring
   zeroed). No PnP start (legacy service-load): control device +
   mailbox only, ring send fails closed NOT_IMPLEMENTED.
+- `rt_lxcore.inf` + `check_inf.py` — PnP INF matching
+  `PCI\VEN_1AF4&DEV_1110` (QEMU ivshmem), System class
+  `{4d36e97d-e325-11ce-bfc1-08002be10318}` (no narrower class fits
+  a shared-memory seat device), NTamd64 models, CopyFiles
+  `rt_lxcore.sys` to dirid 12, AddService `rt_lxcore` flag 2
+  (SPSVCINST_ASSOCSERVICE, the one function driver),
+  ServiceType 1 / StartType 3 demand / ErrorControl 1,
+  ServiceBinary `%12%\rt_lxcore.sys`. Driver code names no
+  service and no device-interface GUID and reads no parameters
+  (`reg_path` unused), so INF defines the service/binary name
+  and carries no AddReg and no invented GUID. CatalogFile
+  `rt_lxcore.cat` is named but NOT generated/signed here.
+  Checker (wired into build.sh) parses the INF and asserts
+  VEN/DEV, service==binary stem, referenced sections exist,
+  CopyFiles source in SourceDisksFiles, tokens defined, no
+  placeholders: 43/43 PASS. Text validation only, not InfVerif.
+
+## Test-signing gate (stock guest)
+INF alone does not make the driver ready to test. A stock
+Windows guest loads only production-signed kernel drivers;
+this package has no catalog and no signature. Gate, in order:
+(1) build/link `rt_lxcore.sys` (today: mingw object compile
+only, never linked as a .sys here), (2) generate catalog over
+INF+SYS and self-sign it with a test certificate, (3) guest
+with TESTSIGNING enabled and that certificate trusted — which
+requires Secure Boot disabled (Microsoft: TESTSIGNING requires
+disabling Secure Boot; preproduction WHQL signing is the
+Secure-Boot-on alternative and is not available here),
+(4) install INF, PnP-start on the ivshmem PDO, prove BAR2 map
++ ring round-trip in that guest. LiberNT service-load route
+skips PnP/signing shape but has no BAR, so ring send stays
+fail-closed there. Driver ready-to-test bar stays: membrane/
+Actions proof + guest PnP start proven. Not met. Driver is
+NOT ready for Mikal to test yet.
 
 ## Membrane label, exact
 Ran: Linux lx-flip test 39 checks PASS (dispatch/reverse 18;
@@ -96,15 +130,21 @@ MemoryLarge 40/48/64 decode, null/empty invalid), mingw
 driver+core+ring+bar object compile ok (-Werror clean, imports
 MmMapIoSpace/MmUnmapIoSpace/IoAttachDeviceToDeviceStack present),
 mingw agent exe PE32+ compile ok (/tmp only).
+INF checker 43/43 PASS (container text validation only).
 Did not run: driver load (never, anywhere), PnP start in a guest,
-actual ivshmem BAR mapping, pico provider registration, agent
-exe in any guest, guest/PC anything. Window input recorded only,
-no injection claimed. Sources for BAR/PnP facts: QEMU
-ivshmem-spec (BAR0 regs/BAR1 MSI-X/BAR2 shared, 1af4:1110),
-Microsoft Learn mapping-bus-relative-addresses + IRP_MN_START_DEVICE
-(translated CmResourceTypeMemory -> MmMapIoSpace, unmap on
-stop/remove). Remaining: INF matching PCI VEN_1AF4 DEV_1110 +
-test-signing gate in a stock guest (LiberNT service-load route
-has no BAR), pico registration, then Mikal go-ahead PC run with
-driver + agent. Driver is NOT ready for Mikal to test yet: no
-INF, no guest PnP start proven.
+actual ivshmem BAR mapping, catalog generation/signing, pico
+provider registration, agent exe in any guest, guest/PC
+anything. Window input recorded only, no injection claimed.
+Sources: QEMU ivshmem-spec (BAR0 regs/BAR1 MSI-X/BAR2 shared,
+1af4:1110); Microsoft Learn INF AddService directive (flag 2 =
+function driver, exactly one associated service, ServiceType/
+StartType/ErrorControl/ServiceBinary required), INF sections
+(Version/Manufacturer/Models/DDInstall/DDInstall.Services,
+SourceDisksNames/Files, DestinationDirs dirid 12 = drivers),
+System class GUID, preproduction/TESTSIGNING + Secure Boot.
+Remaining: link .sys, test-signed catalog + TESTSIGNING guest
+PnP start proof (LiberNT service-load route has no BAR), pico
+registration, then Mikal go-ahead PC run with driver + agent.
+Driver is NOT ready for Mikal to test yet: INF written and
+validated in container only, no guest PnP start proven. Not
+fully built.

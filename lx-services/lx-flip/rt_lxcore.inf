@@ -1,0 +1,61 @@
+; rt_lxcore.inf - RustyTree lx-flip guest driver INF. Own code.
+; Matches QEMU ivshmem PCI VEN_1AF4 DEV_1110 so PnP can start
+; rt_lxcore_drv.c as the function driver: AddDevice attaches one
+; FDO, IRP_MN_START_DEVICE maps the BAR2 shared-memory ring.
+; MEMBRANE LABEL, exact: this INF is written and mechanically
+; validated in the container only. The catalog named below is
+; NOT generated and NOT signed here; no driver package has been
+; installed and no guest PnP start has run. A stock guest needs
+; test-signing on plus a self-signed catalog (Secure Boot off
+; for TESTSIGNING), or the LiberNT service-load route, which
+; has no BAR. INF alone does not make the driver ready to test.
+; No AddReg: DriverEntry ignores reg_path and reads no
+; parameters. No device-interface GUID: the driver creates
+; \Device\lxcore + \\.\lxcore symlink, no interface GUID.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = %ProviderName%
+CatalogFile = rt_lxcore.cat
+DriverVer = 12/23/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+RtLxcore.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+rt_lxcore.sys = 1
+
+[Manufacturer]
+%ProviderName% = RustyTree,NTamd64
+
+[RustyTree.NTamd64]
+%DeviceDesc% = RtLxcore_Inst,PCI\VEN_1AF4&DEV_1110
+
+[RtLxcore_Inst.NT]
+CopyFiles = RtLxcore.CopyFiles
+
+[RtLxcore.CopyFiles]
+rt_lxcore.sys
+
+[RtLxcore_Inst.NT.Services]
+AddService = rt_lxcore,0x00000002,RtLxcore.Service
+
+[RtLxcore.Service]
+DisplayName = %ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\rt_lxcore.sys
+
+[Strings]
+ProviderName = "RustyTree"
+DeviceDesc = "RustyTree LXCore ivshmem seat (lx-flip)"
+ServiceDesc = "RustyTree LXCore ivshmem seat driver"
+DiskName = "RustyTree lx-flip driver disk"

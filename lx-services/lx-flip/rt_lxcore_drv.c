@@ -11,9 +11,11 @@
  * PnP start actually runs in a guest, g_ivshmem_bar stays NULL and
  * ring send fails closed NOT_IMPLEMENTED. Legacy service-load
  * (LiberNT in-tree lxcore shape) gets the control device and
- * mailbox only, no BAR, same fail-closed send. Remaining: INF/PnP
- * match for PCI VEN_1AF4 DEV_1110 in a guest, pico registration,
- * Mikal go-ahead PC run. Guest agent exe (rt_lxagent.c) speaks
+ * mailbox only, no BAR, same fail-closed send. INF rt_lxcore.inf
+ * matches PCI VEN_1AF4 DEV_1110 (service rt_lxcore, binary
+ * rt_lxcore.sys, container-validated only, catalog not generated).
+ * Remaining: test-signed package + guest PnP start, pico
+ * registration, Mikal go-ahead PC run. Guest agent exe speaks
  * the mailbox; still never run.
  */
 #define RT_LXFLIP_KERNEL 1
