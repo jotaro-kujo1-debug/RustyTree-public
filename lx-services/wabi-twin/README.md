@@ -54,30 +54,11 @@ call eax. NTSync: /dev/ntsync absent in container, labelled
 absent, never faked; sync record only when real device exists.
 Run: sh thunk_build.sh (PASS=6 FAIL=0 both clones).
 
-Archive.org Wabi ELF identification (reference only, no binaries
-downloaded/committed): item Wabi_2.0_for_Solaris_2_Sunsoft_1995
-(Wabi 2.0 for Solaris 2, SunSoft, 1995); item
-solaris_1.0_desktop_sparc_x86 contains Wabi 2.1, CDE 1.0.1,
-ODBC 2.11, marked 704-5151-10 Rev A, AARU/BIN-CUE/ISO formats,
-uploaded 2023-03-15; book wabi2openingwind0000ford (Wabi 2
-Opening Windows, SunSoft Press 1996, access-restricted).
-Solaris SPARC/x86 Wabi binaries are ELF shared objects in shape,
-but exact file list inside those images not verified here.
-License commercial: Wabi 2.1 $225 / $80 upgrade, Caldera Wabi
-2.2 Linux $199, one user per licensed copy, no shareware/FTP.
-Discontinued/archive presence does not make ELF DLLs free to
-use or redistribute. Identification/reference only unless a
-license permits; usable code remains TWIN LGPL-2.0 pieces.
+Wabi ELF identification: Solaris SPARC/x86 binaries are ELF in shape. License commercial, discontinued does not make them free to use or redistribute. Provide your own legally obtained files. Usable code remains TWIN LGPL-2.0 pieces.
 
 Membrane only. Not Wabi source/binaries, not whole Twin, not
 Win16/32 run, no genuine Microsoft DLL call, not PC proof,
 no driver ready, not fully built. Next: NK/win32k real answers
 behind user/kernel/gdi thunk records, genuine upper DLL call.
 
-Wabi ELF binaries are NOT in this public repo. Provide your own
-if you find them: https://archive.org/details/Wabi_2.0_for_Solaris_2_Sunsoft_1995
-(WABI_2_0.ISO, Wabi 2.0 Solaris 2) and
-https://archive.org/details/solaris_1.0_desktop_sparc_x86
-(contains Wabi 2.1). ELF pieces inside: SUNWwabi bin/wabiprog
-(main, SPARC+x86 ELF32) and bin/emuprog (translator).
-Commercial license, reference only.
+Wabi ELF binaries are NOT in this public repo. Provide your own legally obtained files.
