@@ -25,3 +25,13 @@ Base/install: none installed on PC. Reference binaries are
 MIPS/SPARC/PowerPC and do not run on x86_64 Fedora base; they
 are seam reference only. Actual open translator piece in tree
 is TWIN intp32 (lx-services/wabi-twin).
+
+## Make-them-install route (no QEMU)
+
+Foreign reference binaries install through RustyTree's own loader, not a
+foreign-CPU emulator: `install_route.py` parses ELF/PE itself, reads
+interpreter + needed libraries exact, assigns the ABI answerer
+(IRIX / Solaris / NT WH-WI), layout under `/opt`, original binary
+untouched, guest x86 through the TWIN translator seam. Missing library =
+answerer work item listed exact, never a refusal. Public repo is the
+Actions space; binaries are not put there; code syncs back private.
