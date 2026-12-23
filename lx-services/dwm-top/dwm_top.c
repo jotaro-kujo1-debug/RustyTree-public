@@ -44,6 +44,99 @@ static unsigned shared_fb[W * H];   /* the memfd-shaped scan-out buffer */
 static atomic_uint seq;             /* seqlock: odd = writer inside */
 static atomic_int writer_done;
 
+/* --- start-menu interaction seam (own code) ---
+ * Pointer hit-test on the green start button toggles a classic
+ * two-column Olive menu overlay (dark olive, no white flash).
+ * Second start click, click outside, item select, or Esc closes.
+ * Selecting an item only records intent (fail-closed: no spawn).
+ * Out-of-bounds input is rejected with no state change.
+ * Input here is a deterministic scripted sequence in the harness:
+ * scripted-input membrane, no real Wayland input claim. */
+#define MENU_W 380
+#define MENU_H 320
+#define MENU_X 0
+#define MENU_Y (H - 40 - MENU_H)
+#define ITEMS 8
+static const char *item_label[ITEMS] = {
+    "PROGRAMS", "DOCUMENTS", "SETTINGS", "SEARCH",
+    "HELP", "RUN", "LOG OFF", "SHUT DOWN"
+};
+static atomic_int menu_open;
+static int intent_item = -1, intent_count = 0;
+static int opens = 0, closes = 0, oob_rejected = 0;
+static unsigned char gen_menu[NFRAMES + 1]; /* menu state per published seq */
+
+static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
+{
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+/* item row geometry: two columns of four, below a 40px header */
+static int item_at(int x, int y)
+{
+    if (!in_rect(x, y, MENU_X, MENU_Y + 40, MENU_W, MENU_H - 40))
+        return -1;
+    int col = (x - MENU_X) / (MENU_W / 2);
+    int row = (y - MENU_Y - 40) / ((MENU_H - 40) / 4);
+    if (col > 1 || row > 3) return -1;
+    return col * 4 + row;
+}
+static void set_menu(int open)
+{
+    if (atomic_load(&menu_open) == open) return;
+    atomic_store(&menu_open, open);
+    if (open) opens++; else closes++;
+}
+/* returns: -1 rejected OOB, 0 no-op/close-outside, 1 toggled, 2 intent */
+static int shell_pointer(int x, int y)
+{
+    if (x < 0 || x >= W || y < 0 || y >= H) { oob_rejected++; return -1; }
+    if (in_rect(x, y, 0, H - 40, 90, 40)) {
+        set_menu(!atomic_load(&menu_open));
+        return 1;
+    }
+    if (atomic_load(&menu_open)) {
+        int it = item_at(x, y);
+        if (it >= 0) { /* record intent only; never spawn */
+            intent_item = it; intent_count++;
+            set_menu(0);
+            return 2;
+        }
+        set_menu(0); /* click outside closes */
+    }
+    return 0;
+}
+static int shell_key(int key) /* Esc closes */
+{
+    if (key == 27 && atomic_load(&menu_open)) { set_menu(0); return 1; }
+    return 0;
+}
+
+/* tiny 3x5 label font, only glyphs the item labels need */
+static const char *glyph(char c)
+{
+    switch (c) {
+    case 'A': return ".#.#.#####.##.#";
+    case 'C': return ".###..#..#...##";
+    case 'D': return "##.#.##.##.###.";
+    case 'E': return "####..##.#..###";
+    case 'F': return "####..##.#..#..";
+    case 'G': return ".###..#.##.#.#.";
+    case 'H': return "#.##.#####.##.#";
+    case 'I': return "###.#..#..#.###";
+    case 'L': return "#..#..#..#..###";
+    case 'M': return "#.########.##.#";
+    case 'N': return "#.########.##.#";
+    case 'O': return ".#.#.##.##.#.#.";
+    case 'P': return "##.#.###.#..#..";
+    case 'R': return "##.#.###.#.##.#";
+    case 'S': return ".###...#...###.";
+    case 'T': return "###.#..#..#..#.";
+    case 'U': return "#.##.##.##.####";
+    case 'W': return "#.##.##.#####.#";
+    default:  return "...............";
+    }
+}
+
 static void rect(unsigned *fb, int x, int y, int w, int h, unsigned c)
 {
     for (int j = y; j < y + h && j < H; j++)
@@ -54,13 +147,38 @@ static void rect(unsigned *fb, int x, int y, int w, int h, unsigned c)
 
 /* One DWM-shaped frame: black desktop, window sliding with seq (so every
  * seq has a distinct checksum), Luna Olive taskbar, green start. */
-static void compose(unsigned *fb, unsigned s)
+static void draw_label(unsigned *fb, int x, int y, const char *t, unsigned c)
+{
+    for (; *t; t++, x += 8) {
+        const char *g = glyph(*t);
+        for (int j = 0; j < 5; j++)
+            for (int i = 0; i < 3; i++)
+                if (g[j * 3 + i] == '#')
+                    rect(fb, x + i * 2, y + j * 2, 2, 2, c);
+    }
+}
+
+static void compose(unsigned *fb, unsigned s, int menu)
 {
     int wx = 40 + (int)(s % 120);
     rect(fb, 0, 0, W, H, 0x000000);          /* black desktop */
     rect(fb, wx, 40, 400, 300, 0x202830);    /* DWM window surface */
     rect(fb, wx, 40, 400, 28, 0x3a6ea5);     /* title bar */
     rect(fb, wx + 20, 90, 200, 20, 0xffffff);/* content */
+    if (menu) { /* two-column Olive start menu, dark, no white */
+        rect(fb, MENU_X, MENU_Y, MENU_W / 2, MENU_H, 0x2e3a1e);
+        rect(fb, MENU_X + MENU_W / 2, MENU_Y, MENU_W / 2, MENU_H, 0x55663a);
+        rect(fb, MENU_X, MENU_Y, MENU_W, 40, 0x3f5526); /* header */
+        for (int it = 0; it < ITEMS; it++) {
+            int col = it / 4, row = it % 4;
+            int ix = MENU_X + col * (MENU_W / 2);
+            int iy = MENU_Y + 40 + row * ((MENU_H - 40) / 4);
+            if (row & 1)
+                rect(fb, ix, iy, MENU_W / 2, (MENU_H - 40) / 4,
+                     col ? 0x4c5e33 : 0x27331a);
+            draw_label(fb, ix + 16, iy + 28, item_label[it], 0xd8e6c0);
+        }
+    }
     rect(fb, 0, H - 40, W, 40, 0x6b7c3f);    /* Luna Olive taskbar */
     rect(fb, 0, H - 40, 90, 40, 0x4a8f2a);   /* green start */
 }
@@ -80,7 +198,23 @@ static void *writer(void *arg)
     (void)arg;
     static unsigned back[W * H];
     for (unsigned s = 1; s <= NFRAMES; s++) {
-        compose(back, s);
+        /* deterministic scripted input (membrane, not Wayland input):
+         * OOB reject, open, second-click close, open, outside close,
+         * open, item intent, open, Esc close. Ends closed. */
+        switch (s) {
+        case 30:  shell_pointer(-5, 999); break;
+        case 50:  shell_pointer(45, H - 20); break;
+        case 90:  shell_pointer(45, H - 20); break;
+        case 130: shell_pointer(45, H - 20); break;
+        case 170: shell_pointer(600, 100); break;
+        case 200: shell_pointer(45, H - 20); break;
+        case 215: shell_pointer(MENU_X + 40,
+                      MENU_Y + 40 + 2 * ((MENU_H - 40) / 4) + 10); break;
+        case 225: shell_pointer(45, H - 20); break;
+        case 235: shell_key(27); break;
+        }
+        gen_menu[s] = (unsigned char)atomic_load(&menu_open);
+        compose(back, s, gen_menu[s]);
         atomic_fetch_add_explicit(&seq, 1, memory_order_acq_rel); /* odd */
         memcpy(shared_fb, back, sizeof shared_fb);
         atomic_fetch_add_explicit(&seq, 1, memory_order_release); /* even */
@@ -142,6 +276,7 @@ int main(int argc, char **argv)
 
     static unsigned front[W * H], expect[W * H];
     long presented = 0, torn = 0, retries = 0, coalesced = 0;
+    long menu_px = -1, menu_diff_px = -1, restored_diff_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -172,9 +307,30 @@ int main(int argc, char **argv)
         presented++;
 
         /* tear check: presented pixels must be exactly one published seq */
-        compose(expect, gen);
+        compose(expect, gen, gen_menu[gen]);
         if (checksum(front) != checksum(expect))
             torn++;
+        if (gen_menu[gen] && menu_px < 0) {
+            /* menu region non-black + distinct from same seq closed */
+            static unsigned closed[W * H];
+            compose(closed, gen, 0);
+            menu_px = menu_diff_px = 0;
+            for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
+                for (int i = MENU_X; i < MENU_X + MENU_W; i++) {
+                    if (front[j * W + i]) menu_px++;
+                    if (front[j * W + i] != closed[j * W + i])
+                        menu_diff_px++;
+                }
+        }
+        if (!gen_menu[gen] && gen > 235 && restored_diff_px < 0) {
+            static unsigned closed[W * H];
+            compose(closed, gen, 0);
+            restored_diff_px = 0;
+            for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
+                for (int i = MENU_X; i < MENU_X + MENU_W; i++)
+                    if (front[j * W + i] != closed[j * W + i])
+                        restored_diff_px++;
+        }
         if (atomic_load(&writer_done) && gen >= NFRAMES)
             break;
     }
@@ -210,7 +366,20 @@ int main(int argc, char **argv)
            "start_px=%06x title_px=%06x out=%s\n",
            W, H, nz, distinct, front[(H - 20) * W + 300],
            front[(H - 20) * W + 45], front[50 * W + 200], out);
-    int ok = torn == 0 && presented > 0 && last_gen == NFRAMES &&
+    printf("startmenu opens=%d closes=%d intent=%s intent_count=%d "
+           "oob_rejected=%d menu_px=%ld menu_diff_px=%ld "
+           "restored_diff_px=%ld\n",
+           opens, closes,
+           intent_item >= 0 ? item_label[intent_item] : "none",
+           intent_count, oob_rejected, menu_px, menu_diff_px,
+           restored_diff_px);
+    int menu_ok = opens == 4 && closes == 4 && intent_item == 2 &&
+                  intent_count == 1 && oob_rejected == 1 &&
+                  menu_px > 100000 && menu_diff_px > 50000 &&
+                  restored_diff_px == 0 && !atomic_load(&menu_open);
+    printf("%s\n", menu_ok ? "PASS start-menu scripted input"
+                            : "FAIL start-menu");
+    int ok = torn == 0 && presented > 0 && last_gen == NFRAMES && menu_ok &&
              nz > 50000 && distinct > 4 &&
              front[(H - 20) * W + 300] == 0x6b7c3f &&
              front[(H - 20) * W + 45] == 0x4a8f2a;
