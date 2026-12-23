@@ -2058,7 +2058,7 @@ done
 # panel pixels exact, torn=0 (exact minute is the host's)
 out=$("$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'trayclock|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -qE "trayclock state=ok source=localtime label='(1[0-2]|[1-9]):[0-5][0-9] [AP]M' hour24=([0-9]|1[0-9]|2[0-3]) minute=[0-5][0-9] tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=[1-9][0-9]*" \
+[ $rc = 0 ] && echo "$out" | grep -qE "trayclock state=ok source=localtime label='(1[0-2]|[1-9]):[0-5][0-9] [AP]M' hour24=([0-9]|1[0-9]|2[0-3]) minute=([0-9]|[1-5][0-9]) tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=[1-9][0-9]*" \
   && echo "$out" | grep -q 'torn=0'
 ok $? "tray clock real localtime label shape + exact panel px torn=0"
 
@@ -2094,6 +2094,307 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|trayclock|menu
 ok $? "combined programs+desktop+pinned+startpinned+recent+trayclock intent_count=5 clock present torn=0"
 grep -q '^argv1=/rec-user$' "$ROOT/Users/menu-marker.txt"
 ok $? "combined+trayclock final child is recent Shared (marker)"
+
+# 132+ Documents items discovery: per-user Documents
+# folder Users\<user>\Documents (flat .lnk only, no
+# Public source) discovered name-sorted, rendered as a
+# DOCUMENTS submenu beside the Olive start menu when
+# the DOCUMENTS row is clicked, selected row launches
+# through the same fenced .lnk path, no menu-apps.conf
+# consulted. LIMIT exact: regular documents have no
+# fenced association opener yet, so they are counted
+# skipped and never opened/faked. Relevance: UE-V + NK
+# arms + Wine Mono + fences, one root/session/shell/
+# profile; a real Windows Start Menu Documents entry
+# opens the user's Documents, and without it the shell
+# cannot reach profile documents like Windows.
+DOC="$ROOT/Users/mikal/Documents"
+mkdir -p "$DOC/SubFolder"
+write_lnk "$DOC/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/doc-user "two words"' 'C:\Users' 7
+write_lnk "$DOC/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/doc-zebra' __NONE__ 1
+write_lnk "$DOC/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/doc-alpha' __NONE__ 1
+write_lnk "$DOC/Aaron.lnk" 'C:\Windows\System32\rt-settings.exe' '/doc-aaron' __NONE__ 1
+write_lnk "$DOC/Beta.lnk" 'C:\Windows\System32\rt-settings.exe' '/doc-beta' __NONE__ 1
+write_lnk "$DOC/SubFolder/Inner.lnk" 'C:\Windows\System32\rt-settings.exe' '/inner' __NONE__ 1
+echo not-a-shortcut > "$DOC/notes.txt"
+echo not-a-shortcut > "$DOC/report.docx"
+ln -s "$TMP/outside.lnk" "$DOC/Escape.lnk"
+write_lnk "$DOC/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$DOC/Back\\Slash.lnk" 'C:\Windows\System32\rt-settings.exe' '/backslash' __NONE__ 1
+write_lnk "$DOC/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+
+# 132 flat list exact name-sorted: regular documents
+# notes.txt/report.docx counted skipped (no association
+# opener, never faked), subfolder + symlink + control +
+# backslash + 170-byte names excluded skipped=7 exact
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-documents 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "Aaron
+Alpha
+Beta
+Shared
+Zebra
+menu-launch status=documents-listed count=5 skipped=7 spawned=0" ]
+ok $? "list-documents flat exact name-sorted count=5 skipped=7 (regular-docs/subfolder/symlink/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-documents spawned nothing (no marker)"
+
+# 133 discovered Shared launches its shortcut: args/
+# Start-in/Run from the .lnk, CLI appends, exit 7
+# reaped, no conf, never direct exec of the target
+prog --documents-item Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched documents='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "documents-item Shared launched profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/doc-user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "documents-item Shared child exact: cwd=Start-in RT_SHOW=minimized argv shortcut+CLI (marker)"
+
+# 134 case + .lnk suffix normalize to the same entry
+prog --documents-item 'SHARED.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched documents='Shared'" \
+  && grep -q '^argv1=/doc-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "documents-item SHARED.lnk normalized, launched (marker)"
+
+# 135 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder
+# excluded, regular document not openable
+prog --documents-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-documents-item documents='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown documents item unknown-documents-item rc=2 no spawn"
+prog --documents-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-documents-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator documents name bad-documents-name bad-component rc=2 no spawn"
+prog --documents-item '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-documents-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot documents name bad-documents-name escapes-root rc=2 no spawn"
+prog --documents-item 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-documents-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive documents name bad-documents-name absolute rc=2 no spawn"
+prog --documents-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-documents-item documents='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk documents item unknown-documents-item rc=2 no spawn (never followed)"
+prog --documents-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-documents-item documents='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .lnk documents item unknown-documents-item rc=2 no spawn (flat, not descended)"
+prog --documents-item notes
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-documents-item documents='notes'" && [ ! -f "$MARKER" ]
+ok $? "regular document notes.txt unknown-documents-item rc=2 no spawn (no association opener, not faked)"
+
+# 136 bad profile user / no create root refuse whole;
+# unset profile user = no source, empty list exact
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-documents 2>&1); rc=$?
+echo "$out"
+out2=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-documents 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=documents-refused reason=bad-profile-user' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=documents-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER / no root documents-refused rc=2"
+out=$(env -u RT_PROFILE_USER RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-documents 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=documents-listed count=0 skipped=0 spawned=0" ]
+ok $? "unset RT_PROFILE_USER list-documents empty count=0 (per-user source only)"
+
+# 137 entry cap exact: 5 candidates + 257 = 262 > 256
+# refuses whole, no entries printed, never truncation
+i=1; while [ $i -le 257 ]; do : > "$DOC/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-documents 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=documents-refused reason=too-many-entries limit=256 discovered=262 skipped=7 spawned=0" ]
+ok $? "documents cap documents-refused too-many-entries discovered=262 no entries rc=2"
+rm -f "$DOC"/Cap*.lnk
+
+# 138+ DOCUMENTS submenu in the presenter: dwm_top
+# queries the real --list-documents discovery, the
+# scripted DOCUMENTS row click opens the submenu
+# (pixel-checked vs submenu-suppressed compose,
+# torn=0, opens=4/closes=4 unchanged), scripted row
+# selection launches that exact entry via
+# --documents-item -> fenced .lnk path.
+docleg() { # $1 scripted rendered-row index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_DOCUMENTS=1 RT_DOCUMENTS_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${DOC_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${DOC_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'documents|menu-launch|presenter|PASS|FAIL'
+}
+
+# 138 rendered Shared row (index 3, name order) launches
+# exact; 5 entries all rendered on page 1
+docleg 3
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=listed count=5 skipped=7 .*index=3 page=1 pages=1 rendered=5 clipped=0 doc_opens=1 doc_px=[1-9][0-9]* doc_diff_px=[1-9][0-9]* doc_text_px=[1-9][0-9]* selected='Shared'" \
+  && echo "$out" | grep -q "status=launched documents='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "documents submenu rendered count=5, DOCUMENTS row opened it, Shared row launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/doc-user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "documents Shared row child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 139 first row is Aaron (name order rendered), launches
+docleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "selected='Aaron'" \
+  && grep -q '^argv1=/doc-aaron$' "$MARKER"
+ok $? "documents row 0 is Aaron (name order), launched (marker)"
+
+# 140 empty discovery renders NO DOCUMENTS submenu
+# (diff/text nonzero), spawns nothing
+DOC_ROOT="$TMP/empty-root" docleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=listed count=0 .*rendered=0 .*doc_diff_px=[1-9][0-9]* doc_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'documents_launch_skipped reason=documents-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "documents empty discovery renders NO DOCUMENTS, launch_skipped, no spawn"
+
+# 141 refused discovery renders REFUSED + reason, no spawn
+DOC_USER='a/b' docleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=refused count=0 .*reason=bad-profile-user .*doc_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'documents_launch_skipped reason=documents-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "documents refused discovery rendered bad-profile-user, no spawn"
+
+# 142 scripted index past the rendered rows spawns nothing
+docleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=listed count=5 .*index=99 .*rendered=5 .*selected='none'" \
+  && echo "$out" | grep -q 'documents_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "documents index 99 out-of-range rendered rows, no spawn"
+
+# 143 paging: 12 entries, page follows scripted index
+# 11 (page 2, 2 rendered), last row launches exact
+for n in 06 07 08 09 10 11 12; do
+  write_lnk "$DOC/Doc$n.lnk" 'C:\Windows\System32\rt-settings.exe' "/doc-page$n" __NONE__ 1
+done
+docleg 11
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=listed count=12 .*index=11 page=2 pages=2 rendered=2 .*selected='Zebra'" \
+  && grep -q '^argv1=/doc-zebra$' "$MARKER"
+ok $? "documents paging page=2/2 rendered=2, index 11 Zebra launched (marker)"
+rm -f "$DOC"/Doc*.lnk
+
+# 144 long label clips on the row (counted) but launches
+# whole; name order puts it at row 0
+write_lnk "$DOC/A Very Long Documents Name That Clips Here.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/doc-long' __NONE__ 1
+docleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=6 .*rendered=6 clipped=1 .*selected='A Very Long Documents Name That Clips Here'" \
+  && grep -q '^argv1=/doc-long$' "$MARKER"
+ok $? "documents long label clipped=1 rendered, full name launched (marker)"
+rm -f "$DOC/A Very Long Documents Name That Clips Here.lnk"
+
+# 145 quote/dollar name is one inert argv, never
+# shell-evaluated; name order puts it at row 3
+write_lnk "$DOC/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/doc-quoted' __NONE__ 1
+docleg 3
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/doc-quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "documents quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$DOC/O'Brien \$(touch pwn).lnk"
+
+# 146 malformed discovery output renders REFUSED, no spawn
+out=$(RT_DOCUMENTS=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'documents|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'documents_launch_skipped reason=documents-refused spawned=0'
+ok $? "documents malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 147 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$DOC/Cap$i.lnk"; i=$((i+1)); done
+docleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "documents state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'documents_launch_skipped reason=documents-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "documents too-many-entries rendered REFUSED, no spawn"
+rm -f "$DOC"/Cap*.lnk
+
+# 148 documents mode without helper refuses to guess a list
+out=$(RT_DOCUMENTS=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_DOCUMENTS=1 without helper refuses rc=1"
+
+# 149 combined Programs + Desktop + taskbar pinned +
+# Start pinned + Recent + Documents + tray clock: all
+# six rendered, all six selections launch through the
+# fenced path. Documents selection closes the menu,
+# Recent click reopens it, Recent selection closes it,
+# Start-pinned click reopens it: opens=6 closes=6.
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_START_PINNED=1 RT_START_PINNED_INDEX=1 \
+      RT_RECENT=1 RT_RECENT_INDEX=0 \
+      RT_DOCUMENTS=1 RT_DOCUMENTS_INDEX=3 \
+      RT_TRAY_CLOCK=23:59 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=6 closes=6 intent=none intent_count=6' \
+  && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
+  && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "startpinned state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "recent state=listed count=5 .*selected='Shared'" \
+  && echo "$out" | grep -q "documents state=listed count=5 .*doc_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched recent='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched documents='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+trayclock intent_count=6 torn=0"
+grep -q '^argv1=/doc-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined final child is documents Shared (marker, launch order programs/desktop/pinned/startpinned/recent/documents)"
+
+# 150 regressions after documents legs: LOG OFF / SHUT
+# DOWN intent-only despite mapping, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (documents regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after documents legs (no marker)"
+leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (documents regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after documents legs (no marker)"
+
 stop_seat
 
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"
