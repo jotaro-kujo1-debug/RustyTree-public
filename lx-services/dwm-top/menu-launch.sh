@@ -10,7 +10,9 @@
 #        menu-launch.sh --program '<relative name>' [-- args...]
 #        menu-launch.sh --list-desktop
 #        menu-launch.sh --desktop-item '<name>' [-- args...]
-#   (Programs/Desktop discovery, below; no menu-apps.conf
+#        menu-launch.sh --list-pinned
+#        menu-launch.sh --pinned-item '<name>' [-- args...]
+#   (Programs/Desktop/Pinned discovery, below; no menu-apps.conf
 #   mapping needed or consulted.)
 #
 # Flow, fail closed at every gate, nothing spawned unless all pass:
@@ -213,6 +215,58 @@
 # desktop and launches the clicked icon via --desktop-item
 # (fork/exec argv, no shell).
 #
+# Taskbar pinned discovery: relevance -- UE-V + NK arms +
+# Wine Mono + fences, one root/session/shell/profile; the
+# shell has Start Menu Programs and Desktop icons from the
+# real profile, but a real Windows taskbar also shows the
+# profile's pinned shortcuts and clicking one launches it,
+# so wiring pinned discovery+render+launch through the
+# same fenced path moves RustyTree toward Windows apps
+# native on Linux.
+#   --list-pinned prints one discovered entry per line
+#   (display name, basename minus .lnk; pinned is flat),
+#   same deterministic ASCII case-insensitive sort, then:
+#     menu-launch status=pinned-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and parses no shortcut.
+#   --pinned-item '<name>' launches that discovered
+#   shortcut through the exact same fenced .lnk path as
+#   --desktop-item/--program (target/args/"Start in"/
+#   "Run:" from the shortcut, launch-plan + seat svc5
+#   default-deny unchanged, CLI args append after shortcut
+#   args; no menu-apps.conf consulted). Name matching is
+#   ASCII case-insensitive, trailing .lnk optional; a name
+#   carrying a path separator is bad-pinned-name.
+# Source, inside $RT_LX_CREATE_ROOT only (no root =
+# status=pinned-refused reason=no-create-root, exit 2),
+# single per-user source, no all-users/Public pinned
+# folder exists on Windows:
+#   Users\<user>\AppData\Roaming\Microsoft\Internet
+#     Explorer\Quick Launch\User Pinned\TaskBar
+# only when $RT_PROFILE_USER is set (same validation as
+# Programs/Desktop; set-but-bad refuses whole
+# pinned-refused reason=bad-profile-user; unset = no
+# source, empty list). Flat only .lnk directly in that
+# folder (extension case-insensitive); other files
+# ignored; a subfolder is never descended and counts once
+# in skipped=M; a missing folder contributes nothing.
+# Same fail-closed exclusions as Desktop, counted in
+# skipped=M, never silent: symlinked .lnk/subfolder never
+# followed, control-char/backslash names, names or guest
+# .lnk paths over 160 bytes, a source root resolving
+# outside the create root (counts once, contributes
+# nothing). More than 256 candidate shortcuts refuses
+# whole with no entries printed (pinned-refused
+# reason=too-many-entries), never truncated. An empty/
+# absolute/drive/dotdot/control/separator pinned name
+# refuses status=bad-pinned-name; a clean name with no
+# discovered entry (including one excluded above) refuses
+# status=unknown-pinned-item; both exit 2, nothing
+# spawned.
+# Presenter buttons: dwm_top (RT_TASKBAR_PINNED=1) renders
+# this list as pinned buttons on the Olive taskbar right
+# of the start button and launches the clicked button via
+# --pinned-item (fork/exec argv, no shell).
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
 # /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
@@ -285,7 +339,7 @@ walk_programs() {
     if [ -d "$p" ]; then
       # Desktop is flat: a subfolder is a folder icon (out
       # of scope), never descended, counted once in skipped.
-      if [ "$DISC_KIND" = desktop ]; then
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ]; then
         PROG_SKIPPED=$((PROG_SKIPPED+1)); continue
       fi
       if has_control "$name"; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
@@ -355,6 +409,10 @@ discover_entries() {
       scan_programs_source \
         "$PROG_ROOT_P/Users/$u/Desktop" \
         "C:\\Users\\$u\\Desktop" 1
+    elif [ "$DISC_KIND" = pinned ]; then
+      scan_programs_source \
+        "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar" \
+        "C:\\Users\\$u\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar" 1
     else
       scan_programs_source \
         "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
@@ -365,6 +423,8 @@ discover_entries() {
     scan_programs_source \
       "$PROG_ROOT_P/Users/Public/Desktop" \
       'C:\Users\Public\Desktop' 2
+  elif [ "$DISC_KIND" = pinned ]; then
+    : # per-user only; no all-users/Public pinned source
   else
     scan_programs_source \
       "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
@@ -390,8 +450,9 @@ discover_entries() {
 MODE=item
 PROG_FIELD=""
 case "${1:-}" in
---list-programs|--list-desktop)
+--list-programs|--list-desktop|--list-pinned)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
+  [ "$1" = --list-pinned ] && DISC_KIND=pinned
   if [ $# -ne 1 ]; then
     echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
   fi
@@ -399,12 +460,15 @@ case "${1:-}" in
   if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
   echo "menu-launch status=$DISC_KIND-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
   exit 0 ;;
---program|--desktop-item)
+--program|--desktop-item|--pinned-item)
   MODE=program
   [ "$1" = --desktop-item ] && DISC_KIND=desktop
+  [ "$1" = --pinned-item ] && DISC_KIND=pinned
   if [ $# -lt 2 ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=desktop-refused reason=missing-desktop-name spawned=0"
+    elif [ "$DISC_KIND" = pinned ]; then
+      echo "menu-launch status=pinned-refused reason=missing-pinned-name spawned=0"
     else
       echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"
     fi
@@ -436,8 +500,8 @@ case "${1:-}" in
     esac
     if [ -z "$prog_bad" ]; then
       slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
-      if [ "$DISC_KIND" = desktop ]; then
-        # Flat: any separator is a path, not a desktop name.
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ]; then
+        # Flat: any separator is a path, not a desktop/pinned name.
         [ "$slashes" -gt 0 ] && prog_bad=bad-component
       else
         [ "$slashes" -gt 4 ] && prog_bad=too-deep
@@ -447,6 +511,8 @@ case "${1:-}" in
   if [ -n "$prog_bad" ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=bad-desktop-name reason=$prog_bad spawned=0"
+    elif [ "$DISC_KIND" = pinned ]; then
+      echo "menu-launch status=bad-pinned-name reason=$prog_bad spawned=0"
     else
       echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"
     fi
@@ -459,6 +525,8 @@ case "${1:-}" in
   if [ -z "$MATCH" ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=unknown-desktop-item desktop='$PROG_REL' spawned=0"
+    elif [ "$DISC_KIND" = pinned ]; then
+      echo "menu-launch status=unknown-pinned-item pinned='$PROG_REL' spawned=0"
     else
       echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"
     fi
@@ -469,6 +537,9 @@ case "${1:-}" in
   if [ "$DISC_KIND" = desktop ]; then
     PROG_FIELD=" desktop='$PROG_DISPLAY'"
     NORM=DESKTOP
+  elif [ "$DISC_KIND" = pinned ]; then
+    PROG_FIELD=" pinned='$PROG_DISPLAY'"
+    NORM=PINNED
   else
     PROG_FIELD=" program='$PROG_DISPLAY'"
     NORM=PROGRAMS

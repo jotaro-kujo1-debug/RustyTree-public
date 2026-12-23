@@ -1185,5 +1185,274 @@ menu-launch status=programs-listed count=6 skipped=5 spawned=0" ]
 ok $? "list-programs unchanged after desktop legs count=6 skipped=5 (regression)"
 stop_seat
 
+# 74+ Taskbar pinned discovery: per-user pinned folder
+# Users\<user>\AppData\Roaming\Microsoft\Internet Explorer\
+# Quick Launch\User Pinned\TaskBar (flat .lnk only, no
+# all-users/Public source) discovered, rendered as pinned
+# buttons on the Olive taskbar by the presenter, clicked
+# button launches through the same fenced .lnk path, no
+# menu-apps.conf consulted.
+start_seat "rt-settings.exe"
+PIN="$ROOT/Users/mikal/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"
+mkdir -p "$PIN/SubFolder"
+write_lnk "$PIN/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/pin-user "two words"' 'C:\Users' 7
+write_lnk "$PIN/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/pin-zebra' __NONE__ 1
+write_lnk "$PIN/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/pin-alpha' __NONE__ 1
+write_lnk "$PIN/SubFolder/Inner.lnk" 'C:\Windows\System32\rt-settings.exe' '/inner' __NONE__ 1
+echo not-a-shortcut > "$PIN/notes.txt"
+ln -s "$TMP/outside.lnk" "$PIN/Escape.lnk"
+write_lnk "$PIN/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$PIN/Back\\Slash.lnk" 'C:\Windows\System32\rt-settings.exe' '/backslash' __NONE__ 1
+write_lnk "$PIN/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+
+# 74 flat list exact: notes.txt ignored, subfolder + symlink
+# + control + backslash + 170-byte names excluded skipped=5
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-pinned 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "Alpha
+Shared
+Zebra
+menu-launch status=pinned-listed count=3 skipped=5 spawned=0" ]
+ok $? "list-pinned flat exact count=3 skipped=5 (subfolder/non-lnk/symlink/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-pinned spawned nothing (no marker)"
+
+# 75 discovered Shared launches its shortcut: args/Start-in/
+# Run from the .lnk, CLI appends, exit 7 reaped, no conf
+prog --pinned-item Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched pinned='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "pinned-item Shared launched profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/pin-user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "pinned-item Shared child exact: cwd=Start-in RT_SHOW=minimized argv shortcut+CLI (marker)"
+
+# 76 case + .lnk suffix normalize to the same entry
+prog --pinned-item 'SHARED.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched pinned='Shared'" \
+  && grep -q '^argv1=/pin-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "pinned-item SHARED.lnk normalized, launched (marker)"
+
+# 77 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder excluded
+prog --pinned-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-pinned-item pinned='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown pinned item unknown-pinned-item rc=2 no spawn"
+prog --pinned-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-pinned-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator pinned name bad-pinned-name bad-component rc=2 no spawn"
+prog --pinned-item '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-pinned-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot pinned name bad-pinned-name escapes-root rc=2 no spawn"
+prog --pinned-item 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-pinned-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive pinned name bad-pinned-name absolute rc=2 no spawn"
+prog --pinned-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-pinned-item pinned='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk pinned item unknown-pinned-item rc=2 no spawn (never followed)"
+prog --pinned-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-pinned-item pinned='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .lnk pinned item unknown-pinned-item rc=2 no spawn (flat, not descended)"
+
+# 78 bad profile user / no create root refuse whole; unset
+# profile user = no source (per-user only), empty list exact
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-pinned 2>&1); rc=$?
+echo "$out"
+out2=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-pinned 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=pinned-refused reason=bad-profile-user' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=pinned-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER / no root pinned-refused rc=2"
+out=$(env -u RT_PROFILE_USER RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-pinned 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=pinned-listed count=0 skipped=0 spawned=0" ]
+ok $? "unset RT_PROFILE_USER list-pinned empty count=0 (per-user source only)"
+
+# 79 entry cap exact: 3 candidates + 257 = 260 > 256 refuses
+# whole, no entries printed, never silent truncation
+i=1; while [ $i -le 257 ]; do : > "$PIN/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-pinned 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=pinned-refused reason=too-many-entries limit=256 discovered=260 skipped=5 spawned=0" ]
+ok $? "pinned cap pinned-refused too-many-entries discovered=260 no entries rc=2"
+rm -f "$PIN"/Cap*.lnk
+
+# 80+ pinned buttons in the presenter: dwm_top queries the
+# real --list-pinned discovery, renders buttons on the Olive
+# taskbar right of start (pixel-checked vs pinned-suppressed
+# compose, torn=0, menu-open pinned click blocked counted,
+# start button still toggles opens=4/closes=4), scripted
+# menu-closed click launches that exact entry via
+# --pinned-item -> fenced .lnk path.
+pinleg() { # $1 scripted rendered-button index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${PIN_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${PIN_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'pinned|menu-launch|presenter|PASS|FAIL'
+}
+
+# 80 rendered Shared button (index 1) launches exact;
+# menu-open click on button 0 blocked=1 before it
+pinleg 1
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=listed count=3 skipped=5 .*index=1 rendered=3 overflow=0 clipped=0 blocked=1 pinned_px=[1-9][0-9]* pinned_diff_px=[1-9][0-9]* pinned_text_px=[1-9][0-9]* selected='Shared'" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "pinned buttons rendered count=3 blocked=1, Shared button launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/pin-user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "pinned Shared button child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 81 empty discovery renders no pinned buttons, spawns nothing
+PIN_ROOT="$TMP/empty-root" pinleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=listed count=0 .*rendered=0 overflow=0 .*blocked=0 .*pinned_diff_px=0 pinned_text_px=0 selected='none'" \
+  && echo "$out" | grep -q 'pinned_launch_skipped reason=pinned-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "pinned empty discovery bare taskbar diff=0, launch_skipped, no spawn"
+
+# 82 refused discovery renders REFUSED + reason, spawns nothing
+PIN_USER='a/b' pinleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=refused count=0 .*reason=bad-profile-user .*pinned_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'pinned_launch_skipped reason=pinned-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "pinned refused discovery rendered bad-profile-user, no spawn"
+
+# 83 scripted index past the rendered buttons spawns nothing
+pinleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=listed count=3 .*index=99 rendered=3 overflow=0 .*selected='none'" \
+  && echo "$out" | grep -q 'pinned_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "pinned index 99 out-of-range rendered buttons, no spawn"
+
+# 84 long label clips on the button (counted) but launches whole
+write_lnk "$PIN/A Very Long Pinned Name.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/pin-long' __NONE__ 1
+pinleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=4 .*rendered=4 overflow=0 clipped=1 .*selected='A Very Long Pinned Name'" \
+  && grep -q '^argv1=/pin-long$' "$MARKER"
+ok $? "pinned long label clipped=1 rendered, full name launched (marker)"
+rm -f "$PIN/A Very Long Pinned Name.lnk"
+
+# 85 quote/dollar name is one inert argv, never shell-evaluated
+write_lnk "$PIN/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/pin-quoted' __NONE__ 1
+pinleg 1
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/pin-quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "pinned quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$PIN/O'Brien \$(touch pwn).lnk"
+
+# 86 overflow exact: 8 entries, 5 buttons fit the taskbar,
+# overflow=3 counted never silently dropped; first button
+# still launches, an overflowed index selects/spawns nothing
+i=1; while [ $i -le 5 ]; do
+  write_lnk "$PIN/Pin0$i.lnk" \
+    'C:\Windows\System32\rt-settings.exe' "/pin0$i" __NONE__ 1
+  i=$((i+1))
+done
+pinleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=listed count=8 .*rendered=5 overflow=3 clipped=0 blocked=1 .*selected='Alpha'" \
+  && grep -q '^argv1=/pin-alpha$' "$MARKER"
+ok $? "pinned overflow=3 rendered=5 counted, Alpha button launched (marker)"
+pinleg 6
+[ $rc = 0 ] && echo "$out" | grep -q "count=8 .*index=6 rendered=5 overflow=3 .*selected='none'" \
+  && echo "$out" | grep -q 'pinned_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "pinned overflowed index 6 no rendered button, no spawn"
+rm -f "$PIN"/Pin0*.lnk
+
+# 87 malformed discovery output renders REFUSED, spawns nothing
+out=$(RT_TASKBAR_PINNED=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'pinned|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'pinned_launch_skipped reason=pinned-refused spawned=0'
+ok $? "pinned malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 88 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$PIN/Cap$i.lnk"; i=$((i+1)); done
+pinleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'pinned_launch_skipped reason=pinned-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "pinned too-many-entries rendered REFUSED, no spawn"
+rm -f "$PIN"/Cap*.lnk
+
+# 89 pinned mode without helper refuses to guess a list
+out=$(RT_TASKBAR_PINNED=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_TASKBAR_PINNED=1 without helper refuses rc=1"
+
+# 90 combined Programs submenu + Desktop icons + pinned
+# buttons: all three rendered, all three selections launch
+# through the fenced path, start/menu hit-tests unchanged
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=4 closes=4 intent=none intent_count=3' \
+  && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
+  && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned all rendered/launched intent_count=3 torn=0"
+grep -q '^argv1=/pin-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined final child is pinned Shared (marker, launch order programs/desktop/pinned)"
+
+# 91 regressions after pinned legs: LOG OFF / SHUT DOWN
+# intent-only despite mapping, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (pinned regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after pinned legs (no marker)"
+leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (pinned regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after pinned legs (no marker)"
+stop_seat
+
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"
 [ $FAIL = 0 ]
