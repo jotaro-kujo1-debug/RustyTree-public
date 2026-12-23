@@ -35,3 +35,41 @@ Membrane only. Not Wabi source, not whole Twin, not Win16/32 run,
 not PC proof, no driver ready, not fully built. Next: guest thunk
 seam where genuine DLL call crosses to native Unix answerer
 records, then NK/win32k answers behind user/kernel/gdi seam.
+
+## Thunk seam (2026-12-23, prove-name lane)
+
+Guest x86 code executed by actual TWIN interpreter pieces calls a
+thunk stub per DLL; interpreter stops (int3 stub, return_addr =
+stub+1), native Unix answerer answers exact, guest resumes
+eax=result, stdcall stack cleaned. Own mingw genuine-shape PE32+
+guest DLLs (guest_dll.c -> rt_user/rt_kernel/rt_gdi.dll, export
+RtAnswer RVA verified by own PE parser, never committed):
+user(19,23)=1042 (win32k/window), kernel(6,7)=2042 (NK/object/
+registry), gdi(52,15)=3059 (KWin/Qt present), sum eax=6143,
+esp restored 0x8000, native x86_64 compare 6143=6143.
+Unknown thunk stub refused, guest not resumed, ebx sentinel
+unchanged. imm8-only guest code: -Dsparc DWORD fetch is 64-bit
+wide, so no call rel32/push imm32; stub target built in eax,
+call eax. NTSync: /dev/ntsync absent in container, labelled
+absent, never faked; sync record only when real device exists.
+Run: sh thunk_build.sh (PASS=6 FAIL=0 both clones).
+
+Archive.org Wabi ELF identification (reference only, no binaries
+downloaded/committed): item Wabi_2.0_for_Solaris_2_Sunsoft_1995
+(Wabi 2.0 for Solaris 2, SunSoft, 1995); item
+solaris_1.0_desktop_sparc_x86 contains Wabi 2.1, CDE 1.0.1,
+ODBC 2.11, marked 704-5151-10 Rev A, AARU/BIN-CUE/ISO formats,
+uploaded 2023-03-15; book wabi2openingwind0000ford (Wabi 2
+Opening Windows, SunSoft Press 1996, access-restricted).
+Solaris SPARC/x86 Wabi binaries are ELF shared objects in shape,
+but exact file list inside those images not verified here.
+License commercial: Wabi 2.1 $225 / $80 upgrade, Caldera Wabi
+2.2 Linux $199, one user per licensed copy, no shareware/FTP.
+Discontinued/archive presence does not make ELF DLLs free to
+use or redistribute. Identification/reference only unless a
+license permits; usable code remains TWIN LGPL-2.0 pieces.
+
+Membrane only. Not Wabi source/binaries, not whole Twin, not
+Win16/32 run, no genuine Microsoft DLL call, not PC proof,
+no driver ready, not fully built. Next: NK/win32k real answers
+behind user/kernel/gdi thunk records, genuine upper DLL call.
