@@ -1452,6 +1452,281 @@ leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mappi
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after pinned legs (no marker)"
 leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (pinned regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after pinned legs (no marker)"
+
+# 92+ Start Menu pinned discovery: per-user pinned folder
+# Users\<user>\AppData\Roaming\Microsoft\Internet Explorer\
+# Quick Launch\User Pinned\StartMenu (flat .lnk only, no
+# all-users/Public source) discovered, rendered as pinned
+# rows in a panel above the Olive start menu by the
+# presenter, selected row launches through the same fenced
+# .lnk path, no menu-apps.conf consulted. Relevance:
+# UE-V + NK arms + Wine Mono + fences, one
+# root/session/shell/profile; a real Windows Start Menu
+# shows the profile's pinned shortcuts and selecting one
+# launches it.
+SPIN="$ROOT/Users/mikal/AppData/Roaming/Microsoft/Internet Explorer/Quick Launch/User Pinned/StartMenu"
+mkdir -p "$SPIN/SubFolder"
+write_lnk "$SPIN/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/sp-user "two words"' 'C:\Users' 7
+write_lnk "$SPIN/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/sp-zebra' __NONE__ 1
+write_lnk "$SPIN/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/sp-alpha' __NONE__ 1
+write_lnk "$SPIN/SubFolder/Inner.lnk" 'C:\Windows\System32\rt-settings.exe' '/inner' __NONE__ 1
+echo not-a-shortcut > "$SPIN/notes.txt"
+ln -s "$TMP/outside.lnk" "$SPIN/Escape.lnk"
+write_lnk "$SPIN/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$SPIN/Back\\Slash.lnk" 'C:\Windows\System32\rt-settings.exe' '/backslash' __NONE__ 1
+write_lnk "$SPIN/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+
+# 92 flat list exact: notes.txt ignored, subfolder + symlink
+# + control + backslash + 170-byte names excluded skipped=5
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-start-pinned 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "Alpha
+Shared
+Zebra
+menu-launch status=start-pinned-listed count=3 skipped=5 spawned=0" ]
+ok $? "list-start-pinned flat exact count=3 skipped=5 (subfolder/non-lnk/symlink/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-start-pinned spawned nothing (no marker)"
+
+# 93 discovered Shared launches its shortcut: args/Start-in/
+# Run from the .lnk, CLI appends, exit 7 reaped, no conf
+prog --start-pinned-item Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched start-pinned='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "start-pinned-item Shared launched profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/sp-user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "start-pinned-item Shared child exact: cwd=Start-in RT_SHOW=minimized argv shortcut+CLI (marker)"
+
+# 94 case + .lnk suffix normalize to the same entry
+prog --start-pinned-item 'SHARED.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched start-pinned='Shared'" \
+  && grep -q '^argv1=/sp-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "start-pinned-item SHARED.lnk normalized, launched (marker)"
+
+# 95 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder excluded
+prog --start-pinned-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-start-pinned-item start-pinned='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown start-pinned item unknown-start-pinned-item rc=2 no spawn"
+prog --start-pinned-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-start-pinned-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator start-pinned name bad-start-pinned-name bad-component rc=2 no spawn"
+prog --start-pinned-item '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-start-pinned-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot start-pinned name bad-start-pinned-name escapes-root rc=2 no spawn"
+prog --start-pinned-item 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-start-pinned-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive start-pinned name bad-start-pinned-name absolute rc=2 no spawn"
+prog --start-pinned-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-start-pinned-item start-pinned='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk start-pinned item unknown-start-pinned-item rc=2 no spawn (never followed)"
+prog --start-pinned-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-start-pinned-item start-pinned='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .lnk start-pinned item unknown-start-pinned-item rc=2 no spawn (flat, not descended)"
+
+# 96 bad profile user / no create root refuse whole; unset
+# profile user = no source (per-user only), empty list exact
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-start-pinned 2>&1); rc=$?
+echo "$out"
+out2=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-start-pinned 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=start-pinned-refused reason=bad-profile-user' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=start-pinned-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER / no root start-pinned-refused rc=2"
+out=$(env -u RT_PROFILE_USER RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-start-pinned 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=start-pinned-listed count=0 skipped=0 spawned=0" ]
+ok $? "unset RT_PROFILE_USER list-start-pinned empty count=0 (per-user source only)"
+
+# 97 entry cap exact: 3 candidates + 257 = 260 > 256 refuses
+# whole, no entries printed, never silent truncation
+i=1; while [ $i -le 257 ]; do : > "$SPIN/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-start-pinned 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=start-pinned-refused reason=too-many-entries limit=256 discovered=260 skipped=5 spawned=0" ]
+ok $? "start-pinned cap start-pinned-refused too-many-entries discovered=260 no entries rc=2"
+rm -f "$SPIN"/Cap*.lnk
+
+# 98+ pinned rows in the presenter: dwm_top queries the
+# real --list-start-pinned discovery, renders rows in a
+# panel above the Olive start menu (pixel-checked vs
+# panel-suppressed compose, torn=0, menu geometry and
+# opens=4/closes=4 unchanged), scripted menu-open
+# selection launches that exact entry via
+# --start-pinned-item -> fenced .lnk path.
+spleg() { # $1 scripted rendered-row index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_START_PINNED=1 RT_START_PINNED_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${SP_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${SP_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'startpinned|menu-launch|presenter|PASS|FAIL'
+}
+
+# 98 rendered Shared row (index 1) launches exact
+spleg 1
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=listed count=3 skipped=5 .*index=1 rendered=3 overflow=0 clipped=0 sp_px=[1-9][0-9]* sp_diff_px=[1-9][0-9]* sp_text_px=[1-9][0-9]* sp_restored_diff_px=0 selected='Shared'" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "start-pinned rows rendered count=3, Shared row launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/sp-user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "start-pinned Shared row child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 99 empty discovery renders no panel (diff exactly 0),
+# spawns nothing
+SP_ROOT="$TMP/empty-root" spleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=listed count=0 .*rendered=0 overflow=0 .*sp_diff_px=0 sp_text_px=0 sp_restored_diff_px=0 selected='none'" \
+  && echo "$out" | grep -q 'start_pinned_launch_skipped reason=start-pinned-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "start-pinned empty discovery no panel diff=0, launch_skipped, no spawn"
+
+# 100 refused discovery renders REFUSED + reason, no spawn
+SP_USER='a/b' spleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=refused count=0 .*reason=bad-profile-user .*sp_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'start_pinned_launch_skipped reason=start-pinned-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "start-pinned refused discovery rendered bad-profile-user, no spawn"
+
+# 101 scripted index past the rendered rows spawns nothing
+spleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=listed count=3 .*index=99 rendered=3 overflow=0 .*selected='none'" \
+  && echo "$out" | grep -q 'start_pinned_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "start-pinned index 99 out-of-range rendered rows, no spawn"
+
+# 102 long label clips on the row (counted) but launches whole
+write_lnk "$SPIN/A Very Long Start Pinned Name That Clips Here Now.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/sp-long' __NONE__ 1
+spleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=4 .*rendered=4 overflow=0 clipped=1 .*selected='A Very Long Start Pinned Name That Clips Here Now'" \
+  && grep -q '^argv1=/sp-long$' "$MARKER"
+ok $? "start-pinned long label clipped=1 rendered, full name launched (marker)"
+rm -f "$SPIN/A Very Long Start Pinned Name That Clips Here Now.lnk"
+
+# 103 quote/dollar name is one inert argv, never shell-evaluated
+write_lnk "$SPIN/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/sp-quoted' __NONE__ 1
+spleg 1
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/sp-quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "start-pinned quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$SPIN/O'Brien \$(touch pwn).lnk"
+
+# 104 overflow exact: 8 entries, 4 rows fit the panel,
+# overflow=4 counted never silently dropped; first row
+# still launches, an overflowed index selects/spawns nothing
+i=1; while [ $i -le 5 ]; do
+  write_lnk "$SPIN/Pin0$i.lnk" \
+    'C:\Windows\System32\rt-settings.exe' "/sp0$i" __NONE__ 1
+  i=$((i+1))
+done
+spleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=listed count=8 .*rendered=4 overflow=4 clipped=0 .*selected='Alpha'" \
+  && grep -q '^argv1=/sp-alpha$' "$MARKER"
+ok $? "start-pinned overflow=4 rendered=4 counted, Alpha row launched (marker)"
+spleg 6
+[ $rc = 0 ] && echo "$out" | grep -q "count=8 .*index=6 rendered=4 overflow=4 .*selected='none'" \
+  && echo "$out" | grep -q 'start_pinned_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "start-pinned overflowed index 6 no rendered row, no spawn"
+rm -f "$SPIN"/Pin0*.lnk
+
+# 105 malformed discovery output renders REFUSED, no spawn
+out=$(RT_START_PINNED=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'startpinned|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'start_pinned_launch_skipped reason=start-pinned-refused spawned=0'
+ok $? "start-pinned malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 106 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$SPIN/Cap$i.lnk"; i=$((i+1)); done
+spleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "startpinned state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'start_pinned_launch_skipped reason=start-pinned-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "start-pinned too-many-entries rendered REFUSED, no spawn"
+rm -f "$SPIN"/Cap*.lnk
+
+# 107 start-pinned mode without helper refuses to guess a list
+out=$(RT_START_PINNED=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_START_PINNED=1 without helper refuses rc=1"
+
+# 108 combined Programs submenu + Desktop icons + taskbar
+# pinned + Start Menu pinned: all four rendered, all four
+# selections launch through the fenced path, start/menu
+# hit-tests unchanged
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_START_PINNED=1 RT_START_PINNED_INDEX=1 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=4 closes=4 intent=none intent_count=4' \
+  && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
+  && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "startpinned state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned+startpinned all rendered/launched intent_count=4 torn=0"
+grep -q '^argv1=/sp-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined final child is start-pinned Shared (marker, launch order programs/desktop/pinned/startpinned)"
+
+# 109 regressions after start-pinned legs: LOG OFF / SHUT
+# DOWN intent-only despite mapping, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (start-pinned regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after start-pinned legs (no marker)"
+leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (start-pinned regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after start-pinned legs (no marker)"
 stop_seat
 
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"

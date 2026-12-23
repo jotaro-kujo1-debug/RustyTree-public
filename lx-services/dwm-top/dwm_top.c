@@ -127,7 +127,35 @@ static atomic_int writer_done;
  * scripted index with no rendered button (out-of-range
  * or overflowed), selects nothing and spawns nothing.
  * May combine with RT_MENU_PROGRAMS=1 and
- * RT_DESKTOP_ICONS=1 (all selections launch). */
+ * RT_DESKTOP_ICONS=1 (all selections launch).
+ *
+ * Start Menu pinned apps (RT_START_PINNED=1, helper
+ * required): relevance -- UE-V + NK arms + Wine Mono +
+ * fences, one root/session/shell/profile; a real Windows
+ * Start Menu shows the profile's pinned shortcuts and
+ * selecting one launches it. The presenter queries real
+ * Start-pinned discovery (helper --list-start-pinned,
+ * fork/exec, no shell) before the present loop and
+ * renders pinned rows in a panel directly above the
+ * Olive start menu (x=0..380, y=0..120, header + 4 rows;
+ * the menu items and the Programs submenu beside the
+ * menu keep their exact geometry). Overflow beyond the
+ * 4 rows that fit is counted exact in the status line
+ * and the panel header, never silently dropped; labels
+ * over 44 chars clip with a '>' marker, counted, the
+ * full name still launches. The scripted
+ * RT_START_PINNED_INDEX selection with the menu open
+ * records that exact entry and, after the loop, launches
+ * it via helper --start-pinned-item '<name>' (fork/exec
+ * argv, quotes/$() inert) through the same fenced
+ * lnk-parse/launch-plan/seat svc5 default-deny path.
+ * Empty discovery renders no panel (pixel diff exactly
+ * 0); refused/malformed renders REFUSED + reason in the
+ * panel; either, or a scripted index with no rendered
+ * row (out-of-range or overflowed), selects nothing and
+ * spawns nothing. May combine with RT_MENU_PROGRAMS=1,
+ * RT_DESKTOP_ICONS=1, and RT_TASKBAR_PINNED=1 (all
+ * selections launch). LOG OFF/SHUT DOWN unchanged. */
 #define MENU_W 380
 #define MENU_H 320
 #define MENU_X 0
@@ -252,6 +280,47 @@ static int intent_pin = -1;
 static int pin_blocked = 0; /* menu-open pinned clicks blocked */
 static int pin_suppress = 0; /* pixel-diff compose only */
 
+/* Start Menu pinned state: filled from helper
+ * --list-start-pinned before the writer thread starts,
+ * read-only afterwards. Panel above the menu so menu
+ * items / Programs submenu geometry never moves. */
+#define SP_X0 MENU_X
+#define SP_Y 0
+#define SP_W MENU_W
+#define SP_H MENU_Y /* 120: header + 4 rows, flush on menu */
+#define SP_HEADER 24
+#define SP_ROW_H 24
+#define SP_ROWS 4
+#define SP_CLIP 44 /* rendered label chars, '>' marks clipping */
+static int sp_mode = 0;
+static int sp_state = 0; /* 0 listed, 1 refused */
+static char sp_entries[PROG_MAX][161];
+static int sp_count = 0, sp_skipped = 0;
+static char sp_reason[64] = "";
+static int script_sp_index = 0;
+static int intent_sp = -1;
+static int sp_suppress = 0; /* pixel-diff compose only */
+
+static int sp_rendered(void)
+{
+    if (sp_state != 0)
+        return 0;
+    return sp_count > SP_ROWS ? SP_ROWS : sp_count;
+}
+static int sp_overflow(void)
+{
+    return sp_state == 0 && sp_count > SP_ROWS
+               ? sp_count - SP_ROWS : 0;
+}
+static int sp_clipped(void)
+{
+    int n = 0;
+    for (int i = 0; i < sp_rendered(); i++)
+        if ((int)strlen(sp_entries[i]) > SP_CLIP)
+            n++;
+    return n;
+}
+
 static int pin_rendered(void)
 {
     if (pin_state != 0)
@@ -330,6 +399,21 @@ static int shell_pointer(int x, int y)
          * click -- counted, selects/spawns nothing, menu
          * stays open. Start button above still toggles. */
         if (pinned_at(x, y) >= 0) { pin_blocked++; return 0; }
+        if (sp_mode && in_rect(x, y, SP_X0, SP_Y, SP_W, SP_H) &&
+            (sp_state != 0 || sp_count > 0)) {
+            /* Rendered pinned row selects that exact entry;
+             * header / refused rows select nothing, spawn
+             * nothing, menu stays open for Esc/outside.
+             * Empty discovery renders no panel, so its
+             * click falls through to click-outside close. */
+            int row = (y - SP_Y - SP_HEADER) / SP_ROW_H;
+            if (y >= SP_Y + SP_HEADER && row < sp_rendered()) {
+                intent_sp = row; intent_count++;
+                set_menu(0);
+                return 2;
+            }
+            return 0;
+        }
         if (atomic_load(&submenu_open) &&
             in_rect(x, y, SUB_X, SUB_Y, SUB_W, SUB_H)) {
             /* Rendered row selects that exact discovered entry;
@@ -529,6 +613,40 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu)
             draw_label(fb, ix + 16, iy + 28, item_label[it], 0xd8e6c0);
         }
     }
+    if (menu && sp_mode && !sp_suppress &&
+        (sp_state != 0 || sp_count > 0)) {
+        /* Start Menu pinned panel above the menu, dark
+         * Olive. Empty discovery renders no panel at all
+         * (suppressed-compose diff exactly 0); refused
+         * renders REFUSED + reason. */
+        char hdr[48];
+        rect(fb, SP_X0, SP_Y, SP_W, SP_H, 0x35451f);
+        rect(fb, SP_X0, SP_Y, SP_W, SP_HEADER, 0x3f5526);
+        rect(fb, SP_X0, SP_Y, SP_W, 2, 0x6b7c3f);
+        rect(fb, SP_X0 + SP_W - 2, SP_Y, 2, SP_H, 0x6b7c3f);
+        if (sp_overflow() > 0)
+            snprintf(hdr, sizeof hdr, "START PINNED +%d MORE",
+                     sp_overflow());
+        else
+            snprintf(hdr, sizeof hdr, "START PINNED");
+        draw_label(fb, SP_X0 + 12, SP_Y + 7, hdr, 0xd8e6c0);
+        if (sp_state != 0) {
+            draw_label(fb, SP_X0 + 12, SP_Y + SP_HEADER + 7,
+                       "REFUSED", 0xd8e6c0);
+            draw_label_clip(fb, SP_X0 + 12,
+                            SP_Y + SP_HEADER + SP_ROW_H + 7,
+                            sp_reason, SP_CLIP, 0xd8e6c0);
+        } else {
+            for (int i = 0; i < sp_rendered(); i++) {
+                int ry = SP_Y + SP_HEADER + i * SP_ROW_H;
+                if (i & 1)
+                    rect(fb, SP_X0, ry, SP_W, SP_ROW_H, 0x2e3a1e);
+                rect(fb, SP_X0 + 12, ry + 5, 12, 12, 0x3a6ea5);
+                draw_label_clip(fb, SP_X0 + 32, ry + 7,
+                                sp_entries[i], SP_CLIP, 0xd8e6c0);
+            }
+        }
+    }
     if (menu && submenu) { /* Programs submenu, dark Olive */
         rect(fb, SUB_X, SUB_Y, SUB_W, SUB_H, 0x35451f);
         rect(fb, SUB_X, SUB_Y, SUB_W, SUB_HEADER, 0x3f5526);
@@ -643,7 +761,7 @@ static void *writer(void *arg)
                                         SUB_Y + SUB_HEADER +
                                             row * SUB_ROW_H + 10);
                       }
-                  } else if (desk_mode || pin_mode)
+                  } else if (desk_mode || pin_mode || sp_mode)
                       shell_pointer(600, 100); /* close: desktop/pinned next */
                   else
                       shell_pointer(
@@ -693,6 +811,26 @@ static void *writer(void *arg)
                   }
                   break;
         case 225: shell_pointer(45, H - 20); break;
+        case 228: if (sp_mode) {
+                      /* Menu open again: click the rendered
+                       * pinned row for the scripted index;
+                       * empty/refused click the first row
+                       * slot, out-of-range/overflowed click
+                       * the panel header: neither selects
+                       * nor spawns. */
+                      if (sp_state == 0 && sp_count > 0 &&
+                          script_sp_index < sp_rendered())
+                          shell_pointer(SP_X0 + 40,
+                                        SP_Y + SP_HEADER +
+                                            script_sp_index *
+                                                SP_ROW_H + 12);
+                      else if (sp_state == 0 && sp_count > 0)
+                          shell_pointer(SP_X0 + 40, SP_Y + 12);
+                      else
+                          shell_pointer(SP_X0 + 40,
+                                        SP_Y + SP_HEADER + 12);
+                  }
+                  break;
         case 235: shell_key(27); break;
         }
         gen_menu[s] = (unsigned char)atomic_load(&menu_open);
@@ -743,7 +881,8 @@ static int64_t now_ns(void)
 }
 
 /* Query real discovery: fork/exec helper --list-programs /
- * --list-desktop / --list-pinned (no shell), parse exact
+ * --list-desktop / --list-pinned / --list-start-pinned
+ * (no shell), parse exact
  * status line. Any
  * malformation is a refused list (rendered REFUSED
  * malformed-list), never a guessed or partial list. */
@@ -821,7 +960,8 @@ static void load_list(const char *helper, const char *flag,
                     unsigned char ch = (unsigned char)lines[i][j];
                     if (ch < 32 || ch == 127 || ch == '\\' ||
                         ((strcmp(kind, "desktop") == 0 ||
-                          strcmp(kind, "pinned") == 0) &&
+                          strcmp(kind, "pinned") == 0 ||
+                          strcmp(kind, "start-pinned") == 0) &&
                          ch == '/'))
                         return;
                 }
@@ -966,6 +1106,34 @@ int main(int argc, char **argv)
                   &pin_state, pin_reason);
     }
 
+    const char *esp = getenv("RT_START_PINNED");
+    if (esp) {
+        if (strcmp(esp, "1") != 0) {
+            fprintf(stderr, "RT_START_PINNED %s not 1\n", esp);
+            return 1;
+        }
+        if (!helper || !*helper) {
+            fprintf(stderr, "RT_START_PINNED=1 but "
+                            "RT_MENU_LAUNCH_HELPER unset; refusing\n");
+            return 1;
+        }
+        sp_mode = 1;
+        const char *eidx = getenv("RT_START_PINNED_INDEX");
+        if (eidx) {
+            char *end = NULL;
+            long v = strtol(eidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_START_PINNED_INDEX %s bad\n",
+                        eidx);
+                return 1;
+            }
+            script_sp_index = (int)v;
+        }
+        load_list(helper, "--list-start-pinned", "start-pinned",
+                  sp_entries, &sp_count, &sp_skipped,
+                  &sp_state, sp_reason);
+    }
+
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
         perror("pthread_create");
@@ -978,6 +1146,8 @@ int main(int argc, char **argv)
     long submenu_px = -1, submenu_diff_px = -1, entry_text_px = -1;
     long icon_px = -1, icon_diff_px = -1, icon_text_px = -1;
     long pinned_px = -1, pinned_diff_px = -1, pinned_text_px = -1;
+    long sp_px = -1, sp_diff_px = -1, sp_text_px = -1;
+    long sp_restored_diff_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -1070,6 +1240,26 @@ int main(int argc, char **argv)
                     }
                 }
         }
+        if (sp_mode && sp_px < 0 && gen_menu[gen]) {
+            /* pinned panel (or REFUSED) distinct from the
+             * same seq with the panel suppressed; empty
+             * discovery must diff exactly 0 */
+            static unsigned nosp[W * H];
+            sp_suppress = 1;
+            compose(nosp, gen, gen_menu[gen], gen_submenu[gen]);
+            sp_suppress = 0;
+            sp_px = sp_diff_px = sp_text_px = 0;
+            for (int j = SP_Y; j < SP_Y + SP_H; j++)
+                for (int i = SP_X0; i < SP_X0 + SP_W; i++) {
+                    if (front[j * W + i] != nosp[j * W + i]) {
+                        sp_diff_px++;
+                        if (front[j * W + i])
+                            sp_px++;
+                        if (front[j * W + i] == 0xd8e6c0)
+                            sp_text_px++;
+                    }
+                }
+        }
         if (gen_menu[gen] && menu_px < 0) {
             /* menu region non-black + distinct from same seq closed */
             static unsigned closed[W * H];
@@ -1094,6 +1284,14 @@ int main(int argc, char **argv)
                      i++)
                     if (front[j * W + i] != closed[j * W + i])
                         restored_diff_px++;
+            if (sp_mode) {
+                /* pinned panel region restored exact too */
+                sp_restored_diff_px = 0;
+                for (int j = SP_Y; j < SP_Y + SP_H; j++)
+                    for (int i = SP_X0; i < SP_X0 + SP_W; i++)
+                        if (front[j * W + i] != closed[j * W + i])
+                            sp_restored_diff_px++;
+            }
         }
         if (atomic_load(&writer_done) && gen >= NFRAMES)
             break;
@@ -1170,8 +1368,19 @@ int main(int argc, char **argv)
                pin_clipped(), pin_blocked, pinned_px,
                pinned_diff_px, pinned_text_px,
                intent_pin >= 0 ? pin_entries[intent_pin] : "none");
+    if (sp_mode)
+        printf("startpinned state=%s count=%d skipped=%d reason=%s "
+               "index=%d rendered=%d overflow=%d clipped=%d "
+               "sp_px=%ld sp_diff_px=%ld sp_text_px=%ld "
+               "sp_restored_diff_px=%ld selected='%s'\n",
+               sp_state ? "refused" : "listed", sp_count,
+               sp_skipped, sp_state ? sp_reason : "none",
+               script_sp_index, sp_rendered(), sp_overflow(),
+               sp_clipped(), sp_px, sp_diff_px, sp_text_px,
+               sp_restored_diff_px,
+               intent_sp >= 0 ? sp_entries[intent_sp] : "none");
     int menu_ok;
-    if (prog_mode || desk_mode || pin_mode) {
+    if (prog_mode || desk_mode || pin_mode || sp_mode) {
         int want_prog = prog_mode && prog_state == 0 &&
                         prog_count > 0 &&
                         script_prog_index < prog_count;
@@ -1181,16 +1390,21 @@ int main(int argc, char **argv)
         int want_pin = pin_mode && pin_state == 0 &&
                        pin_count > 0 &&
                        script_pin_index < pin_rendered();
+        int want_sp = sp_mode && sp_state == 0 &&
+                      sp_count > 0 &&
+                      script_sp_index < sp_rendered();
         menu_ok = opens == 4 && closes == 4 && oob_rejected == 1 &&
                   menu_px > 100000 && menu_diff_px > 50000 &&
                   restored_diff_px == 0 && !atomic_load(&menu_open) &&
                   !atomic_load(&submenu_open) && intent_item == -1 &&
                   intent_count == (want_prog ? 1 : 0) +
                                       (want_desk ? 1 : 0) +
-                                      (want_pin ? 1 : 0) &&
+                                      (want_pin ? 1 : 0) +
+                                      (want_sp ? 1 : 0) &&
                   intent_prog == (want_prog ? script_prog_index : -1) &&
                   intent_desk == (want_desk ? script_desk_index : -1) &&
                   intent_pin == (want_pin ? script_pin_index : -1) &&
+                  intent_sp == (want_sp ? script_sp_index : -1) &&
                   pin_blocked ==
                       (pin_mode && pin_rendered() > 0 ? 1 : 0);
         if (prog_mode)
@@ -1207,6 +1421,18 @@ int main(int argc, char **argv)
             else
                 menu_ok = menu_ok && icon_px > 0 &&
                           icon_diff_px > 0 && icon_text_px > 0;
+        }
+        if (sp_mode) {
+            menu_ok = menu_ok && sp_restored_diff_px == 0;
+            if (sp_state != 0)
+                menu_ok = menu_ok && sp_diff_px > 0 &&
+                          sp_text_px > 0;
+            else if (sp_count == 0)
+                menu_ok = menu_ok && sp_diff_px == 0 &&
+                          sp_text_px == 0;
+            else
+                menu_ok = menu_ok && sp_px > 0 &&
+                          sp_diff_px > 0 && sp_text_px > 0;
         }
         if (pin_mode) {
             if (pin_state != 0)
@@ -1327,7 +1553,38 @@ int main(int argc, char **argv)
             launch_ok = launch_ok && helper_rc == expect;
         }
     }
-    if (!prog_mode && !desk_mode && !pin_mode && helper && *helper) {
+    if (sp_mode && intent_sp < 0) {
+        printf("menu-launch start_pinned_launch_skipped reason=%s "
+               "spawned=0\n",
+               sp_state ? "start-pinned-refused"
+                        : (sp_count == 0 ? "start-pinned-empty"
+                                         : "index-out-of-range"));
+    } else if (sp_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--start-pinned-item",
+                      sp_entries[intent_sp], (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "start-pinned='%s'\n",
+                   helper_rc, expect, sp_entries[intent_sp]);
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
+    if (!prog_mode && !desk_mode && !pin_mode && !sp_mode &&
+        helper && *helper) {
         const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
         if (!eexpect || intent_item < 0) {
             printf("menu-launch helper set but %s; refusing to guess\n",
