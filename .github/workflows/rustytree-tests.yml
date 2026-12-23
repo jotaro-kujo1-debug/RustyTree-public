@@ -19,6 +19,7 @@ on:
       - lx-services/nk-uev/**
       - lx-services/uev-probe/**
       - lx-services/rope-launch/**
+      - lx-services/fence-root/**
       - lx-services/dwm-top/**
 
 permissions:
@@ -35,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [vmci-seat, nk-stack, appcompat-shims, uev-bridge, nk-uev, uev-probe, rope-launch]
+        crate: [vmci-seat, nk-stack, appcompat-shims, uev-bridge, nk-uev, uev-probe, rope-launch, fence-root]
     steps:
       - uses: actions/checkout@v4
       - name: cargo test ${{ matrix.crate }}

@@ -1,0 +1,10 @@
+[package]
+name = "fence-root"
+version = "0.1.0"
+edition = "2021"
+description = "VM1/box-style fence plan emitter for the NK mediator root: hive mount, object dir, symlinks, process-tag rule, trap list (membrane, own glue)"
+
+# Detached workspace, std-only, builds offline. Own glue only:
+# layout pattern informed by Sandboxie box paths (GPL-3.0 donor,
+# read-only outside repo, no donor code copied) and MojoPac VM1.
+[workspace]
