@@ -2019,6 +2019,81 @@ leg 6 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mappi
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after recent legs (no marker)"
 leg 7 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (recent regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after recent legs (no marker)"
+
+# 128 tray clock: always drawn in the reserved tray area
+# (x>=544), Windows-default 12-hour h:mm AM/PM. Scripted
+# RT_TRAY_CLOCK=HH:MM (strict 24-hour) fixes the time;
+# exact label/hour/minute/pixels per boundary. The
+# scripted tray click (menu closed) selects/spawns
+# nothing: intent stays the one SETTINGS intent.
+# clockleg: $1 override $2 label $3 hour24 $4 minute $5 text_px
+clockleg() {
+  out=$(RT_TRAY_CLOCK=$1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'trayclock|startmenu|PASS|FAIL'
+  [ $rc = 0 ] && echo "$out" | grep -qF "trayclock state=ok source=override label='$2' hour24=$3 minute=$4 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=$5" \
+    && echo "$out" | grep -q 'intent=SETTINGS intent_count=1' \
+    && echo "$out" | grep -q 'torn=0' \
+    && echo "$out" | grep -q 'restored_diff_px=0' \
+    && echo "$out" | grep -q 'PASS tear-free paced present'
+  ok $? "tray clock $1 renders '$2' exact px, tray click selects nothing, torn=0"
+}
+clockleg 00:00 '12:00 AM' 0 0 248
+clockleg 00:30 '12:30 AM' 0 30 232
+clockleg 11:59 '11:59 AM' 11 59 224
+clockleg 12:00 '12:00 PM' 12 0 240
+clockleg 13:05 '1:05 PM' 13 5 196
+clockleg 23:59 '11:59 PM' 23 59 216
+
+# 129 bad override refused exact rc=1, no guessed time,
+# nothing presented (no PASS line)
+for bad in 24:00 12:60 1:05 12:00:00 abc '' ' 12:00' 12:0a; do
+  out=$(RT_TRAY_CLOCK="$bad" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "[$bad] rc=$rc $out"
+  [ $rc = 1 ] && echo "$out" | grep -qF 'bad (want HH:MM 00:00-23:59); refusing' \
+    && ! echo "$out" | grep -q 'PASS'
+  ok $? "tray clock bad override [$bad] refused rc=1 no guessed time"
+done
+
+# 130 real localtime when no override: label shape exact,
+# panel pixels exact, torn=0 (exact minute is the host's)
+out=$("$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'trayclock|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -qE "trayclock state=ok source=localtime label='(1[0-2]|[1-9]):[0-5][0-9] [AP]M' hour24=([0-9]|1[0-9]|2[0-3]) minute=[0-5][0-9] tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=[1-9][0-9]*" \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "tray clock real localtime label shape + exact panel px torn=0"
+
+# 131 combined all five + tray clock fixed 23:59: clock
+# present exact, intent_count still 5 (tray click added
+# no selection), all five launched, torn=0
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_START_PINNED=1 RT_START_PINNED_INDEX=1 \
+      RT_RECENT=1 RT_RECENT_INDEX=0 \
+      RT_TRAY_CLOCK=23:59 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=5 closes=5 intent=none intent_count=5' \
+  && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched recent='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned+startpinned+recent+trayclock intent_count=5 clock present torn=0"
+grep -q '^argv1=/rec-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined+trayclock final child is recent Shared (marker)"
 stop_seat
 
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"

@@ -190,7 +190,32 @@ static atomic_int writer_done;
  * selection closes the menu, so the scripted
  * Start-pinned click reopens it first -- opens/closes
  * each +1 exactly in that combination). LOG OFF/SHUT
- * DOWN unchanged. */
+ * DOWN unchanged.
+ *
+ * Taskbar tray clock (always drawn): relevance -- UE-V +
+ * NK arms + Wine Mono + fences, one root/session/shell/
+ * profile; a real Windows taskbar shows the clock in the
+ * tray, and the reserved tray area (x>=544) was empty.
+ * The writer samples the time for every published frame
+ * and records the exact label per seq (like menu/submenu
+ * state), so the presenter's tear check recomposes the
+ * identical label -- a minute flip mid-run is a new seq,
+ * never a torn frame. Rendered Windows-default 12-hour
+ * "h:mm AM/PM" (no leading zero; 00:xx = 12:xx AM,
+ * 12:xx = 12:xx PM) in an inset tray panel x=544..636,
+ * y=H-36..H-4; start/pinned geometry never moves.
+ * RT_TRAY_CLOCK=HH:MM is the deterministic scripted
+ * override: strict 24-hour, exactly five chars, hour
+ * 00-23, minute 00-59; any other value refuses rc=1
+ * before presenting, no guessed time. Unset = real
+ * localtime per frame; a localtime failure refuses at
+ * startup, and mid-run renders REFUSED (never digits)
+ * and fails the harness. A tray click selects/spawns
+ * nothing (counted tray_clicks; menu-open tray click is
+ * the existing click-outside close, menu-closed is a
+ * no-op); the scripted sequence clicks the tray once
+ * with the menu closed. Clock pixels are counted exact
+ * against a clock-suppressed compose of the final seq. */
 #define MENU_W 380
 #define MENU_H 320
 #define MENU_X 0
@@ -399,6 +424,60 @@ static int rec_clipped(void)
     return n;
 }
 
+/* Tray clock state: override parsed in main before the
+ * writer starts; the writer samples per published frame
+ * and records the label per seq for the tear check. */
+#define TRAY_X 544 /* reserved tray area x>=544 */
+#define TRAY_W (W - TRAY_X)
+#define TRAY_PANEL_W 92 /* 544..636, 4px taskbar margin right */
+#define TRAY_PANEL_Y (H - 36)
+#define TRAY_PANEL_H 32
+static int clock_override = 0;
+static int clock_override_hour = 0, clock_override_min = 0;
+static atomic_int clock_failed;
+static int tray_clicks = 0;
+static char gen_clock[NFRAMES + 1][16];
+static int gen_clock_hour[NFRAMES + 1];
+static int gen_clock_min[NFRAMES + 1];
+
+/* Windows-default 12-hour label: h:mm AM/PM, no leading
+ * zero; hour24 0 -> 12 AM, 12 -> 12 PM, 13 -> 1 PM. */
+static void format_clock_label(int hour24, int minute, char *out,
+                               size_t outsz)
+{
+    int hour12 = hour24 % 12;
+    if (hour12 == 0)
+        hour12 = 12;
+    snprintf(out, outsz, "%d:%02d %s", hour12, minute,
+             hour24 < 12 ? "AM" : "PM");
+}
+
+/* Sample the clock once: scripted override, else real
+ * localtime. Failure is honest: REFUSED label, hour/min
+ * -1, clock_failed set -- never guessed digits. */
+static int sample_clock(char *label, size_t labelsz, int *hour24,
+                        int *minute)
+{
+    if (clock_override) {
+        *hour24 = clock_override_hour;
+        *minute = clock_override_min;
+    } else {
+        time_t now = time(NULL);
+        struct tm tmv;
+        if (now == (time_t)-1 || !localtime_r(&now, &tmv)) {
+            snprintf(label, labelsz, "REFUSED");
+            *hour24 = -1;
+            *minute = -1;
+            atomic_store(&clock_failed, 1);
+            return -1;
+        }
+        *hour24 = tmv.tm_hour;
+        *minute = tmv.tm_min;
+    }
+    format_clock_label(*hour24, *minute, label, labelsz);
+    return 0;
+}
+
 static int pin_rendered(void)
 {
     if (pin_state != 0)
@@ -468,6 +547,12 @@ static int pinned_at(int x, int y)
 static int shell_pointer(int x, int y)
 {
     if (x < 0 || x >= W || y < 0 || y >= H) { oob_rejected++; return -1; }
+    /* Tray clock click: counted, selects/spawns nothing.
+     * Falls through to existing semantics only: menu-open
+     * is click-outside close, menu-closed is a no-op
+     * (pinned buttons end at x=540, tray starts x=544). */
+    if (in_rect(x, y, TRAY_X, H - 40, TRAY_W, 40))
+        tray_clicks++;
     if (in_rect(x, y, 0, H - 40, 90, 40)) {
         set_menu(!atomic_load(&menu_open));
         return 1;
@@ -656,7 +741,10 @@ static void draw_label_clip(unsigned *fb, int x, int y, const char *t,
     draw_label(fb, x, y, buf, c);
 }
 
-static void compose(unsigned *fb, unsigned s, int menu, int submenu)
+/* clock_label NULL = clock suppressed (pixel-diff compose
+ * only); otherwise the exact per-seq label to render. */
+static void compose(unsigned *fb, unsigned s, int menu, int submenu,
+                    const char *clock_label)
 {
     int wx = 40 + (int)(s % 120);
     rect(fb, 0, 0, W, H, 0x000000);          /* black desktop */
@@ -840,6 +928,20 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu)
             }
         }
     }
+    if (clock_label) {
+        /* Tray clock inset panel in the reserved area
+         * only; label centered, existing glyph path.
+         * Label width = chars*8-2 ("12:00 AM" = 62). */
+        int lw = (int)strlen(clock_label) * 8 - 2;
+        rect(fb, TRAY_X, TRAY_PANEL_Y, TRAY_PANEL_W,
+             TRAY_PANEL_H, 0x55663a);
+        rect(fb, TRAY_X, TRAY_PANEL_Y, TRAY_PANEL_W, 2,
+             0x2e3a1e); /* inset: dark top, light bottom */
+        rect(fb, TRAY_X, TRAY_PANEL_Y + TRAY_PANEL_H - 2,
+             TRAY_PANEL_W, 2, 0x8a9a5b);
+        draw_label(fb, TRAY_X + (TRAY_PANEL_W - lw) / 2,
+                   H - 25, clock_label, 0xd8e6c0);
+    }
 }
 
 static uint64_t checksum(const unsigned *fb)
@@ -866,6 +968,8 @@ static void *writer(void *arg)
         case 90:  shell_pointer(45, H - 20); break;
         case 130: shell_pointer(45, H - 20); break;
         case 170: shell_pointer(630, 200); break; /* outside: not RECENT panel (x<620,y<120) */
+        case 180: shell_pointer(TRAY_X + TRAY_PANEL_W / 2,
+                                H - 20); break; /* tray clock: no select/spawn, menu closed */
         case 200: shell_pointer(45, H - 20); break;
         case 205: if (pin_mode && pin_rendered() > 0)
                       /* menu open: pinned click blocked exact */
@@ -992,7 +1096,11 @@ static void *writer(void *arg)
         }
         gen_menu[s] = (unsigned char)atomic_load(&menu_open);
         gen_submenu[s] = (unsigned char)atomic_load(&submenu_open);
-        compose(back, s, gen_menu[s], gen_submenu[s]);
+        /* sample the tray clock for this exact seq; the
+         * presenter recomposes this recorded label */
+        sample_clock(gen_clock[s], sizeof gen_clock[s],
+                     &gen_clock_hour[s], &gen_clock_min[s]);
+        compose(back, s, gen_menu[s], gen_submenu[s], gen_clock[s]);
         atomic_fetch_add_explicit(&seq, 1, memory_order_acq_rel); /* odd */
         memcpy(shared_fb, back, sizeof shared_fb);
         atomic_fetch_add_explicit(&seq, 1, memory_order_release); /* even */
@@ -1184,6 +1292,44 @@ int main(int argc, char **argv)
         }
     }
 
+    const char *eclock = getenv("RT_TRAY_CLOCK");
+    if (eclock) {
+        /* strict scripted override: exactly HH:MM 24-hour,
+         * zero-padded; anything else refuses, no guess */
+        int ok_clock = strlen(eclock) == 5 &&
+                       eclock[0] >= '0' && eclock[0] <= '9' &&
+                       eclock[1] >= '0' && eclock[1] <= '9' &&
+                       eclock[2] == ':' &&
+                       eclock[3] >= '0' && eclock[3] <= '9' &&
+                       eclock[4] >= '0' && eclock[4] <= '9';
+        if (ok_clock) {
+            clock_override_hour =
+                (eclock[0] - '0') * 10 + (eclock[1] - '0');
+            clock_override_min =
+                (eclock[3] - '0') * 10 + (eclock[4] - '0');
+            ok_clock = clock_override_hour <= 23 &&
+                       clock_override_min <= 59;
+        }
+        if (!ok_clock) {
+            fprintf(stderr, "RT_TRAY_CLOCK %s bad "
+                            "(want HH:MM 00:00-23:59); refusing\n",
+                    eclock);
+            return 1;
+        }
+        clock_override = 1;
+    }
+    {
+        /* fail closed before presenting if the real time
+         * source is broken; never render a guessed time */
+        char label[16];
+        int hh, mm;
+        if (sample_clock(label, sizeof label, &hh, &mm) != 0) {
+            fprintf(stderr, "trayclock state=refused "
+                            "reason=localtime-failed; refusing\n");
+            return 1;
+        }
+    }
+
     const char *helper = getenv("RT_MENU_LAUNCH_HELPER");
     const char *eprog = getenv("RT_MENU_PROGRAMS");
     if (eprog) {
@@ -1336,6 +1482,7 @@ int main(int argc, char **argv)
     long sp_restored_diff_px = -1;
     long rec_px = -1, rec_diff_px = -1, rec_text_px = -1;
     long rec_restored_diff_px = -1;
+    long clock_px = -1, clock_diff_px = -1, clock_text_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -1366,14 +1513,35 @@ int main(int argc, char **argv)
         presented++;
 
         /* tear check: presented pixels must be exactly one published seq */
-        compose(expect, gen, gen_menu[gen], gen_submenu[gen]);
+        compose(expect, gen, gen_menu[gen], gen_submenu[gen],
+                gen_clock[gen]);
         if (checksum(front) != checksum(expect))
             torn++;
+        if (gen == NFRAMES && clock_px < 0) {
+            /* tray clock panel/label distinct from the same
+             * final seq with the clock suppressed; text
+             * counted in the label rows only, exact */
+            static unsigned noclock[W * H];
+            compose(noclock, gen, gen_menu[gen],
+                    gen_submenu[gen], NULL);
+            clock_px = clock_diff_px = clock_text_px = 0;
+            for (int j = H - 40; j < H; j++)
+                for (int i = TRAY_X; i < W; i++) {
+                    if (front[j * W + i] != noclock[j * W + i]) {
+                        clock_diff_px++;
+                        if (front[j * W + i])
+                            clock_px++;
+                        if (j >= H - 25 && j < H - 15 &&
+                            front[j * W + i] == 0xd8e6c0)
+                            clock_text_px++;
+                    }
+                }
+        }
         if (gen_submenu[gen] && submenu_px < 0) {
             /* submenu panel non-black, distinct from same seq
              * menu-only, entry/label text pixels in row area */
             static unsigned nosub[W * H];
-            compose(nosub, gen, 1, 0);
+            compose(nosub, gen, 1, 0, gen_clock[gen]);
             submenu_px = submenu_diff_px = entry_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -1393,7 +1561,7 @@ int main(int argc, char **argv)
              * discovery must diff exactly 0 */
             static unsigned noicon[W * H];
             desk_suppress = 1;
-            compose(noicon, gen, 0, 0);
+            compose(noicon, gen, 0, 0, gen_clock[gen]);
             desk_suppress = 0;
             icon_px = icon_diff_px = icon_text_px = 0;
             for (int j = 0; j < H - 40; j++)
@@ -1414,7 +1582,7 @@ int main(int argc, char **argv)
              * discovery must diff exactly 0 */
             static unsigned nopin[W * H];
             pin_suppress = 1;
-            compose(nopin, gen, 0, 0);
+            compose(nopin, gen, 0, 0, gen_clock[gen]);
             pin_suppress = 0;
             pinned_px = pinned_diff_px = pinned_text_px = 0;
             for (int j = H - 40; j < H; j++)
@@ -1434,7 +1602,8 @@ int main(int argc, char **argv)
              * discovery must diff exactly 0 */
             static unsigned nosp[W * H];
             sp_suppress = 1;
-            compose(nosp, gen, gen_menu[gen], gen_submenu[gen]);
+            compose(nosp, gen, gen_menu[gen], gen_submenu[gen],
+                    gen_clock[gen]);
             sp_suppress = 0;
             sp_px = sp_diff_px = sp_text_px = 0;
             for (int j = SP_Y; j < SP_Y + SP_H; j++)
@@ -1455,7 +1624,8 @@ int main(int argc, char **argv)
              * diff is nonzero too */
             static unsigned norec[W * H];
             rec_suppress = 1;
-            compose(norec, gen, gen_menu[gen], gen_submenu[gen]);
+            compose(norec, gen, gen_menu[gen], gen_submenu[gen],
+                    gen_clock[gen]);
             rec_suppress = 0;
             rec_px = rec_diff_px = rec_text_px = 0;
             for (int j = REC_Y; j < REC_Y + REC_H; j++)
@@ -1472,7 +1642,7 @@ int main(int argc, char **argv)
         if (gen_menu[gen] && menu_px < 0) {
             /* menu region non-black + distinct from same seq closed */
             static unsigned closed[W * H];
-            compose(closed, gen, 0, 0);
+            compose(closed, gen, 0, 0, gen_clock[gen]);
             menu_px = menu_diff_px = 0;
             for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
                 for (int i = MENU_X; i < MENU_X + MENU_W; i++) {
@@ -1483,7 +1653,7 @@ int main(int argc, char **argv)
         }
         if (!gen_menu[gen] && gen > 235 && restored_diff_px < 0) {
             static unsigned closed[W * H];
-            compose(closed, gen, 0, 0);
+            compose(closed, gen, 0, 0, gen_clock[gen]);
             restored_diff_px = 0;
             for (int j = MENU_Y; j < H; j++)
                 for (int i = MENU_X;
@@ -1541,11 +1711,11 @@ int main(int argc, char **argv)
            "seqlock_retries=%ld torn=%ld max_late_ms=%.2f\n",
            hz, NFRAMES, presented, coalesced, retries, torn,
            max_late / 1e6);
-    /* taskbar sample in the reserved tray area (x=600):
-     * pinned buttons right of start cover x=300 when present */
+    /* taskbar sample in the gap between the last pinned
+     * button (ends x=540) and the tray clock (x>=544) */
     printf("frame %dx%d nonzero=%ld distinct_red=%d taskbar_px=%06x "
            "start_px=%06x title_px=%06x out=%s\n",
-           W, H, nz, distinct, front[(H - 20) * W + 600],
+           W, H, nz, distinct, front[(H - 20) * W + 542],
            front[(H - 20) * W + 45], front[50 * W + 200], out);
     printf("startmenu opens=%d closes=%d intent=%s intent_count=%d "
            "oob_rejected=%d menu_px=%ld menu_diff_px=%ld "
@@ -1607,6 +1777,14 @@ int main(int argc, char **argv)
                rec_clipped(), rec_px, rec_diff_px, rec_text_px,
                rec_restored_diff_px,
                intent_rec >= 0 ? rec_entries[intent_rec] : "none");
+    printf("trayclock state=%s source=%s label='%s' hour24=%d "
+           "minute=%d tray_clicks=%d clock_px=%ld "
+           "clock_diff_px=%ld clock_text_px=%ld\n",
+           atomic_load(&clock_failed) ? "refused" : "ok",
+           clock_override ? "override" : "localtime",
+           gen_clock[NFRAMES], gen_clock_hour[NFRAMES],
+           gen_clock_min[NFRAMES], tray_clicks, clock_px,
+           clock_diff_px, clock_text_px);
     int menu_ok;
     if (prog_mode || desk_mode || pin_mode || sp_mode ||
         rec_mode) {
@@ -1883,8 +2061,15 @@ int main(int argc, char **argv)
     int ok = torn == 0 && presented > 0 && last_gen == NFRAMES && menu_ok &&
              launch_ok &&
              nz > 50000 && distinct > 4 &&
-             front[(H - 20) * W + 600] == 0x6b7c3f &&
-             front[(H - 20) * W + 45] == 0x4a8f2a;
+             front[(H - 20) * W + 542] == 0x6b7c3f &&
+             front[(H - 20) * W + 45] == 0x4a8f2a &&
+             /* tray clock exact: whole panel distinct from
+              * suppressed, label text present, scripted tray
+              * click counted, time source never failed */
+             !atomic_load(&clock_failed) &&
+             clock_px == TRAY_PANEL_W * TRAY_PANEL_H &&
+             clock_diff_px == TRAY_PANEL_W * TRAY_PANEL_H &&
+             clock_text_px > 0 && tray_clicks >= 1;
     printf("%s\n", ok ? "PASS tear-free paced present" : "FAIL");
     return ok ? 0 : 1;
 }
