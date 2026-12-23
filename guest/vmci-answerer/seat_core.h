@@ -233,6 +233,46 @@
  *                      closed before the registry layer.
  *                      Membrane: harness fake + mingw build
  *                      only; PC guest run unproven.
+ *   81  SVC_FENCE_ESTABLISH payload = version u32 LE (1) +
+ *                      fence-root plan render() text (<=16384
+ *                      total). Guest validates the plan exactly
+ *                      as the host stub NK arm (hive-file/
+ *                      key-root/ipc-root roots inside the fence,
+ *                      object-dir/symlink/process-tag/token
+ *                      present; malformed = STATUS_INVALID_
+ *                      PARAMETER, no state touched), records
+ *                      the fence key/ipc for this answerer
+ *                      lifetime, and answers honestly: no NK
+ *                      hive mount/object dirs are wired in the
+ *                      guest answerer yet, so mount FAILED,
+ *                      established=false, never faked true.
+ *                      Response 24-byte header (version,
+ *                      established, steps_ok, steps_total,
+ *                      unwound, text_len) + arm render text,
+ *                      same shape host parse_fence_establish_
+ *                      result checks. A second establish (one
+ *                      root/session/shell/profile) is refused
+ *                      from the recorded state, established=
+ *                      false. Membrane: guest run unproven.
+ *   82  SVC_LOGON_ARM  payload = version u32 LE (1) + nk-logon
+ *                      key=value config (<=4096 total, exact 8
+ *                      keys). Plaintext password/defaultpassword
+ *                      key, unknown/duplicate/missing key, bad
+ *                      number/force/target = STATUS_INVALID_
+ *                      PARAMETER, empty reply, password value
+ *                      never echoed, no state touched. Semantic
+ *                      refusals (nk-overlay target, bad user/
+ *                      domain, secret-ref not lsa:DefaultPassword,
+ *                      count 0, session 0, existing/recorded
+ *                      session) answer STATUS_OK established=
+ *                      false, validate FAILED + refusal line.
+ *                      Valid arm: validate ok, fragment FAILED
+ *                      (no SOFTWARE hive merge/LSA secret/
+ *                      autologon wired in guest answerer yet),
+ *                      established=false, session recorded so
+ *                      a second arm hits the single-session
+ *                      guard. Response header/text shape as
+ *                      service 81. Membrane: guest run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -361,6 +401,16 @@
 #define SEAT_DXG_FENCE_VALIDATED 1u
 #define SEAT_DXG_FENCE_SIGNALED 2u
 #define SEAT_DXG_FENCE_NTSYNC_SHAPE 4u
+#define SVC_FENCE_ESTABLISH 81u
+#define SEAT_FENCE_ESTABLISH_VERSION 1u
+#define SEAT_FENCE_ESTABLISH_MAX 16384u
+#define SEAT_FENCE_ESTABLISH_HDR_SIZE 24u
+#define SEAT_FENCE_ESTABLISH_STEPS 5u
+#define SVC_LOGON_ARM 82u
+#define SEAT_LOGON_ARM_VERSION 1u
+#define SEAT_LOGON_ARM_MAX 4096u
+#define SEAT_LOGON_ARM_HDR_SIZE 24u
+#define SEAT_LOGON_ARM_STEPS 6u
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u

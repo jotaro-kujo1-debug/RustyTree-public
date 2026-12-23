@@ -171,6 +171,18 @@ the header. vsock/VMCI port **27351**.
   over frame cap fails whole `STATUS_BUFFER_TOO_SMALL`.
   Membrane: harness fake tree + mingw build only, PC guest
   run unproven.
+- Services **81/82** NK arm answerer: 81 fence-establish
+  (version 1 + fence-root plan text) and 82 logon-arm
+  (version 1 + nk-logon key=value config, plaintext password
+  key refused un-echoed). Guest validates exactly as the
+  host stub NK arms, records the arm for the answerer
+  lifetime (duplicate fence / second logon session refused),
+  and answers `established=false` honestly: mount (81) /
+  fragment (82) FAILED, no NK hive mount, SOFTWARE merge,
+  LSA secret or autologon wired in the guest answerer yet.
+  Response is the host 24-byte header + render text shape.
+  Membrane: harness + loopback host-parser cross-check +
+  mingw build only, PC guest run unproven.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.

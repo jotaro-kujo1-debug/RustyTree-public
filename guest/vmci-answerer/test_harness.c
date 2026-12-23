@@ -3,6 +3,7 @@
  * fake registry map (same shape as vmci-seat roundtrip.rs fake
  * guest: "LXDirect\Version" -> "10.0.19045"). This proves framing
  * and dispatch only; it is not a Windows or VMCI proof. */
+#define _GNU_SOURCE
 #include "seat_core.h"
 
 #include <stdio.h>
@@ -1522,6 +1523,233 @@ int main(void)
     CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER &&
           enum_rec.calls == 0 && m.out_len == 8 * 12,
           "reg enum 80 bad ver/kind/max/reserved/hive/path INVALID no layer");
+
+
+    /* Services 81/82 NK arm answerer (membrane: recorded arm,
+     * established=false, guest run unproven). Malformed first
+     * (no state touched), then happy, then duplicate/second. */
+    {
+        static const char fence_plan[] =
+            "fence user=mikal box=default session=1\n"
+            "file-root /home/mikal/profile/mikal/default\n"
+            "hive-file /home/mikal/profile/mikal/default/RegHive\n"
+            "key-root \\REGISTRY\\USER\\RustyTree_mikal_default\n"
+            "ipc-root \\RustyTree\\mikal\\default\\Session_1\n"
+            "pipe-root \\Device\\NamedPipe\\RustyTree\\mikal\\default\\Session_1\n"
+            "object-dir \\RustyTree\\mikal\n"
+            "object-dir \\RustyTree\\mikal\\default\\Session_1\n"
+            "symlink \\RustyTree\\mikal\\default\\Session_1\\BaseNamedObjects -> \\RustyTree\\mikal\\default\\Session_1\n"
+            "process-tag tag every descendant with box=default\n"
+            "token restrict token before launch\n"
+            "trap ZwLoadKey/ZwUnloadKey nk=implemented mount RegHive\n";
+        static const char logon_cfg[] =
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\n";
+        uint8_t pl[2048];
+        /* build version+text payload into pl, return frame len */
+        #define ARM_FRAME(svc, ver, txt) \
+            (pl[0]=(ver)&0xff, pl[1]=((ver)>>8)&0xff, \
+             pl[2]=pl[3]=0, memcpy(pl+4, txt, strlen(txt)), \
+             build_frame(in + n, svc, pl, 4 + strlen(txt)))
+        #define SERVE() do { memset(&m, 0, sizeof(m)); \
+            m.in = in; m.in_len = n; \
+            rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, \
+                fake_reg_set, &reg_store, fake_win_list, &win_mode, \
+                fake_surface_list, &win_mode, fake_event, &events, \
+                fake_spawn, &spawner, fake_input, &input_rec, \
+                fake_file, &file_store, fake_state, &state_rec, \
+                fake_reg_enum, &enum_rec); } while (0)
+        #define OUT_HAS(s) (memmem(m.out, m.out_len, s, strlen(s)) != NULL)
+
+        /* 81 malformed batch: bad version, missing key-root,
+         * roots outside fence, hive traversal, incomplete plan.
+         * All INVALID_PARAMETER, empty data, no state recorded
+         * (happy below still records as first). */
+        n = 0;
+        n += ARM_FRAME(SVC_FENCE_ESTABLISH, 99, fence_plan);
+        n += ARM_FRAME(SVC_FENCE_ESTABLISH, 1,
+            "hive-file /x/RegHive\nipc-root \\RustyTree\\a\n"
+            "object-dir \\RustyTree\\a\nsymlink a -> b\n"
+            "process-tag t\ntoken t\n");
+        n += ARM_FRAME(SVC_FENCE_ESTABLISH, 1,
+            "hive-file /x/RegHive\nkey-root \\REGISTRY\\USER\\Other\n"
+            "ipc-root \\RustyTree\\a\nobject-dir \\RustyTree\\a\n"
+            "symlink a -> b\nprocess-tag t\ntoken t\n");
+        n += ARM_FRAME(SVC_FENCE_ESTABLISH, 1,
+            "hive-file /x/../RegHive\n"
+            "key-root \\REGISTRY\\USER\\RustyTree_a_b\n"
+            "ipc-root \\RustyTree\\a\nobject-dir \\RustyTree\\a\n"
+            "symlink a -> b\nprocess-tag t\ntoken t\n");
+        n += ARM_FRAME(SVC_FENCE_ESTABLISH, 1,
+            "hive-file /x/RegHive\n"
+            "key-root \\REGISTRY\\USER\\RustyTree_a_b\n"
+            "ipc-root \\RustyTree\\a\n");
+        SERVE();
+        {
+            int ok = rc == 0 && m.out_len == 5 * 12, i;
+            for (i = 0; i < 5 && ok; i++) {
+                struct mem t; memset(&t, 0, sizeof(t));
+                memcpy(t.out, m.out + i * 12, 12);
+                ok = resp_service(&t) == SVC_FENCE_ESTABLISH &&
+                     resp_status(&t) == STATUS_INVALID_PARAMETER;
+            }
+            CHECK(ok, "fence 81 malformed batch INVALID no state");
+        }
+        /* 81 truncated (version only) + non-utf8 */
+        n = 0;
+        pl[0] = 1; pl[1] = pl[2] = pl[3] = 0;
+        n += build_frame(in + n, SVC_FENCE_ESTABLISH, pl, 4);
+        pl[4] = 0xff; pl[5] = 'x';
+        n += build_frame(in + n, SVC_FENCE_ESTABLISH, pl, 6);
+        SERVE();
+        CHECK(rc == 0 && m.out_len == 24 &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER,
+              "fence 81 truncated/non-utf8 INVALID");
+
+        /* 81 happy: recorded, mount FAILED, established=false.
+         * Header: ver,est=0,ok=0,total=1,unwound=0,text_len. */
+        n = 0; n += ARM_FRAME(SVC_FENCE_ESTABLISH, 1, fence_plan);
+        SERVE();
+        CHECK(rc == 0 && resp_service(&m) == SVC_FENCE_ESTABLISH &&
+              resp_status(&m) == STATUS_OK && resp_u32(&m, 0) == 1 &&
+              resp_u32(&m, 1) == 0 && resp_u32(&m, 2) == 0 &&
+              resp_u32(&m, 3) == 1 && resp_u32(&m, 4) == 0 &&
+              m.out_len == 12 + 24 + resp_u32(&m, 5) &&
+              OUT_HAS("arm step mount ZwLoadKey nk=implemented FAILED\n") &&
+              OUT_HAS("arm established=false (membrane stub NK") &&
+              !OUT_HAS("arm established=true"),
+              "fence 81 happy recorded established=false");
+        /* 81 duplicate/second establish refused from state */
+        n = 0; n += ARM_FRAME(SVC_FENCE_ESTABLISH, 1, fence_plan);
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 0 && resp_u32(&m, 2) == 0 &&
+              resp_u32(&m, 3) == 1 &&
+              OUT_HAS("duplicate/second fence establish refused") &&
+              OUT_HAS("arm established=false"),
+              "fence 81 duplicate refused established=false");
+
+        /* 82 plaintext refused un-echoed (both key spellings) */
+        n = 0;
+        {
+            static char evil[1024];
+            snprintf(evil, sizeof(evil), "%spassword=hunter2secret\n",
+                     logon_cfg);
+            n += ARM_FRAME(SVC_LOGON_ARM, 1, evil);
+            snprintf(evil, sizeof(evil),
+                     "%sDefaultPassword=hunter2secret\n", logon_cfg);
+            n += ARM_FRAME(SVC_LOGON_ARM, 1, evil);
+        }
+        SERVE();
+        CHECK(rc == 0 && m.out_len == 24 &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER &&
+              !OUT_HAS("hunter2secret"),
+              "logon 82 plaintext refused un-echoed");
+        /* 82 malformed batch: unknown/dup/missing key, bad
+         * force/number/target/version. No state touched. */
+        n = 0;
+        n += ARM_FRAME(SVC_LOGON_ARM, 99, logon_cfg);
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\nextra=1\n");
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\nuser=other\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\n");
+        n += ARM_FRAME(SVC_LOGON_ARM, 1, "user=mikal\n");
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=2\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\n");
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=x\nexisting-sessions=\n"
+            "target=software-hive\n");
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=elsewhere\n");
+        SERVE();
+        {
+            int ok = rc == 0 && m.out_len == 7 * 12, i;
+            for (i = 0; i < 7 && ok; i++) {
+                struct mem t; memset(&t, 0, sizeof(t));
+                memcpy(t.out, m.out + i * 12, 12);
+                ok = resp_service(&t) == SVC_LOGON_ARM &&
+                     resp_status(&t) == STATUS_INVALID_PARAMETER;
+            }
+            CHECK(ok, "logon 82 malformed batch INVALID no state");
+        }
+        /* 82 semantic refusals before happy (no record):
+         * existing session, nk-overlay, count 0, bad secret. */
+        n = 0;
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=1\n"
+            "target=software-hive\n");
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 0 && resp_u32(&m, 2) == 0 &&
+              resp_u32(&m, 3) == 1 && resp_u32(&m, 4) == 0 &&
+              OUT_HAS("logon-arm step validate FAILED\n") &&
+              OUT_HAS("one root/session/shell/profile") &&
+              OUT_HAS("logon-arm established=false (membrane stub NK") &&
+              OUT_HAS("autologon not applied in NK guest"),
+              "logon 82 existing session refused established=false");
+        n = 0;
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=nk-overlay\n");
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:Other\ncount=0\nforce=0\n"
+            "target-session=0\nexisting-sessions=\n"
+            "target=software-hive\n");
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 0 &&
+              OUT_HAS("target nk-overlay refused"),
+              "logon 82 nk-overlay/bad-config refused established=false");
+        /* 82 happy: validate ok, fragment FAILED, recorded,
+         * established=false. Header ok=1 total=2 unwound=0. */
+        n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
+        SERVE();
+        CHECK(rc == 0 && resp_service(&m) == SVC_LOGON_ARM &&
+              resp_status(&m) == STATUS_OK && resp_u32(&m, 0) == 1 &&
+              resp_u32(&m, 1) == 0 && resp_u32(&m, 2) == 1 &&
+              resp_u32(&m, 3) == 2 && resp_u32(&m, 4) == 0 &&
+              m.out_len == 12 + 24 + resp_u32(&m, 5) &&
+              OUT_HAS("logon-arm step validate ok\n") &&
+              OUT_HAS("logon-arm step fragment FAILED\n") &&
+              OUT_HAS("logon-arm established=false (membrane stub NK") &&
+              !OUT_HAS("logon-arm established=true"),
+              "logon 82 happy recorded established=false");
+        /* 82 second arm: single-session guard from recorded
+         * session, validate FAILED, established=false. */
+        n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 0 && resp_u32(&m, 2) == 0 &&
+              resp_u32(&m, 3) == 1 &&
+              OUT_HAS("logon-arm step validate FAILED\n") &&
+              OUT_HAS("duplicate/second autologon session") &&
+              OUT_HAS("logon-arm established=false"),
+              "logon 82 second arm single-session guard");
+        #undef ARM_FRAME
+        #undef SERVE
+        #undef OUT_HAS
+    }
 
     printf(failures ? "RESULT FAIL %d\n" : "RESULT PASS all\n", failures);
     return failures ? 1 : 0;

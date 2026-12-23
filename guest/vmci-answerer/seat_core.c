@@ -182,6 +182,177 @@ static int32_t parse_file_path(const uint8_t *payload, size_t len,
     return STATUS_OK;
 }
 
+/* ---- services 81/82: NK arm answerer (membrane) ----
+ * Guest mirror of the host stub NK arms (fence-root
+ * StubNkArm::establish, nk-logon StubNkLogonArm::apply) wire
+ * validation, with one honest difference: no NK hive mount,
+ * object dirs, SOFTWARE merge, LSA secret or autologon is
+ * wired in this guest answerer yet, so the first step that
+ * would do real guest work FAILED and established=false.
+ * Validated arm state is recorded for the answerer lifetime
+ * (static, like doorbell/dummy-GPU state: one host, one
+ * connection at a time) so a duplicate fence establish /
+ * second logon arm fails closed instead of re-arming.
+ * Response shape is the host's: 24-byte header (version,
+ * established, steps_ok, steps_total, unwound, text_len) +
+ * render text; header counts agree with the text exactly
+ * (host parser counts " ok\n" and unwind lines). */
+static char fence_recorded_key[1024];
+static char fence_recorded_ipc[1024];
+static int fence_recorded;
+static uint32_t logon_recorded_session;
+static int logon_recorded;
+
+static int valid_utf8(const uint8_t *p, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = p[i];
+        uint32_t cp;
+        size_t n, j;
+        if (c < 0x80) { i++; continue; }
+        if ((c & 0xe0) == 0xc0) { n = 2; cp = c & 0x1f; }
+        else if ((c & 0xf0) == 0xe0) { n = 3; cp = c & 0x0f; }
+        else if ((c & 0xf8) == 0xf0) { n = 4; cp = c & 0x07; }
+        else return 0;
+        if (i + n > len) return 0;
+        for (j = 1; j < n; j++) {
+            if ((p[i + j] & 0xc0) != 0x80) return 0;
+            cp = (cp << 6) | (p[i + j] & 0x3f);
+        }
+        if ((n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) ||
+            (n == 4 && (cp < 0x10000 || cp > 0x10ffff)) ||
+            (cp >= 0xd800 && cp <= 0xdfff))
+            return 0; /* overlong / surrogate / out of range */
+        i += n;
+    }
+    return 1;
+}
+
+/* One text line: [start, start+len), newline and a trailing
+ * CR excluded (Rust lines() shape). Returns next offset. */
+static size_t next_line(const uint8_t *p, size_t len, size_t off,
+                        size_t *line_len)
+{
+    size_t i = off;
+    while (i < len && p[i] != '\n') i++;
+    *line_len = i - off;
+    if (*line_len > 0 && p[off + *line_len - 1] == '\r')
+        (*line_len)--;
+    return i < len ? i + 1 : i;
+}
+
+static int bytes_eq(const uint8_t *p, size_t len, const char *s)
+{
+    return len == strlen(s) && memcmp(p, s, len) == 0;
+}
+static int bytes_ci_eq(const uint8_t *p, size_t len, const char *s)
+{
+    return len == strlen(s) && ci_equal_n((const char *)p, s, len);
+}
+static int bytes_has_prefix(const uint8_t *p, size_t len, const char *s)
+{
+    size_t n = strlen(s);
+    return len >= n && memcmp(p, s, n) == 0;
+}
+static int bytes_contains(const uint8_t *p, size_t len, const char *s)
+{
+    size_t n = strlen(s), i;
+    if (n > len) return 0;
+    for (i = 0; i + n <= len; i++)
+        if (memcmp(p + i, s, n) == 0) return 1;
+    return 0;
+}
+
+/* First line starting with prefix: value after it, trimmed
+ * (space/tab/CR), copied NUL-terminated. 1 = found (value may
+ * be empty, as in the stub), 0 = absent, -1 = value too long
+ * for cap (fail closed; host plan names are <=64 chars). */
+static int plan_get(const uint8_t *p, size_t len, const char *prefix,
+                    char *out, size_t cap)
+{
+    size_t off = 0, plen = strlen(prefix);
+    while (off < len) {
+        size_t ll, next = next_line(p, len, off, &ll), a, b;
+        if (ll >= plen && memcmp(p + off, prefix, plen) == 0) {
+            a = off + plen; b = off + ll;
+            while (a < b && (p[a] == ' ' || p[a] == '\t' || p[a] == '\r')) a++;
+            while (b > a && (p[b - 1] == ' ' || p[b - 1] == '\t' ||
+                             p[b - 1] == '\r')) b--;
+            if (b - a >= cap) return -1;
+            memcpy(out, p + a, b - a);
+            out[b - a] = '\0';
+            return 1;
+        }
+        if (next == off) break;
+        off = next;
+    }
+    return 0;
+}
+static int plan_has_line_prefix(const uint8_t *p, size_t len,
+                                const char *prefix)
+{
+    size_t off = 0, plen = strlen(prefix);
+    while (off < len) {
+        size_t ll, next = next_line(p, len, off, &ll);
+        if (ll >= plen && memcmp(p + off, prefix, plen) == 0)
+            return 1;
+        if (next == off) break;
+        off = next;
+    }
+    return 0;
+}
+
+/* Pack an arm result: 24-byte header + text. established is
+ * always 0 here (see above); counts are the caller's exact
+ * step/unwind record. */
+static int32_t arm_reply(uint8_t *out, size_t out_cap, size_t *out_len,
+                         uint32_t steps_ok, uint32_t steps_total,
+                         uint32_t unwound, const char *text)
+{
+    size_t tl = strlen(text);
+    if (out_cap < SEAT_FENCE_ESTABLISH_HDR_SIZE + tl)
+        return STATUS_BUFFER_TOO_SMALL;
+    put_u32le(out, 1);
+    put_u32le(out + 4, 0); /* established=false, never faked */
+    put_u32le(out + 8, steps_ok);
+    put_u32le(out + 12, steps_total);
+    put_u32le(out + 16, unwound);
+    put_u32le(out + 20, (uint32_t)tl);
+    memcpy(out + SEAT_FENCE_ESTABLISH_HDR_SIZE, text, tl);
+    *out_len = SEAT_FENCE_ESTABLISH_HDR_SIZE + tl;
+    return STATUS_OK;
+}
+
+static int bytes_bad_name(const uint8_t *p, size_t len)
+{
+    size_t i;
+    if (len == 0) return 1;
+    if (p[0] == ' ' || p[0] == '\t' || p[len - 1] == ' ' ||
+        p[len - 1] == '\t')
+        return 1;
+    for (i = 0; i < len; i++)
+        if (p[i] == '\\' || p[i] == '"' || p[i] < 0x20 || p[i] == 0x7f)
+            return 1;
+    return 0;
+}
+
+/* Rust u32 parse shape: optional '+', digits, no overflow. */
+static int parse_u32_wire(const uint8_t *p, size_t len, uint32_t *out)
+{
+    size_t i = 0;
+    uint64_t v = 0;
+    if (len > 0 && p[0] == '+') i = 1;
+    if (i >= len) return 0;
+    for (; i < len; i++) {
+        if (p[i] < '0' || p[i] > '9') return 0;
+        v = v * 10 + (uint64_t)(p[i] - '0');
+        if (v > 0xffffffffu) return 0;
+    }
+    *out = (uint32_t)v;
+    return 1;
+}
+
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
                       size_t payload_len,
                       seat_reg_lookup_fn reg_lookup, void *reg_ctx,
@@ -993,6 +1164,204 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
         if (st != STATUS_OK)
             *out_len = 0;
         return st;
+    }
+    case SVC_FENCE_ESTABLISH: {
+        /* Service 81: validate the fence-root plan exactly as
+         * the stub NK arm, record it, answer mount FAILED /
+         * established=false (no NK mount wired here yet).
+         * Malformed = INVALID_PARAMETER, no state touched;
+         * duplicate/second establish refused from recorded
+         * state. No step completes, so nothing to unwind. */
+        static char hive[1024], key[1024], ipc[1024], scratch[1024];
+        const uint8_t *text;
+        size_t tlen;
+        int dup;
+        if (payload_len < 5 || payload_len > SEAT_FENCE_ESTABLISH_MAX ||
+            get_u32le(payload) != SEAT_FENCE_ESTABLISH_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        text = payload + 4; tlen = payload_len - 4;
+        if (!valid_utf8(text, tlen) ||
+            plan_get(text, tlen, "hive-file ", hive, sizeof(hive)) != 1 ||
+            plan_get(text, tlen, "key-root ", key, sizeof(key)) != 1 ||
+            plan_get(text, tlen, "ipc-root ", ipc, sizeof(ipc)) != 1)
+            return STATUS_INVALID_PARAMETER;
+        if (!bytes_has_prefix((const uint8_t *)key, strlen(key),
+                              "\\REGISTRY\\USER\\RustyTree_") ||
+            !bytes_has_prefix((const uint8_t *)ipc, strlen(ipc),
+                              "\\RustyTree\\") ||
+            bytes_contains((const uint8_t *)hive, strlen(hive), ".."))
+            return STATUS_INVALID_PARAMETER;
+        if (!plan_has_line_prefix(text, tlen, "object-dir ") ||
+            !plan_has_line_prefix(text, tlen, "symlink ") ||
+            plan_get(text, tlen, "process-tag ", scratch,
+                     sizeof(scratch)) != 1 ||
+            plan_get(text, tlen, "token ", scratch,
+                     sizeof(scratch)) != 1)
+            return STATUS_INVALID_PARAMETER;
+        /* One fence per answerer lifetime: any second
+         * establish is a duplicate/second root, same plan
+         * or not. */
+        dup = fence_recorded;
+        if (!fence_recorded) {
+            strcpy(fence_recorded_key, key);
+            strcpy(fence_recorded_ipc, ipc);
+            fence_recorded = 1;
+        }
+        if (dup)
+            return arm_reply(out, out_cap, out_len, 0, 1, 0,
+                "arm step mount ZwLoadKey nk=implemented FAILED\n"
+                "arm refusal duplicate/second fence establish refused: "
+                "one root/session/shell/profile, fence arm already "
+                "recorded by this guest answerer (fail closed)\n"
+                "arm established=false (membrane stub NK; actual NK "
+                "guest mount unproven)\n");
+        return arm_reply(out, out_cap, out_len, 0, 1, 0,
+            "arm step mount ZwLoadKey nk=implemented FAILED\n"
+            "arm refusal guest answerer recorded the fence arm; NK "
+            "hive mount/object dirs/symlinks/tag/token not wired in "
+            "guest answerer yet, launch must not proceed\n"
+            "arm established=false (membrane stub NK; actual NK "
+            "guest mount unproven)\n");
+    }
+    case SVC_LOGON_ARM: {
+        /* Service 82: decode exactly as nk-logon (8 keys,
+         * plaintext refused un-echoed), semantic refusals as
+         * validate FAILED / established=false, valid arm
+         * recorded then fragment FAILED (no hive merge/LSA/
+         * autologon wired here yet). Second arm hits the
+         * recorded-session single-session guard. */
+        static const char *keys[8] = { "user", "domain", "secret-ref",
+            "count", "force", "target-session", "existing-sessions",
+            "target" };
+        const uint8_t *val[8];
+        size_t vlen[8], off = 0, tlen;
+        const uint8_t *text;
+        int seen = 0;
+        uint32_t count = 0, target_session = 0;
+        int count_omit = 0, existing_any = 0;
+        const char *refusal = NULL;
+        if (payload_len < 5 || payload_len > SEAT_LOGON_ARM_MAX ||
+            get_u32le(payload) != SEAT_LOGON_ARM_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        text = payload + 4; tlen = payload_len - 4;
+        if (!valid_utf8(text, tlen))
+            return STATUS_INVALID_PARAMETER;
+        while (off < tlen) {
+            size_t ll, next = next_line(text, tlen, off, &ll), eq, ki;
+            const uint8_t *line = text + off;
+            for (eq = 0; eq < ll && line[eq] != '='; eq++) ;
+            if (eq >= ll)
+                return STATUS_INVALID_PARAMETER;
+            /* Plaintext on the wire: refused, value never
+             * stored or echoed (empty reply). */
+            if (bytes_ci_eq(line, eq, "password") ||
+                bytes_ci_eq(line, eq, "defaultpassword"))
+                return STATUS_INVALID_PARAMETER;
+            for (ki = 0; ki < 8; ki++)
+                if (bytes_eq(line, eq, keys[ki])) break;
+            if (ki == 8 || (seen & (1 << ki)))
+                return STATUS_INVALID_PARAMETER;
+            seen |= 1 << ki;
+            val[ki] = line + eq + 1;
+            vlen[ki] = ll - eq - 1;
+            if (next == off) break;
+            off = next;
+        }
+        if (seen != 0xff)
+            return STATUS_INVALID_PARAMETER;
+        if (bytes_eq(val[3], vlen[3], "omit"))
+            count_omit = 1;
+        else if (!parse_u32_wire(val[3], vlen[3], &count))
+            return STATUS_INVALID_PARAMETER;
+        if (!bytes_eq(val[4], vlen[4], "0") &&
+            !bytes_eq(val[4], vlen[4], "1"))
+            return STATUS_INVALID_PARAMETER;
+        if (!parse_u32_wire(val[5], vlen[5], &target_session))
+            return STATUS_INVALID_PARAMETER;
+        if (vlen[6] > 0) {
+            size_t a = 0;
+            existing_any = 1;
+            for (;;) {
+                size_t b = a;
+                uint32_t n;
+                while (b < vlen[6] && val[6][b] != ',') b++;
+                if (!parse_u32_wire(val[6] + a, b - a, &n))
+                    return STATUS_INVALID_PARAMETER;
+                if (b >= vlen[6]) break;
+                a = b + 1;
+            }
+        }
+        if (!bytes_eq(val[7], vlen[7], "software-hive") &&
+            !bytes_eq(val[7], vlen[7], "nk-overlay"))
+            return STATUS_INVALID_PARAMETER;
+        /* Semantic validation, plan() order. Values are not
+         * echoed into the refusal (session/count are numeric
+         * facts in the stub text; here the reason suffices). */
+        if (bytes_eq(val[7], vlen[7], "nk-overlay"))
+            refusal = "target nk-overlay refused: NK boot overlay is "
+                      "SYSTEM-hive only and cannot carry Winlogon "
+                      "values (fail closed)";
+        else if (vlen[0] == 0)
+            refusal = "no user: DefaultUserName is required "
+                      "(fail closed)";
+        else if (bytes_bad_name(val[0], vlen[0]))
+            refusal = "bad user name (fail closed)";
+        else if (vlen[1] == 0)
+            refusal = "no domain: DefaultDomainName is required "
+                      "(fail closed)";
+        else if (bytes_bad_name(val[1], vlen[1]))
+            refusal = "bad domain (fail closed)";
+        else if (vlen[2] == 0)
+            refusal = "no secret source: pass secret-ref "
+                      "lsa:DefaultPassword; without it Windows flips "
+                      "AutoAdminLogon to 0 (fail closed)";
+        else if (!bytes_eq(val[2], vlen[2], "lsa:DefaultPassword"))
+            refusal = "bad secret reference: the only accepted "
+                      "reference is lsa:DefaultPassword (fail closed)";
+        else if (!count_omit && count == 0)
+            refusal = "AutoLogonCount 0 refused: 0 is the exhausted "
+                      "state; omit the count for unlimited autologon";
+        else if (target_session == 0)
+            refusal = "bad target session 0: interactive logon is "
+                      "session >= 1, no session-0 fallback "
+                      "(fail closed)";
+        else if (existing_any || logon_recorded)
+            refusal = "interactive session already exists/recorded; "
+                      "refusing duplicate/second autologon session: "
+                      "one root/session/shell/profile (fail closed)";
+        if (refusal) {
+            static char buf[1024];
+            size_t a = 0;
+            const char *parts[3];
+            int i;
+            parts[0] = "logon-arm step validate FAILED\n"
+                       "logon-arm refusal ";
+            parts[1] = refusal;
+            parts[2] = "\nlogon-arm established=false (membrane stub "
+                       "NK; autologon not applied in NK guest, LSA "
+                       "secret not stored)\n";
+            for (i = 0; i < 3; i++) {
+                size_t n = strlen(parts[i]);
+                if (a + n >= sizeof(buf))
+                    return STATUS_BUFFER_TOO_SMALL;
+                memcpy(buf + a, parts[i], n);
+                a += n;
+            }
+            buf[a] = '\0';
+            return arm_reply(out, out_cap, out_len, 0, 1, 0, buf);
+        }
+        logon_recorded = 1;
+        logon_recorded_session = target_session;
+        (void)logon_recorded_session;
+        return arm_reply(out, out_cap, out_len, 1, 2, 0,
+            "logon-arm step validate ok\n"
+            "logon-arm step fragment FAILED\n"
+            "logon-arm refusal guest answerer recorded the logon arm; "
+            "SOFTWARE hive merge/LSA secret/autologon not wired in "
+            "guest answerer yet, launch must not proceed\n"
+            "logon-arm established=false (membrane stub NK; "
+            "autologon not applied in NK guest, LSA secret not "
+            "stored)\n");
     }
     default:
         return STATUS_NOT_IMPLEMENTED;
