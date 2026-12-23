@@ -1,0 +1,14 @@
+[package]
+name = "nk-logon"
+version = "0.1.0"
+edition = "2021"
+description = "NK logon arm: Winlogon autologon plan/applier for the SOFTWARE hive, LSA-secret reference only, single-session guard (membrane)"
+
+# Detached workspace, like lx-services/nk-stack. Std-only except the
+# vendored nk-registry (jgarzik/nk, MIT) path dep nk-stack already
+# uses: its save::save writes real REGF v1.5 bytes, regf::Regf reads
+# them back for verification. Glue only; donor code untouched.
+[workspace]
+
+[dependencies]
+rt-nk-registry = { package = "nk-registry", path = "../../third_party/nk-registry" }
