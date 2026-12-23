@@ -58,6 +58,13 @@ if command -v "$MINGW" >/dev/null 2>&1; then
             >/tmp/rt_cat_member.txt 2>&1
         grep -q "File is signed in catalog" /tmp/rt_cat_member.txt
         echo "test-signed catalog ok (/tmp only, osslsigncode catalog verify ok, not loaded)"
+        # Staged driver package for gate step (3): /tmp staging
+        # dir (INF/SYS/CAT/public CER/install+verify+rollback
+        # ps1/MANIFEST sha256), checked fail-closed. Guest
+        # install NOT run; driver NOT ready to test yet.
+        python3 stage_pkg.py
+        python3 check_pkg.py
+        echo "staged rt_lxcore package ok (/tmp/rt_lxcore-pkg, guest install not run, not loaded)"
     else
         echo "SKIP catalog generation: osslsigncode/openssl/cryptography absent"
     fi

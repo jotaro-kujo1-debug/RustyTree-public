@@ -156,7 +156,19 @@ and no guest trusts it yet. Gate, in order:
 to /tmp, check_sys 45/45, unsigned, never loaded), (2) generate catalog over
 INF+SYS and self-sign it with a test certificate — DONE in
 container (/tmp only, check_cat 34/34, osslsigncode catalog
-verify ok, never loaded), (3) guest
+verify ok, never loaded). Staging for step (3) — DONE in
+container: `stage_pkg.py` (wired into build.sh) assembles
+`/tmp/rt_lxcore-pkg` (INF/SYS/CAT, public-only DER
+`rt_testsign.cer`, `install.ps1`/`verify.ps1`/`rollback.ps1`,
+`MANIFEST.txt` SHA-256 per member; catalog osslsigncode-
+verified before staging, private key never packaged) and
+`check_pkg.py` asserts exact member set, manifest hashes,
+no private-key material, packaged cert == catalog embedded
+cert, staged payloads byte-identical to build outputs,
+script fail-closed markers, tamper detection: 59/59 PASS.
+Guest scripts are written, not run (no pwsh in container,
+syntax not machine-checked; guest run is the proof).
+(3) guest
 with TESTSIGNING enabled and that certificate trusted — which
 requires Secure Boot disabled (Microsoft: TESTSIGNING requires
 disabling Secure Boot; preproduction WHQL signing is the
@@ -187,6 +199,9 @@ INF checker 43/43 PASS (container text validation only).
 Catalog: make_cat + check_cat 34/34 PASS, osslsigncode verify
 catalog + verify -catalog .sys ok (test cert/catalog /tmp
 only, ephemeral, never committed).
+Package staging: stage_pkg + check_pkg 59/59 PASS
+(/tmp/rt_lxcore-pkg, 7 members + MANIFEST.txt; install/
+verify/rollback ps1 written, not run anywhere).
 Did not run: driver load (never, anywhere), PnP start in a guest,
 actual ivshmem BAR mapping, TESTSIGNING guest trust/install,
 pico provider registration, agent exe in any guest, guest/PC
@@ -207,9 +222,12 @@ osslsigncode -ph and its catalog verification. Unresolved:
 whether a stock guest accepts this catalog under TESTSIGNING
 (MemberInfo2 attribute omitted, OSAttr 2:6.0) — gate steps
 (3)-(4) decide that, not container checks.
-Remaining: TESTSIGNING guest PnP start proof (LiberNT
-service-load route has no BAR), pico registration, then
-Mikal go-ahead PC run with driver + agent.
+Remaining: Mikal exact yes, then guest run of staged
+package (install.ps1 elevated, reboot, verify.ps1) for
+TESTSIGNING trust + PnP start proof (LiberNT service-load
+route has no BAR), pico registration, then PC run with
+driver + agent.
 Driver is NOT ready for Mikal to test yet: .sys linked, INF
-validated, catalog test-signed in container only, no guest
-PnP start proven. Not fully built.
+validated, catalog test-signed and package staged in
+container only, gate steps (3)-(4) NOT done, no guest PnP
+start proven. Not fully built.
