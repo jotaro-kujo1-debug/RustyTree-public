@@ -32,3 +32,6 @@ dependencies = [
 [[package]]
 name = "rt-vmci-seat"
 version = "0.1.0"
+dependencies = [
+ "fence-root",
+]

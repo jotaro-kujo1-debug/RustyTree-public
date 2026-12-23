@@ -22,6 +22,7 @@ fn fake_guest() -> String {
         // presented_count record is real, not per-call fresh.
         let mut dummy_gpu = DummyGpu::new();
         let mut fence_state = DxgFenceState::default();
+        let mut fence_establish_state = FenceEstablishState::default();
         // Fake window 12345: visible+foreground 10,20 800x600.
         let mut win = (STATE_FLAG_VISIBLE | STATE_FLAG_FOREGROUND,
                        10i32, 20i32, 800i32, 600i32);
@@ -50,6 +51,8 @@ fn fake_guest() -> String {
             SVC_REG_ENUM => answer_reg_enum(payload),
             SVC_DXG_FENCE =>
                 answer_dxg_fence_with_state(&mut fence_state, payload),
+            SVC_FENCE_ESTABLISH =>
+                answer_fence_establish_with_state(&mut fence_establish_state, payload),
             SVC_SURFACE_LIST => {
                 if payload.is_empty() {
                     (STATUS_OK, b"12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n".to_vec())
@@ -729,4 +732,68 @@ fn reg_enum_round_trip() {
     let mut unvalidated = page_bytes;
     unvalidated[16] = 0;
     assert!(parse_reg_enum(&unvalidated, 2, 0, 8).is_none());
+}
+
+fn fence_plan_payload() -> Vec<u8> {
+    // Wire shape exactly as fence_root::encode_arm_request:
+    // version u32=1 + plan render() text. Built by hand here so
+    // the seat test pins the wire, not the emitter.
+    let text = concat!(
+        "fence user=mikal box=oldgame session=1\n",
+        "file-root /tmp/profile/mikal/oldgame\n",
+        "hive-file /tmp/profile/mikal/oldgame/RegHive\n",
+        "key-root \\REGISTRY\\USER\\RustyTree_mikal_oldgame\n",
+        "ipc-root \\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "pipe-root \\Device\\NamedPipe\\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "object-dir \\RustyTree\\mikal\n",
+        "object-dir \\RustyTree\\mikal\\oldgame\n",
+        "object-dir \\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "symlink \\RustyTree\\mikal\\oldgame\\Session_1\\BaseNamedObjects -> \\RustyTree\\mikal\\oldgame\\Session_1\n",
+        "process-tag tag descendants box=oldgame\n",
+        "token restrict token before launch\n",
+    );
+    let mut v = FENCE_ESTABLISH_VERSION.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+#[test]
+fn fence_establish_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let payload = fence_plan_payload();
+    let r = client.fence_establish(&payload).unwrap();
+    assert!(r.established);
+    assert_eq!((r.steps_ok, r.steps_total, r.unwound), (5, 5, 0));
+    assert!(r.text.contains("arm step dirs ZwCreateDirectoryObject nk=partial ok"));
+    assert!(r.text.contains("arm step token SeFilterToken nk=partial ok"));
+    assert!(r.text.contains("membrane stub NK"));
+    // Same fence again over the same seat: answerer state is
+    // persistent, duplicate mount fails closed, established=false
+    // travels back with the record instead of a bare status.
+    let r2 = client.fence_establish(&payload).unwrap();
+    assert!(!r2.established);
+    assert_eq!((r2.steps_ok, r2.steps_total, r2.unwound), (0, 1, 0));
+    // Bad version/size never reach the wire client-side;
+    // answerer rejects bad version and escape-root plans.
+    let mut bad = payload.clone(); bad[0] = 9;
+    assert_eq!(client.fence_establish(&bad).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(answer_fence_establish(&bad).0, STATUS_INVALID_PARAMETER);
+    let escape = {
+        let t = String::from_utf8(payload[4..].to_vec()).unwrap()
+            .replace(r"\REGISTRY\USER\RustyTree_", r"\REGISTRY\USER\Other_");
+        let mut v = FENCE_ESTABLISH_VERSION.to_le_bytes().to_vec();
+        v.extend_from_slice(t.as_bytes()); v
+    };
+    assert_eq!(answer_fence_establish(&escape).0, STATUS_INVALID_PARAMETER);
+    // Parser rejects lying headers: established with unwound,
+    // header/text disagreement, truncated text.
+    let (_, good) = answer_fence_establish(&payload);
+    assert!(parse_fence_establish_result(&good).unwrap().established);
+    let mut lie = good.clone(); lie[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(parse_fence_establish_result(&lie).is_none());
+    let mut lie2 = good.clone(); lie2[4..8].copy_from_slice(&0u32.to_le_bytes());
+    assert!(parse_fence_establish_result(&lie2).is_none());
+    assert!(parse_fence_establish_result(&good[..good.len() - 1]).is_none());
 }

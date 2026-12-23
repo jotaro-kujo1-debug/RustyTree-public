@@ -15,10 +15,12 @@
 //!                tag, token rule, trap list) BEFORE anything;
 //!                bad name/session/traversal fails closed and
 //!                launch does not proceed. Then NK arm call
-//!                seat svc81 fence-establish (membrane stub NK
-//!                handler, ordered mount/dirs/symlinks/tag/token,
-//!                reverse unwind); arm failure = no launch.
-//!                Actual NK guest mount unproven.
+//!                seat svc81 fence-establish over the seat frame
+//!                (membrane: loopback transport, stub NK answerer
+//!                on the other end, ordered mount/dirs/symlinks/
+//!                tag/token, reverse unwind); arm failure or
+//!                established=false = no launch. Actual NK guest
+//!                mount over vsock unproven.
 //!   1. trigger   exe name (+ optional bin file version) seen
 //!   2. shims     SDB match + Layers merge -> fix plan
 //!   3. mediator  NK merged hive (base + virtual store); plan and
@@ -43,8 +45,10 @@ use lx_uev_bridge::registry::{Error as UevError, RegEntryValue, RegValue as UevV
 use lx_uev_bridge::{apply, capture, parse_template, Template};
 use nk_uev::{Hive, MergedHive, RegValue as NkValue};
 use rt_vmci_seat::{
-    answer_dxg_fence_with_state, parse_dxg_fence_result, DxgFenceRequest, DxgFenceState,
-    DXG_FENCE_SIGNAL, DXG_FENCE_WAIT_CHECK, SVC_FENCE_ESTABLISH,
+    answer_dxg_fence_with_state, answer_fence_establish_with_state,
+    parse_dxg_fence_result, DxgFenceRequest, DxgFenceState, FenceEstablishResult,
+    FenceEstablishState, SeatClient, SeatStream, DXG_FENCE_SIGNAL,
+    DXG_FENCE_WAIT_CHECK, STATUS_NOT_IMPLEMENTED, SVC_FENCE_ESTABLISH,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -148,7 +152,7 @@ pub struct RopeReport {
     pub fence_completed: u64,
     pub base_untouched: bool,
     pub fence_plan: Option<fence_root::FencePlan>,
-    pub fence_arm: Option<fence_root::ArmResult>,
+    pub fence_arm: Option<FenceEstablishResult>,
     pub fence_arm_calls: usize,
 }
 
@@ -185,15 +189,40 @@ pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
         "fence-root: plan carried pre-launch gaps={}",
         fence.gaps().len()
     ));
-    // NK arm fence call, seat svc81 shape. Membrane stub NK
-    // handler in-process; escape/bad plan above never reaches it.
+    // NK arm fence call, seat svc81 over the real seat frame.
+    // Membrane: loopback TCP transport (same framing as vsock),
+    // stub NK answerer on the other end answering svc81 only,
+    // everything else NOT_IMPLEMENTED. Escape/bad plan above
+    // never reaches the wire. Actual NK guest mount unproven.
     let payload = fence_root::encode_arm_request(&fence)
         .ok_or("fence-arm: plan too large (launch not proceeding)")?;
-    let mut arm = fence_root::StubNkArm::default();
-    let arm_res = arm.establish(&payload)
-        .map_err(|e| format!("{e} (launch not proceeding)"))?;
-    rep.fence_arm_calls = arm.calls;
-    for line in arm_res.render().lines() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("fence-arm seat bind: {e} (launch not proceeding)"))?;
+    let addr = listener.local_addr()
+        .map_err(|e| format!("fence-arm seat addr: {e} (launch not proceeding)"))?
+        .to_string();
+    let answerer = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept()?;
+        let mut stream = SeatStream::Tcp(tcp);
+        let mut state = FenceEstablishState::default();
+        rt_vmci_seat::serve_connection(&mut stream, &mut |service, p| {
+            if service == SVC_FENCE_ESTABLISH {
+                answer_fence_establish_with_state(&mut state, p)
+            } else {
+                (STATUS_NOT_IMPLEMENTED, Vec::new())
+            }
+        })
+    });
+    let mut seat = SeatClient::connect_tcp(&addr, std::time::Duration::from_secs(2))
+        .map_err(|e| format!("fence-arm seat connect: {e:?} (launch not proceeding)"))?;
+    let arm_res = seat.fence_establish(&payload)
+        .map_err(|e| format!("fence-arm svc{SVC_FENCE_ESTABLISH}: {e:?} (launch not proceeding)"))?;
+    rep.fence_arm_calls = 1;
+    drop(seat);
+    let _ = answerer.join();
+    rep.stages.push(
+        "fence-arm transport: seat frame loopback (membrane; vsock guest unproven)".into());
+    for line in arm_res.text.lines() {
         rep.stages.push(format!("fence-arm svc{SVC_FENCE_ESTABLISH}: {line}"));
     }
     if !arm_res.established {

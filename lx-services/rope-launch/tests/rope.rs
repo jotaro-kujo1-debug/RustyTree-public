@@ -49,6 +49,7 @@ fn rope_end_to_end_then_apply_on_next_start() {
     assert!(rep.render().contains("fence-root: fence user=mikal box=oldgame session=1"));
     assert!(rep.render().contains("fence-root: trap ZwLoadKey/ZwUnloadKey nk=implemented"));
     assert!(rep.render().contains("fence-arm svc81: arm established=true"));
+    assert!(rep.render().contains("fence-arm transport: seat frame loopback"));
     assert!(rep.render().contains("arm step dirs ZwCreateDirectoryObject nk=partial ok"));
     assert!(rep.render().contains("arm step token SeFilterToken nk=partial ok"));
     assert_eq!(rep.fence_arm_calls, 1);

@@ -109,6 +109,18 @@ capture can walk a tree recursively instead of named
 values only. Bad version/kind/max/reserved/hive/path
 fails closed both sides; oversize page fails whole.
 `seat-listen-tcp` ledger proof reg-enum (16 proofs total).
+Service 81 fence-establish: request version u32=1 + fence-root
+plan text (<=16384); response 24-byte header (version,
+established, steps_ok, steps_total, unwound, text_len) + arm
+render text. Host `client.fence_establish(payload)`, answerer
+`answer_fence_establish_with_state` over persistent stub NK arm
+(duplicate establish fails closed; partial failure unwinds
+reverse and established=false travels back with the record,
+caller must not launch). Parser rejects header/text lies.
+Membrane loopback transport only; NOT in the seat-listen-tcp
+ledger yet because no guest answerer speaks 81 — adding it
+would break the current PC proof run. Actual NK guest mount
+over vsock unproven.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

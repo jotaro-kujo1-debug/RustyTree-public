@@ -282,6 +282,88 @@ pub const SVC_REG_ENUM: u32 = 80;
 /// mount unproven.
 pub const SVC_FENCE_ESTABLISH: u32 = 81;
 pub const FENCE_ESTABLISH_VERSION: u32 = 1;
+/// Request: version u32=1 + fence-root plan render() text,
+/// bounded exactly as fence-root's arm (16384). Response:
+/// 24-byte header (version, established 0/1, steps_ok,
+/// steps_total, unwound_count, text_len) + ArmResult render
+/// text. A not-established result (partial step failure,
+/// reverse unwind done answerer-side) travels as STATUS_OK
+/// with established=0 so the unwind record is not lost; the
+/// caller must treat established=0 as no launch. Malformed
+/// request = STATUS_INVALID_PARAMETER, no state touched.
+/// Membrane: loopback seat transport + stub NK answerer;
+/// actual NK guest mount over vsock unproven.
+pub const FENCE_ESTABLISH_MAX: usize = 16384;
+pub const FENCE_ESTABLISH_HDR_SIZE: usize = 24;
+pub const FENCE_ESTABLISH_STEPS: u32 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceEstablishResult {
+    pub established: bool,
+    pub steps_ok: u32,
+    pub steps_total: u32,
+    pub unwound: u32,
+    pub text: String,
+}
+
+pub fn parse_fence_establish_result(d: &[u8]) -> Option<FenceEstablishResult> {
+    if d.len() < FENCE_ESTABLISH_HDR_SIZE { return None; }
+    let f = |i: usize| u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != FENCE_ESTABLISH_VERSION || f(1) > 1 { return None; }
+    let (established, steps_ok, steps_total, unwound) =
+        (f(1) == 1, f(2), f(3), f(4));
+    if steps_total == 0 || steps_total > FENCE_ESTABLISH_STEPS
+        || steps_ok > steps_total || unwound > FENCE_ESTABLISH_STEPS
+        || d.len() != FENCE_ESTABLISH_HDR_SIZE + f(5) as usize
+    { return None; }
+    // Honesty: established means every step ok, nothing unwound;
+    // not-established means a step failed (ok < total).
+    if established && (steps_ok != FENCE_ESTABLISH_STEPS
+        || steps_total != FENCE_ESTABLISH_STEPS || unwound != 0)
+    { return None; }
+    if !established && steps_ok == steps_total { return None; }
+    let text = std::str::from_utf8(&d[FENCE_ESTABLISH_HDR_SIZE..]).ok()?.to_string();
+    // Header must agree with the arm's own render, membrane
+    // label included; a lying header fails closed.
+    let want = if established { "arm established=true" } else { "arm established=false" };
+    if !text.contains(want) || !text.contains("membrane stub NK")
+        || text.matches("arm unwind ").count() != unwound as usize
+        || text.matches(" ok\n").count() != steps_ok as usize
+    { return None; }
+    Some(FenceEstablishResult { established, steps_ok, steps_total, unwound, text })
+}
+
+/// Answerer state for svc81: the stub NK arm, persistent across
+/// calls so a duplicate establish fails on the mounted hive
+/// instead of silently re-establishing.
+#[derive(Default)]
+pub struct FenceEstablishState { pub arm: fence_root::StubNkArm }
+
+pub fn answer_fence_establish_with_state(
+    st: &mut FenceEstablishState, payload: &[u8],
+) -> (i32, Vec<u8>) {
+    if payload.len() < 5 || payload.len() > FENCE_ESTABLISH_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap())
+            != FENCE_ESTABLISH_VERSION
+    { return (STATUS_INVALID_PARAMETER, Vec::new()); }
+    match st.arm.establish(payload) {
+        Err(_) => (STATUS_INVALID_PARAMETER, Vec::new()),
+        Ok(r) => {
+            let text = r.render();
+            let mut o = Vec::with_capacity(FENCE_ESTABLISH_HDR_SIZE + text.len());
+            for v in [FENCE_ESTABLISH_VERSION, r.established as u32,
+                      r.steps.iter().filter(|s| s.ok).count() as u32,
+                      r.steps.len() as u32, r.unwound.len() as u32,
+                      text.len() as u32]
+            { o.extend_from_slice(&v.to_le_bytes()); }
+            o.extend_from_slice(text.as_bytes());
+            (STATUS_OK, o)
+        }
+    }
+}
+pub fn answer_fence_establish(payload: &[u8]) -> (i32, Vec<u8>) {
+    answer_fence_establish_with_state(&mut FenceEstablishState::default(), payload)
+}
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
 pub const REG_ENUM_SUBKEYS: u32 = 1;
@@ -1987,6 +2069,23 @@ impl SeatClient {
             start += n;
         }
         Err(SeatError::Truncated)
+    }
+
+    /// Service 81: fence-establish over the seat frame. Payload
+    /// is fence_root::encode_arm_request output (version + plan
+    /// text); bad version/size fails client-side, malformed or
+    /// lying reply fails closed. established=false is a real
+    /// answer (unwind record in text), not a transport error:
+    /// caller must not launch on it.
+    pub fn fence_establish(&mut self, payload: &[u8])
+        -> Result<FenceEstablishResult, SeatError>
+    {
+        if payload.len() < 5 || payload.len() > FENCE_ESTABLISH_MAX
+            || u32::from_le_bytes(payload[..4].try_into().unwrap())
+                != FENCE_ESTABLISH_VERSION
+        { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
+        let data = self.call(SVC_FENCE_ESTABLISH, payload)?;
+        parse_fence_establish_result(&data).ok_or(SeatError::Truncated)
     }
 
     pub fn ping(&mut self) -> Result<(), SeatError> {
