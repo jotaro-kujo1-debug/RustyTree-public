@@ -35,6 +35,21 @@
 //!   Opt-in, fail-closed: no compositor / no manager global
 //!   is an honest error, never a fake success.
 //!
+//! Virtual-file staging (2026-12-23, membrane): relevance
+//! plain -- UE-V + NK arms + Wine Mono + fences, one
+//! root/session/shell/profile; clipboard virtual files
+//! (Outlook/Explorer-style FileGroupDescriptorW +
+//! FileContents) must cross the seat so a Windows app
+//! copy pastes as real files on Linux, same desktop, no
+//! VM window as finished shape. Guest descriptor is
+//! delayed-rendered at paste time, FileContents streams
+//! per index in bounded chunks, and this bridge writes
+//! chunks incrementally under an explicitly configured
+//! seat-owned staging dir only (never arbitrary paths,
+//! never whole-file buffered); text/uri-list paste then
+//! points at the real staged files. No staging dir
+//! configured = no materialization claimed.
+//!
 //! Membrane label, exact: `established` is always false
 //! until a real compositor round-trip is proven on a real
 //! host session. Container tests prove the core state
@@ -44,11 +59,13 @@
 //! host->guest write done 2026-12-23 (membrane).
 
 use seat_clipboard::{
-    check_case_collisions, encode_file_list, parse_file_list, Format,
-    MapError, SeatClipboard,
-    SharedRoot, MAX_RENDER_BYTES,
+    check_case_collisions, encode_file_list, parse_file_list,
+    CompletedStream, Format, MapError, SeatClipboard, SharedRoot,
+    WireStreamChunk, MAX_RENDER_BYTES,
 };
 use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "wayland")]
 pub mod wayland_arm;
@@ -107,6 +124,11 @@ pub enum Error {
     /// configured root or ambiguous); exact reason, path
     /// never echoed. Ticket untouched on host supply.
     SharedRoot(MapError),
+    /// Virtual-file staging refusal (no staging dir,
+    /// staging path escapes/symlink/overwrite, io write
+    /// failure). Partial staged bytes are discarded,
+    /// never pasted. Path content un-echoed.
+    Staging(&'static str),
     /// svc85 membrane refusal, unchanged semantics.
     Seat(seat_clipboard::Error),
     /// Real-arm failure (no compositor, no manager global,
@@ -128,6 +150,10 @@ impl fmt::Display for Error {
             Error::OversizePayload { len, cap } => write!(f, "host payload {len} bytes over cap {cap}; refused whole (fail closed)"),
             Error::BadGuestPayload => write!(f, "guest payload cannot be offered to host (bad shape); refusing (fail closed)"),
             Error::MimeNotOffered => write!(f, "MIME type not offered to host in current advertisement; refusing (fail closed)"),
+            Error::Staging(m) => write!(
+                f,
+                "virtual-file staging refused whole: {m} (fail closed)"
+            ),
             Error::SharedRoot(e) => write!(f, "{e}"),
             Error::Seat(e) => write!(f, "{e}"),
             Error::Arm(m) => write!(f, "wayland arm: {m} (fail closed)"),
@@ -173,6 +199,32 @@ pub enum HostSend {
     /// delayed-render ticket was issued. Call again after
     /// the guest supplies.
     RenderRequested { ticket: u64, generation: u64 },
+    /// Virtual files advertised and descriptor recorded,
+    /// but these indexes are not staged yet: caller runs
+    /// stream-begin/chunk/finish per index (paste-time
+    /// fetch), then asks again for text/uri-list.
+    VirtualStreamNeeded { generation: u64, indexes: Vec<u32> },
+}
+
+/// One staged virtual file: real bytes under the
+/// seat-owned staging dir, ready for uri-list paste.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFile {
+    pub generation: u64,
+    pub index: u32,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Debug)]
+struct StagingActive {
+    ticket: u64,
+    index: u32,
+    generation: u64,
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    file: std::fs::File,
+    received: u64,
 }
 
 /// Host bridge metadata beside the one svc85 state. The
@@ -189,6 +241,12 @@ pub struct HostWaylandBridge {
     /// translation; None = verbatim-only, guest drive/UNC
     /// paths refuse at uri-list conversion (no fake map).
     shared_root: Option<SharedRoot>,
+    /// Explicit seat-owned staging dir for virtual-file
+    /// materialization; None = bytes transit the seat
+    /// stream counted/hashed only, nothing written.
+    staging_dir: Option<PathBuf>,
+    staging_active: Option<StagingActive>,
+    staged: Vec<StagedFile>,
     pub calls: usize,
 }
 
@@ -614,7 +672,12 @@ impl HostWaylandBridge {
         if clip.formats().contains(&Format::Text) {
             out.push(MIME_PLAIN);
         }
-        if clip.formats().contains(&Format::Hdrop) {
+        if clip.formats().contains(&Format::Hdrop)
+            || (clip
+                .formats()
+                .contains(&Format::FileGroupDescriptorW)
+                && clip.formats().contains(&Format::FileContents))
+        {
             out.push(MIME_URI_LIST);
         }
         out
@@ -636,6 +699,15 @@ impl HostWaylandBridge {
     ) -> Result<HostSend> {
         self.calls += 1;
         let format = mime_format(mime).ok_or(Error::UnknownMime)?;
+        if format == Format::Hdrop
+            && !clip.formats().contains(&Format::Hdrop)
+            && clip
+                .formats()
+                .contains(&Format::FileGroupDescriptorW)
+            && clip.formats().contains(&Format::FileContents)
+        {
+            return self.answer_virtual_send(clip, session, user);
+        }
         if !clip.formats().contains(&format) {
             return Err(Error::MimeNotOffered);
         }
@@ -664,6 +736,299 @@ impl HostWaylandBridge {
             ticket: ticket.id,
             generation: ticket.generation,
         })
+    }
+
+    /// Configure (or clear) the explicit seat-owned
+    /// staging dir virtual files materialize under. The
+    /// dir must already exist, be absolute, and not be a
+    /// symlink itself; it is canonicalized once here and
+    /// every staged path is built component by component
+    /// under it. Clearing discards any partial staging.
+    pub fn set_staging_dir(
+        &mut self,
+        dir: Option<PathBuf>,
+    ) -> Result<()> {
+        self.staging_discard();
+        match dir {
+            None => {
+                self.staging_dir = None;
+                Ok(())
+            }
+            Some(d) => {
+                if !d.is_absolute() {
+                    return Err(Error::Staging(
+                        "staging dir must be an absolute path",
+                    ));
+                }
+                let meta = std::fs::symlink_metadata(&d).map_err(|_| {
+                    Error::Staging("staging dir does not exist")
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Staging(
+                        "staging dir is not a real directory",
+                    ));
+                }
+                let canon = d.canonicalize().map_err(|_| {
+                    Error::Staging("staging dir cannot be resolved")
+                })?;
+                self.staging_dir = Some(canon);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn staging_dir(&self) -> Option<&Path> {
+        self.staging_dir.as_deref()
+    }
+
+    /// Staged files at the clipboard's current generation.
+    pub fn staged_files(&self, clip: &SeatClipboard) -> Vec<StagedFile> {
+        self.staged
+            .iter()
+            .filter(|f| f.generation == clip.generation())
+            .cloned()
+            .collect()
+    }
+
+    /// Descriptor indexes not yet staged at this
+    /// generation; None = no descriptor recorded.
+    pub fn virtual_pending_indexes(
+        &self,
+        clip: &SeatClipboard,
+    ) -> Option<Vec<u32>> {
+        let files = clip.virtual_files()?;
+        let staged: Vec<u32> = self
+            .staged_files(clip)
+            .iter()
+            .map(|f| f.index)
+            .collect();
+        Some(
+            (0..files.len() as u32)
+                .filter(|i| !staged.contains(i))
+                .collect(),
+        )
+    }
+
+    fn answer_virtual_send(
+        &mut self,
+        clip: &mut SeatClipboard,
+        session: u32,
+        user: &str,
+    ) -> Result<HostSend> {
+        let Some(files) = clip.virtual_files() else {
+            // Paste-time descriptor fetch (delayed render):
+            // nothing was copied at advertisement.
+            if let Some(t) = clip.pending_ticket() {
+                if t.format == Format::FileGroupDescriptorW
+                    && t.generation == clip.generation()
+                {
+                    return Ok(HostSend::RenderRequested {
+                        ticket: t.id,
+                        generation: t.generation,
+                    });
+                }
+                return Err(Error::Seat(
+                    seat_clipboard::Error::RenderAlreadyPending,
+                ));
+            }
+            let ticket = clip.request_render(
+                session,
+                user,
+                Format::FileGroupDescriptorW,
+                clip.generation(),
+            )?;
+            self.origin = Origin::Guest;
+            return Ok(HostSend::RenderRequested {
+                ticket: ticket.id,
+                generation: ticket.generation,
+            });
+        };
+        let pending = self.virtual_pending_indexes(clip).unwrap();
+        if !pending.is_empty() {
+            return Ok(HostSend::VirtualStreamNeeded {
+                generation: clip.generation(),
+                indexes: pending,
+            });
+        }
+        let staged = self.staged_files(clip);
+        if staged.len() != files.len() {
+            return Err(Error::Staging(
+                "staged set does not match the descriptor",
+            ));
+        }
+        let mut paths: Vec<String> = Vec::with_capacity(files.len());
+        for i in 0..files.len() as u32 {
+            let f = staged
+                .iter()
+                .find(|f| f.index == i)
+                .ok_or(Error::Staging("staged index missing"))?;
+            paths.push(
+                f.path
+                    .to_str()
+                    .ok_or(Error::Staging("staged path not UTF-8"))?
+                    .to_string(),
+            );
+        }
+        let refs: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
+        let list = encode_file_list(&refs).map_err(|_| {
+            Error::Staging("staged path cannot be a seat file list")
+        })?;
+        Ok(HostSend::Bytes(file_list_to_uri_list(&list)?))
+    }
+
+    /// Sink: core accepted stream-begin. Opens the
+    /// staging temp file (component-wise under the
+    /// staging dir, symlink components and existing final
+    /// files refused). Ok(false) = no staging dir, bytes
+    /// transit counted only, no materialization claimed.
+    /// Err = caller must abort the core stream whole.
+    pub fn staging_begin(&mut self, clip: &SeatClipboard) -> Result<bool> {
+        let Some(root) = self.staging_dir.clone() else {
+            return Ok(false);
+        };
+        self.staging_discard();
+        let ticket = clip
+            .active_stream()
+            .ok_or(Error::Staging("no active stream to stage"))?;
+        let files = clip
+            .virtual_files()
+            .ok_or(Error::Staging("no descriptor recorded"))?;
+        let name = &files
+            .get(ticket.index as usize)
+            .ok_or(Error::Staging("stream index out of range"))?
+            .name;
+        // Descriptor names are already sanitized relative
+        // backslash components; re-check at the sink so a
+        // path can never escape by construction here.
+        if !seat_clipboard::valid_virtual_name(name) {
+            return Err(Error::Staging("virtual name refused at staging"));
+        }
+        let mut dir = root.clone();
+        dir.push(format!("generation-{}", ticket.generation));
+        let comps: Vec<&str> = name.split('\\').collect();
+        for comp in &comps[..comps.len() - 1] {
+            dir.push(comp);
+        }
+        // Create/check each dir component: an existing
+        // symlink component refuses whole.
+        let mut cur = root.clone();
+        for comp in dir
+            .strip_prefix(&root)
+            .map_err(|_| Error::Staging("staging path escapes"))?
+            .components()
+        {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                    return Err(Error::Staging(
+                        "staging component is a symlink or not a directory",
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => std::fs::create_dir(&cur).map_err(|_| {
+                    Error::Staging("staging directory cannot be created")
+                })?,
+            }
+        }
+        let final_path = dir.join(comps[comps.len() - 1]);
+        if std::fs::symlink_metadata(&final_path).is_ok() {
+            return Err(Error::Staging(
+                "staged file already exists, refusing overwrite",
+            ));
+        }
+        let temp_path = dir.join(format!(
+            ".{}.part-{}",
+            comps[comps.len() - 1],
+            ticket.id
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|_| Error::Staging("staging temp file cannot be created"))?;
+        self.staging_active = Some(StagingActive {
+            ticket: ticket.id,
+            index: ticket.index,
+            generation: ticket.generation,
+            temp_path,
+            final_path,
+            file,
+            received: 0,
+        });
+        Ok(true)
+    }
+
+    /// Sink: core accepted one chunk; write it now,
+    /// incrementally. Err = caller aborts the stream and
+    /// the partial temp file is discarded here.
+    pub fn staging_chunk(&mut self, chunk: &WireStreamChunk) -> Result<bool> {
+        let Some(active) = &mut self.staging_active else {
+            return Ok(self.staging_dir.is_none());
+        };
+        if active.ticket != chunk.ticket
+            || active.received != chunk.offset
+        {
+            self.staging_discard();
+            return Err(Error::Staging("staging chunk does not match the stream"));
+        }
+        if active.file.write_all(&chunk.bytes).is_err() {
+            self.staging_discard();
+            return Err(Error::Staging("staging write failed"));
+        }
+        active.received += chunk.bytes.len() as u64;
+        Ok(true)
+    }
+
+    /// Sink: core finished the stream exact. Sync and
+    /// rename temp -> final (never overwrite), record
+    /// the staged file for uri-list paste.
+    pub fn staging_finish(
+        &mut self,
+        done: &CompletedStream,
+    ) -> Result<Option<PathBuf>> {
+        let Some(active) = self.staging_active.take() else {
+            return Ok(None);
+        };
+        if active.index != done.index
+            || active.generation != done.generation
+            || active.received != done.total
+        {
+            let _ = std::fs::remove_file(&active.temp_path);
+            return Err(Error::Staging(
+                "staged bytes do not match the finished stream",
+            ));
+        }
+        if active.file.sync_all().is_err() {
+            let _ = std::fs::remove_file(&active.temp_path);
+            return Err(Error::Staging("staging sync failed"));
+        }
+        drop(active.file);
+        if std::fs::symlink_metadata(&active.final_path).is_ok()
+            || std::fs::rename(&active.temp_path, &active.final_path).is_err()
+        {
+            let _ = std::fs::remove_file(&active.temp_path);
+            return Err(Error::Staging(
+                "staged file cannot be put in place without overwrite",
+            ));
+        }
+        let path = active.final_path.clone();
+        self.staged
+            .retain(|f| !(f.generation == done.generation && f.index == done.index));
+        self.staged.push(StagedFile {
+            generation: done.generation,
+            index: done.index,
+            path: path.clone(),
+            bytes: done.total,
+        });
+        Ok(Some(path))
+    }
+
+    /// Discard any partial staging temp file whole.
+    pub fn staging_discard(&mut self) {
+        if let Some(active) = self.staging_active.take() {
+            drop(active.file);
+            let _ = std::fs::remove_file(&active.temp_path);
+        }
     }
 
     /// Note that the current advertisement came from the
@@ -752,6 +1117,175 @@ mod tests {
         let mut c = SeatClipboard::new();
         c.arm(1, "mikal").unwrap();
         c
+    }
+
+
+    fn staging_temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rt-clip-staging-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn virtual_files_stage_and_paste_as_uri_list() {
+        use seat_clipboard::{
+            build_file_group_descriptor, VirtualFile,
+            MAX_STREAM_CHUNK_BYTES,
+        };
+        let dir = staging_temp("paste");
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        host.set_staging_dir(Some(dir.clone())).unwrap();
+        let g = clip
+            .advertise(
+                1,
+                "mikal",
+                &[Format::FileGroupDescriptorW, Format::FileContents],
+            )
+            .unwrap();
+        assert_eq!(host.guest_offer_mimes(&clip), [MIME_URI_LIST]);
+        // Paste ask first fetches the descriptor (delayed
+        // render), nothing was copied at advertisement.
+        match host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST) {
+            Ok(HostSend::RenderRequested { ticket, generation }) => {
+                assert_eq!(generation, g);
+                let desc = build_file_group_descriptor(&[
+                    VirtualFile {
+                        name: "notes final.txt".into(),
+                        size: Some(40000),
+                        attributes: 0,
+                    },
+                    VirtualFile {
+                        name: r"sub\empty.bin".into(),
+                        size: Some(0),
+                        attributes: 0,
+                    },
+                ])
+                .unwrap();
+                clip.supply_render(1, "mikal", ticket, &desc).unwrap();
+            }
+            other => panic!("expected descriptor render, got {other:?}"),
+        }
+        // Then per-index streams are needed, exact indexes.
+        assert_eq!(
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST),
+            Ok(HostSend::VirtualStreamNeeded {
+                generation: g,
+                indexes: vec![0, 1],
+            })
+        );
+        let data: Vec<u8> = (0..40000u32).map(|i| (i % 253) as u8).collect();
+        let ticket = clip.stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        assert!(host.staging_begin(&clip).unwrap());
+        let mut seq = 0u64;
+        for chunk in data.chunks(MAX_STREAM_CHUNK_BYTES) {
+            let offset = seq * MAX_STREAM_CHUNK_BYTES as u64;
+            clip.stream_chunk(1, "mikal", ticket.id, seq, offset, chunk)
+                .unwrap();
+            host.staging_chunk(&WireStreamChunk {
+                ticket: ticket.id,
+                seq,
+                offset,
+                bytes: chunk.to_vec(),
+            })
+            .unwrap();
+            seq += 1;
+        }
+        let done = clip.stream_finish(1, "mikal", ticket.id, 40000).unwrap();
+        let staged = host.staging_finish(&done).unwrap().unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), data);
+        assert!(staged.starts_with(&dir));
+        let ticket = clip.stream_begin(1, "mikal", g, 1, 0).unwrap();
+        assert!(host.staging_begin(&clip).unwrap());
+        let done = clip.stream_finish(1, "mikal", ticket.id, 0).unwrap();
+        let staged2 = host.staging_finish(&done).unwrap().unwrap();
+        assert_eq!(std::fs::read(&staged2).unwrap(), Vec::<u8>::new());
+        // Uri-list paste points at the real staged files.
+        match host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST) {
+            Ok(HostSend::Bytes(uri)) => {
+                let text = String::from_utf8(uri).unwrap();
+                assert!(text.contains("notes%20final.txt"), "{text}");
+                assert!(text.contains("sub/empty.bin"), "{text}");
+                assert_eq!(text.matches("file://").count(), 2);
+            }
+            other => panic!("expected uri-list bytes, got {other:?}"),
+        }
+        assert!(!host.established());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_refusals_abort_and_no_overwrite() {
+        use seat_clipboard::{build_file_group_descriptor, VirtualFile};
+        let dir = staging_temp("refuse");
+        let mut host = HostWaylandBridge::new();
+        // Relative / missing staging dirs refuse whole.
+        assert!(host.set_staging_dir(Some(PathBuf::from("relative"))).is_err());
+        assert!(host
+            .set_staging_dir(Some(dir.join("missing")))
+            .is_err());
+        host.set_staging_dir(Some(dir.clone())).unwrap();
+        let mut clip = armed();
+        let g = clip
+            .advertise(
+                1,
+                "mikal",
+                &[Format::FileGroupDescriptorW, Format::FileContents],
+            )
+            .unwrap();
+        let desc = build_file_group_descriptor(&[VirtualFile {
+            name: "a.txt".into(),
+            size: Some(3),
+            attributes: 0,
+        }])
+        .unwrap();
+        clip.host_supply(1, "mikal", Format::FileGroupDescriptorW, g, &desc)
+            .unwrap();
+        // Abort discards the partial temp file whole.
+        let ticket = clip.stream_begin(1, "mikal", g, 0, 3).unwrap();
+        assert!(host.staging_begin(&clip).unwrap());
+        clip.stream_chunk(1, "mikal", ticket.id, 0, 0, b"ab").unwrap();
+        host.staging_chunk(&WireStreamChunk {
+            ticket: ticket.id,
+            seq: 0,
+            offset: 0,
+            bytes: b"ab".to_vec(),
+        })
+        .unwrap();
+        clip.stream_abort(1, "mikal", ticket.id).unwrap();
+        host.staging_discard();
+        let gen_dir = dir.join(format!("generation-{g}"));
+        assert_eq!(std::fs::read_dir(&gen_dir).unwrap().count(), 0);
+        // Finish stages; a second stream of the same index
+        // refuses overwrite at staging_begin.
+        let ticket = clip.stream_begin(1, "mikal", g, 0, 3).unwrap();
+        assert!(host.staging_begin(&clip).unwrap());
+        clip.stream_chunk(1, "mikal", ticket.id, 0, 0, b"abc").unwrap();
+        host.staging_chunk(&WireStreamChunk {
+            ticket: ticket.id,
+            seq: 0,
+            offset: 0,
+            bytes: b"abc".to_vec(),
+        })
+        .unwrap();
+        let done = clip.stream_finish(1, "mikal", ticket.id, 3).unwrap();
+        host.staging_finish(&done).unwrap();
+        let ticket = clip.stream_begin(1, "mikal", g, 0, 3).unwrap();
+        assert!(matches!(
+            host.staging_begin(&clip),
+            Err(Error::Staging(_))
+        ));
+        clip.stream_abort(1, "mikal", ticket.id).unwrap();
+        // No staging dir: sink claims no materialization.
+        host.set_staging_dir(None).unwrap();
+        let ticket = clip.stream_begin(1, "mikal", g, 0, 3).unwrap();
+        assert!(!host.staging_begin(&clip).unwrap());
+        clip.stream_abort(1, "mikal", ticket.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

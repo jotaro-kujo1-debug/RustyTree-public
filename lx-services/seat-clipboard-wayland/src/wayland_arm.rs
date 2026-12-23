@@ -186,6 +186,16 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for ArmState {
                             state.note_err(Error::Arm("writing host send fd failed"));
                         }
                     }
+                    Ok(HostSend::VirtualStreamNeeded { .. }) => {
+                        // Virtual files not staged yet: close
+                        // the fd with no bytes, never fake a
+                        // uri-list. Caller streams per index
+                        // into staging, then re-offers.
+                        drop(fd);
+                        state.note_err(Error::Arm(
+                            "host send before virtual files staged; stream per index, re-offer after staging",
+                        ));
+                    }
                     Ok(HostSend::RenderRequested { .. }) => {
                         // Guest has not supplied yet: close the fd
                         // with no bytes (honest empty paste, never

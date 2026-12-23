@@ -64,8 +64,12 @@
 //! guest DROPFILES and host text/uri-list convert at the
 //! edges, paths carried verbatim, no drive<->POSIX mapping
 //! claimed. Shared-root mapping + host->guest
-//! write done 2026-12-23 (membrane); next virtual-file
-//! FileContents streaming on demand.
+//! write done 2026-12-23 (membrane). Virtual-file
+//! FileContents streaming done 2026-12-23 (membrane):
+//! FileGroupDescriptorW descriptor recorded at paste-time
+//! delayed render, then per-index (lindex) chunked
+//! stream-begin/chunk/finish/abort, bytes transit in
+//! bounded chunks and are never retained whole here.
 
 use std::fmt;
 
@@ -89,6 +93,25 @@ pub const MAX_FORMATS: usize = 8;
 /// frame cap (66560, hex supply) binds first on the wire.
 pub const MAX_FILE_LIST_PATHS: usize = 256;
 pub const MAX_FILE_LIST_PATH_BYTES: usize = 4096;
+/// Virtual-file (FileGroupDescriptorW + FileContents)
+/// caps: at most this many files per descriptor, each
+/// file at most this many bytes streamed, all completed
+/// files at one generation at most this many bytes, one
+/// chunk at most this many raw bytes (hex on the wire
+/// stays inside one seat frame). No whole-file buffer is
+/// retained by this crate: chunks transit and only
+/// count/hash metadata is recorded.
+pub const MAX_VIRTUAL_FILES: usize = 64;
+pub const MAX_VIRTUAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_VIRTUAL_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+/// FILEDESCRIPTORW fixed size: dwFlags+clsid+sizel+pointl+
+/// dwFileAttributes+3 FILETIME+nFileSizeHigh/Low+
+/// cFileName[MAX_PATH] UTF-16 = 592 bytes.
+pub const FILEDESCRIPTORW_BYTES: usize = 592;
+pub const FD_FILESIZE: u32 = 0x40;
+pub const FD_ATTRIBUTES: u32 = 0x04;
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 pub const WIRE_VERSION: u32 = 1;
 /// Wire cap: hex-encoded supply payload (2x render cap) plus
@@ -112,9 +135,15 @@ pub enum Format {
     Hdrop,
     /// Registered format "PNG".
     Png,
-    /// Registered format "FileContents" (virtual-file stream
-    /// seam; membrane records bytes only, streams nothing).
+    /// Registered format "FileContents": per-index
+    /// (FORMATETC lindex) virtual-file byte stream. Never
+    /// a single recorded payload: stream-begin/chunk/
+    /// finish only, after the descriptor is recorded.
     FileContents,
+    /// Registered format "FileGroupDescriptorW": names,
+    /// sizes, attributes of the virtual files whose bytes
+    /// FileContents streams per index.
+    FileGroupDescriptorW,
 }
 
 impl Format {
@@ -125,7 +154,7 @@ impl Format {
             Format::Dib => Some(CF_DIB),
             Format::UnicodeText => Some(CF_UNICODETEXT),
             Format::Hdrop => Some(CF_HDROP),
-            Format::Png | Format::FileContents => None,
+            Format::Png | Format::FileContents | Format::FileGroupDescriptorW => None,
         }
     }
 
@@ -138,6 +167,7 @@ impl Format {
             Format::Hdrop => "CF_HDROP",
             Format::Png => "PNG",
             Format::FileContents => "FileContents",
+            Format::FileGroupDescriptorW => "FileGroupDescriptorW",
         }
     }
 
@@ -150,6 +180,7 @@ impl Format {
             Format::Hdrop => "cf-hdrop",
             Format::Png => "png",
             Format::FileContents => "filecontents",
+            Format::FileGroupDescriptorW => "filegroupdescriptorw",
         }
     }
 
@@ -163,6 +194,7 @@ impl Format {
             Format::Hdrop,
             Format::Png,
             Format::FileContents,
+            Format::FileGroupDescriptorW,
         ]
         .into_iter()
         .find(|f| f.token() == token)
@@ -216,6 +248,20 @@ pub enum Error {
     /// (UTF-8 absolute paths, one per LF-terminated line).
     /// Ticket consumed, like empty/oversize. Input un-echoed.
     BadFileList,
+    /// FileGroupDescriptorW supply is not a valid exact
+    /// descriptor block (truncated/extra bytes, bad count,
+    /// traversal/Win32-invalid/reserved/duplicate/
+    /// case-colliding name, directory entry, over-cap
+    /// size). Ticket consumed on supply. Input un-echoed.
+    BadDescriptor,
+    /// Virtual-file stream refusal with a fixed reason
+    /// (no descriptor recorded, index out of range, total
+    /// mismatch/over cap, chunk sequence/offset/size
+    /// mismatch, finish truncation). Chunk/finish
+    /// mismatch aborts the stream whole: partial bytes
+    /// must be discarded by the staging side, never
+    /// pasted. Input un-echoed.
+    StreamRefused(&'static str),
     /// Malformed wire payload. Never carries input content.
     Wire(&'static str),
 }
@@ -262,7 +308,7 @@ impl fmt::Display for Error {
             ),
             Error::UnknownFormat => write!(
                 f,
-                "unknown clipboard format refused: allow-list is CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/FileContents (fail closed)"
+                "unknown clipboard format refused: allow-list is CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/FileContents/FileGroupDescriptorW (fail closed)"
             ),
             Error::NothingAdvertised => write!(
                 f,
@@ -297,6 +343,14 @@ impl fmt::Display for Error {
                 f,
                 "bad CF_HDROP file-list payload refused whole: canonical seat form is UTF-8 absolute paths, one per LF-terminated line (fail closed)"
             ),
+            Error::BadDescriptor => write!(
+                f,
+                "bad FileGroupDescriptorW descriptor refused whole: exact FILEGROUPDESCRIPTORW block, relative sanitized names, no duplicates or directory entries (fail closed)"
+            ),
+            Error::StreamRefused(m) => write!(
+                f,
+                "virtual-file FileContents stream refused whole: {m} (fail closed)"
+            ),
             Error::Wire(m) => write!(f, "wire: {m} (fail closed)"),
         }
     }
@@ -325,6 +379,72 @@ pub struct RenderedPayload {
     pub bytes: Vec<u8>,
 }
 
+/// One virtual file from a FileGroupDescriptorW block:
+/// relative backslash-separated name (sanitized, never a
+/// path that can escape a staging dir), declared size
+/// when FD_FILESIZE was set, raw attributes when
+/// FD_ATTRIBUTES was set (else 0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualFile {
+    pub name: String,
+    pub size: Option<u64>,
+    pub attributes: u32,
+}
+
+/// Stream ticket issued by stream-begin for one virtual
+/// file index at one generation (the FORMATETC lindex).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamTicket {
+    pub id: u64,
+    pub generation: u64,
+    pub index: u32,
+    pub total: u64,
+}
+
+/// One accepted stream chunk: bytes transit to the caller
+/// (host staging sink writes them incrementally); this
+/// crate retains only the running count/hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamChunk {
+    pub ticket: u64,
+    pub index: u32,
+    pub seq: u64,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub received: u64,
+    pub hash: u64,
+}
+
+/// A finished virtual-file stream: metadata only, bytes
+/// live wherever the staging sink put them, never here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletedStream {
+    pub generation: u64,
+    pub index: u32,
+    pub total: u64,
+    pub hash: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveStream {
+    ticket: StreamTicket,
+    received: u64,
+    next_seq: u64,
+    hash: u64,
+}
+
+/// FNV-1a 64 start value; stream hash is over the exact
+/// chunk bytes in sequence order, a truncation/mismatch
+/// guard beside the declared total, not a security MAC.
+pub const STREAM_HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+fn stream_hash(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// The seat clipboard membrane state. One instance = one
 /// armed session+user clipboard.
 #[derive(Debug, Default)]
@@ -333,6 +453,8 @@ pub struct SeatClipboard {
     generation: u64,
     formats: Vec<Format>,
     pending: Option<RenderTicket>,
+    stream: Option<ActiveStream>,
+    completed_streams: Vec<CompletedStream>,
     rendered: Vec<RenderedPayload>,
     next_ticket: u64,
     pub calls: usize,
@@ -384,6 +506,31 @@ impl SeatClipboard {
     /// `supply_render` semantics exactly.
     pub fn pending_ticket(&self) -> Option<RenderTicket> {
         self.pending
+    }
+
+    /// Virtual files of the recorded descriptor at the
+    /// current generation, if one was supplied. The
+    /// descriptor is fetched at paste time (delayed
+    /// render), never at copy advertisement: advertisement
+    /// carries formats only.
+    pub fn virtual_files(&self) -> Option<Vec<VirtualFile>> {
+        let p = self.rendered(Format::FileGroupDescriptorW)?;
+        parse_file_group_descriptor(&p.bytes).ok()
+    }
+
+    /// The one active FileContents stream, if any.
+    pub fn active_stream(&self) -> Option<StreamTicket> {
+        self.stream.map(|s| s.ticket)
+    }
+
+    /// Bytes received so far on the active stream.
+    pub fn active_stream_received(&self) -> Option<u64> {
+        self.stream.map(|s| s.received)
+    }
+
+    /// Finished streams at the current generation.
+    pub fn completed_streams(&self) -> &[CompletedStream] {
+        &self.completed_streams
     }
 
     /// Always false in the membrane: no real clipboard, guest
@@ -472,6 +619,8 @@ impl SeatClipboard {
         self.formats = formats.to_vec();
         self.generation += 1;
         self.pending = None;
+        self.stream = None;
+        self.completed_streams.clear();
         self.rendered.clear();
         Ok(self.generation)
     }
@@ -500,6 +649,8 @@ impl SeatClipboard {
         self.formats.clear();
         self.generation += 1;
         self.pending = None;
+        self.stream = None;
+        self.completed_streams.clear();
         self.rendered.clear();
         Ok(self.generation)
     }
@@ -528,7 +679,12 @@ impl SeatClipboard {
         if !self.formats.contains(&format) {
             return Err(Error::FormatNotAdvertised(format));
         }
-        if self.pending.is_some() {
+        if format == Format::FileContents {
+            return Err(Error::StreamRefused(
+                "FileContents is per-index: record the descriptor, then stream-begin",
+            ));
+        }
+        if self.pending.is_some() || self.stream.is_some() {
             return Err(Error::RenderAlreadyPending);
         }
         self.next_ticket += 1;
@@ -572,6 +728,11 @@ impl SeatClipboard {
         }
         if ticket.format == Format::Hdrop && parse_file_list(bytes).is_err() {
             return Err(Error::BadFileList);
+        }
+        if ticket.format == Format::FileGroupDescriptorW
+            && parse_file_group_descriptor(bytes).is_err()
+        {
+            return Err(Error::BadDescriptor);
         }
         let payload = RenderedPayload {
             generation: ticket.generation,
@@ -619,7 +780,12 @@ impl SeatClipboard {
         if !self.formats.contains(&format) {
             return Err(Error::FormatNotAdvertised(format));
         }
-        if self.pending.is_some() {
+        if format == Format::FileContents {
+            return Err(Error::StreamRefused(
+                "FileContents is per-index: record the descriptor, then stream-begin",
+            ));
+        }
+        if self.pending.is_some() || self.stream.is_some() {
             return Err(Error::RenderAlreadyPending);
         }
         if bytes.is_empty() {
@@ -634,6 +800,11 @@ impl SeatClipboard {
         if format == Format::Hdrop && parse_file_list(bytes).is_err() {
             return Err(Error::BadFileList);
         }
+        if format == Format::FileGroupDescriptorW
+            && parse_file_group_descriptor(bytes).is_err()
+        {
+            return Err(Error::BadDescriptor);
+        }
         let payload = RenderedPayload {
             generation: self.generation,
             format,
@@ -643,6 +814,200 @@ impl SeatClipboard {
             .retain(|p| !(p.format == payload.format && p.generation == payload.generation));
         self.rendered.push(payload.clone());
         Ok(payload)
+    }
+
+    /// Begin streaming one virtual file (paste-time fetch:
+    /// advertisement carried formats only, the descriptor
+    /// was delayed-rendered when the paste was asked for,
+    /// bytes move only now, per index). `total` is the
+    /// exact declared byte count: it must equal the
+    /// descriptor size when FD_FILESIZE declared one, and
+    /// finish must land exactly on it. One stream at a
+    /// time, and never beside an outstanding render
+    /// ticket: the seat carries one transfer truth.
+    pub fn stream_begin(
+        &mut self,
+        session: u32,
+        user: &str,
+        generation: u64,
+        index: u32,
+        total: u64,
+    ) -> Result<StreamTicket> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        if self.formats.is_empty() {
+            return Err(Error::NothingAdvertised);
+        }
+        if generation != self.generation {
+            return Err(Error::StaleGeneration {
+                current: self.generation,
+                named: generation,
+            });
+        }
+        for fmt in [Format::FileGroupDescriptorW, Format::FileContents] {
+            if !self.formats.contains(&fmt) {
+                return Err(Error::FormatNotAdvertised(fmt));
+            }
+        }
+        if self.pending.is_some() || self.stream.is_some() {
+            return Err(Error::RenderAlreadyPending);
+        }
+        let files = self.virtual_files().ok_or(Error::StreamRefused(
+            "no FileGroupDescriptorW recorded at this generation",
+        ))?;
+        let file = files.get(index as usize).ok_or(Error::StreamRefused(
+            "virtual-file index out of range for the recorded descriptor",
+        ))?;
+        if total > MAX_VIRTUAL_FILE_BYTES {
+            return Err(Error::StreamRefused(
+                "declared total over the per-file virtual-file cap",
+            ));
+        }
+        if let Some(size) = file.size {
+            if size != total {
+                return Err(Error::StreamRefused(
+                    "declared total does not match the descriptor size",
+                ));
+            }
+        }
+        let done: u64 = self
+            .completed_streams
+            .iter()
+            .filter(|c| c.index != index)
+            .map(|c| c.total)
+            .sum();
+        if done + total > MAX_VIRTUAL_TOTAL_BYTES {
+            return Err(Error::StreamRefused(
+                "declared total over the per-generation virtual-file cap",
+            ));
+        }
+        self.next_ticket += 1;
+        let ticket = StreamTicket {
+            id: self.next_ticket,
+            generation: self.generation,
+            index,
+            total,
+        };
+        self.stream = Some(ActiveStream {
+            ticket,
+            received: 0,
+            next_seq: 0,
+            hash: STREAM_HASH_INIT,
+        });
+        Ok(ticket)
+    }
+
+    /// One bounded chunk of the active stream, strictly in
+    /// sequence at the exact running offset. Any mismatch
+    /// (wrong ticket is NoSuchTicket and changes nothing;
+    /// seq/offset/empty/oversize/over-total naming the
+    /// active ticket) aborts the stream whole: partial
+    /// bytes are never a paste, the staging side must
+    /// discard them.
+    pub fn stream_chunk(
+        &mut self,
+        session: u32,
+        user: &str,
+        ticket_id: u64,
+        seq: u64,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<StreamChunk> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        let active = match self.stream {
+            Some(a) if a.ticket.id == ticket_id => a,
+            _ => return Err(Error::NoSuchTicket),
+        };
+        let bad = if seq != active.next_seq {
+            Some("chunk sequence mismatch, stream aborted")
+        } else if offset != active.received {
+            Some("chunk offset mismatch, stream aborted")
+        } else if bytes.is_empty() {
+            Some("empty chunk, stream aborted")
+        } else if bytes.len() > MAX_STREAM_CHUNK_BYTES {
+            Some("chunk over the stream chunk cap, stream aborted")
+        } else if active.received + bytes.len() as u64 > active.ticket.total {
+            Some("chunk over the declared total, stream aborted")
+        } else {
+            None
+        };
+        if let Some(reason) = bad {
+            self.stream = None;
+            return Err(Error::StreamRefused(reason));
+        }
+        let hash = stream_hash(active.hash, bytes);
+        let received = active.received + bytes.len() as u64;
+        self.stream = Some(ActiveStream {
+            received,
+            next_seq: active.next_seq + 1,
+            hash,
+            ..active
+        });
+        Ok(StreamChunk {
+            ticket: ticket_id,
+            index: active.ticket.index,
+            seq,
+            offset,
+            bytes: bytes.to_vec(),
+            received,
+            hash,
+        })
+    }
+
+    /// Finish the active stream: received must equal both
+    /// the declared total and the finish total exactly
+    /// (truncation or overrun aborts whole, nothing
+    /// recorded). A zero-byte virtual file finishes with
+    /// no chunks. Success records metadata only.
+    pub fn stream_finish(
+        &mut self,
+        session: u32,
+        user: &str,
+        ticket_id: u64,
+        total: u64,
+    ) -> Result<CompletedStream> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        let active = match self.stream {
+            Some(a) if a.ticket.id == ticket_id => a,
+            _ => return Err(Error::NoSuchTicket),
+        };
+        if total != active.ticket.total || active.received != total {
+            self.stream = None;
+            return Err(Error::StreamRefused(
+                "finish total mismatch or truncated stream, stream aborted",
+            ));
+        }
+        self.stream = None;
+        let done = CompletedStream {
+            generation: active.ticket.generation,
+            index: active.ticket.index,
+            total,
+            hash: active.hash,
+        };
+        self.completed_streams.retain(|c| c.index != done.index);
+        self.completed_streams.push(done);
+        Ok(done)
+    }
+
+    /// Abort the active stream whole; partial bytes must
+    /// be discarded by the staging side.
+    pub fn stream_abort(
+        &mut self,
+        session: u32,
+        user: &str,
+        ticket_id: u64,
+    ) -> Result<StreamTicket> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        match self.stream {
+            Some(a) if a.ticket.id == ticket_id => {
+                self.stream = None;
+                Ok(a.ticket)
+            }
+            _ => Err(Error::NoSuchTicket),
+        }
     }
 
     /// State summary text. Payload bytes are never rendered,
@@ -673,6 +1038,19 @@ impl SeatClipboard {
                 p.bytes.len()
             ));
         }
+        if let Some(a) = &self.stream {
+            s.push_str(&format!(
+                "clipboard stream ticket={} index={} generation={} received={} total={}\n",
+                a.ticket.id, a.ticket.index, a.ticket.generation,
+                a.received, a.ticket.total
+            ));
+        }
+        for c in &self.completed_streams {
+            s.push_str(&format!(
+                "clipboard streamed index={} generation={} bytes={} hash={:016x}\n",
+                c.index, c.generation, c.total, c.hash
+            ));
+        }
         s.push_str(
             "clipboard established=false (membrane records only; no real Wayland/X11/Windows clipboard touched, no guest agent, no PC/VM)\n",
         );
@@ -690,6 +1068,12 @@ impl SeatClipboard {
     //   host-supply: verb, session, user, format,
     //                generation, data-hex (no ticket:
     //                host-origin bytes for guest write)
+    //   stream-begin: verb, session, user, generation,
+    //                index, total (per-index FileContents)
+    //   stream-chunk: verb, session, user, ticket, seq,
+    //                offset, data-hex (bounded chunk)
+    //   stream-finish: verb, session, user, ticket, total
+    //   stream-abort: verb, session, user, ticket
     // Unknown/duplicate/missing key, bad number, bad hex,
     // unknown verb/format, oversize, or non-UTF8 garbage is
     // refused un-echoed with no state change. Semantic
@@ -769,6 +1153,53 @@ impl SeatClipboard {
                     payload.format.token(),
                     payload.generation,
                     payload.bytes.len(),
+                    self.render_state()
+                ))
+            }
+            "stream-begin" => {
+                let ticket = self.stream_begin(
+                    req.session, &req.user, req.generation,
+                    req.index, req.total,
+                )?;
+                Ok(format!(
+                    "clipboard verb=stream-begin ticket={} index={} generation={} total={}\n{}",
+                    ticket.id, ticket.index, ticket.generation,
+                    ticket.total,
+                    self.render_state()
+                ))
+            }
+            "stream-chunk" => {
+                let bytes = decode_hex(&req.data_hex)?;
+                let chunk = self.stream_chunk(
+                    req.session, &req.user, req.ticket,
+                    req.seq, req.offset, &bytes,
+                )?;
+                Ok(format!(
+                    "clipboard verb=stream-chunk ticket={} index={} seq={} offset={} bytes={} received={}\n{}",
+                    chunk.ticket, chunk.index, chunk.seq,
+                    chunk.offset, chunk.bytes.len(),
+                    chunk.received,
+                    self.render_state()
+                ))
+            }
+            "stream-finish" => {
+                let done = self.stream_finish(
+                    req.session, &req.user, req.ticket, req.total,
+                )?;
+                Ok(format!(
+                    "clipboard verb=stream-finish index={} generation={} bytes={} hash={:016x}\n{}",
+                    done.index, done.generation, done.total,
+                    done.hash,
+                    self.render_state()
+                ))
+            }
+            "stream-abort" => {
+                let ticket = self.stream_abort(
+                    req.session, &req.user, req.ticket,
+                )?;
+                Ok(format!(
+                    "clipboard verb=stream-abort ticket={} index={} generation={}\n{}",
+                    ticket.id, ticket.index, ticket.generation,
                     self.render_state()
                 ))
             }
@@ -859,6 +1290,176 @@ pub fn encode_file_list(paths: &[&str]) -> Result<Vec<u8>> {
     if out.len() > MAX_RENDER_BYTES {
         return Err(Error::BadFileList);
     }
+    Ok(out)
+}
+
+/// Virtual-file name check: relative, backslash-separated
+/// components only. Each component non-empty, not `.`/`..`,
+/// no trailing dot/space (Windows strips those), no
+/// Win32-invalid `<>:"|?*`, no `/` or control, not a
+/// reserved device name (CON/PRN/AUX/NUL/COM1-9/LPT1-9,
+/// with or without extension). A name passing this can be
+/// joined under an explicit staging dir component by
+/// component and cannot traverse out of it.
+pub fn valid_virtual_name(name: &str) -> bool {
+    if name.is_empty() || name.encode_utf16().count() > 259 {
+        return false;
+    }
+    for part in name.split('\\') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.ends_with(['.', ' '])
+            || part.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/')
+            })
+        {
+            return false;
+        }
+        let stem = part.split('.').next().unwrap_or("");
+        let upper = ascii_fold(stem);
+        let reserved = matches!(
+            upper.as_str(),
+            "con" | "prn" | "aux" | "nul"
+        ) || ((upper.starts_with("com") || upper.starts_with("lpt"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+        if reserved {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse an exact FILEGROUPDESCRIPTORW block: u32 cItems
+/// then cItems FILEDESCRIPTORW (592 bytes each), no
+/// truncation, no trailing bytes. Names UTF-16LE
+/// NUL-terminated inside cFileName[260], sanitized by
+/// valid_virtual_name; duplicates and ASCII-case
+/// collisions refused, and a file may not also be a
+/// parent component of another entry. Directory entries
+/// (FD_ATTRIBUTES + FILE_ATTRIBUTE_DIRECTORY) refuse:
+/// virtual folders are not streamed as files, ever.
+/// FD_FILESIZE sizes over the per-file cap refuse; the
+/// declared sizes together over the per-generation cap
+/// refuse. Anything else is BadDescriptor whole.
+pub fn parse_file_group_descriptor(
+    bytes: &[u8],
+) -> Result<Vec<VirtualFile>> {
+    if bytes.len() < 4 {
+        return Err(Error::BadDescriptor);
+    }
+    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if count == 0
+        || count > MAX_VIRTUAL_FILES
+        || bytes.len() != 4 + count * FILEDESCRIPTORW_BYTES
+    {
+        return Err(Error::BadDescriptor);
+    }
+    let mut files: Vec<VirtualFile> = Vec::with_capacity(count);
+    let mut declared_total: u64 = 0;
+    for i in 0..count {
+        let base = 4 + i * FILEDESCRIPTORW_BYTES;
+        let d = &bytes[base..base + FILEDESCRIPTORW_BYTES];
+        let u32le = |off: usize| {
+            u32::from_le_bytes(d[off..off + 4].try_into().unwrap())
+        };
+        let flags = u32le(0);
+        let attributes = if flags & FD_ATTRIBUTES != 0 {
+            u32le(36)
+        } else {
+            0
+        };
+        if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(Error::BadDescriptor);
+        }
+        let size = if flags & FD_FILESIZE != 0 {
+            let v = ((u32le(64) as u64) << 32) | u32le(68) as u64;
+            if v > MAX_VIRTUAL_FILE_BYTES {
+                return Err(Error::BadDescriptor);
+            }
+            declared_total += v;
+            if declared_total > MAX_VIRTUAL_TOTAL_BYTES {
+                return Err(Error::BadDescriptor);
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let units: Vec<u16> = d[72..72 + 520]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = units
+            .iter()
+            .position(|&u| u == 0)
+            .ok_or(Error::BadDescriptor)?;
+        if end == 0 {
+            return Err(Error::BadDescriptor);
+        }
+        let name =
+            String::from_utf16(&units[..end]).map_err(|_| Error::BadDescriptor)?;
+        if !valid_virtual_name(&name) {
+            return Err(Error::BadDescriptor);
+        }
+        for prev in &files {
+            let (a, b) = (ascii_fold(&prev.name), ascii_fold(&name));
+            if a == b
+                || b.starts_with(&format!("{a}\\"))
+                || a.starts_with(&format!("{b}\\"))
+            {
+                return Err(Error::BadDescriptor);
+            }
+        }
+        files.push(VirtualFile {
+            name,
+            size,
+            attributes,
+        });
+    }
+    Ok(files)
+}
+
+/// Build an exact FILEGROUPDESCRIPTORW block from
+/// sanitized virtual files (same validation as parse;
+/// refused whole). Unused FILEDESCRIPTORW fields are
+/// zeroed, never left as whatever was in memory.
+pub fn build_file_group_descriptor(
+    files: &[VirtualFile],
+) -> Result<Vec<u8>> {
+    if files.is_empty() || files.len() > MAX_VIRTUAL_FILES {
+        return Err(Error::BadDescriptor);
+    }
+    let mut out = Vec::with_capacity(4 + files.len() * FILEDESCRIPTORW_BYTES);
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for f in files {
+        if !valid_virtual_name(&f.name)
+            || f.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            || f.size.map_or(false, |v| v > MAX_VIRTUAL_FILE_BYTES)
+        {
+            return Err(Error::BadDescriptor);
+        }
+        let mut d = [0u8; FILEDESCRIPTORW_BYTES];
+        let mut flags = FD_ATTRIBUTES;
+        if f.size.is_some() {
+            flags |= FD_FILESIZE;
+        }
+        d[0..4].copy_from_slice(&flags.to_le_bytes());
+        d[36..40].copy_from_slice(&f.attributes.to_le_bytes());
+        if let Some(v) = f.size {
+            d[64..68].copy_from_slice(&((v >> 32) as u32).to_le_bytes());
+            d[68..72].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        for (i, u) in f.name.encode_utf16().enumerate() {
+            d[72 + i * 2..74 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&d);
+    }
+    // Round-trip through the parser: duplicate/collision/
+    // total-cap rules are judged in exactly one place.
+    parse_file_group_descriptor(&out)?;
     Ok(out)
 }
 
@@ -1187,6 +1788,10 @@ struct WireRequest {
     format: String,
     generation: u64,
     ticket: u64,
+    index: u32,
+    total: u64,
+    seq: u64,
+    offset: u64,
     data_hex: String,
 }
 
@@ -1204,9 +1809,9 @@ fn decode_wire_request(payload: &[u8]) -> Result<WireRequest> {
         let (k, v) = line
             .split_once('=')
             .ok_or(Error::Wire("line without key=value"))?;
-        const KEYS: [&str; 8] = [
+        const KEYS: [&str; 12] = [
             "verb", "session", "user", "formats", "format", "generation",
-            "ticket", "data-hex",
+            "ticket", "data-hex", "index", "total", "seq", "offset",
         ];
         if !KEYS.contains(&k) {
             return Err(Error::Wire("unknown key"));
@@ -1225,6 +1830,15 @@ fn decode_wire_request(payload: &[u8]) -> Result<WireRequest> {
         "host-supply" => &[
             "verb", "session", "user", "format", "generation", "data-hex",
         ],
+        "stream-begin" => &[
+            "verb", "session", "user", "generation", "index", "total",
+        ],
+        "stream-chunk" => &[
+            "verb", "session", "user", "ticket", "seq", "offset",
+            "data-hex",
+        ],
+        "stream-finish" => &["verb", "session", "user", "ticket", "total"],
+        "stream-abort" => &["verb", "session", "user", "ticket"],
         _ => return Err(Error::Wire("unknown verb")),
     };
     if get.len() != want.len() || !want.iter().all(|k| get.contains_key(k)) {
@@ -1253,6 +1867,26 @@ fn decode_wire_request(payload: &[u8]) -> Result<WireRequest> {
         },
         ticket: if get.contains_key("ticket") {
             num64("ticket")?
+        } else {
+            0
+        },
+        index: if get.contains_key("index") {
+            num32("index")?
+        } else {
+            0
+        },
+        total: if get.contains_key("total") {
+            num64("total")?
+        } else {
+            0
+        },
+        seq: if get.contains_key("seq") {
+            num64("seq")?
+        } else {
+            0
+        },
+        offset: if get.contains_key("offset") {
+            num64("offset")?
         } else {
             0
         },
@@ -1319,6 +1953,40 @@ pub fn supply_data_hex(bytes: &[u8]) -> String {
     encode_hex(bytes)
 }
 
+/// A decoded stream-chunk wire request, for the host
+/// staging sink beside the seat: the core validates and
+/// counts the chunk, the sink writes the same bytes
+/// incrementally to the staging file. None = not a
+/// well-formed stream-chunk request (the core's own
+/// decode remains the authority on refusal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireStreamChunk {
+    pub ticket: u64,
+    pub seq: u64,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub fn decode_stream_chunk(payload: &[u8]) -> Option<WireStreamChunk> {
+    let req = decode_wire_request(payload).ok()?;
+    if req.verb != "stream-chunk" {
+        return None;
+    }
+    Some(WireStreamChunk {
+        ticket: req.ticket,
+        seq: req.seq,
+        offset: req.offset,
+        bytes: decode_hex(&req.data_hex).ok()?,
+    })
+}
+
+/// The verb of a well-formed wire request, for sinks
+/// that must react to stream begin/finish/abort beside
+/// the core. None = malformed (core refuses it anyway).
+pub fn wire_verb(payload: &[u8]) -> Option<String> {
+    decode_wire_request(payload).ok().map(|r| r.verb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,6 +2019,289 @@ mod tests {
         assert_eq!(Format::from_token("cf-hdrop"), Some(Format::Hdrop));
         assert_eq!(Format::from_token("png"), Some(Format::Png));
         assert_eq!(Format::from_token("text/html"), None);
+    }
+
+
+    fn virtual_clip() -> (SeatClipboard, u64, Vec<u8>) {
+        let mut c = armed();
+        let g = c
+            .advertise(
+                1,
+                "mikal",
+                &[Format::FileGroupDescriptorW, Format::FileContents],
+            )
+            .unwrap();
+        let desc = build_file_group_descriptor(&[
+            VirtualFile {
+                name: r"report final.txt".into(),
+                size: Some(40000),
+                attributes: 0x80,
+            },
+            VirtualFile {
+                name: r"sub\empty.bin".into(),
+                size: Some(0),
+                attributes: 0,
+            },
+        ])
+        .unwrap();
+        (c, g, desc)
+    }
+
+    #[test]
+    fn descriptor_parse_build_and_name_refusals() {
+        let (_, _, desc) = virtual_clip();
+        assert_eq!(desc.len(), 4 + 2 * FILEDESCRIPTORW_BYTES);
+        let files = parse_file_group_descriptor(&desc).unwrap();
+        assert_eq!(files[0].name, "report final.txt");
+        assert_eq!(files[0].size, Some(40000));
+        assert_eq!(files[1].name, r"sub\empty.bin");
+        // Truncated, trailing, zero count, huge count.
+        assert_eq!(
+            parse_file_group_descriptor(&desc[..desc.len() - 1]),
+            Err(Error::BadDescriptor)
+        );
+        let mut extra = desc.clone();
+        extra.push(0);
+        assert_eq!(
+            parse_file_group_descriptor(&extra),
+            Err(Error::BadDescriptor)
+        );
+        assert_eq!(
+            parse_file_group_descriptor(&0u32.to_le_bytes()),
+            Err(Error::BadDescriptor)
+        );
+        // Traversal / absolute / reserved / invalid /
+        // trailing-dot / duplicate / case-collide /
+        // file-as-parent / directory: refused whole.
+        for bad in [
+            r"..\evil.txt",
+            r"C:\evil.txt",
+            r"\evil.txt",
+            "CON.txt",
+            "com1",
+            "a<b.txt",
+            "name.",
+            "name ",
+            r"sub\\a.txt",
+            "a/b.txt",
+        ] {
+            assert!(!valid_virtual_name(bad), "{bad}");
+            assert_eq!(
+                build_file_group_descriptor(&[VirtualFile {
+                    name: bad.into(),
+                    size: Some(1),
+                    attributes: 0,
+                }]),
+                Err(Error::BadDescriptor),
+                "{bad}"
+            );
+        }
+        for pair in [
+            ("a.txt", "a.txt"),
+            ("A.txt", "a.TXT"),
+            ("sub", r"sub\a.txt"),
+        ] {
+            assert_eq!(
+                build_file_group_descriptor(&[
+                    VirtualFile {
+                        name: pair.0.into(),
+                        size: Some(1),
+                        attributes: 0,
+                    },
+                    VirtualFile {
+                        name: pair.1.into(),
+                        size: Some(1),
+                        attributes: 0,
+                    },
+                ]),
+                Err(Error::BadDescriptor),
+                "{pair:?}"
+            );
+        }
+        assert_eq!(
+            build_file_group_descriptor(&[VirtualFile {
+                name: "folder".into(),
+                size: None,
+                attributes: FILE_ATTRIBUTE_DIRECTORY,
+            }]),
+            Err(Error::BadDescriptor)
+        );
+        assert_eq!(
+            Format::from_token("filegroupdescriptorw"),
+            Some(Format::FileGroupDescriptorW)
+        );
+        assert_eq!(Format::FileGroupDescriptorW.name(), "FileGroupDescriptorW");
+    }
+
+    #[test]
+    fn virtual_stream_delayed_chunked_finish_exact() {
+        let (mut c, g, desc) = virtual_clip();
+        // Bytes are not fetched at advertisement: no
+        // descriptor, stream-begin refuses; FileContents
+        // never rides a plain render ticket.
+        assert!(matches!(
+            c.stream_begin(1, "mikal", g, 0, 40000),
+            Err(Error::StreamRefused(_))
+        ));
+        assert!(matches!(
+            c.request_render(1, "mikal", Format::FileContents, g),
+            Err(Error::StreamRefused(_))
+        ));
+        // Paste-time descriptor delayed render.
+        let t = c
+            .request_render(1, "mikal", Format::FileGroupDescriptorW, g)
+            .unwrap();
+        assert_eq!(
+            c.supply_render(1, "mikal", t.id, b"junk"),
+            Err(Error::BadDescriptor)
+        );
+        let t = c
+            .request_render(1, "mikal", Format::FileGroupDescriptorW, g)
+            .unwrap();
+        c.supply_render(1, "mikal", t.id, &desc).unwrap();
+        assert_eq!(c.virtual_files().unwrap().len(), 2);
+        // Index/total guards.
+        assert!(matches!(
+            c.stream_begin(1, "mikal", g, 2, 0),
+            Err(Error::StreamRefused(_))
+        ));
+        assert!(matches!(
+            c.stream_begin(1, "mikal", g, 0, 39999),
+            Err(Error::StreamRefused(_))
+        ));
+        assert!(matches!(
+            c.stream_begin(1, "mikal", g - 1, 0, 40000),
+            Err(Error::StaleGeneration { .. })
+        ));
+        // Chunked transfer past the 1 MiB record shape in
+        // bounded pieces; core retains no whole file.
+        let ticket = c.stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        let data: Vec<u8> = (0..40000u32).map(|i| (i % 251) as u8).collect();
+        let mut seq = 0u64;
+        for chunk in data.chunks(MAX_STREAM_CHUNK_BYTES) {
+            let got = c
+                .stream_chunk(
+                    1,
+                    "mikal",
+                    ticket.id,
+                    seq,
+                    seq * MAX_STREAM_CHUNK_BYTES as u64,
+                    chunk,
+                )
+                .unwrap();
+            assert_eq!(got.bytes, chunk);
+            seq += 1;
+        }
+        let done = c.stream_finish(1, "mikal", ticket.id, 40000).unwrap();
+        assert_eq!(done.total, 40000);
+        assert_eq!(c.completed_streams(), [done]);
+        assert!(c.render_state().contains("clipboard streamed index=0"));
+        // Zero-byte file: begin + finish, no chunks.
+        let ticket = c.stream_begin(1, "mikal", g, 1, 0).unwrap();
+        let done = c.stream_finish(1, "mikal", ticket.id, 0).unwrap();
+        assert_eq!(done.hash, STREAM_HASH_INIT);
+        assert!(!c.established());
+    }
+
+    #[test]
+    fn virtual_stream_mismatch_aborts_whole() {
+        let (mut c, g, desc) = virtual_clip();
+        let t = c
+            .request_render(1, "mikal", Format::FileGroupDescriptorW, g)
+            .unwrap();
+        c.supply_render(1, "mikal", t.id, &desc).unwrap();
+        // Sequence mismatch aborts; later chunks/finish on
+        // the dead ticket refuse, nothing completed.
+        let ticket = c.stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        c.stream_chunk(1, "mikal", ticket.id, 0, 0, &[7u8; 100])
+            .unwrap();
+        assert!(matches!(
+            c.stream_chunk(1, "mikal", ticket.id, 2, 100, &[7u8; 100]),
+            Err(Error::StreamRefused(_))
+        ));
+        assert_eq!(c.active_stream(), None);
+        assert_eq!(
+            c.stream_finish(1, "mikal", ticket.id, 40000),
+            Err(Error::NoSuchTicket)
+        );
+        assert!(c.completed_streams().is_empty());
+        // Truncated finish aborts whole.
+        let ticket = c.stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        c.stream_chunk(1, "mikal", ticket.id, 0, 0, &[7u8; 100])
+            .unwrap();
+        assert!(matches!(
+            c.stream_finish(1, "mikal", ticket.id, 40000),
+            Err(Error::StreamRefused(_))
+        ));
+        assert_eq!(c.active_stream(), None);
+        // Over-total chunk aborts; wrong ticket changes
+        // nothing; explicit abort clears.
+        let ticket = c.stream_begin(1, "mikal", g, 1, 0).unwrap();
+        assert_eq!(
+            c.stream_chunk(1, "mikal", 999, 0, 0, b"x"),
+            Err(Error::NoSuchTicket)
+        );
+        assert!(c.active_stream().is_some());
+        assert!(matches!(
+            c.stream_chunk(1, "mikal", ticket.id, 0, 0, b"x"),
+            Err(Error::StreamRefused(_))
+        ));
+        let ticket = c.stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        c.stream_abort(1, "mikal", ticket.id).unwrap();
+        assert_eq!(c.active_stream(), None);
+        // Re-advertise invalidates an active stream.
+        let ticket = c.stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        c.advertise(1, "mikal", &[Format::UnicodeText]).unwrap();
+        assert_eq!(c.active_stream(), None);
+        assert_eq!(
+            c.stream_chunk(1, "mikal", ticket.id, 0, 0, b"x"),
+            Err(Error::NoSuchTicket)
+        );
+        // Wire stream verbs round-trip.
+        let (mut c, g, desc) = virtual_clip();
+        let req = encode_wire_request(
+            "host-supply",
+            1,
+            "mikal",
+            &[
+                ("format", "filegroupdescriptorw"),
+                ("generation", &g.to_string()),
+                ("data-hex", &supply_data_hex(&desc)),
+            ],
+        )
+        .unwrap();
+        assert!(c.apply_wire(&req).unwrap().contains("verb=host-supply"));
+        let req = encode_wire_request(
+            "stream-begin",
+            1,
+            "mikal",
+            &[
+                ("generation", &g.to_string()),
+                ("index", "1"),
+                ("total", "0"),
+            ],
+        )
+        .unwrap();
+        let reply = c.apply_wire(&req).unwrap();
+        assert!(reply.contains("verb=stream-begin ticket="), "{reply}");
+        let ticket = c.active_stream().unwrap().id;
+        let req = encode_wire_request(
+            "stream-finish",
+            1,
+            "mikal",
+            &[("ticket", &ticket.to_string()), ("total", "0")],
+        )
+        .unwrap();
+        assert!(c.apply_wire(&req).unwrap().contains("verb=stream-finish"));
+        // Malformed stream wire: extra key refused un-echoed.
+        let req = encode_wire_request(
+            "stream-abort",
+            1,
+            "mikal",
+            &[("ticket", "1"), ("index", "0")],
+        )
+        .unwrap();
+        assert!(matches!(c.apply_wire(&req), Err(Error::Wire(_))));
     }
 
     #[test]

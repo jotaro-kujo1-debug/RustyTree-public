@@ -222,7 +222,9 @@ the header. vsock/VMCI port **27351**.
   session+user (session 0 / empty/bad user / second owner
   refused whole, no session-0 fallback), advertisement is
   allow-listed formats only (CF_TEXT/CF_DIB/CF_UNICODETEXT/
-  CF_HDROP/PNG/FileContents, delayed render, generation
+  CF_HDROP/PNG/FileContents/FileGroupDescriptorW,
+  delayed render + per-index FileContents streaming,
+  generation
   increments), request issues the one outstanding
   single-use ticket, supply records the owner's bytes
   (payload never echoed, lengths only), clear increments
@@ -408,7 +410,19 @@ the header. vsock/VMCI port **27351**.
   only) -- Wine limit, guest Explorer paste unproven.
   Research: Microsoft Learn SetClipboardData
   (https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata),
-  tvly absent. Next seam: real guest/PC clipboard proof
+  tvly absent. Virtual-file streaming done 2026-12-23
+  (membrane): seat_core stream-begin/chunk/finish/abort
+  parity with host (descriptor validation, seq/offset/
+  total guards, abort whole), listener answers active
+  streams chunk by chunk, clip_source advertises
+  descriptor+contents formats only and renders descriptor
+  at paste time + per-index chunks; Win ops register both
+  formats, OleGetClipboard IDataObject TYMED_ISTREAM|
+  TYMED_HGLOBAL sequential reads (mingw/Wine absent in
+  container this lane: stub-header syntax check only, no
+  Wine run claimed). Harness 257 legs, cross_e2e
+  portable PASS with stream legs. Next seam: real
+  guest/PC clipboard proof
   (Mikal exact go-ahead). Not driver-ready, not fully
   built.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),

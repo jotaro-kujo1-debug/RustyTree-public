@@ -313,7 +313,50 @@ check_clipboard() {
     session_leg 2 "reason=nothing-advertised" \
         clipboard "$ADDR" --verb request --session 1 --user mikal \
         --format cf-unicodetext --generation 2
-    echo "PASS clipboard svc85 arm->advertise->request->supply->clear established=false ($tag)"
+    # Virtual-file FileContents streaming: descriptor
+    # (one file streamed.bin, size 5) host-supplied at
+    # generation 3, per-index chunked stream, mismatch
+    # aborts whole, clean stream finishes exact.
+    session_leg 0 "verb=advertise accepted=1 established=0 generation=3 formats=2" \
+        clipboard "$ADDR" --verb advertise --session 1 --user mikal \
+        --formats filegroupdescriptorw,filecontents
+    local desc_hex
+    desc_hex=$(python3 -c '
+import struct
+d = bytearray(592)
+struct.pack_into("<I", d, 0, 0x44)
+struct.pack_into("<I", d, 36, 0x80)
+struct.pack_into("<I", d, 68, 5)
+name = "streamed.bin".encode("utf-16-le")
+d[72:72+len(name)] = name
+print((struct.pack("<I", 1) + bytes(d)).hex())')
+    session_leg 2 "verb=stream-begin accepted=0 established=0 generation=3 formats=2 session=1 user=mikal reason=stream-refused" \
+        clipboard "$ADDR" --verb stream-begin --session 1 \
+        --user mikal --generation 3 --index 0 --total 5
+    session_leg 0 "svc85: clipboard verb=host-supply format=filegroupdescriptorw generation=3 bytes=596" \
+        clipboard "$ADDR" --verb host-supply --session 1 \
+        --user mikal --format filegroupdescriptorw \
+        --generation 3 --data-hex "$desc_hex"
+    session_leg 0 "svc85: clipboard verb=stream-begin ticket=" \
+        clipboard "$ADDR" --verb stream-begin --session 1 \
+        --user mikal --generation 3 --index 0 --total 5
+    # Ticket counter: request legs above issued 1..3, this
+    # begin is 4. Wrong seq aborts the stream whole.
+    session_leg 2 "verb=stream-chunk accepted=0 established=0 generation=3 formats=2 session=1 user=mikal reason=stream-refused" \
+        clipboard "$ADDR" --verb stream-chunk --session 1 \
+        --user mikal --ticket 4 --seq 1 --offset 0 \
+        --data-hex 68656c6c6f
+    session_leg 0 "svc85: clipboard verb=stream-begin ticket=5 index=0 generation=3 total=5" \
+        clipboard "$ADDR" --verb stream-begin --session 1 \
+        --user mikal --generation 3 --index 0 --total 5
+    session_leg 0 "svc85: clipboard verb=stream-chunk ticket=5 index=0 seq=0 offset=0 bytes=5 received=5" \
+        clipboard "$ADDR" --verb stream-chunk --session 1 \
+        --user mikal --ticket 5 --seq 0 --offset 0 \
+        --data-hex 68656c6c6f
+    session_leg 0 "svc85: clipboard verb=stream-finish index=0 generation=3 bytes=5 hash=" \
+        clipboard "$ADDR" --verb stream-finish --session 1 \
+        --user mikal --ticket 5 --total 5
+    echo "PASS clipboard svc85 arm->advertise->request->supply->clear+virtual-stream established=false ($tag)"
 }
 
 start_server "$TMP/srv-rope.log"
@@ -344,7 +387,7 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
         "$HERE/file_win.c" "$HERE/state_win.c" "$HERE/seat_core.c" \
         "$HERE/clip_listener.c" "$HERE/clip_source.c" \
         "$HERE/clip_source_win.c" \
-        -lws2_32 -ladvapi32 -luser32
+        -lws2_32 -ladvapi32 -luser32 -lole32
     # Pre-create the prefix: first-run prefix creation inside
     # the server invocation aborts in some containers
     # (wine 9.0, no wine32); wineboot alone succeeds.

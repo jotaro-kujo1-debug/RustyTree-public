@@ -5,6 +5,7 @@
  * established=false owned by the listener/svc85 layer. */
 #include "clip_source.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define STATUS_UNSUCCESSFUL ((int32_t)0xC0000001u)
@@ -82,7 +83,7 @@ int clip_source_poll(void *ctx, struct clip_change_event *ev)
 {
     struct clip_source *s = ctx;
     uint32_t seq, eseq;
-    int dirty, has_text, has_hdrop, now;
+    int dirty, has_text, has_hdrop, has_virtual = 0, now;
 
     if (!s || !ev || !s->started)
         return -1;
@@ -109,23 +110,33 @@ int clip_source_poll(void *ctx, struct clip_change_event *ev)
         return -1;
     if (eseq == 0)
         return -1;
+    if (s->ops->examine_virtual &&
+        s->ops->examine_virtual(s->ctx, &has_virtual) != 0)
+        return -1; /* fail closed, sequence not consumed */
     s->dirty_pending = 0;
     if (s->have_seq && eseq == s->last_seq)
         return 0; /* raced back to the emitted sequence */
     s->have_seq = 1;
     s->last_seq = eseq;
-    now = (has_text ? 1 : 0) | (has_hdrop ? 2 : 0);
+    now = (has_text ? 1 : 0) | (has_hdrop ? 2 : 0) |
+          (has_virtual ? 4 : 0);
     if (!now && !s->emitted)
         return 0; /* baseline / repeat clear: seat already
                      clear, no generation churn */
     memset(ev, 0, sizeof(*ev));
     ev->seq = eseq;
     if (now) {
-        const char *csv = now == 3 ? "cf-unicodetext,cf-hdrop"
-                        : now == 1 ? "cf-unicodetext"
-                                   : "cf-hdrop";
+        /* Formats only at advertisement: descriptor and
+         * FileContents bytes are fetched at paste time. */
+        char *w = ev->formats_csv;
         ev->kind = CLIP_CHANGE_CHANGED;
-        memcpy(ev->formats_csv, csv, strlen(csv) + 1);
+        *w = '\0';
+        if (now & 1) w += sprintf(w, "%scf-unicodetext",
+                                  w == ev->formats_csv ? "" : ",");
+        if (now & 2) w += sprintf(w, "%scf-hdrop",
+                                  w == ev->formats_csv ? "" : ",");
+        if (now & 4) w += sprintf(w, "%sfilegroupdescriptorw,filecontents",
+                                  w == ev->formats_csv ? "" : ",");
         s->emitted = now;
     } else {
         ev->kind = CLIP_CHANGE_CLEARED;
@@ -485,6 +496,35 @@ int32_t clip_source_render(void *ctx, const char *format_token,
     if (!s || !format_token || !out)
         return STATUS_INVALID_PARAMETER;
     hdrop = strcmp(format_token, "cf-hdrop") == 0;
+    if (strcmp(format_token, "filegroupdescriptorw") == 0) {
+        if (!s->started)
+            return STATUS_UNSUCCESSFUL;
+        if (!s->ops->read_descriptor)
+            return STATUS_NOT_IMPLEMENTED;
+        rc = s->ops->read_descriptor(s->ctx, clip_drop,
+                                     sizeof(clip_drop),
+                                     &nbytes, &seq);
+        if (rc == CLIP_READ_NO_TEXT) {
+            memset(clip_drop, 0, sizeof(clip_drop));
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (rc == CLIP_READ_TOO_SMALL) {
+            memset(clip_drop, 0, sizeof(clip_drop));
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (rc != CLIP_READ_OK ||
+            (s->have_seq && seq != s->last_seq) ||
+            nbytes > cap ||
+            clip_descriptor_validate(clip_drop, nbytes) !=
+                STATUS_OK) {
+            memset(clip_drop, 0, sizeof(clip_drop));
+            return STATUS_UNSUCCESSFUL;
+        }
+        memcpy(out, clip_drop, nbytes);
+        *out_len = nbytes;
+        memset(clip_drop, 0, sizeof(clip_drop));
+        return STATUS_OK;
+    }
     if (!hdrop && strcmp(format_token, "cf-unicodetext") != 0)
         return STATUS_NOT_IMPLEMENTED;
     if (!s->started)
@@ -539,6 +579,188 @@ int32_t clip_source_render(void *ctx, const char *format_token,
                             out_len);
     memset(clip_units, 0, sizeof(clip_units));
     return st;
+}
+
+/* ---- virtual files (FileGroupDescriptorW +
+ * FileContents) ---- */
+
+/* Descriptor validation, same decisions as seat_core.c
+ * clip_descriptor_ok / seat-clipboard parse. */
+static uint32_t clip_src_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+int32_t clip_descriptor_validate(const uint8_t *bytes,
+                                 size_t len)
+{
+    uint32_t count, i, j;
+    uint64_t declared = 0;
+    if (!bytes || len < 4)
+        return STATUS_INVALID_PARAMETER;
+    count = clip_src_u32le(bytes);
+    if (count == 0 || count > 64 ||
+        len != 4 + (size_t)count * 592)
+        return STATUS_INVALID_PARAMETER;
+    for (i = 0; i < count; i++) {
+        const uint8_t *d = bytes + 4 + (size_t)i * 592;
+        uint32_t flags = clip_src_u32le(d);
+        size_t n = 0, start = 0, k;
+        if ((flags & 0x04) &&
+            (clip_src_u32le(d + 36) & 0x10))
+            return STATUS_INVALID_PARAMETER;
+        if (flags & 0x40) {
+            uint64_t v =
+                ((uint64_t)clip_src_u32le(d + 64) << 32) |
+                clip_src_u32le(d + 68);
+            if (v > 64ull * 1024 * 1024)
+                return STATUS_INVALID_PARAMETER;
+            declared += v;
+            if (declared > 128ull * 1024 * 1024)
+                return STATUS_INVALID_PARAMETER;
+        }
+        while (n < 260 &&
+               (d[72 + n * 2] || d[73 + n * 2]))
+            n++;
+        if (n == 0 || n > 259)
+            return STATUS_INVALID_PARAMETER;
+        for (k = 0; k <= n; k++) {
+            uint16_t u = k < n
+                ? (uint16_t)(d[72 + k * 2] |
+                             ((uint16_t)d[73 + k * 2] << 8))
+                : (uint16_t)'\\';
+            if (k == n || u == '\\') {
+                size_t clen = k - start, stem = clen, m;
+                uint16_t last;
+                char folded[8];
+                if (clen == 0)
+                    return STATUS_INVALID_PARAMETER;
+                last = (uint16_t)(d[72 + (k - 1) * 2] |
+                        ((uint16_t)d[73 + (k - 1) * 2] << 8));
+                if (last == '.' || last == ' ')
+                    return STATUS_INVALID_PARAMETER;
+                if (clen == 1 && last == '.')
+                    return STATUS_INVALID_PARAMETER;
+                if (clen == 2 && last == '.' &&
+                    d[72 + start * 2] == '.' &&
+                    d[73 + start * 2] == 0)
+                    return STATUS_INVALID_PARAMETER;
+                for (m = start; m < k; m++) {
+                    uint16_t c = (uint16_t)(
+                        d[72 + m * 2] |
+                        ((uint16_t)d[73 + m * 2] << 8));
+                    if (c < 0x20 || (c >= 0x7f && c <= 0x9f) ||
+                        c == '<' || c == '>' || c == ':' ||
+                        c == '"' || c == '|' || c == '?' ||
+                        c == '*' || c == '/')
+                        return STATUS_INVALID_PARAMETER;
+                    if (c == '.' && stem == clen)
+                        stem = m - start;
+                    if (c >= 0xd800 && c <= 0xdbff) {
+                        uint16_t v;
+                        if (m + 1 >= k)
+                            return STATUS_INVALID_PARAMETER;
+                        v = (uint16_t)(
+                            d[72 + (m + 1) * 2] |
+                            ((uint16_t)d[73 + (m + 1) * 2] << 8));
+                        if (v < 0xdc00 || v > 0xdfff)
+                            return STATUS_INVALID_PARAMETER;
+                        m++;
+                    } else if (c >= 0xdc00 && c <= 0xdfff)
+                        return STATUS_INVALID_PARAMETER;
+                }
+                if (stem >= 3 && stem <= 4) {
+                    size_t m2;
+                    for (m2 = 0; m2 < stem; m2++) {
+                        uint16_t c = (uint16_t)(
+                            d[72 + (start + m2) * 2] |
+                            ((uint16_t)d[73 + (start + m2) * 2] << 8));
+                        if (c >= 'A' && c <= 'Z')
+                            c = (uint16_t)(c + 32);
+                        folded[m2] = c < 0x80 ? (char)c : '?';
+                    }
+                    folded[stem] = '\0';
+                    if (strcmp(folded, "con") == 0 ||
+                        strcmp(folded, "prn") == 0 ||
+                        strcmp(folded, "aux") == 0 ||
+                        strcmp(folded, "nul") == 0 ||
+                        (stem == 4 &&
+                         (memcmp(folded, "com", 3) == 0 ||
+                          memcmp(folded, "lpt", 3) == 0) &&
+                         folded[3] >= '1' && folded[3] <= '9'))
+                        return STATUS_INVALID_PARAMETER;
+                }
+                start = k + 1;
+            }
+        }
+        for (j = 0; j < i; j++) {
+            const uint8_t *e = bytes + 4 + (size_t)j * 592;
+            size_t m = 0, min, t;
+            int same = 1;
+            while (m < 260 && (e[72 + m * 2] || e[73 + m * 2]))
+                m++;
+            min = n < m ? n : m;
+            for (t = 0; t < min; t++) {
+                uint16_t a = (uint16_t)(d[72 + t * 2] |
+                        ((uint16_t)d[73 + t * 2] << 8));
+                uint16_t b = (uint16_t)(e[72 + t * 2] |
+                        ((uint16_t)e[73 + t * 2] << 8));
+                if (a >= 'A' && a <= 'Z') a = (uint16_t)(a + 32);
+                if (b >= 'A' && b <= 'Z') b = (uint16_t)(b + 32);
+                if (a != b)
+                    same = 0;
+            }
+            if (same && n == m)
+                return STATUS_INVALID_PARAMETER;
+            if (same && n > m &&
+                d[72 + m * 2] == '\\' && d[73 + m * 2] == 0)
+                return STATUS_INVALID_PARAMETER;
+            if (same && m > n &&
+                e[72 + n * 2] == '\\' && e[73 + n * 2] == 0)
+                return STATUS_INVALID_PARAMETER;
+        }
+    }
+    return STATUS_OK;
+}
+
+int32_t clip_source_stream_chunk(void *ctx, uint32_t index,
+                                 uint64_t offset, uint8_t *out,
+                                 size_t cap, size_t *out_len,
+                                 int *eof)
+{
+    struct clip_source *s = ctx;
+    uint32_t seq = 0;
+    int rc;
+    if (!out_len || !eof)
+        return STATUS_INVALID_PARAMETER;
+    *out_len = 0;
+    *eof = 0;
+    if (!s || !out || cap == 0 || cap > 16 * 1024)
+        return STATUS_INVALID_PARAMETER;
+    if (!s->started || !(s->emitted & 4) ||
+        !s->ops->read_virtual_chunk)
+        return STATUS_NOT_IMPLEMENTED;
+    rc = s->ops->read_virtual_chunk(s->ctx, index, offset,
+                                    out, cap, out_len, eof,
+                                    &seq);
+    if (rc != CLIP_READ_OK) {
+        memset(out, 0, cap);
+        *out_len = 0;
+        return rc == CLIP_READ_NO_TEXT
+                   ? STATUS_OBJECT_NAME_NOT_FOUND
+                   : STATUS_UNSUCCESSFUL;
+    }
+    if (s->have_seq && seq != s->last_seq) {
+        memset(out, 0, cap);
+        *out_len = 0;
+        return STATUS_UNSUCCESSFUL; /* stale generation */
+    }
+    if (*out_len > cap) {
+        memset(out, 0, cap);
+        *out_len = 0;
+        return STATUS_UNSUCCESSFUL;
+    }
+    return STATUS_OK;
 }
 
 /* ---- shared-root mapping (mirror seat-clipboard

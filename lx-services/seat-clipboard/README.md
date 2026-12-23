@@ -27,7 +27,8 @@ untouched; own code, std-only, glue conventions only.
 - **Advertisement = formats only, no data** (delayed render,
   Windows `WM_RENDERFORMAT` shape). Allow-list:
   `CF_TEXT`=1, `CF_DIB`=8, `CF_UNICODETEXT`=13, `CF_HDROP`=15,
-  registered `PNG` and `FileContents` (by name; registered ids
+  registered `PNG`, `FileContents`, and
+  `FileGroupDescriptorW` (by name; registered ids
   are runtime-assigned >= 0xC000, never fixed here).
   `CF_HDROP` seat payload is canonical, never raw
   DROPFILES: UTF-8 absolute paths verbatim (POSIX not
@@ -216,15 +217,78 @@ process, CF_HDROP SetClipboardData accepted but Wine's
 X11 driver does not enumerate/read it back (formats
 13/16/1/7 only) -- Wine limit exact, not a guest proof.
 
+Virtual-file FileContents streaming done 2026-12-23
+(membrane): relevance plain -- UE-V + NK arms + Wine
+Mono + fences, one root/session/shell/profile; clipboard
+virtual files (Outlook/Explorer-style
+FileGroupDescriptorW + FileContents) must cross the seat
+so a Windows app copy pastes as real files on Linux and
+vice versa, same desktop, no VM window as finished
+shape. `FileGroupDescriptorW` joins the allow-list
+(token `filegroupdescriptorw`); advertisement carries
+formats only, descriptor is delayed-rendered at paste
+time and validated exact (FILEGROUPDESCRIPTORW block,
+592-byte FILEDESCRIPTORW entries, 1..64 files, relative
+sanitized names -- no traversal/absolute/reserved-device/
+Win32-invalid/trailing-dot-space/lone-surrogate,
+duplicates + ASCII-case collisions + file-as-parent
+refused, directory entries refused, FD_FILESIZE sizes
+within 64 MiB/file and 128 MiB/generation caps). Bytes
+move per index (FORMATETC lindex) over new svc85 verbs
+`stream-begin` (generation/index/declared-total, total
+must match descriptor size when declared),
+`stream-chunk` (ticket/seq/offset/data-hex, <=16 KiB
+raw, strict sequence+offset), `stream-finish`
+(ticket/total exact, truncation aborts whole),
+`stream-abort`; chunk/finish mismatch aborts the stream
+whole and partial staged bytes must be discarded, core
+retains only count + FNV-1a hash metadata, never a
+whole-file buffer; FileContents never rides a plain
+render ticket or host-supply. Host bridge materializes
+chunks incrementally under an explicitly configured
+seat-owned staging dir only (component-wise join,
+symlink components and overwrite refused, temp+rename
+on exact finish) and text/uri-list paste points at the
+staged files; guest C seat_core mirrors the verbs/
+refusals byte-exact, guest listener answers an active
+stream chunk by chunk from clip_source (descriptor
+render + per-index chunk producer; Win ops register both
+formats, descriptor via GetClipboardData, FileContents
+via OleGetClipboard IDataObject GetData
+TYMED_ISTREAM|TYMED_HGLOBAL with sequential IStream
+reads). Research: tvly absent in container
+(`command -v tvly` empty), browser.search used;
+Microsoft Learn Shell Clipboard Formats
+(https://learn.microsoft.com/en-us/windows/win32/shell/clipboard)
+-- FileContents per file, lindex zero-based descriptor
+index, normally TYMED_ISTREAM; FORMATETC
+(https://learn.microsoft.com/en-us/windows/win32/api/objidl/ns-objidl-formatetc)
+-- lindex zero-based for CFSTR_FILECONTENTS;
+FILEDESCRIPTORW layout cross-checked
+(https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Shell/struct.FILEDESCRIPTORW.html).
+Confidence high on format/lindex/layout; unresolved:
+real Outlook/Explorer producer quirks (unknown-size
+descriptors, TYMED_ISTORAGE, virtual folders -- folders
+refused exact here), host->guest virtual-file write
+needs a guest IDataObject writer pulling chunks from
+the seat (not done, labeled), staging cleanup policy.
+Proven: seat-clipboard 28/28, wayland core 17/17 arm
+18/18, vmci-seat 42 (29 roundtrip + 10 tcp + 3 bin),
+guest harness 257 legs, cross_e2e portable PASS with
+stream legs. Wine/mingw: neither binary present in
+container this lane (no x86_64-w64-mingw32-gcc, no wine;
+Win ops syntax-checked against stub headers only), so
+no Wine run claimed.
+
 NOT proven / not done: no real compositor round-trip, no
 host clipboard read or written on a real session; no
-real guest/PC clipboard write or Explorer paste; no
-virtual-file `FileContents` streaming (bytes recorded
-only, capped); nothing on a PC/VM. Next seam: real
-compositor + guest/PC clipboard proof (Mikal exact
-go-ahead), then FileContents streaming. No driver is
-ready to test from this lane; RustyTree is not fully
-built.
+real guest/PC clipboard write, Explorer/Outlook paste,
+or virtual-file producer; host->guest virtual-file
+IDataObject write not done; nothing on a PC/VM. Next
+seam: real compositor + guest/PC clipboard proof
+(Mikal exact go-ahead), then host->guest virtual-file
+writer + staging cleanup. No driver is ready to test
+from this lane; RustyTree is not fully built.
 
 No web search was needed for this lane: format ids and the
 delayed-render shape are standard Win32 clipboard semantics

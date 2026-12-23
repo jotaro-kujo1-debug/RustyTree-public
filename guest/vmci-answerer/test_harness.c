@@ -100,6 +100,11 @@ struct fake_clip_ops {
     size_t big_units; /* when set, read reports this total */
     int write_mode; /* 0 ok, 1 refused, 2 cleared */
     int write_calls;
+    int has_virtual;
+    uint8_t descriptor[4 + 592];
+    size_t descriptor_len;
+    size_t virtual_len; /* pattern bytes (i % 251) */
+    int virtual_mode;   /* 0 ok, 1 early EOF, 2 error */
     size_t write_count;
     uint32_t write_formats[3];
     uint8_t write_drop[512];
@@ -237,10 +242,93 @@ static int fake_ops_write(void *ctx,
     f->dirty = 1; /* WM_CLIPBOARDUPDATE echo */
     return CLIP_WRITE_OK;
 }
+static int fake_ops_examine_virtual(void *ctx,
+                                    int *has_virtual_out)
+{
+    *has_virtual_out =
+        ((struct fake_clip_ops *)ctx)->has_virtual;
+    return 0;
+}
+static int fake_ops_read_descriptor(void *ctx, uint8_t *bytes,
+                                    size_t cap,
+                                    size_t *bytes_out,
+                                    uint32_t *seq_out)
+{
+    struct fake_clip_ops *f = ctx;
+    size_t copy;
+    *seq_out = f->seq;
+    if (!f->has_virtual)
+        return CLIP_READ_NO_TEXT;
+    *bytes_out = f->descriptor_len;
+    copy = f->descriptor_len < cap ? f->descriptor_len : cap;
+    memcpy(bytes, f->descriptor, copy);
+    return f->descriptor_len > cap ? CLIP_READ_TOO_SMALL
+                                   : CLIP_READ_OK;
+}
+static int fake_ops_read_virtual(void *ctx, uint32_t index,
+                                 uint64_t offset,
+                                 uint8_t *bytes, size_t cap,
+                                 size_t *bytes_out,
+                                 int *eof_out,
+                                 uint32_t *seq_out)
+{
+    struct fake_clip_ops *f = ctx;
+    size_t i, n;
+    *seq_out = f->seq;
+    *bytes_out = 0;
+    *eof_out = 0;
+    if (!f->has_virtual || index != 0)
+        return CLIP_READ_NO_TEXT;
+    if (f->virtual_mode == 2)
+        return CLIP_READ_ERROR;
+    if (offset >= f->virtual_len) {
+        *eof_out = 1;
+        return CLIP_READ_OK;
+    }
+    n = f->virtual_len - (size_t)offset;
+    if (n > cap)
+        n = cap;
+    if (f->virtual_mode == 1 && n > 10)
+        n = 10; /* early EOF below */
+    for (i = 0; i < n; i++)
+        bytes[i] = (uint8_t)((offset + i) % 251);
+    *bytes_out = n;
+    *eof_out = f->virtual_mode == 1 ||
+               offset + n >= f->virtual_len;
+    return CLIP_READ_OK;
+}
+/* One-file descriptor: name + FD_FILESIZE|FD_ATTRIBUTES. */
+static void fake_ops_set_virtual(struct fake_clip_ops *f,
+                                 const char *name,
+                                 uint64_t size)
+{
+    uint8_t *d;
+    size_t i;
+    memset(f->descriptor, 0, sizeof(f->descriptor));
+    f->descriptor[0] = 1; /* cItems */
+    d = f->descriptor + 4;
+    d[0] = 0x44; /* FD_ATTRIBUTES|FD_FILESIZE */
+    d[36] = 0x80; /* FILE_ATTRIBUTE_NORMAL */
+    d[64] = (uint8_t)(size >> 32);
+    d[68] = (uint8_t)size;
+    d[69] = (uint8_t)(size >> 8);
+    d[70] = (uint8_t)(size >> 16);
+    d[71] = (uint8_t)(size >> 24);
+    for (i = 0; name[i]; i++) {
+        d[72 + i * 2] = (uint8_t)name[i];
+        d[73 + i * 2] = 0;
+    }
+    f->descriptor_len = 4 + 592;
+    f->virtual_len = (size_t)size;
+    f->has_virtual = 1;
+    f->virtual_mode = 0;
+}
 static const struct clip_source_ops fake_clip_ops_vt = {
     fake_ops_start, fake_ops_stop, fake_ops_pump,
     fake_ops_sequence, fake_ops_examine, fake_ops_read,
-    fake_ops_read_hdrop, fake_ops_write
+    fake_ops_read_hdrop, fake_ops_write,
+    fake_ops_examine_virtual, fake_ops_read_descriptor,
+    fake_ops_read_virtual
 };
 static void fake_ops_set_text(struct fake_clip_ops *f,
                               const uint16_t *units, size_t n)
@@ -3392,6 +3480,159 @@ int main(void)
             }
             clip_listener_stop(&lst2);
             clip_source_stop(&src2);
+        }
+        /* Virtual-file FileContents streaming (svc85):
+         * guest source advertises descriptor+contents
+         * formats only, descriptor delayed-renders at
+         * paste time, chunks stream per index through the
+         * listener, finish exact; mismatch/truncation
+         * abort whole. State here: generation=19 cleared,
+         * armed session=1 user=mikal. */
+        {
+            struct fake_clip_ops vops;
+            struct clip_source vsrc;
+            struct clip_listener vlst;
+            struct clip_listener_outcome o;
+            struct seat_clipboard_snapshot snap;
+            char frame_txt[8192];
+            char hex[2 * (4 + 592) + 1];
+            size_t i;
+            memset(&vops, 0, sizeof(vops));
+            vops.seq = 700;
+            fake_ops_set_virtual(&vops, "streamed.bin", 20000);
+            clip_source_init(&vsrc, &fake_clip_ops_vt, &vops);
+            clip_listener_init(&vlst);
+            CHECK(clip_source_start(&vsrc) == 0 &&
+                  clip_listener_start(&vlst, 1, "mikal",
+                      clip_source_poll, clip_source_render,
+                      &vsrc) == 0 &&
+                  clip_listener_set_stream(&vlst,
+                      clip_source_stream_chunk, &vsrc) == 0,
+                  "clip virtual source+listener start");
+            CHECK(clip_listener_poll(&vlst, &o) ==
+                      CLIP_LISTENER_ADVERTISED &&
+                  o.generation == 20 && o.established == 0,
+                  "clip virtual advertise formats only gen=20");
+            CLIP_CHECK("verb=stream-begin\nsession=1\n"
+                       "user=mikal\ngeneration=20\nindex=0\n"
+                       "total=20000\n",
+                       0, 20, 2,
+                       "no FileGroupDescriptorW recorded",
+                       "clipboard 85 stream before descriptor refused");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=filecontents\ngeneration=20\n",
+                       0, 20, 2,
+                       "FileContents is per-index",
+                       "clipboard 85 filecontents plain request refused");
+            n = 0;
+            n += ARM_FRAME(SVC_CLIPBOARD, 1,
+                "verb=request\nsession=1\nuser=mikal\n"
+                "format=filegroupdescriptorw\ngeneration=20\n");
+            SERVE();
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
+                  OUT_HAS("format=filegroupdescriptorw"),
+                  "clipboard 85 descriptor request ticket");
+            CHECK(clip_listener_poll(&vlst, &o) ==
+                      CLIP_LISTENER_SUPPLIED &&
+                  o.bytes == 4 + 592,
+                  "clip descriptor supplied at paste time");
+            CLIP_CHECK("verb=stream-begin\nsession=1\n"
+                       "user=mikal\ngeneration=20\nindex=1\n"
+                       "total=0\n",
+                       0, 20, 2, "index out of range",
+                       "clipboard 85 stream index refused");
+            CLIP_CHECK("verb=stream-begin\nsession=1\n"
+                       "user=mikal\ngeneration=20\nindex=0\n"
+                       "total=19999\n",
+                       0, 20, 2, "does not match the descriptor",
+                       "clipboard 85 stream total mismatch refused");
+            n = 0;
+            n += ARM_FRAME(SVC_CLIPBOARD, 1,
+                "verb=stream-begin\nsession=1\nuser=mikal\n"
+                "generation=20\nindex=0\ntotal=20000\n");
+            SERVE();
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
+                  OUT_HAS("verb=stream-begin ticket="),
+                  "clipboard 85 stream-begin accepted");
+            CHECK(clip_listener_poll(&vlst, &o) ==
+                      CLIP_LISTENER_STREAMED &&
+                  o.bytes == 20000 && o.established == 0,
+                  "clip virtual stream chunked finish exact");
+            CHECK(seat_clipboard_query(&snap) == 0 &&
+                  !snap.stream_active &&
+                  snap.generation == 20,
+                  "clip stream snapshot inactive after finish");
+            /* Mismatch + truncation abort whole, direct
+             * wire legs at generation 21 via host-supply
+             * descriptor (same bytes, hex built here). */
+            for (i = 0; i < vops.descriptor_len; i++)
+                sprintf(hex + i * 2, "%02x",
+                        vops.descriptor[i]);
+            CLIP_CHECK("verb=advertise\nsession=1\n"
+                       "user=mikal\nformats="
+                       "filegroupdescriptorw,filecontents\n",
+                       1, 21, 2, "verb=advertise generation=21",
+                       "clipboard 85 virtual re-advertise gen=21");
+            snprintf(frame_txt, sizeof(frame_txt),
+                "verb=host-supply\nsession=1\nuser=mikal\n"
+                "format=filegroupdescriptorw\n"
+                "generation=21\ndata-hex=%s\n", hex);
+            CLIP_CHECK(frame_txt, 1, 21, 2,
+                       "verb=host-supply "
+                       "format=filegroupdescriptorw",
+                       "clipboard 85 descriptor host-supply");
+            n = 0;
+            n += ARM_FRAME(SVC_CLIPBOARD, 1,
+                "verb=stream-begin\nsession=1\nuser=mikal\n"
+                "generation=21\nindex=0\ntotal=20000\n");
+            SERVE();
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1,
+                  "clipboard 85 stream-begin gen=21");
+            /* Ticket ids: descriptor request + two begins
+             * moved the counter; read it from the snapshot
+             * instead of guessing. */
+            seat_clipboard_query(&snap);
+            snprintf(frame_txt, sizeof(frame_txt),
+                "verb=stream-chunk\nsession=1\nuser=mikal\n"
+                "ticket=%llu\nseq=1\noffset=0\n"
+                "data-hex=0102\n",
+                (unsigned long long)snap.stream_ticket);
+            CLIP_CHECK(frame_txt, 0, 21, 2,
+                       "chunk sequence mismatch, stream aborted",
+                       "clipboard 85 chunk seq mismatch aborts");
+            seat_clipboard_query(&snap);
+            CHECK(!snap.stream_active,
+                  "clip stream inactive after mismatch abort");
+            n = 0;
+            n += ARM_FRAME(SVC_CLIPBOARD, 1,
+                "verb=stream-begin\nsession=1\nuser=mikal\n"
+                "generation=21\nindex=0\ntotal=20000\n");
+            SERVE();
+            seat_clipboard_query(&snap);
+            snprintf(frame_txt, sizeof(frame_txt),
+                "verb=stream-finish\nsession=1\nuser=mikal\n"
+                "ticket=%llu\ntotal=20000\n",
+                (unsigned long long)snap.stream_ticket);
+            CLIP_CHECK(frame_txt, 0, 21, 2,
+                       "truncated stream, stream aborted",
+                       "clipboard 85 truncated finish aborts");
+            /* Bad descriptor: traversal name refused. */
+            fake_ops_set_virtual(&vops, "..\\evil.txt", 3);
+            for (i = 0; i < vops.descriptor_len; i++)
+                sprintf(hex + i * 2, "%02x",
+                        vops.descriptor[i]);
+            snprintf(frame_txt, sizeof(frame_txt),
+                "verb=host-supply\nsession=1\nuser=mikal\n"
+                "format=filegroupdescriptorw\n"
+                "generation=21\ndata-hex=%s\n", hex);
+            CLIP_CHECK(frame_txt, 0, 21, 2,
+                       "bad FileGroupDescriptorW descriptor",
+                       "clipboard 85 traversal descriptor refused");
+            CHECK(clip_descriptor_validate(vops.descriptor,
+                      vops.descriptor_len) != STATUS_OK,
+                  "clip descriptor validate traversal refused");
+            clip_listener_stop(&vlst);
+            clip_source_stop(&vsrc);
         }
         #undef CLIP_CHECK
         #undef END_CHECK

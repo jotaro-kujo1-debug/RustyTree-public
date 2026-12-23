@@ -309,6 +309,158 @@ int clip_listener_set_writer(struct clip_listener *l,
     return 0;
 }
 
+int clip_listener_set_stream(struct clip_listener *l,
+                             clip_stream_fn stream, void *ctx)
+{
+    if (!l || !stream)
+        return -1;
+    l->stream = stream;
+    l->stream_ctx = ctx;
+    return 0;
+}
+
+/* One svc85 stream verb (stream-chunk / stream-finish /
+ * stream-abort) over the seat dispatch shape, exact key
+ * sets as the host wire. Payload wiped after use. */
+static int32_t clip_svc85_stream(struct clip_listener *l,
+                                 const char *verb,
+                                 uint64_t ticket, uint64_t seq,
+                                 uint64_t offset, uint64_t total,
+                                 const uint8_t *data,
+                                 size_t data_len, int *accepted)
+{
+    char *text = (char *)clip_payload + 4;
+    size_t cap = SEAT_MAX_FRAME - 4, len = 0, rlen = 0, i;
+    int ok;
+    int32_t st;
+    static const char hexd[] = "0123456789abcdef";
+    *accepted = 0;
+    clip_payload[0] = SEAT_CLIPBOARD_VERSION & 0xff;
+    clip_payload[1] = (SEAT_CLIPBOARD_VERSION >> 8) & 0xff;
+    clip_payload[2] = (SEAT_CLIPBOARD_VERSION >> 16) & 0xff;
+    clip_payload[3] = (SEAT_CLIPBOARD_VERSION >> 24) & 0xff;
+    ok = append_str(text, cap, &len, "verb=") &&
+         append_str(text, cap, &len, verb) &&
+         append_str(text, cap, &len, "\nsession=") &&
+         append_u64(text, cap, &len, l->session) &&
+         append_str(text, cap, &len, "\nuser=") &&
+         append_str(text, cap, &len, l->user) &&
+         append_str(text, cap, &len, "\nticket=") &&
+         append_u64(text, cap, &len, ticket) &&
+         append_str(text, cap, &len, "\n");
+    if (ok && strcmp(verb, "stream-chunk") == 0) {
+        ok = append_str(text, cap, &len, "seq=") &&
+             append_u64(text, cap, &len, seq) &&
+             append_str(text, cap, &len, "\noffset=") &&
+             append_u64(text, cap, &len, offset) &&
+             append_str(text, cap, &len, "\ndata-hex=");
+        if (ok && len + 2 * data_len + 1 > cap)
+            ok = 0;
+        for (i = 0; ok && i < data_len; i++) {
+            text[len++] = hexd[data[i] >> 4];
+            text[len++] = hexd[data[i] & 0xf];
+        }
+        if (ok)
+            text[len++] = '\n';
+    } else if (ok && strcmp(verb, "stream-finish") == 0) {
+        ok = append_str(text, cap, &len, "total=") &&
+             append_u64(text, cap, &len, total) &&
+             append_str(text, cap, &len, "\n");
+    }
+    if (!ok) {
+        memset(clip_payload, 0, sizeof(clip_payload));
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    st = seat_dispatch(SVC_CLIPBOARD, clip_payload, 4 + len,
+                       NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, NULL,
+                       clip_reply, sizeof(clip_reply), &rlen);
+    memset(clip_payload, 0, sizeof(clip_payload));
+    if (st != STATUS_OK)
+        return st;
+    if (rlen < SEAT_CLIPBOARD_HDR_SIZE ||
+        get_u32le(clip_reply) != SEAT_CLIPBOARD_VERSION ||
+        get_u32le(clip_reply + 16) != 0 ||
+        (size_t)get_u32le(clip_reply + 20) !=
+            rlen - SEAT_CLIPBOARD_HDR_SIZE)
+        return STATUS_UNSUCCESSFUL;
+    *accepted = get_u32le(clip_reply + 4) != 0;
+    return STATUS_OK;
+}
+
+/* Answer the host's active virtual-file stream: fetch
+ * chunks from the source at the exact running offset
+ * (paste-time, per index), stream-chunk each, finish
+ * exact at the declared total. Any source error, early
+ * EOF, empty non-EOF chunk, or over-total chunk aborts
+ * the stream whole; partial bytes are never a paste. */
+static int poll_stream(struct clip_listener *l,
+                       const struct seat_clipboard_snapshot *snap,
+                       struct clip_listener_outcome *o)
+{
+    int accepted = 0;
+    uint64_t offset = snap->stream_received;
+    uint64_t seq = snap->stream_next_seq;
+    o->ticket = snap->stream_ticket;
+    if (!snap->armed || snap->session != l->session ||
+        !l->stream) {
+        (void)clip_svc85_stream(l, "stream-abort",
+                                snap->stream_ticket, 0, 0, 0,
+                                NULL, 0, &accepted);
+        o->kind = CLIP_LISTENER_REFUSED;
+        refresh_generation(l, o);
+        return o->kind;
+    }
+    for (;;) {
+        size_t dlen = 0;
+        int eof = 0;
+        int32_t rst;
+        if (offset == snap->stream_total) {
+            if (clip_svc85_stream(l, "stream-finish",
+                                  snap->stream_ticket, 0, 0,
+                                  snap->stream_total,
+                                  NULL, 0, &accepted) ==
+                    STATUS_OK && accepted) {
+                o->kind = CLIP_LISTENER_STREAMED;
+                o->bytes = (size_t)snap->stream_total;
+                l->have_supplied = 1;
+                l->supplied_generation = snap->generation;
+            } else {
+                o->kind = CLIP_LISTENER_REFUSED;
+            }
+            break;
+        }
+        rst = l->stream(l->stream_ctx, snap->stream_index,
+                        offset, clip_data, 16 * 1024,
+                        &dlen, &eof);
+        if (rst != STATUS_OK || dlen == 0 ||
+            dlen > 16 * 1024 ||
+            offset + dlen > snap->stream_total ||
+            (eof && offset + dlen != snap->stream_total)) {
+            (void)clip_svc85_stream(l, "stream-abort",
+                                    snap->stream_ticket, 0, 0,
+                                    0, NULL, 0, &accepted);
+            o->kind = CLIP_LISTENER_REFUSED;
+            break;
+        }
+        if (clip_svc85_stream(l, "stream-chunk",
+                              snap->stream_ticket, seq, offset,
+                              0, clip_data, dlen,
+                              &accepted) != STATUS_OK ||
+            !accepted) {
+            o->kind = CLIP_LISTENER_REFUSED;
+            break;
+        }
+        offset += dlen;
+        seq++;
+    }
+    memset(clip_data, 0, sizeof(clip_data));
+    refresh_generation(l, o);
+    return o->kind;
+}
+
 /* Host-origin rendered supply -> guest clipboard, once
  * per generation. Payload bytes are taken in-process via
  * seat_clipboard_rendered_payload (session + current
@@ -421,6 +573,12 @@ int clip_listener_poll(struct clip_listener *l,
     }
     l->generation = snap.generation;
     o.generation = snap.generation;
+    if (snap.stream_active) {
+        rc = poll_stream(l, &snap, &o);
+        if (outcome)
+            *outcome = o;
+        return rc;
+    }
     if (snap.pending) {
         rc = poll_supply(l, &snap, &o);
         if (outcome)

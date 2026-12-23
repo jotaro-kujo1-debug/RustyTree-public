@@ -212,6 +212,24 @@ struct clip_source_ops {
     int (*write_formats)(void *ctx,
                          const struct clip_write_block *blocks,
                          size_t count, uint32_t *seq_out);
+    /* Virtual files: examine_virtual reports
+     * FileGroupDescriptorW+FileContents availability
+     * (both registered formats present); read_descriptor
+     * copies the descriptor HGLOBAL; read_virtual_chunk
+     * reads FileContents for one index at an exact offset
+     * (IStream sequential read in the Win ops, seek by
+     * reopen+skip only forward from the cached stream).
+     * Same result codes as read_text; *eof_out set when
+     * the file ends at offset+*bytes_out. NULL ops =
+     * virtual files never advertised, fail closed. */
+    int (*examine_virtual)(void *ctx, int *has_virtual_out);
+    int (*read_descriptor)(void *ctx, uint8_t *bytes,
+                           size_t cap, size_t *bytes_out,
+                           uint32_t *seq_out);
+    int (*read_virtual_chunk)(void *ctx, uint32_t index,
+                              uint64_t offset, uint8_t *bytes,
+                              size_t cap, size_t *bytes_out,
+                              int *eof_out, uint32_t *seq_out);
 };
 
 /* Shared-root config (mirror seat-clipboard SharedRoot):
@@ -312,6 +330,27 @@ int clip_source_poll(void *ctx, struct clip_change_event *ev);
 int32_t clip_source_render(void *ctx, const char *format_token,
                            uint8_t *out, size_t cap,
                            size_t *out_len);
+
+/* Virtual-file chunk producer (clip_stream_fn shape for
+ * clip_listener_set_stream, ctx = struct clip_source):
+ * sequence guard (clipboard moved since advertisement =
+ * error, stream aborts), bounded chunk, exact offset.
+ * Relevance plain: UE-V + NK arms + Wine Mono + fences,
+ * one root/session/shell/profile; clipboard virtual
+ * files cross the seat so a Windows copy pastes as real
+ * files on Linux. */
+int32_t clip_source_stream_chunk(void *ctx, uint32_t index,
+                                 uint64_t offset, uint8_t *out,
+                                 size_t cap, size_t *out_len,
+                                 int *eof);
+
+/* FileGroupDescriptorW block validation (mirror
+ * seat-clipboard parse: exact block, sanitized relative
+ * names, no duplicates/case collisions/directory
+ * entries, size caps). STATUS_OK or
+ * STATUS_INVALID_PARAMETER whole. */
+int32_t clip_descriptor_validate(const uint8_t *bytes,
+                                 size_t len);
 
 /* UTF-16 units -> UTF-8, exact bounds. One trailing
  * U+0000 terminator stripped; embedded U+0000 kept as

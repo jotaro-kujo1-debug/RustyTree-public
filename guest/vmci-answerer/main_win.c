@@ -382,6 +382,16 @@ static int start_clipboard(struct clip_listener *lst)
      * written into the real Windows clipboard once per
      * generation (SetClipboardData via clip_source_win),
      * own-change echo deduped by sequence. */
+    if (clip_listener_set_stream(lst,
+                                 clip_source_stream_chunk,
+                                 &clip_src) != 0) {
+        fprintf(stderr, "clipboard stream install refused, "
+                        "listener stopped, "
+                        "established=false\n");
+        clip_listener_stop(lst);
+        clip_source_stop(&clip_src);
+        return 0;
+    }
     if (clip_listener_set_writer(lst, clip_source_write,
                                  &clip_src) != 0) {
         fprintf(stderr, "clipboard writer install refused, "

@@ -535,10 +535,14 @@ static int text_append_u64(char *buf, size_t cap, size_t *len,
  * call back (snapshot/restore), state untouched, fail
  * closed: never a truncated render the host could mistake
  * for the record. */
-static const char *clip_tokens[6] = { "cf-text", "cf-dib",
-    "cf-unicodetext", "cf-hdrop", "png", "filecontents" };
-static const char *clip_names[6] = { "CF_TEXT", "CF_DIB",
-    "CF_UNICODETEXT", "CF_HDROP", "PNG", "FileContents" };
+static const char *clip_tokens[7] = { "cf-text", "cf-dib",
+    "cf-unicodetext", "cf-hdrop", "png", "filecontents",
+    "filegroupdescriptorw" };
+static const char *clip_names[7] = { "CF_TEXT", "CF_DIB",
+    "CF_UNICODETEXT", "CF_HDROP", "PNG", "FileContents",
+    "FileGroupDescriptorW" };
+/* Format indexes: 5 FileContents (per-index stream only),
+ * 6 FileGroupDescriptorW (descriptor record). */
 
 struct clip_state {
     int armed;
@@ -554,13 +558,28 @@ struct clip_state {
     int pending_format;
     uint64_t next_ticket;
     struct { int format; uint64_t generation; size_t len; }
-        rendered[6];
+        rendered[7];
     size_t rendered_count;
     /* Recorded supply bytes per format (one rendered record
      * per format+generation; advertise/clear drop the
      * records). Frame cap bounds hex, so half a frame holds
      * any supply that can arrive. Never echoed. */
-    uint8_t payloads[6][SEAT_MAX_FRAME / 2];
+    uint8_t payloads[7][SEAT_MAX_FRAME / 2];
+    /* Virtual-file stream (mirror seat-clipboard): one
+     * active per-index FileContents stream, chunk bytes
+     * transit counted/hashed only, never retained whole;
+     * completed metadata per index at this generation. */
+    int stream_active;
+    uint64_t stream_ticket;
+    uint64_t stream_generation;
+    uint32_t stream_index;
+    uint64_t stream_total;
+    uint64_t stream_received;
+    uint64_t stream_next_seq;
+    uint64_t stream_hash;
+    struct { uint32_t index; uint64_t generation;
+             uint64_t total; uint64_t hash; } streamed[64];
+    size_t streamed_count;
 };
 static struct clip_state clip;
 static struct clip_state clip_snapshot;
@@ -568,7 +587,7 @@ static struct clip_state clip_snapshot;
 static int clip_format_from_token(const uint8_t *p, size_t len)
 {
     int i;
-    for (i = 0; i < 6; i++)
+    for (i = 0; i < 7; i++)
         if (bytes_eq(p, len, clip_tokens[i]))
             return i;
     return -1;
@@ -637,8 +656,10 @@ enum clip_refusal {
     CLIP_R_FORMAT_NOT_ADVERTISED, CLIP_R_STALE_GENERATION,
     CLIP_R_RENDER_PENDING, CLIP_R_NO_SUCH_TICKET,
     CLIP_R_EMPTY_PAYLOAD, CLIP_R_OVERSIZE_PAYLOAD,
-    CLIP_R_BAD_FILE_LIST
+    CLIP_R_BAD_FILE_LIST, CLIP_R_BAD_DESCRIPTOR,
+    CLIP_R_STREAM_REFUSED
 };
+static const char *clip_stream_reason;
 
 /* "clipboard refusal: <seat-clipboard Error text>\n", byte
  * for byte the host render. a/b/fmt carry the numbers/name
@@ -723,7 +744,7 @@ static int clip_append_refusal(char *buf, size_t cap, size_t *len,
         ok = ok && text_append_str(buf, cap, len,
                  "unknown clipboard format refused: allow-list "
                  "is CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/"
-                 "FileContents (fail closed)");
+                 "FileContents/FileGroupDescriptorW (fail closed)");
         break;
     case CLIP_R_NOTHING_ADVERTISED:
         ok = ok && text_append_str(buf, cap, len,
@@ -771,6 +792,22 @@ static int clip_append_refusal(char *buf, size_t cap, size_t *len,
                  "whole: canonical seat form is UTF-8 "
                  "absolute paths, one per LF-terminated "
                  "line (fail closed)");
+        break;
+    case CLIP_R_BAD_DESCRIPTOR:
+        ok = ok && text_append_str(buf, cap, len,
+                 "bad FileGroupDescriptorW descriptor refused "
+                 "whole: exact FILEGROUPDESCRIPTORW block, "
+                 "relative sanitized names, no duplicates or "
+                 "directory entries (fail closed)");
+        break;
+    case CLIP_R_STREAM_REFUSED:
+        ok = ok && text_append_str(buf, cap, len,
+                 "virtual-file FileContents stream refused "
+                 "whole: ") &&
+             text_append_str(buf, cap, len,
+                 clip_stream_reason ? clip_stream_reason
+                                    : "refused") &&
+             text_append_str(buf, cap, len, " (fail closed)");
         break;
     case CLIP_R_OVERSIZE_PAYLOAD:
         ok = ok && text_append_str(buf, cap, len,
@@ -826,6 +863,42 @@ static int clip_render_state(char *buf, size_t cap, size_t *len)
              text_append_u64(buf, cap, len,
                              (uint64_t)clip.rendered[i].len) &&
              text_append_str(buf, cap, len, "\n");
+    if (ok && clip.stream_active)
+        ok = text_append_str(buf, cap, len,
+                 "clipboard stream ticket=") &&
+             text_append_u64(buf, cap, len, clip.stream_ticket) &&
+             text_append_str(buf, cap, len, " index=") &&
+             text_append_u64(buf, cap, len, clip.stream_index) &&
+             text_append_str(buf, cap, len, " generation=") &&
+             text_append_u64(buf, cap, len,
+                             clip.stream_generation) &&
+             text_append_str(buf, cap, len, " received=") &&
+             text_append_u64(buf, cap, len, clip.stream_received) &&
+             text_append_str(buf, cap, len, " total=") &&
+             text_append_u64(buf, cap, len, clip.stream_total) &&
+             text_append_str(buf, cap, len, "\n");
+    for (i = 0; ok && i < clip.streamed_count; i++) {
+        static const char hexd[] = "0123456789abcdef";
+        char hash[17];
+        int h;
+        for (h = 0; h < 16; h++)
+            hash[h] = hexd[(clip.streamed[i].hash >>
+                             (60 - 4 * h)) & 0xf];
+        hash[16] = '\0';
+        ok = text_append_str(buf, cap, len,
+                 "clipboard streamed index=") &&
+             text_append_u64(buf, cap, len,
+                             clip.streamed[i].index) &&
+             text_append_str(buf, cap, len, " generation=") &&
+             text_append_u64(buf, cap, len,
+                             clip.streamed[i].generation) &&
+             text_append_str(buf, cap, len, " bytes=") &&
+             text_append_u64(buf, cap, len,
+                             clip.streamed[i].total) &&
+             text_append_str(buf, cap, len, " hash=") &&
+             text_append_str(buf, cap, len, hash) &&
+             text_append_str(buf, cap, len, "\n");
+    }
     return ok && text_append_str(buf, cap, len,
         "clipboard established=false (membrane records only; "
         "no real Wayland/X11/Windows clipboard touched, no "
@@ -931,27 +1004,200 @@ static int clip_file_list_ok(const uint8_t *p, size_t len)
     return count > 0;
 }
 
+/* FileGroupDescriptorW validation (mirror seat-clipboard
+ * parse_file_group_descriptor): exact block, 1..64
+ * FILEDESCRIPTORW (592 bytes), sanitized relative names
+ * (no traversal/reserved/Win32-invalid/trailing dot or
+ * space/lone surrogate), duplicates + ASCII-case
+ * collisions + file-as-parent refused, directory entries
+ * refused, FD_FILESIZE sizes within per-file (64 MiB) and
+ * per-generation (128 MiB) caps. 1 ok, 0 refuse whole. */
+static uint32_t clip_u32le_at(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t clip_name_unit(const uint8_t *d, size_t i)
+{
+    return (uint16_t)(d[72 + i * 2] |
+                      ((uint16_t)d[73 + i * 2] << 8));
+}
+static size_t clip_name_len(const uint8_t *d)
+{
+    size_t i;
+    for (i = 0; i < 260; i++)
+        if (clip_name_unit(d, i) == 0)
+            return i;
+    return 260; /* unterminated */
+}
+static uint16_t clip_fold_unit(uint16_t u)
+{
+    return (u >= 'A' && u <= 'Z') ? (uint16_t)(u + 32) : u;
+}
+static int clip_virtual_name_ok(const uint8_t *d, size_t n)
+{
+    size_t start = 0, i;
+    if (n == 0 || n > 259)
+        return 0;
+    for (i = 0; i <= n; i++) {
+        if (i == n || clip_name_unit(d, i) == '\\') {
+            size_t len = i - start, j, stem = len;
+            uint16_t last;
+            if (len == 0)
+                return 0;
+            if (len == 1 && clip_name_unit(d, start) == '.')
+                return 0;
+            if (len == 2 && clip_name_unit(d, start) == '.' &&
+                clip_name_unit(d, start + 1) == '.')
+                return 0;
+            last = clip_name_unit(d, i - 1);
+            if (last == '.' || last == ' ')
+                return 0;
+            for (j = start; j < i; j++) {
+                uint16_t u = clip_name_unit(d, j);
+                if (u < 0x20 || (u >= 0x7f && u <= 0x9f) ||
+                    u == '<' || u == '>' || u == ':' ||
+                    u == '"' || u == '|' || u == '?' ||
+                    u == '*' || u == '/')
+                    return 0;
+                if (u == '.' && stem == len)
+                    stem = j - start;
+                /* Lone surrogate refused; pair consumed. */
+                if (u >= 0xd800 && u <= 0xdbff) {
+                    uint16_t v;
+                    if (j + 1 >= i)
+                        return 0;
+                    v = clip_name_unit(d, j + 1);
+                    if (v < 0xdc00 || v > 0xdfff)
+                        return 0;
+                    j++;
+                } else if (u >= 0xdc00 && u <= 0xdfff)
+                    return 0;
+            }
+            /* Reserved device stem, ASCII-folded. */
+            {
+                char folded[8];
+                size_t k;
+                if (stem >= 3 && stem <= 4) {
+                    for (k = 0; k < stem; k++) {
+                        uint16_t u = clip_fold_unit(
+                            clip_name_unit(d, start + k));
+                        folded[k] = u < 0x80 ? (char)u : '?';
+                    }
+                    folded[stem] = '\0';
+                    if (strcmp(folded, "con") == 0 ||
+                        strcmp(folded, "prn") == 0 ||
+                        strcmp(folded, "aux") == 0 ||
+                        strcmp(folded, "nul") == 0 ||
+                        (stem == 4 &&
+                         (memcmp(folded, "com", 3) == 0 ||
+                          memcmp(folded, "lpt", 3) == 0) &&
+                         folded[3] >= '1' && folded[3] <= '9'))
+                        return 0;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+static int clip_descriptor_ok(const uint8_t *p, size_t len)
+{
+    uint32_t count, i, j;
+    uint64_t declared = 0;
+    if (len < 4)
+        return 0;
+    count = clip_u32le_at(p);
+    if (count == 0 || count > 64 ||
+        len != 4 + (size_t)count * 592)
+        return 0;
+    for (i = 0; i < count; i++) {
+        const uint8_t *d = p + 4 + (size_t)i * 592;
+        uint32_t flags = clip_u32le_at(d);
+        size_t n = clip_name_len(d);
+        if ((flags & 0x04) &&
+            (clip_u32le_at(d + 36) & 0x10))
+            return 0; /* directory entry */
+        if (flags & 0x40) {
+            uint64_t v = ((uint64_t)clip_u32le_at(d + 64) << 32) |
+                         clip_u32le_at(d + 68);
+            if (v > 64u * 1024 * 1024)
+                return 0;
+            declared += v;
+            if (declared > 128u * 1024 * 1024)
+                return 0;
+        }
+        if (!clip_virtual_name_ok(d, n))
+            return 0;
+        for (j = 0; j < i; j++) {
+            const uint8_t *e = p + 4 + (size_t)j * 592;
+            size_t m = clip_name_len(e), k, min = n < m ? n : m;
+            int same = 1;
+            for (k = 0; k < min; k++)
+                if (clip_fold_unit(clip_name_unit(d, k)) !=
+                    clip_fold_unit(clip_name_unit(e, k)))
+                    same = 0;
+            if (same && n == m)
+                return 0; /* duplicate / case collide */
+            if (same && n > m && clip_name_unit(d, m) == '\\')
+                return 0; /* file as parent */
+            if (same && m > n && clip_name_unit(e, n) == '\\')
+                return 0;
+        }
+    }
+    return 1;
+}
+/* Descriptor entry size for stream-begin: 1 with
+ * has_size/size_out, 0 index out of range. Caller has
+ * already validated the block with clip_descriptor_ok. */
+static int clip_descriptor_entry(const uint8_t *p, size_t len,
+                                 uint32_t index,
+                                 int *has_size, uint64_t *size_out)
+{
+    const uint8_t *d;
+    if (len < 4 || index >= clip_u32le_at(p))
+        return 0;
+    d = p + 4 + (size_t)index * 592;
+    *has_size = (clip_u32le_at(d) & 0x40) != 0;
+    *size_out = ((uint64_t)clip_u32le_at(d + 64) << 32) |
+                clip_u32le_at(d + 68);
+    return 1;
+}
+static uint64_t clip_stream_hash(uint64_t hash,
+                                 const uint8_t *p, size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        hash ^= p[i];
+        hash *= 0x00000100000001b3ull;
+    }
+    return hash;
+}
+
 static int32_t handle_clipboard(const uint8_t *payload,
                                 size_t payload_len,
                                 uint8_t *out, size_t out_cap,
                                 size_t *out_len)
 {
-    static const char *keys[8] = { "verb", "session", "user",
-        "formats", "format", "generation", "ticket", "data-hex" };
-    static const char *verbs[6] = { "arm", "advertise", "clear",
-        "request", "supply", "host-supply" };
+    static const char *keys[12] = { "verb", "session", "user",
+        "formats", "format", "generation", "ticket", "data-hex",
+        "index", "total", "seq", "offset" };
+    static const char *verbs[10] = { "arm", "advertise", "clear",
+        "request", "supply", "host-supply", "stream-begin",
+        "stream-chunk", "stream-finish", "stream-abort" };
     /* Exact key mask per verb, host decode_wire_request. */
-    static const int want[6] = { 0x07, 0x0f, 0x07, 0x37, 0xc7,
-        0xb7 };
+    static const int want[10] = { 0x07, 0x0f, 0x07, 0x37, 0xc7,
+        0xb7, 0x327, 0xcc7, 0x247, 0x47 };
     static char buf[2 * SEAT_MAX_FRAME + 4096];
     static uint8_t decoded[SEAT_MAX_FRAME / 2];
-    const uint8_t *val[8];
-    size_t vlen[8], off = 0, tlen, blen = 0, dlen = 0;
+    const uint8_t *val[12];
+    size_t vlen[12], off = 0, tlen, blen = 0, dlen = 0;
     const uint8_t *text;
     int seen = 0, verb = -1, accepted = 0, ok = 1, have_refusal = 0;
     int rfmt = -1, bind;
-    uint32_t session = 0;
+    uint32_t session = 0, index = 0;
     uint64_t generation = 0, ticket = 0, ra = 0, rb = 0;
+    uint64_t total = 0, seq = 0, offset = 0;
     enum clip_refusal refusal = CLIP_R_NOT_ARMED;
 
     /* Wire decode, host order: malformed = INVALID, empty
@@ -974,9 +1220,9 @@ static int32_t handle_clipboard(const uint8_t *payload,
         if (bytes_ci_eq(line, eq, "password") ||
             bytes_ci_eq(line, eq, "defaultpassword"))
             return STATUS_INVALID_PARAMETER;
-        for (ki = 0; ki < 8; ki++)
+        for (ki = 0; ki < 12; ki++)
             if (bytes_eq(line, eq, keys[ki])) break;
-        if (ki == 8 || (seen & (1 << ki)))
+        if (ki == 12 || (seen & (1 << ki)))
             return STATUS_INVALID_PARAMETER;
         seen |= 1 << ki;
         val[ki] = line + eq + 1;
@@ -986,10 +1232,10 @@ static int32_t handle_clipboard(const uint8_t *payload,
     }
     if (!(seen & 1))
         return STATUS_INVALID_PARAMETER;
-    for (verb = 0; verb < 6; verb++)
+    for (verb = 0; verb < 10; verb++)
         if (bytes_eq(val[0], vlen[0], verbs[verb]))
             break;
-    if (verb == 6 || seen != want[verb])
+    if (verb == 10 || seen != want[verb])
         return STATUS_INVALID_PARAMETER;
     if (!parse_u32_wire(val[1], vlen[1], &session))
         return STATUS_INVALID_PARAMETER;
@@ -998,7 +1244,15 @@ static int32_t handle_clipboard(const uint8_t *payload,
         return STATUS_INVALID_PARAMETER;
     if ((seen & 0x40) && !parse_u64_wire(val[6], vlen[6], &ticket))
         return STATUS_INVALID_PARAMETER;
-    if (verb == 4 || verb == 5) {
+    if ((seen & 0x100) && !parse_u32_wire(val[8], vlen[8], &index))
+        return STATUS_INVALID_PARAMETER;
+    if ((seen & 0x200) && !parse_u64_wire(val[9], vlen[9], &total))
+        return STATUS_INVALID_PARAMETER;
+    if ((seen & 0x400) && !parse_u64_wire(val[10], vlen[10], &seq))
+        return STATUS_INVALID_PARAMETER;
+    if ((seen & 0x800) && !parse_u64_wire(val[11], vlen[11], &offset))
+        return STATUS_INVALID_PARAMETER;
+    if (verb == 4 || verb == 5 || verb == 7) {
         /* Supply hex decodes before the binding check, host
          * order: bad hex = INVALID, ticket not consumed. */
         size_t i;
@@ -1105,6 +1359,8 @@ static int32_t handle_clipboard(const uint8_t *payload,
                 clip.format_count = count;
                 clip.generation++;
                 clip.pending = 0;
+                clip.stream_active = 0;
+                clip.streamed_count = 0;
                 clip.rendered_count = 0;
                 accepted = 1;
                 ok = text_append_str(buf, sizeof(buf), &blen,
@@ -1126,6 +1382,8 @@ static int32_t handle_clipboard(const uint8_t *payload,
             clip.format_count = 0;
             clip.generation++;
             clip.pending = 0;
+            clip.stream_active = 0;
+            clip.streamed_count = 0;
             clip.rendered_count = 0;
             accepted = 1;
             ok = text_append_str(buf, sizeof(buf), &blen,
@@ -1159,7 +1417,13 @@ static int32_t handle_clipboard(const uint8_t *payload,
             if (!advertised) {
                 refusal = CLIP_R_FORMAT_NOT_ADVERTISED;
                 rfmt = idx; have_refusal = 1;
-            } else if (clip.pending) {
+            } else if (idx == 5) {
+                refusal = CLIP_R_STREAM_REFUSED;
+                clip_stream_reason =
+                    "FileContents is per-index: record the "
+                    "descriptor, then stream-begin";
+                have_refusal = 1;
+            } else if (clip.pending || clip.stream_active) {
                 refusal = CLIP_R_RENDER_PENDING;
                 have_refusal = 1;
             } else {
@@ -1214,7 +1478,13 @@ static int32_t handle_clipboard(const uint8_t *payload,
             if (!advertised) {
                 refusal = CLIP_R_FORMAT_NOT_ADVERTISED;
                 rfmt = idx; have_refusal = 1;
-            } else if (clip.pending) {
+            } else if (idx == 5) {
+                refusal = CLIP_R_STREAM_REFUSED;
+                clip_stream_reason =
+                    "FileContents is per-index: record the "
+                    "descriptor, then stream-begin";
+                have_refusal = 1;
+            } else if (clip.pending || clip.stream_active) {
                 refusal = CLIP_R_RENDER_PENDING;
                 have_refusal = 1;
             } else if (dlen == 0) {
@@ -1227,6 +1497,10 @@ static int32_t handle_clipboard(const uint8_t *payload,
             } else if (idx == 3 &&
                        !clip_file_list_ok(decoded, dlen)) {
                 refusal = CLIP_R_BAD_FILE_LIST;
+                have_refusal = 1;
+            } else if (idx == 6 &&
+                       !clip_descriptor_ok(decoded, dlen)) {
+                refusal = CLIP_R_BAD_DESCRIPTOR;
                 have_refusal = 1;
             } else {
                 for (i = 0; i < clip.rendered_count; i++)
@@ -1265,6 +1539,259 @@ static int32_t handle_clipboard(const uint8_t *payload,
         }
         break;
     }
+    case 6: { /* stream-begin: per-index FileContents,
+               * descriptor recorded at paste time first */
+        size_t i;
+        int has_desc_fmt = 0, has_contents_fmt = 0;
+        int desc_recorded = 0, has_size = 0;
+        size_t desc_len = 0;
+        uint64_t desc_size = 0, done_total = 0;
+        bind = clip_binding_refusal(session, val[2], vlen[2],
+                                    &ra, &rb);
+        for (i = 0; i < clip.format_count; i++) {
+            if (clip.formats[i] == 6) has_desc_fmt = 1;
+            if (clip.formats[i] == 5) has_contents_fmt = 1;
+        }
+        for (i = 0; i < clip.rendered_count; i++)
+            if (clip.rendered[i].format == 6 &&
+                clip.rendered[i].generation == clip.generation) {
+                desc_recorded = 1;
+                desc_len = clip.rendered[i].len;
+            }
+        if (bind >= 0) {
+            refusal = (enum clip_refusal)bind; have_refusal = 1;
+        } else if (clip.format_count == 0) {
+            refusal = CLIP_R_NOTHING_ADVERTISED;
+            have_refusal = 1;
+        } else if (generation != clip.generation) {
+            refusal = CLIP_R_STALE_GENERATION;
+            ra = clip.generation; rb = generation;
+            have_refusal = 1;
+        } else if (!has_desc_fmt || !has_contents_fmt) {
+            refusal = CLIP_R_FORMAT_NOT_ADVERTISED;
+            rfmt = has_desc_fmt ? 5 : 6; have_refusal = 1;
+        } else if (clip.pending || clip.stream_active) {
+            refusal = CLIP_R_RENDER_PENDING;
+            have_refusal = 1;
+        } else if (!desc_recorded) {
+            refusal = CLIP_R_STREAM_REFUSED;
+            clip_stream_reason =
+                "no FileGroupDescriptorW recorded at this "
+                "generation";
+            have_refusal = 1;
+        } else if (!clip_descriptor_entry(
+                       clip.payloads[6], desc_len,
+                       index, &has_size, &desc_size)) {
+            refusal = CLIP_R_STREAM_REFUSED;
+            clip_stream_reason =
+                "virtual-file index out of range for the "
+                "recorded descriptor";
+            have_refusal = 1;
+        } else if (total > 64ull * 1024 * 1024) {
+            refusal = CLIP_R_STREAM_REFUSED;
+            clip_stream_reason =
+                "declared total over the per-file "
+                "virtual-file cap";
+            have_refusal = 1;
+        } else if (has_size && desc_size != total) {
+            refusal = CLIP_R_STREAM_REFUSED;
+            clip_stream_reason =
+                "declared total does not match the "
+                "descriptor size";
+            have_refusal = 1;
+        } else {
+            for (i = 0; i < clip.streamed_count; i++)
+                if (clip.streamed[i].index != index)
+                    done_total += clip.streamed[i].total;
+            if (done_total + total > 128ull * 1024 * 1024) {
+                refusal = CLIP_R_STREAM_REFUSED;
+                clip_stream_reason =
+                    "declared total over the per-generation "
+                    "virtual-file cap";
+                have_refusal = 1;
+            } else {
+                clip.next_ticket++;
+                clip.stream_active = 1;
+                clip.stream_ticket = clip.next_ticket;
+                clip.stream_generation = clip.generation;
+                clip.stream_index = index;
+                clip.stream_total = total;
+                clip.stream_received = 0;
+                clip.stream_next_seq = 0;
+                clip.stream_hash = 0xcbf29ce484222325ull;
+                accepted = 1;
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                         "clipboard verb=stream-begin ticket=") &&
+                     text_append_u64(buf, sizeof(buf), &blen,
+                                     clip.stream_ticket) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " index=") &&
+                     text_append_u64(buf, sizeof(buf), &blen,
+                                     index) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " generation=") &&
+                     text_append_u64(buf, sizeof(buf), &blen,
+                                     clip.generation) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " total=") &&
+                     text_append_u64(buf, sizeof(buf), &blen,
+                                     total) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     "\n");
+            }
+        }
+        break;
+    }
+    case 7: { /* stream-chunk: bounded, strict seq/offset;
+               * mismatch naming the active ticket aborts */
+        bind = clip_binding_refusal(session, val[2], vlen[2],
+                                    &ra, &rb);
+        if (bind >= 0) {
+            refusal = (enum clip_refusal)bind; have_refusal = 1;
+        } else if (!clip.stream_active ||
+                   clip.stream_ticket != ticket) {
+            refusal = CLIP_R_NO_SUCH_TICKET; have_refusal = 1;
+        } else if (seq != clip.stream_next_seq ||
+                   offset != clip.stream_received ||
+                   dlen == 0 || dlen > 16 * 1024 ||
+                   clip.stream_received + dlen >
+                       clip.stream_total) {
+            clip_stream_reason =
+                seq != clip.stream_next_seq
+                    ? "chunk sequence mismatch, stream aborted"
+                : offset != clip.stream_received
+                    ? "chunk offset mismatch, stream aborted"
+                : dlen == 0
+                    ? "empty chunk, stream aborted"
+                : dlen > 16 * 1024
+                    ? "chunk over the stream chunk cap, "
+                      "stream aborted"
+                    : "chunk over the declared total, "
+                      "stream aborted";
+            clip.stream_active = 0;
+            refusal = CLIP_R_STREAM_REFUSED;
+            have_refusal = 1;
+        } else {
+            clip.stream_hash = clip_stream_hash(
+                clip.stream_hash, decoded, dlen);
+            clip.stream_received += dlen;
+            clip.stream_next_seq++;
+            accepted = 1;
+            ok = text_append_str(buf, sizeof(buf), &blen,
+                     "clipboard verb=stream-chunk ticket=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 ticket) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " index=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 clip.stream_index) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " seq=") &&
+                 text_append_u64(buf, sizeof(buf), &blen, seq) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " offset=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 offset) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " bytes=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 (uint64_t)dlen) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " received=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 clip.stream_received) &&
+                 text_append_str(buf, sizeof(buf), &blen, "\n");
+        }
+        break;
+    }
+    case 8: { /* stream-finish: exact total or abort whole */
+        size_t i;
+        bind = clip_binding_refusal(session, val[2], vlen[2],
+                                    &ra, &rb);
+        if (bind >= 0) {
+            refusal = (enum clip_refusal)bind; have_refusal = 1;
+        } else if (!clip.stream_active ||
+                   clip.stream_ticket != ticket) {
+            refusal = CLIP_R_NO_SUCH_TICKET; have_refusal = 1;
+        } else if (total != clip.stream_total ||
+                   clip.stream_received != total) {
+            clip.stream_active = 0;
+            refusal = CLIP_R_STREAM_REFUSED;
+            clip_stream_reason =
+                "finish total mismatch or truncated stream, "
+                "stream aborted";
+            have_refusal = 1;
+        } else {
+            static const char hexd[] = "0123456789abcdef";
+            char hash[17];
+            int h;
+            uint32_t idx = clip.stream_index;
+            uint64_t gen = clip.stream_generation;
+            uint64_t hashv = clip.stream_hash;
+            clip.stream_active = 0;
+            for (i = 0; i < clip.streamed_count; i++)
+                if (clip.streamed[i].index == idx) {
+                    memmove(&clip.streamed[i],
+                            &clip.streamed[i + 1],
+                            (clip.streamed_count - i - 1) *
+                                sizeof(clip.streamed[0]));
+                    clip.streamed_count--;
+                    break;
+                }
+            clip.streamed[clip.streamed_count].index = idx;
+            clip.streamed[clip.streamed_count].generation = gen;
+            clip.streamed[clip.streamed_count].total = total;
+            clip.streamed[clip.streamed_count].hash = hashv;
+            clip.streamed_count++;
+            for (h = 0; h < 16; h++)
+                hash[h] = hexd[(hashv >> (60 - 4 * h)) & 0xf];
+            hash[16] = '\0';
+            accepted = 1;
+            ok = text_append_str(buf, sizeof(buf), &blen,
+                     "clipboard verb=stream-finish index=") &&
+                 text_append_u64(buf, sizeof(buf), &blen, idx) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " generation=") &&
+                 text_append_u64(buf, sizeof(buf), &blen, gen) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " bytes=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 total) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " hash=") &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 hash) &&
+                 text_append_str(buf, sizeof(buf), &blen, "\n");
+        }
+        break;
+    }
+    case 9: { /* stream-abort */
+        bind = clip_binding_refusal(session, val[2], vlen[2],
+                                    &ra, &rb);
+        if (bind >= 0) {
+            refusal = (enum clip_refusal)bind; have_refusal = 1;
+        } else if (!clip.stream_active ||
+                   clip.stream_ticket != ticket) {
+            refusal = CLIP_R_NO_SUCH_TICKET; have_refusal = 1;
+        } else {
+            uint32_t idx = clip.stream_index;
+            uint64_t gen = clip.stream_generation;
+            clip.stream_active = 0;
+            accepted = 1;
+            ok = text_append_str(buf, sizeof(buf), &blen,
+                     "clipboard verb=stream-abort ticket=") &&
+                 text_append_u64(buf, sizeof(buf), &blen,
+                                 ticket) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " index=") &&
+                 text_append_u64(buf, sizeof(buf), &blen, idx) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " generation=") &&
+                 text_append_u64(buf, sizeof(buf), &blen, gen) &&
+                 text_append_str(buf, sizeof(buf), &blen, "\n");
+        }
+        break;
+    }
     default: { /* supply: hex already decoded above */
         bind = clip_binding_refusal(session, val[2], vlen[2],
                                     &ra, &rb);
@@ -1291,6 +1818,10 @@ static int32_t handle_clipboard(const uint8_t *payload,
                 /* cf-hdrop canonical form, ticket consumed
                  * above exactly as host BadFileList. */
                 refusal = CLIP_R_BAD_FILE_LIST;
+                have_refusal = 1;
+            } else if (fmt == 6 &&
+                       !clip_descriptor_ok(decoded, dlen)) {
+                refusal = CLIP_R_BAD_DESCRIPTOR;
                 have_refusal = 1;
             } else {
                 for (i = 0; i < clip.rendered_count; i++)
@@ -1372,6 +1903,15 @@ int seat_clipboard_query(struct seat_clipboard_snapshot *out)
                clip_tokens[clip.pending_format],
                strlen(clip_tokens[clip.pending_format]) + 1);
     }
+    out->stream_active = clip.stream_active;
+    if (clip.stream_active) {
+        out->stream_ticket = clip.stream_ticket;
+        out->stream_generation = clip.stream_generation;
+        out->stream_index = clip.stream_index;
+        out->stream_total = clip.stream_total;
+        out->stream_received = clip.stream_received;
+        out->stream_next_seq = clip.stream_next_seq;
+    }
     out->rendered_count = clip.rendered_count;
     for (i = 0; i < clip.rendered_count; i++) {
         memcpy(out->rendered[i].format,
@@ -1403,7 +1943,7 @@ int seat_clipboard_rendered_payload(uint32_t session,
     if (!clip.armed || session == 0 || clip.session != session ||
         generation != clip.generation)
         return -1;
-    for (i = 0; i < 6; i++)
+    for (i = 0; i < 7; i++)
         if (strcmp(format_token, clip_tokens[i]) == 0)
             fmt = (int)i;
     if (fmt < 0)

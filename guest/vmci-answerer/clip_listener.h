@@ -116,6 +116,17 @@ typedef int32_t (*clip_render_fn)(void *ctx,
  * builds, and writes the real guest clipboard
  * (clip_source_write). STATUS_OK only when written. */
 struct clip_write_entry;
+/* Virtual-file chunk source, injected: bytes of virtual
+ * file `index` at exact `offset` into out[0..cap)
+ * (cap = 16 KiB stream chunk cap). STATUS_OK with
+ * *out_len (0 only at EOF) and *eof set when the file
+ * ends at offset+*out_len; any other status aborts the
+ * stream whole. Called only while a svc85 stream is
+ * active (paste-time fetch, never at advertisement). */
+typedef int32_t (*clip_stream_fn)(void *ctx, uint32_t index,
+                                  uint64_t offset,
+                                  uint8_t *out, size_t cap,
+                                  size_t *out_len, int *eof);
 typedef int32_t (*clip_write_fn)(void *ctx,
                                  const struct clip_write_entry *entries,
                                  size_t count);
@@ -130,8 +141,11 @@ enum clip_listener_outcome_kind {
     CLIP_LISTENER_REFUSED = 6,  /* fail closed, state unchanged
                                    (empty-supply ticket consume
                                    is the one recorded refusal) */
-    CLIP_LISTENER_WRITTEN = 7   /* host-origin supply written
+    CLIP_LISTENER_WRITTEN = 7,  /* host-origin supply written
                                    to the guest clipboard once */
+    CLIP_LISTENER_STREAMED = 8  /* virtual-file stream
+                                   answered chunk by chunk
+                                   and finished exact */
 };
 
 /* One poll step's result. Lengths and ids only, payload
@@ -163,6 +177,8 @@ struct clip_listener {
      * refusal is not retried until a new host copy). */
     clip_write_fn write;
     void *write_ctx;
+    clip_stream_fn stream;
+    void *stream_ctx;
     int have_supplied;
     uint64_t supplied_generation;
     int have_attempted;
@@ -205,6 +221,14 @@ void clip_listener_stop(struct clip_listener *l);
  * Returns 0 installed, -1 refused (NULL listener/fn). */
 int clip_listener_set_writer(struct clip_listener *l,
                              clip_write_fn write, void *ctx);
+
+/* Install the virtual-file chunk source
+ * (clip_source_stream_chunk over the real source in
+ * main_win.c). Without it an active svc85 stream is
+ * aborted whole on poll, never faked. Returns 0
+ * installed, -1 refused (NULL listener/fn). */
+int clip_listener_set_stream(struct clip_listener *l,
+                             clip_stream_fn stream, void *ctx);
 
 /* One listener step (see header shape). Fills *outcome
  * when non-NULL. Returns the outcome kind, or -1 on a

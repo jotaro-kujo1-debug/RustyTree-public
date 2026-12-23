@@ -719,13 +719,23 @@ struct seat_clipboard_snapshot {
     int pending;
     uint64_t pending_ticket;
     uint64_t pending_generation;
-    char pending_format[16]; /* token, "" when not pending */
+    char pending_format[24]; /* token, "" when not pending */
+    /* Active virtual-file FileContents stream, if any:
+     * the listener answers it chunk by chunk from the
+     * guest source (paste-time fetch, per index). */
+    int stream_active;
+    uint64_t stream_ticket;
+    uint64_t stream_generation;
+    uint32_t stream_index;
+    uint64_t stream_total;
+    uint64_t stream_received;
+    uint64_t stream_next_seq;
     size_t rendered_count;
     struct {
-        char format[16]; /* token */
+        char format[24]; /* token */
         uint64_t generation;
         size_t bytes;
-    } rendered[6];
+    } rendered[7];
     int established; /* always 0, never faked */
 };
 int seat_clipboard_query(struct seat_clipboard_snapshot *out);

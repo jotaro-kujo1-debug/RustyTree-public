@@ -339,6 +339,12 @@ fn clipboard_reason(text: &str) -> &'static str {
         "render-pending"
     } else if text.contains("no outstanding render ticket") {
         "no-such-ticket"
+    } else if text.contains("bad FileGroupDescriptorW") {
+        "bad-descriptor"
+    } else if text.contains("virtual-file FileContents stream refused") {
+        "stream-refused"
+    } else if text.contains("virtual-file staging refused") {
+        "staging-refused"
     } else if text.contains("bad CF_HDROP file-list") {
         "bad-file-list"
     } else if text.contains("empty render payload") {
@@ -385,7 +391,8 @@ fn clipboard(args: &[String]) -> ExitCode {
                 None => return ExitCode::from(2),
             },
             "--formats" | "--format" | "--generation"
-            | "--ticket" | "--data-hex" => {
+            | "--ticket" | "--data-hex" | "--index" | "--total"
+            | "--seq" | "--offset" => {
                 let key = args[i].trim_start_matches('-').to_string();
                 match flag_val(args, &mut i) {
                     Some(v) => extra.push((key, v)),

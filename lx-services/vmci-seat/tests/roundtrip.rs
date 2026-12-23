@@ -1354,3 +1354,83 @@ fn svc85_shared_root_file_copy_both_ways_same_state() {
     assert!(!st.host.established());
     assert!(!st.clipboard.established());
 }
+
+#[test]
+fn svc85_virtual_file_stream_stages_same_state() {
+    // Virtual-file FileContents streaming through svc85:
+    // descriptor delayed-rendered at paste time, bounded
+    // chunks transit the wire and land incrementally in
+    // the explicit staging dir, uri-list paste points at
+    // the staged file; a sequence mismatch aborts whole
+    // and discards partial staged bytes.
+    let dir = std::env::temp_dir().join(format!(
+        "rt-vmci-staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = ClipboardState::default();
+    st.set_staging_dir(Some(dir.clone())).unwrap();
+    let call = |st: &mut ClipboardState, verb: &str, extra: &str| {
+        let (status, data) = answer_clipboard_with_state(
+            st, &clipboard_payload(verb, 1, "mikal", extra));
+        assert_eq!(status, STATUS_OK, "{verb}");
+        parse_clipboard_result(&data).unwrap()
+    };
+    assert!(call(&mut st, "arm", "").accepted);
+    let r = call(&mut st, "advertise",
+        "formats=filegroupdescriptorw,filecontents\n");
+    assert!(r.accepted && r.generation == 1 && r.formats_count == 2);
+    let desc = seat_clipboard::build_file_group_descriptor(&[
+        seat_clipboard::VirtualFile {
+            name: "streamed.bin".into(),
+            size: Some(20000),
+            attributes: 0,
+        },
+    ]).unwrap();
+    let hex = seat_clipboard::supply_data_hex(&desc);
+    let r = call(&mut st, "host-supply", &format!(
+        "format=filegroupdescriptorw\ngeneration=1\ndata-hex={hex}\n"));
+    assert!(r.accepted, "{}", r.text);
+    // Mismatch leg first: wrong seq aborts, partial gone.
+    let r = call(&mut st, "stream-begin",
+        "generation=1\nindex=0\ntotal=20000\n");
+    assert!(r.accepted && r.text.contains("verb=stream-begin ticket=1"));
+    let chunk = vec![9u8; 100];
+    let hex = seat_clipboard::supply_data_hex(&chunk);
+    let r = call(&mut st, "stream-chunk", &format!(
+        "ticket=1\nseq=0\noffset=0\ndata-hex={hex}\n"));
+    assert!(r.accepted);
+    let r = call(&mut st, "stream-chunk", &format!(
+        "ticket=1\nseq=2\noffset=100\ndata-hex={hex}\n"));
+    assert!(!r.accepted && r.text.contains("stream refused whole"));
+    assert!(st.clipboard.active_stream().is_none());
+    let gen_dir = dir.join("generation-1");
+    assert_eq!(std::fs::read_dir(&gen_dir).unwrap().count(), 0);
+    // Clean leg: 20000 bytes in bounded chunks.
+    let data: Vec<u8> = (0..20000u32).map(|i| (i % 251) as u8).collect();
+    let r = call(&mut st, "stream-begin",
+        "generation=1\nindex=0\ntotal=20000\n");
+    assert!(r.accepted && r.text.contains("ticket=2"));
+    let mut seq = 0u64;
+    for part in data.chunks(seat_clipboard::MAX_STREAM_CHUNK_BYTES) {
+        let hex = seat_clipboard::supply_data_hex(part);
+        let r = call(&mut st, "stream-chunk", &format!(
+            "ticket=2\nseq={seq}\noffset={}\ndata-hex={hex}\n",
+            seq * seat_clipboard::MAX_STREAM_CHUNK_BYTES as u64));
+        assert!(r.accepted, "{}", r.text);
+        assert!(!r.text.contains(&hex[..64]));
+        seq += 1;
+    }
+    let r = call(&mut st, "stream-finish", "ticket=2\ntotal=20000\n");
+    assert!(r.accepted && r.text.contains("verb=stream-finish"));
+    let staged = gen_dir.join("streamed.bin");
+    assert_eq!(std::fs::read(&staged).unwrap(), data);
+    match st.answer_host_send(1, "mikal", "text/uri-list").unwrap() {
+        seat_clipboard_wayland::HostSend::Bytes(uri) => {
+            let text = String::from_utf8(uri).unwrap();
+            assert!(text.contains("generation-1/streamed.bin"), "{text}");
+        }
+        other => panic!("expected uri-list, got {other:?}"),
+    }
+    assert!(!st.clipboard.established());
+    let _ = std::fs::remove_dir_all(&dir);
+}

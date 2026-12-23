@@ -23,6 +23,16 @@ struct clip_source_win {
     void *hwnd; /* HWND, kept opaque for portable includers */
     int dirty;  /* WM_CLIPBOARDUPDATE seen since last pump */
     int registered;
+    /* Cached FileContents stream for sequential chunk
+     * reads (IStream + its STGMEDIUM, opaque bytes):
+     * reopened whenever index/sequence/offset does not
+     * continue the cached stream exact. */
+    uint8_t vmedium[32];
+    int vmedium_valid;
+    uint32_t vindex;
+    uint64_t voffset;
+    uint32_t vseq;
+    int ole_inited;
 };
 
 void clip_source_win_init(struct clip_source_win *w);

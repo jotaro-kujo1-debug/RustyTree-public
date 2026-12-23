@@ -672,8 +672,17 @@ pub const SVC_CLIPBOARD: u32 = 85;
 /// binds before seat-clipboard's own wire cap: a supply
 /// payload hex-encoded past one frame (~33 KiB of bytes)
 /// refuses whole STATUS_INVALID_PARAMETER, no state touched,
-/// ticket not consumed; chunked/virtual-file streaming is
-/// the next seam, not faked here. Response: 24-byte header
+/// ticket not consumed. Virtual-file FileContents rides
+/// stream-begin/chunk/finish/abort verbs in bounded
+/// 16 KiB chunks (2026-12-23): the core counts/hashes,
+/// chunk bytes transit to the host staging sink beside
+/// this state and are written incrementally under an
+/// explicitly configured seat-owned staging dir only;
+/// mismatch/truncation aborts whole and discards partial
+/// staged bytes. Relevance plain: UE-V + NK arms + Wine
+/// Mono + fences, one root/session/shell/profile;
+/// clipboard virtual files must cross the seat so a
+/// Windows app copy pastes as real files on Linux. Response: 24-byte header
 /// (version, accepted 0/1, generation, formats_count,
 /// established 0, text_len) + seat-clipboard render text,
 /// same shape as svc83/84. A semantic refusal (wrong
@@ -772,6 +781,16 @@ impl ClipboardState {
         self.host.set_shared_root(root);
     }
 
+    /// Configure the explicit seat-owned staging dir
+    /// virtual-file streams materialize under (host
+    /// bridge sink). None = stream bytes transit counted/
+    /// hashed only, no materialization claimed.
+    pub fn set_staging_dir(
+        &mut self, dir: Option<std::path::PathBuf>,
+    ) -> seat_clipboard_wayland::Result<()> {
+        self.host.set_staging_dir(dir)
+    }
+
     /// Host selection changed: advertise through the same
     /// svc85 state a guest advertise would move.
     pub fn host_selection_changed(
@@ -824,8 +843,61 @@ pub fn answer_clipboard_with_state(
         || u32::from_le_bytes(payload[..4].try_into().unwrap())
             != seat_clipboard::WIRE_VERSION
     { return (STATUS_INVALID_PARAMETER, Vec::new()); }
+    // Stream sink beside the core: chunk bytes decoded
+    // here (core remains the refusal authority) and
+    // written incrementally to staging only after the
+    // core accepts the chunk exact.
+    let verb = seat_clipboard::wire_verb(payload);
+    let wire_chunk = seat_clipboard::decode_stream_chunk(payload);
     let (accepted, text) = match st.clipboard.apply_wire(payload) {
-        Ok(text) => (true, text),
+        Ok(text) => {
+            let staging = match verb.as_deref() {
+                Some("stream-begin") => {
+                    st.host.staging_begin(&st.clipboard).map(|_| ())
+                }
+                Some("stream-chunk") => match &wire_chunk {
+                    Some(c) => st.host.staging_chunk(c).map(|_| ()),
+                    None => Ok(()),
+                },
+                Some("stream-finish") => {
+                    match st.clipboard.completed_streams().last().copied() {
+                        Some(done) => {
+                            st.host.staging_finish(&done).map(|_| ())
+                        }
+                        None => Ok(()),
+                    }
+                }
+                Some("stream-abort") | Some("advertise")
+                | Some("clear") => {
+                    st.host.staging_discard();
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            match staging {
+                Ok(()) => (true, text),
+                Err(e) => {
+                    // Staging failed after core accept: abort
+                    // the core stream whole and discard
+                    // partial bytes; never claim the paste.
+                    if let (Some(t), Some((session, user))) = (
+                        st.clipboard.active_stream(),
+                        st.clipboard
+                            .owner()
+                            .map(|(s, u)| (s, u.to_string())),
+                    ) {
+                        let _ = st
+                            .clipboard
+                            .stream_abort(session, &user, t.id);
+                    }
+                    st.host.staging_discard();
+                    (false, format!(
+                        "clipboard refusal: {e}\n{}",
+                        st.clipboard.render_state()
+                    ))
+                }
+            }
+        }
         // Malformed wire (incl. bad hex, unknown key/verb):
         // INVALID un-echoed, no state change, same as svc83/84.
         Err(seat_clipboard::Error::Wire(_)) => {
@@ -833,8 +905,20 @@ pub fn answer_clipboard_with_state(
         }
         // Semantic refusal: record travels back, accepted=0,
         // state unchanged (membrane guarantees it).
-        Err(e) => (false, format!(
-            "clipboard refusal: {e}\n{}", st.clipboard.render_state())),
+        Err(e) => {
+            // Stream mismatch/truncation aborts in the
+            // core; partial staged bytes die with it.
+            if matches!(
+                verb.as_deref(),
+                Some("stream-chunk") | Some("stream-finish")
+                    | Some("stream-begin")
+            ) {
+                st.host.staging_discard();
+            }
+            (false, format!(
+                "clipboard refusal: {e}\n{}",
+                st.clipboard.render_state()))
+        }
     };
     // Generation past u32 would make the header lie against
     // the render text; the parser then fails closed. It takes

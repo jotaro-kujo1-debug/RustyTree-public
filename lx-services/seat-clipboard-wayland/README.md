@@ -111,6 +111,19 @@ refuses whole with exact SharedRoot reason, ticket kept
 on host supply. No root = previous verbatim-only
 behavior. Core 15/15, arm 16/16.
 
+Virtual-file staging done 2026-12-23 (membrane):
+`set_staging_dir(Option<PathBuf>)` explicit seat-owned
+staging dir (absolute, existing, non-symlink, canonical);
+guest FileGroupDescriptorW+FileContents advertisement
+offers text/uri-list, paste first delayed-renders the
+descriptor, then `VirtualStreamNeeded` indexes stream
+per index through svc85 and chunks are written
+incrementally (temp file, exact-finish rename, never
+overwrite, symlink components refused, abort/mismatch
+discards partial whole); uri-list paste then points at
+the real staged files. No staging dir = no
+materialization claimed. Core 17/17, arm 18/18.
+
 NOT proven / not done: no real compositor round-trip (no
 compositor in container; a host offer carrying MIME types
 outside the allow-list is refused whole until the list

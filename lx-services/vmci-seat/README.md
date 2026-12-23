@@ -206,7 +206,8 @@ fallback. Request version u32=1 + seat-clipboard key=value
 request (verb arm/advertise/clear/request/supply/host-supply,
 session/user bound to the one session+user that armed it;
 format advertisement + delayed render, allow-list
-CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/FileContents,
+CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/FileContents/
+FileGroupDescriptorW,
 generation + single-use ticket), bounded by the seat frame
 cap 66560 -- a supply payload hex-encoded past one frame
 (~33 KiB of bytes) refuses whole, ticket not consumed;
@@ -255,7 +256,14 @@ outside-root refused whole exact; svc85 `host-supply`
 verb (no ticket) records host-origin bytes for the guest
 agent SetClipboardData write, seat-session reasons
 include stale-generation/oversize-payload. vmci-seat 41
-tests. Next seam: real compositor + guest/PC clipboard
+tests. Virtual-file FileContents streaming done
+2026-12-23 (membrane): svc85 stream-begin/chunk/finish/
+abort verbs, bounded 16 KiB chunks counted/hashed in
+the core and written incrementally by the host staging
+sink under `ClipboardState::set_staging_dir` explicit
+seat-owned dir; mismatch/truncation aborts whole and
+discards partial staged bytes. Next seam: real
+compositor + guest/PC clipboard
 proof.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.

@@ -35,6 +35,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <ole2.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -98,7 +99,22 @@ static int win_start(void *ctx)
     w->hwnd = hwnd;
     w->dirty = 0;
     w->registered = 1;
+    /* OLE for OleGetClipboard IDataObject FileContents
+     * reads; failure only disables virtual files (the
+     * examine_virtual op then reports unavailable). */
+    {
+        HRESULT hr = OleInitialize(NULL);
+        w->ole_inited = hr == S_OK || hr == S_FALSE;
+    }
     return 0;
+}
+
+static void win_virtual_close(struct clip_source_win *w)
+{
+    if (w->vmedium_valid) {
+        ReleaseStgMedium((STGMEDIUM *)(void *)w->vmedium);
+        w->vmedium_valid = 0;
+    }
 }
 
 static void win_stop(void *ctx)
@@ -106,6 +122,11 @@ static void win_stop(void *ctx)
     struct clip_source_win *w = ctx;
     if (!w || !w->hwnd)
         return;
+    win_virtual_close(w);
+    if (w->ole_inited) {
+        OleUninitialize();
+        w->ole_inited = 0;
+    }
     if (w->registered)
         RemoveClipboardFormatListener((HWND)w->hwnd);
     DestroyWindow((HWND)w->hwnd);
@@ -320,8 +341,227 @@ refused:
     return CLIP_WRITE_REFUSED;
 }
 
+/* Virtual files: registered FileGroupDescriptorW +
+ * FileContents formats. Microsoft Learn Shell Clipboard
+ * Formats (checked 2026-12-23, URLs in README):
+ * FileContents is per-file, FORMATETC lindex is the
+ * zero-based descriptor index, normally TYMED_ISTREAM
+ * (TYMED_HGLOBAL also accepted here); descriptor is an
+ * HGLOBAL FILEGROUPDESCRIPTORW block. Bytes are fetched
+ * at paste time chunk by chunk, never at copy. */
+static UINT win_cf_descriptor(void)
+{
+    return RegisterClipboardFormatW(L"FileGroupDescriptorW");
+}
+static UINT win_cf_contents(void)
+{
+    return RegisterClipboardFormatW(L"FileContents");
+}
+
+static int win_examine_virtual(void *ctx, int *has_virtual_out)
+{
+    struct clip_source_win *w = ctx;
+    UINT desc, contents;
+    *has_virtual_out = 0;
+    if (!w || !w->hwnd || !w->ole_inited)
+        return 0; /* unavailable, not an error */
+    desc = win_cf_descriptor();
+    contents = win_cf_contents();
+    if (!desc || !contents)
+        return 0;
+    if (!OpenClipboard((HWND)w->hwnd))
+        return -1; /* held by another window; retry */
+    *has_virtual_out =
+        IsClipboardFormatAvailable(desc) &&
+        IsClipboardFormatAvailable(contents);
+    CloseClipboard();
+    return 0;
+}
+
+static int win_read_descriptor(void *ctx, uint8_t *bytes,
+                               size_t cap, size_t *bytes_out,
+                               uint32_t *seq_out)
+{
+    struct clip_source_win *w = ctx;
+    HANDLE h;
+    size_t total, copy;
+    const uint8_t *locked;
+    UINT desc;
+    *bytes_out = 0;
+    *seq_out = 0;
+    if (!w || !w->hwnd)
+        return CLIP_READ_ERROR;
+    desc = win_cf_descriptor();
+    if (!desc)
+        return CLIP_READ_ERROR;
+    if (!OpenClipboard((HWND)w->hwnd))
+        return CLIP_READ_ERROR;
+    *seq_out = (uint32_t)GetClipboardSequenceNumber();
+    h = GetClipboardData(desc);
+    if (!h) {
+        CloseClipboard();
+        return CLIP_READ_NO_TEXT;
+    }
+    total = (size_t)GlobalSize(h);
+    *bytes_out = total;
+    locked = (const uint8_t *)GlobalLock(h);
+    if (!locked) {
+        CloseClipboard();
+        return CLIP_READ_ERROR;
+    }
+    copy = total < cap ? total : cap;
+    if (copy > 0)
+        memcpy(bytes, locked, copy);
+    GlobalUnlock(h);
+    CloseClipboard();
+    return total > cap ? CLIP_READ_TOO_SMALL : CLIP_READ_OK;
+}
+
+/* Manual COM vtables (IDataObject/IStream/IUnknown
+ * prefixes): avoids COBJMACROS header variance under
+ * mingw; slot order is the documented COM layout. */
+struct clip_unknown_vt {
+    HRESULT (WINAPI *QueryInterface)(void *, const void *,
+                                     void **);
+    ULONG (WINAPI *AddRef)(void *);
+    ULONG (WINAPI *Release)(void *);
+};
+struct clip_data_object {
+    struct {
+        struct clip_unknown_vt unk;
+        HRESULT (WINAPI *GetData)(void *, FORMATETC *,
+                                  STGMEDIUM *);
+    } *lpVtbl;
+};
+struct clip_stream {
+    struct {
+        struct clip_unknown_vt unk;
+        HRESULT (WINAPI *Read)(void *, void *, ULONG,
+                               ULONG *);
+        HRESULT (WINAPI *Write)(void *, const void *,
+                                ULONG, ULONG *);
+        HRESULT (WINAPI *Seek)(void *, LARGE_INTEGER,
+                               DWORD, ULARGE_INTEGER *);
+    } *lpVtbl;
+};
+
+static int win_read_virtual_chunk(void *ctx, uint32_t index,
+                                  uint64_t offset,
+                                  uint8_t *bytes, size_t cap,
+                                  size_t *bytes_out,
+                                  int *eof_out,
+                                  uint32_t *seq_out)
+{
+    struct clip_source_win *w = ctx;
+    STGMEDIUM *medium;
+    uint32_t seq;
+    *bytes_out = 0;
+    *eof_out = 0;
+    *seq_out = 0;
+    if (!w || !w->hwnd || !w->ole_inited)
+        return CLIP_READ_ERROR;
+    seq = (uint32_t)GetClipboardSequenceNumber();
+    *seq_out = seq;
+    if (seq == 0)
+        return CLIP_READ_ERROR;
+    if (!w->vmedium_valid || w->vindex != index ||
+        w->vseq != seq || w->voffset > offset) {
+        /* (Re)open the per-index FileContents stream. */
+        struct clip_data_object *obj = NULL;
+        FORMATETC fe;
+        UINT contents = win_cf_contents();
+        HRESULT hr;
+        win_virtual_close(w);
+        if (!contents)
+            return CLIP_READ_ERROR;
+        hr = OleGetClipboard((IDataObject **)(void *)&obj);
+        if (FAILED(hr) || !obj)
+            return CLIP_READ_ERROR;
+        memset(&fe, 0, sizeof(fe));
+        fe.cfFormat = (CLIPFORMAT)contents;
+        fe.dwAspect = DVASPECT_CONTENT;
+        fe.lindex = (LONG)index;
+        fe.tymed = TYMED_ISTREAM | TYMED_HGLOBAL;
+        memset(w->vmedium, 0, sizeof(w->vmedium));
+        hr = obj->lpVtbl->GetData(obj, &fe,
+                                  (STGMEDIUM *)(void *)
+                                      w->vmedium);
+        obj->lpVtbl->unk.Release(obj);
+        if (FAILED(hr))
+            return CLIP_READ_NO_TEXT;
+        w->vmedium_valid = 1;
+        w->vindex = index;
+        w->vseq = seq;
+        w->voffset = 0;
+    }
+    medium = (STGMEDIUM *)(void *)w->vmedium;
+    if (medium->tymed == TYMED_HGLOBAL) {
+        size_t total = (size_t)GlobalSize(medium->hGlobal);
+        const uint8_t *locked;
+        size_t n;
+        if (offset > total)
+            return CLIP_READ_ERROR;
+        n = total - (size_t)offset;
+        if (n > cap)
+            n = cap;
+        locked = (const uint8_t *)GlobalLock(medium->hGlobal);
+        if (!locked && total > 0)
+            return CLIP_READ_ERROR;
+        if (n > 0)
+            memcpy(bytes, locked + offset, n);
+        if (locked)
+            GlobalUnlock(medium->hGlobal);
+        *bytes_out = n;
+        *eof_out = offset + n >= total;
+        w->voffset = offset + n;
+        return CLIP_READ_OK;
+    }
+    if (medium->tymed != TYMED_ISTREAM || !medium->pstm)
+        return CLIP_READ_ERROR;
+    {
+        struct clip_stream *stream =
+            (struct clip_stream *)(void *)medium->pstm;
+        ULONG got = 0;
+        HRESULT hr;
+        if (w->voffset < offset) {
+            LARGE_INTEGER pos;
+            pos.QuadPart = (LONGLONG)offset;
+            hr = stream->lpVtbl->Seek(stream, pos,
+                                      STREAM_SEEK_SET, NULL);
+            if (FAILED(hr)) {
+                /* Unseekable stream: skip-read forward in
+                 * bounded pieces, never buffer whole. */
+                uint8_t skip[4096];
+                while (w->voffset < offset) {
+                    ULONG want = (ULONG)(
+                        offset - w->voffset > sizeof(skip)
+                            ? sizeof(skip)
+                            : offset - w->voffset);
+                    got = 0;
+                    hr = stream->lpVtbl->Read(stream, skip,
+                                              want, &got);
+                    if (FAILED(hr) || got == 0)
+                        return CLIP_READ_ERROR;
+                    w->voffset += got;
+                }
+            } else {
+                w->voffset = offset;
+            }
+        }
+        hr = stream->lpVtbl->Read(stream, bytes,
+                                  (ULONG)cap, &got);
+        if (FAILED(hr))
+            return CLIP_READ_ERROR;
+        *bytes_out = got;
+        *eof_out = got < cap;
+        w->voffset = offset + got;
+        return CLIP_READ_OK;
+    }
+}
+
 const struct clip_source_ops clip_source_win_ops = {
     win_start, win_stop, win_pump_dirty, win_sequence,
     win_examine, win_read_text, win_read_hdrop,
-    win_write_formats
+    win_write_formats, win_examine_virtual,
+    win_read_descriptor, win_read_virtual_chunk
 };
