@@ -12,9 +12,12 @@
  *    ObCheckObjectAccess: KernelMode caller granted its desired
  *    access; UserMode denied STATUS_ACCESS_DENIED (no security
  *    descriptor exists in this membrane, so no fake grant).
- *  - Callbacks: CmpCallBackCount is 0, so CmpCallCallBacks with
- *    none registered returns SUCCESS; if any were registered it
- *    fails closed STATUS_NOT_IMPLEMENTED.
+ *  - Callbacks: by default CmpCallBackCount is 0, so the stub
+ *    CmpCallCallBacks returns SUCCESS with none registered and
+ *    fails closed STATUS_NOT_IMPLEMENTED if any were. With
+ *    RT_CM_CALLBACK_REAL the real cmhook.o provides
+ *    CmpCallCallBacks/CmpCallBackCount and the stub is compiled
+ *    out (cm-callback-shims.c supplies the Ex primitives).
  *  - Create: by default CmpDoCreate/CmpDoCreateChild fail closed
  *    STATUS_NOT_IMPLEMENTED (read-only parse membrane). With
  *    RT_CM_CREATE_REAL the real cmparse2.o provides them and
@@ -42,7 +45,9 @@ unsigned long GetCurrentProcessId(void);
 
 ULONG CmpHashTableSize = RT_HASH_SIZE;
 PCM_KEY_HASH_TABLE_ENTRY CmpCacheTable;
+#ifndef RT_CM_CALLBACK_REAL
 ULONG CmpCallBackCount;
+#endif
 BOOLEAN CmpNoMasterCreates = TRUE;
 ERESOURCE CmpRegistryLock;
 EX_PUSH_LOCK CmpHiveListHeadLock;
@@ -370,12 +375,14 @@ PUNICODE_STRING CmpConstructName(PCM_KEY_CONTROL_BLOCK kcb) {
     return out;
 }
 
+#ifndef RT_CM_CALLBACK_REAL
 NTSTATUS CmpCallCallBacks(REG_NOTIFY_CLASS type, PVOID arg, BOOLEAN wind,
                           REG_NOTIFY_CLASS post, PVOID object) {
     (void)type; (void)arg; (void)wind; (void)post; (void)object;
     if (CmpCallBackCount == 0) return STATUS_SUCCESS;
     return STATUS_NOT_IMPLEMENTED;
 }
+#endif /* RT_CM_CALLBACK_REAL */
 #ifndef RT_CM_CREATE_REAL
 NTSTATUS CmpDoCreate(PHHIVE hive, HCELL_INDEX cell,
                      PACCESS_STATE access, PUNICODE_STRING name,
