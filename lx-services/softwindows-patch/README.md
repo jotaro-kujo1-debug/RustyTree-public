@@ -35,3 +35,20 @@ interpreter + needed libraries exact, assigns the ABI answerer
 untouched, guest x86 through the TWIN translator seam. Missing library =
 answerer work item listed exact, never a refusal. Public repo is the
 Actions space; binaries are not put there; code syncs back private.
+
+## ABI answerer bodies + MIPS/SPARC translation (abi_answerers.py)
+
+No QEMU. `rt-irix-answerer` answers IRIX o32 for the 16 needed
+libraries exact; `rt-solaris-answerer` answers Solaris SPARC for
+the 10 needed exact. Family bodies: posix-core (real virtual
+file/env state, honest ENOENT), math, loader, x11-window
+(window records + present), gl-present, audio, media, terminal,
+help, rpc, kernel-mem (records only), socket. Unknown
+library/symbol fail closed, no zero placeholder.
+
+MIPS (o32 subset) and SPARC (V8 subset) instruction translators
+beside the TWIN x86 seam: guest executes, syscall/ta stops to
+the ABI answerer, guest resumes. Unknown instruction fail
+closed. Test: `python3 test_abi_answerers.py` PASS=19.
+Limits: membrane answerer records/subset translation, no closed
+binary executed, no driver ready, not fully built.
