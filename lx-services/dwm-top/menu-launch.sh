@@ -12,6 +12,7 @@
 #   LOG OFF / SHUT DOWN      -> status=intent-only           exit 0
 #   no app mapped for item   -> status=intent-only           exit 0
 #   bad mapping value        -> status=bad-mapping           exit 2
+#   bad/missing .lnk shortcut-> status=lnk-refused           exit 2
 #   profile+CLI args oversize-> status=args-refused          exit 2
 #   cwd oversize / seat cwd  -> status=cwd-refused           exit 2/6
 #   no launch-plan for exe   -> status=no-plan               exit 3
@@ -68,6 +69,37 @@
 # No directive = empty cwd = create root, exactly as before.
 # A cwd directive alone (no exe mapping) launches nothing;
 # LOG OFF / SHUT DOWN with a cwd directive never spawn.
+#
+# Shortcut mapping: the first token may name a real Windows
+# Shell Link instead of an exe basename:
+#   LABEL="C:\Users\Public\Start Menu\Programs\My App.lnk"
+# A real Start Menu is .lnk shortcuts, so target, arguments,
+# "Start in" working directory, and "Run:" window state are
+# read from the shortcut itself (MS-SHLLINK, parsed by
+# lx-direct lnk-parse), not re-typed into this conf. The .lnk
+# guest path resolves inside the same create root the seat
+# launches from ($RT_LX_CREATE_ROOT, canonical, symlink and
+# .. escape refused; no root recorded = lnk-refused, never a
+# second root invented here). Target must be an absolute
+# guest .exe path (<=160 bytes); it is forwarded to the seat
+# as-is (seat allowlist-by-basename + root confinement still
+# decide), and the launch-plan is still recorded for the
+# target basename. Relative/UNC/network/IDList-only targets,
+# bad CLSID, truncated/oversize/control-char strings, and a
+# ShowCommand outside 1/3/7 refuse whole (status=lnk-refused,
+# nothing spawned). Precedence, explicit conf wins: conf args
+# after the .lnk token replace the shortcut arguments (absent
+# = shortcut arguments, split with the same quoting rules as
+# conf args); a LABEL.cwd directive replaces the shortcut
+# working directory (absent = shortcut "Start in", validated
+# and seat-resolved exactly like the directive). CLI args
+# still append after the profile args. "Run:" is forwarded
+# as RT_SHOW=normal|minimized|maximized in the svc5 env block
+# for the guest agent to apply as wShowWindow (membrane:
+# child env exact, no window state applied here); a show
+# entry that pushes the payload over the ring slot refuses
+# lnk-refused, never dropped. LOG OFF / SHUT DOWN mapped to a
+# shortcut never spawn, as with exe mappings.
 #
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
@@ -168,9 +200,10 @@ fi
 # unit of the seat limits. Exit codes name the refusal. The
 # same tokenizer parses the LABEL.cwd directive (one token).
 tokenize() {
-RT_RAW=$1 LC_ALL=C awk '
+RT_RAW=$1 RT_TOK_MODE=${2:-} LC_ALL=C awk '
   BEGIN {
     s = ENVIRON["RT_RAW"]; n = length(s); i = 1; ntok = 0
+    args_mode = (ENVIRON["RT_TOK_MODE"] == "args")
     while (i <= n) {
       while (i <= n && (substr(s,i,1) == " " || substr(s,i,1) == "\t")) i++
       if (i > n) break
@@ -194,7 +227,13 @@ RT_RAW=$1 LC_ALL=C awk '
       }
       ntok++
       if (tok == "") exit 11
-      if (ntok > 1) {
+      # Default: token 1 is the exe/.lnk, the rest are args.
+      # Args mode (shortcut COMMAND_LINE_ARGUMENTS): every
+      # token is an arg under the same seat limits.
+      if (args_mode) {
+        if (ntok > 16) exit 12
+        if (length(tok) > 120) exit 13
+      } else if (ntok > 1) {
         if (ntok - 1 > 16) exit 12
         if (length(tok) > 120) exit 13
       }
@@ -218,6 +257,119 @@ EXE=$(printf '%s\n' "$PARSED" | head -1)
 PROFILE_ARGS=$(printf '%s\n' "$PARSED" | tail -n +2)
 PROFILE_N=0
 [ -n "$PROFILE_ARGS" ] && PROFILE_N=$(printf '%s\n' "$PROFILE_ARGS" | grep -c '')
+
+blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
+find_lx_direct() {
+  if [ -n "${LX_DIRECT_BIN:-}" ]; then printf '%s' "$LX_DIRECT_BIN"; return; fi
+  for cand in ../../lx-direct/target/release/lx-direct ../../lx-direct/target/debug/lx-direct; do
+    if [ -x "$cand" ]; then printf '%s' "$cand"; return; fi
+  done
+  command -v lx-direct 2>/dev/null || true
+}
+
+# Shortcut mapping (header): first token *.lnk reads target /
+# args / "Start in" / "Run:" from the shortcut in the create
+# root. Sets EXE to the target basename (plan + allowlist
+# shape unchanged), GUEST_EXE to the full target guest path.
+LNK_SET=0
+SHOW=""
+LNK_CWD=""
+case "$EXE" in
+*.lnk|*.LNK)
+  LNK_SET=1
+  LNK_GUEST=$EXE
+  case "$LNK_GUEST" in
+    [A-Za-z]:\\*|[A-Za-z]:/*) ;;
+    *)
+      echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=lnk-not-absolute spawned=0"; exit 2 ;;
+  esac
+  if [ "$(blen "$LNK_GUEST")" -gt 160 ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=lnk-path-too-long spawned=0"; exit 2
+  fi
+  if [ -z "${RT_LX_CREATE_ROOT:-}" ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=no-create-root spawned=0"; exit 2
+  fi
+  ROOT_P=$(cd "$RT_LX_CREATE_ROOT" 2>/dev/null && pwd -P)
+  if [ -z "$ROOT_P" ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=no-create-root spawned=0"; exit 2
+  fi
+  LNK_REL=$(printf '%s' "$LNK_GUEST" | sed 's/^[A-Za-z]://; s|\\|/|g; s|^/*||')
+  case "/$LNK_REL/" in
+    */../*)
+      echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=lnk-escapes-root spawned=0"; exit 2 ;;
+  esac
+  LNK_HOST=$ROOT_P/$LNK_REL
+  if [ -L "$LNK_HOST" ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=lnk-symlink spawned=0"; exit 2
+  fi
+  if [ ! -f "$LNK_HOST" ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=lnk-not-found spawned=0"; exit 2
+  fi
+  LNK_DIR_P=$(cd "$(dirname "$LNK_HOST")" 2>/dev/null && pwd -P)
+  case "$LNK_DIR_P" in
+    "$ROOT_P"|"$ROOT_P"/*) ;;
+    *)
+      echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=lnk-escapes-root spawned=0"; exit 2 ;;
+  esac
+  if [ "$(wc -c < "$LNK_HOST" | tr -d ' ')" -gt 1048576 ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=too-large spawned=0"; exit 2
+  fi
+  LX_DIRECT=$(find_lx_direct)
+  if [ -z "$LX_DIRECT" ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=no-parser spawned=0"; exit 6
+  fi
+  LNK_OUT=$("$LX_DIRECT" lnk-parse "$LNK_HOST" 2>&1)
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    reason=$(printf '%s' "$LNK_OUT" | sed -n 's/.*reason=\([a-z-]*\).*/\1/p' | head -1)
+    [ -n "$reason" ] || reason=unparseable
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=$reason spawned=0"; exit 2
+  fi
+  lnk_field() { printf '%s\n' "$LNK_OUT" | sed -n "s/^$1=//p" | head -1; }
+  TARGET=$(lnk_field target)
+  SHOW=$(lnk_field show)
+  LNK_ARGS=$(lnk_field args)
+  LNK_CWD=$(lnk_field working_dir)
+  case "$SHOW" in
+    normal|minimized|maximized) ;;
+    *)
+      echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=bad-show-command spawned=0"; exit 2 ;;
+  esac
+  case "$TARGET" in
+    [A-Za-z]:\\*|[A-Za-z]:/*) ;;
+    *)
+      echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=target-not-absolute spawned=0"; exit 2 ;;
+  esac
+  if [ "$(blen "$TARGET")" -gt 160 ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' lnk='$LNK_GUEST' reason=target-too-long spawned=0"; exit 2
+  fi
+  GUEST_EXE=$TARGET
+  EXE=${TARGET##*\\}
+  EXE=${EXE##*/}
+  # Args precedence: explicit conf args win; absent, the
+  # shortcut arguments split under the same quoting rules.
+  if [ "$PROFILE_N" = 0 ] && [ -n "$LNK_ARGS" ]; then
+    PARSED=$(tokenize "$LNK_ARGS" args)
+    rc=$?
+    if [ $rc -ne 0 ]; then
+      case $rc in
+        10) reason=lnk-args-unterminated-quote ;;
+        11) reason=lnk-args-empty-arg ;;
+        12) reason=lnk-args-too-many-args ;;
+        13) reason=lnk-args-arg-too-long ;;
+        *)  reason=lnk-args-unparseable ;;
+      esac
+      echo "menu-launch status=lnk-refused item='$NORM' exe=$EXE reason=$reason spawned=0"; exit 2
+    fi
+    PROFILE_ARGS=$PARSED
+    PROFILE_N=0
+    [ -n "$PROFILE_ARGS" ] && PROFILE_N=$(printf '%s\n' "$PROFILE_ARGS" | grep -c '')
+  fi
+  ;;
+*)
+  GUEST_EXE="C:\\Windows\\System32\\$EXE"
+  ;;
+esac
 case "$EXE" in
   *[/\\\ ]*|.*|"")
     echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' spawned=0"; exit 2 ;;
@@ -226,8 +378,6 @@ case "$EXE" in
   *.exe|*.EXE) ;;
   *) echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' reason=not-exe-basename spawned=0"; exit 2 ;;
 esac
-
-blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
 
 # "Start in" directive (header): one token, absolute guest
 # path, <=160 bytes. Shape refused here as bad-mapping;
@@ -267,6 +417,21 @@ if [ -n "$RAW_CWD" ]; then
     *)
       echo "menu-launch status=bad-mapping item='$NORM' exe=$EXE reason=cwd-not-absolute spawned=0"; exit 2 ;;
   esac
+  CWD_SET=1
+fi
+# Shortcut "Start in" applies only when no LABEL.cwd directive
+# was given (explicit conf wins, header). Same shape rules as
+# the directive; existence inside the root is the seat's call.
+if [ "$CWD_SET" = 0 ] && [ -n "$LNK_CWD" ]; then
+  if [ "$(blen "$LNK_CWD")" -gt 160 ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' exe=$EXE reason=lnk-working-dir-too-long spawned=0"; exit 2
+  fi
+  case "$LNK_CWD" in
+    [A-Za-z]:\\*|[A-Za-z]:/*) ;;
+    *)
+      echo "menu-launch status=lnk-refused item='$NORM' exe=$EXE reason=lnk-working-dir-not-absolute spawned=0"; exit 2 ;;
+  esac
+  CWD=$LNK_CWD
   CWD_SET=1
 fi
 
@@ -396,33 +561,30 @@ $key=$val"
 fi
 
 # --- seat create-process svc5, default-deny on the seat ---------
-LX_DIRECT=${LX_DIRECT_BIN:-}
-if [ -z "$LX_DIRECT" ]; then
-  for cand in ../../lx-direct/target/release/lx-direct ../../lx-direct/target/debug/lx-direct; do
-    if [ -x "$cand" ]; then LX_DIRECT=$cand; break; fi
-  done
-fi
-if [ -z "$LX_DIRECT" ] && command -v lx-direct >/dev/null 2>&1; then
-  LX_DIRECT=lx-direct
-fi
+LX_DIRECT=$(find_lx_direct)
 if [ -z "$LX_DIRECT" ] || [ -z "${RT_SEAT_SHM:-}" ]; then
   echo "menu-launch status=no-seat item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
   exit 6
 fi
 
 # Ring-slot fit, exact: guest exe + NUL + cwd (empty unless a
-# LABEL.cwd directive set it), env block (begin marker 7B +
-# per-tag NUL+KEY=VAL + NUL + end marker 1B), per-arg NUL+arg,
-# against DATA_MAX=240 (lx-direct lib.rs). The marginal block
-# that pushes it over names the refusal: cwd (exe+cwd, or
-# exe+cwd+env where exe+env alone fit) = cwd-refused, args =
-# args-refused; tags alone over keep the existing
-# shim-tags-refused path below, unchanged. Never truncated.
-PAYLOAD_BASE=$((20 + $(blen "$EXE") + 1))
+# LABEL.cwd directive or shortcut "Start in" set it), env
+# block (begin marker 7B + per-entry NUL+KEY=VAL + NUL + end
+# marker 1B; entries are the shim tags plus RT_SHOW for a
+# shortcut mapping), per-arg NUL+arg, against DATA_MAX=240
+# (lx-direct lib.rs). The marginal block that pushes it over
+# names the refusal: cwd (exe+cwd, or exe+cwd+env where
+# exe+env alone fit) = cwd-refused, the RT_SHOW entry =
+# lnk-refused, args = args-refused; shim tags alone over keep
+# the existing shim-tags-refused path below, unchanged. Never
+# truncated, never dropped to fit.
+PAYLOAD_BASE=$(( $(blen "$GUEST_EXE") + 1 ))
 PAYLOAD_CWD=$((PAYLOAD_BASE + $(blen "$CWD")))
+SHOW_BYTES=0
+[ "$LNK_SET" = 1 ] && SHOW_BYTES=$((1 + 8 + $(blen "$SHOW")))
 ENV_BYTES=0
-if [ "$SHIM_TAGS" -gt 0 ]; then
-  ENV_BYTES=$((1 + 7 + 1 + 1))
+if [ "$SHIM_TAGS" -gt 0 ] || [ "$LNK_SET" = 1 ]; then
+  ENV_BYTES=$((1 + 7 + 1 + 1 + SHOW_BYTES))
   OLDIFS=$IFS; IFS='
 '
   set -f
@@ -445,15 +607,28 @@ if [ "$PAYLOAD" -gt 240 ]; then
     echo "menu-launch status=cwd-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD_NOARGS-over-ring-max-240 spawned=0"
     exit 2
   fi
+  SHOW_MARGINAL=$SHOW_BYTES
+  [ "$SHIM_TAGS" = 0 ] && SHOW_MARGINAL=$((SHOW_MARGINAL + 10))
+  if [ "$PAYLOAD_NOARGS" -gt 240 ] && [ "$LNK_SET" = 1 ] \
+     && [ $((PAYLOAD_NOARGS - SHOW_MARGINAL)) -le 240 ]; then
+    echo "menu-launch status=lnk-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD_NOARGS-over-ring-max-240 spawned=0"
+    exit 2
+  fi
   if [ "$PAYLOAD_NOARGS" -le 240 ]; then
     echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD-over-ring-max-240 spawned=0"
     exit 2
   fi
 fi
 
-# Forward tags: --env KEY=VAL ... -- <child args>. No tags = no
-# --env pairs; the seat strips inherited shim vars either way.
+# Forward tags: --env KEY=VAL ... -- <child args>. No tags and
+# no shortcut = no --env pairs; the seat strips inherited shim
+# vars and RT_SHOW either way. A shortcut always forwards its
+# "Run:" state as RT_SHOW, normal included, so the child env
+# proves the exact value.
 set -- -- "$@"
+if [ "$LNK_SET" = 1 ]; then
+  set -- --env "RT_SHOW=$SHOW" "$@"
+fi
 if [ -n "$ENV_ARGS" ]; then
   OLDIFS=$IFS; IFS='
 '
@@ -466,13 +641,17 @@ if [ -n "$ENV_ARGS" ]; then
 fi
 if [ "$CWD_SET" = 1 ]; then
   set -- --cwd "$CWD" "$@"
-  OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "C:\\Windows\\System32\\$EXE" "$@" 2>&1)
+  OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "$GUEST_EXE" "$@" 2>&1)
 else
-  OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "C:\\Windows\\System32\\$EXE" - "$@" 2>&1)
+  OUT=$("$LX_DIRECT" client "$RT_SEAT_SHM" create-process "$GUEST_EXE" - "$@" 2>&1)
 fi
 case "$OUT" in
   refused=env*)
-    echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+    if [ "$SHIM_TAGS" = 0 ] && [ "$LNK_SET" = 1 ]; then
+      echo "menu-launch status=lnk-refused item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+    else
+      echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE shim_tags=$SHIM_TAGS spawned=0"
+    fi
     printf '%s\n' "$OUT" | sed 's/^/  lx-direct: /' >&2
     exit 4 ;;
   refused=cwd*)
@@ -495,6 +674,10 @@ fi
 # other-exe tags); nothing spawned either way.
 if [ "$SEAT_STATUS" = "-1073741811" ] && [ "$SHIM_TAGS" -gt 0 ]; then
   echo "menu-launch status=shim-tags-refused item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
+  exit 4
+fi
+if [ "$SEAT_STATUS" = "-1073741811" ] && [ "$LNK_SET" = 1 ]; then
+  echo "menu-launch status=lnk-refused item='$NORM' exe=$EXE seat_status=$SEAT_STATUS shim_tags=$SHIM_TAGS spawned=0"
   exit 4
 fi
 # STATUS_OBJECT_PATH_NOT_FOUND 0xC000003A as signed i32: the
@@ -522,8 +705,8 @@ EXIT_CODE=$(printf '%s' "$DRAIN" | sed -n 's/.*exit_code=\(-\?[0-9]*\).*/\1/p' |
 REAPED=$(printf '%s' "$DRAIN" | sed -n 's/.*reaped=\([0-9]\).*/\1/p' | head -1)
 printf '%s\n' "$DRAIN" | sed 's/^/  /'
 if [ $rc -ne 0 ] || [ -z "$EXIT_CODE" ] || [ "$REAPED" != "1" ]; then
-  echo "menu-launch status=launched-unreaped profile_args=$PROFILE_N cwd_set=$CWD_SET item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
+  echo "menu-launch status=launched-unreaped profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
   exit 7
 fi
-echo "menu-launch status=launched profile_args=$PROFILE_N cwd_set=$CWD_SET item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
+echo "menu-launch status=launched profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
 exit 0

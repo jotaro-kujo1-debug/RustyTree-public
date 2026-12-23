@@ -16,7 +16,11 @@ fn usage() -> ! {
     eprintln!("    cwd / --cwd is the shortcut \"Start in\" directory: absolute guest");
     eprintln!("    path (C:\\...), seat resolves it inside the create root; empty/- = root");
     eprintln!("    --env forwards one appcompat shim tag (__COMPAT_LAYER / RT_SHIM_*)");
-    eprintln!("    into the seat child env; unknown/malformed tag refuses, no spawn");
+    eprintln!("    or RT_SHOW=normal|minimized|maximized (shortcut Run: state) into");
+    eprintln!("    the seat child env; unknown/malformed entry refuses, no spawn");
+    eprintln!("  lx-direct lnk-parse <file.lnk>  (Shell Link target/args/Start-in/Run)");
+    eprintln!("    prints target=/show=/args=/working_dir=/name=/relative_path=/");
+    eprintln!("    icon_location= lines; malformed shortcut refused=lnk reason=.. rc=2");
     eprintln!("  lx-direct client <shmfile> stdio-drain <pid>  (poll 40 + wait 43: exit code, reap)");
     eprintln!("  lx-direct client <shmfile> gpu-adapter|gpu-capsets");
     eprintln!("  lx-direct client <shmfile> win-register <class> | win-create <atom> <title>");
@@ -34,6 +38,62 @@ fn main() {
         usage();
     }
     match args[1].as_str() {
+        // Shell Link (.lnk) parse for the profile start menu:
+        // menu-launch.sh maps an item to a shortcut inside the
+        // create root and reads target/args/"Start in"/"Run:"
+        // from the shortcut itself. One key=value per line,
+        // value raw (parser refuses control chars, so a value
+        // never spans lines; split on the first '='). Absent
+        // optional fields print empty. Malformed = refused
+        // whole, rc=2, nothing launched by anyone.
+        "lnk-parse" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let data = match std::fs::metadata(&args[2]) {
+                Ok(m) if m.is_file() && m.len() <= 1_048_576 => {
+                    match std::fs::read(&args[2]) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            println!("refused=lnk reason=unreadable spawned=0");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                Ok(m) if m.is_file() => {
+                    println!("refused=lnk reason=too-large spawned=0");
+                    std::process::exit(2);
+                }
+                _ => {
+                    println!("refused=lnk reason=unreadable spawned=0");
+                    std::process::exit(2);
+                }
+            };
+            match parse_shell_link(&data) {
+                Ok(link) => {
+                    println!("target={}", link.target);
+                    println!("show={}", link.show);
+                    println!("args={}", link.arguments.as_deref().unwrap_or(""));
+                    println!(
+                        "working_dir={}",
+                        link.working_dir.as_deref().unwrap_or("")
+                    );
+                    println!("name={}", link.name.as_deref().unwrap_or(""));
+                    println!(
+                        "relative_path={}",
+                        link.relative_path.as_deref().unwrap_or("")
+                    );
+                    println!(
+                        "icon_location={}",
+                        link.icon_location.as_deref().unwrap_or("")
+                    );
+                }
+                Err(reason) => {
+                    println!("refused=lnk reason={reason} spawned=0");
+                    std::process::exit(2);
+                }
+            }
+        }
         "seat" => {
             if args.len() < 3 {
                 usage();
@@ -119,7 +179,7 @@ fn main() {
                             let ok = entry
                                 .split_once('=')
                                 .map(|(k, v)| {
-                                    shim_env_entry_ok(k, v)
+                                    create_env_entry_ok(k, v)
                                         && !env.iter().any(|e: &String| {
                                             e.split('=').next() == Some(k)
                                         })

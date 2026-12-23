@@ -84,13 +84,15 @@ pub const SVC_EVENT_WAIT_CHECK: u32 = 4;
 /// Optional appcompat env block, immediately after cwd:
 ///   ENV_BLOCK_BEGIN NUL KEY=VAL NUL ... ENV_BLOCK_END NUL arg...
 /// KEY must be one of SHIM_ENV_KEYS (the nk-stack launch-plan
-/// contract: __COMPAT_LAYER + RT_SHIM_*); unknown/malformed/
-/// duplicate entries, a missing end marker, or an RT_SHIM_EXE
-/// naming a different exe refuse the launch, nothing spawned.
-/// The seat strips any inherited shim vars from the child env
-/// first, so no block = no tag vars at all (never empty-string
-/// fakes, never seat-environment leakage). Tags that do not fit
-/// the 240-byte ring slot refuse whole; never truncated/dropped.
+/// contract: __COMPAT_LAYER + RT_SHIM_*) or RT_SHOW (shortcut
+/// "Run:" window state, normal|minimized|maximized, see
+/// RT_SHOW_KEY); unknown/malformed/duplicate entries, a missing
+/// end marker, or an RT_SHIM_EXE naming a different exe refuse
+/// the launch, nothing spawned. The seat strips any inherited
+/// shim vars and RT_SHOW from the child env first, so no block
+/// = no tag vars at all (never empty-string fakes, never
+/// seat-environment leakage). Entries that do not fit the
+/// 240-byte ring slot refuse whole; never truncated/dropped.
 pub const SVC_CREATE_PROCESS: u32 = 5;
 pub const ENV_BLOCK_BEGIN: &str = "\u{1f}RTENV1";
 pub const ENV_BLOCK_END: &str = "\u{1f}";
@@ -182,6 +184,293 @@ pub fn cwd_guest_ok(cwd: &str) -> bool {
         && b[1] == b':'
         && (b[2] == b'\\' || b[2] == b'/')
         && !cwd.chars().any(|c| c.is_control())
+}
+
+/// Shortcut "Run:" window state, carried to the seat child in
+/// the same svc5 env block as the shim tags under this one
+/// extra key (smallest honest carrier: the guest agent reads
+/// RT_SHOW and applies it as STARTUPINFO wShowWindow when it
+/// creates the real window; membrane child env is the proof
+/// surface, no window state is applied here). Value is exactly
+/// normal|minimized|maximized; anything else refuses, and the
+/// seat strips an inherited RT_SHOW like the shim keys so a
+/// non-shortcut launch never sees a stale one.
+pub const RT_SHOW_KEY: &str = "RT_SHOW";
+
+/// One KEY=VAL entry for the svc5 env block: a shim tag
+/// (shim_env_entry_ok, nk-stack contract unchanged) or the
+/// RT_SHOW window-state key above. Seat/client shared.
+pub fn create_env_entry_ok(key: &str, value: &str) -> bool {
+    if key == RT_SHOW_KEY {
+        return matches!(value, "normal" | "minimized" | "maximized");
+    }
+    shim_env_entry_ok(key, value)
+}
+
+/// Parsed Windows Shell Link (.lnk), MS-SHLLINK subset the
+/// profile shell launches from: LinkInfo target, StringData
+/// name/relative/working-dir/arguments/icon, header show
+/// command. ExtraData is ignored, never interpreted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellLink {
+    /// LocalBasePath + CommonPathSuffix joined (see
+    /// parse_shell_link); shape (absolute guest .exe path) is
+    /// the caller's validation, as with cwd.
+    pub target: String,
+    pub name: Option<String>,
+    pub relative_path: Option<String>,
+    pub working_dir: Option<String>,
+    pub arguments: Option<String>,
+    pub icon_location: Option<String>,
+    /// "normal" | "minimized" | "maximized" (RT_SHOW values).
+    pub show: &'static str,
+}
+
+const LNK_MAX_BYTES: usize = 1_048_576;
+const LNK_MAX_STRING_CHARS: usize = 4096;
+const LNK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+fn lnk_u16(data: &[u8], off: usize) -> Option<u16> {
+    data.get(off..off + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+fn lnk_u32(data: &[u8], off: usize) -> Option<u32> {
+    data.get(off..off + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// One parsed string field, fail closed: control chars refuse
+/// (tab allowed only where the caller says so, the arguments
+/// tail), ANSI bytes above ASCII refuse (codepage is not
+/// recorded in the file; IsUnicode is the modern form and the
+/// honest one to require for non-ASCII paths).
+fn lnk_string_ok(s: &str, allow_tab: bool) -> Result<String, &'static str> {
+    if s.chars().count() > LNK_MAX_STRING_CHARS {
+        return Err("string-too-long");
+    }
+    if s.chars()
+        .any(|c| c.is_control() && !(allow_tab && c == '\t'))
+    {
+        return Err("control-char");
+    }
+    Ok(s.to_string())
+}
+
+fn lnk_ansi_string(bytes: &[u8], allow_tab: bool) -> Result<String, &'static str> {
+    if bytes.iter().any(|b| *b > 0x7f) {
+        return Err("non-ascii-string");
+    }
+    lnk_string_ok(std::str::from_utf8(bytes).map_err(|_| "non-ascii-string")?, allow_tab)
+}
+
+fn lnk_unicode_string(units: &[u16], allow_tab: bool) -> Result<String, &'static str> {
+    let s = String::from_utf16(units).map_err(|_| "bad-unicode")?;
+    lnk_string_ok(&s, allow_tab)
+}
+
+/// NUL-terminated string inside LinkInfo at `off` (relative to
+/// the LinkInfo start), bounded by the LinkInfo size.
+fn lnk_linkinfo_string(
+    data: &[u8],
+    base: usize,
+    size: usize,
+    off: usize,
+    unicode: bool,
+) -> Result<String, &'static str> {
+    if off == 0 || off >= size {
+        return Err("bad-string-offset");
+    }
+    let start = base + off;
+    let end = base + size;
+    if unicode {
+        let mut units = Vec::new();
+        let mut p = start;
+        loop {
+            if p + 2 > end {
+                return Err("unterminated-string");
+            }
+            let u = lnk_u16(data, p).ok_or("unterminated-string")?;
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            if units.len() > LNK_MAX_STRING_CHARS {
+                return Err("string-too-long");
+            }
+            p += 2;
+        }
+        lnk_unicode_string(&units, false)
+    } else {
+        let slice = data.get(start..end).ok_or("bad-string-offset")?;
+        let nul = slice
+            .iter()
+            .position(|b| *b == 0)
+            .ok_or("unterminated-string")?;
+        lnk_ansi_string(&slice[..nul], false)
+    }
+}
+
+/// Parse a Shell Link (.lnk) binary, MS-SHLLINK: 76-byte
+/// header (HeaderSize 0x4C, LinkCLSID
+/// 00021401-0000-0000-C000-000000000046, LinkFlags at 0x14,
+/// ShowCommand at 0x3C), optional LinkTargetIDList skipped by
+/// its u16 size, optional LinkInfo (LocalBasePath /
+/// CommonPathSuffix, Unicode offsets preferred when the
+/// header is >= 0x24), StringData in spec order (NAME,
+/// RELATIVE_PATH, WORKING_DIR, COMMAND_LINE_ARGUMENTS,
+/// ICON_LOCATION; u16 char count, UTF-16LE when IsUnicode,
+/// else ANSI), ExtraData ignored safely (not parsed).
+///
+/// ShowCommand: 1 normal, 3 maximized, 7 minimized
+/// (SW_SHOWMINNOACTIVE, the value Explorer stores for
+/// "Run: Minimized"). MS-SHLLINK says other values are
+/// treated as normal; here they refuse whole, stricter and
+/// fail closed, so a corrupt shortcut never launches with a
+/// guessed window state.
+///
+/// Target is LocalBasePath with CommonPathSuffix appended
+/// (spec construction), joining with one separator when
+/// neither side carries one. No LinkInfo local target
+/// (IDList-only, network-only, ForceNoLinkInfo, relative-path
+/// only) refuses: the PIDL walk is not implemented and a
+/// relative target would make the launch depend on seat
+/// state. Err is a stable reason slug for the caller.
+pub fn parse_shell_link(data: &[u8]) -> Result<ShellLink, &'static str> {
+    if data.len() > LNK_MAX_BYTES {
+        return Err("too-large");
+    }
+    if data.len() < 76 {
+        return Err("too-small");
+    }
+    if lnk_u32(data, 0) != Some(0x4c) {
+        return Err("bad-header-size");
+    }
+    if data[4..20] != LNK_CLSID {
+        return Err("bad-clsid");
+    }
+    let flags = lnk_u32(data, 0x14).ok_or("too-small")?;
+    let show = match lnk_u32(data, 0x3c) {
+        Some(1) => "normal",
+        Some(3) => "maximized",
+        Some(7) => "minimized",
+        _ => return Err("bad-show-command"),
+    };
+    let has_idlist = flags & 0x0000_0001 != 0;
+    let has_linkinfo = flags & 0x0000_0002 != 0;
+    let force_no_linkinfo = flags & 0x0000_0100 != 0;
+    let is_unicode = flags & 0x0000_0080 != 0;
+    let mut pos = 76usize;
+    if has_idlist {
+        let size = lnk_u16(data, pos).ok_or("truncated-idlist")? as usize;
+        pos += 2;
+        if pos.checked_add(size).map_or(true, |end| end > data.len()) {
+            return Err("truncated-idlist");
+        }
+        pos += size;
+    }
+    let mut target: Option<String> = None;
+    if has_linkinfo && !force_no_linkinfo {
+        let size = lnk_u32(data, pos).ok_or("truncated-linkinfo")? as usize;
+        if size < 0x1c {
+            return Err("bad-linkinfo-size");
+        }
+        if pos.checked_add(size).map_or(true, |end| end > data.len()) {
+            return Err("truncated-linkinfo");
+        }
+        let header_size = lnk_u32(data, pos + 4).ok_or("truncated-linkinfo")? as usize;
+        if header_size < 0x1c || header_size > size {
+            return Err("bad-linkinfo-size");
+        }
+        let info_flags = lnk_u32(data, pos + 8).ok_or("truncated-linkinfo")?;
+        if info_flags & 0x1 != 0 {
+            // VolumeIDAndLocalBasePath: a local target exists.
+            let ansi_base = lnk_u32(data, pos + 16).ok_or("truncated-linkinfo")? as usize;
+            let ansi_suffix = lnk_u32(data, pos + 24).ok_or("truncated-linkinfo")? as usize;
+            let (base_off, base_unicode) = if header_size >= 0x24 {
+                match lnk_u32(data, pos + 28) {
+                    Some(off) if off != 0 => (off as usize, true),
+                    _ => (ansi_base, false),
+                }
+            } else {
+                (ansi_base, false)
+            };
+            let (suffix_off, suffix_unicode) = if header_size >= 0x24 {
+                match lnk_u32(data, pos + 32) {
+                    Some(off) if off != 0 => (off as usize, true),
+                    _ => (ansi_suffix, false),
+                }
+            } else {
+                (ansi_suffix, false)
+            };
+            let base_path = lnk_linkinfo_string(data, pos, size, base_off, base_unicode)?;
+            // CommonPathSuffix offset 0 = no suffix recorded.
+            let suffix = if suffix_off == 0 {
+                String::new()
+            } else {
+                lnk_linkinfo_string(data, pos, size, suffix_off, suffix_unicode)?
+            };
+            target = Some(if suffix.is_empty() {
+                base_path
+            } else if base_path.ends_with(['\\', '/']) && suffix.starts_with(['\\', '/']) {
+                format!("{base_path}{}", &suffix[1..])
+            } else if base_path.ends_with(['\\', '/']) || suffix.starts_with(['\\', '/']) {
+                format!("{base_path}{suffix}")
+            } else {
+                format!("{base_path}\\{suffix}")
+            });
+        }
+        pos += size;
+    }
+    // StringData, spec order, present per LinkFlags.
+    let mut fields: [Option<String>; 5] = [None, None, None, None, None];
+    for (i, bit) in [0x4u32, 0x8, 0x10, 0x20, 0x40].iter().enumerate() {
+        if flags & bit == 0 {
+            continue;
+        }
+        let count = lnk_u16(data, pos).ok_or("truncated-stringdata")? as usize;
+        pos += 2;
+        if count > LNK_MAX_STRING_CHARS {
+            return Err("string-too-long");
+        }
+        let allow_tab = i == 3; // COMMAND_LINE_ARGUMENTS tail
+        let value = if is_unicode {
+            let byte_len = count * 2;
+            let slice = data
+                .get(pos..pos + byte_len)
+                .ok_or("truncated-stringdata")?;
+            let units: Vec<u16> = slice
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            pos += byte_len;
+            lnk_unicode_string(&units, allow_tab)?
+        } else {
+            let slice = data.get(pos..pos + count).ok_or("truncated-stringdata")?;
+            pos += count;
+            lnk_ansi_string(slice, allow_tab)?
+        };
+        fields[i] = Some(value);
+    }
+    // ExtraData after StringData is ignored, never interpreted.
+    let [name, relative_path, working_dir, arguments, icon_location] = fields;
+    let target = match target {
+        Some(t) if !t.is_empty() => t,
+        _ if relative_path.as_deref().map_or(false, |r| !r.is_empty()) => {
+            return Err("relative-target-only")
+        }
+        _ => return Err("no-target"),
+    };
+    Ok(ShellLink {
+        target,
+        name,
+        relative_path,
+        working_dir,
+        arguments,
+        icon_location,
+        show,
+    })
 }
 
 // Integration renumbering (lane 1/8), collision-free. Prototypes
@@ -808,14 +1097,14 @@ impl SeatState {
                     Some(kv) => kv,
                     None => return (STATUS_INVALID_PARAMETER, Vec::new()),
                 };
-                if !shim_env_entry_ok(k, v)
+                if !create_env_entry_ok(k, v)
                     || shim_env.iter().any(|(ek, _)| *ek == k)
                 {
                     return (STATUS_INVALID_PARAMETER, Vec::new());
                 }
                 shim_env.push((k, v));
             }
-            if shim_env.len() > SHIM_ENV_KEYS.len() {
+            if shim_env.len() > SHIM_ENV_KEYS.len() + 1 {
                 return (STATUS_INVALID_PARAMETER, Vec::new());
             }
             &rest[end + 1..]
@@ -898,6 +1187,7 @@ impl SeatState {
         for k in SHIM_ENV_KEYS {
             cmd.env_remove(k);
         }
+        cmd.env_remove(RT_SHOW_KEY);
         for (k, v) in &shim_env {
             cmd.env(k, v);
         }
@@ -1400,6 +1690,7 @@ mod tests {
              echo \"RT_SHIM_EXE=${RT_SHIM_EXE-unset}\"\n\
              echo \"RT_SHIM_VERSION_LIE=${RT_SHIM_VERSION_LIE-unset}\"\n\
              echo \"RT_SHIM_ELEVATE=${RT_SHIM_ELEVATE-unset}\"\n\
+             echo \"RT_SHOW=${RT_SHOW-unset}\"\n\
              echo \"arg=$1\"\n\
              } > env-marker.txt\n",
         )
@@ -1435,7 +1726,7 @@ mod tests {
             wait_marker(&root),
             "NT_SESSION=1\n__COMPAT_LAYER=WINXPSP3\n\
              RT_SHIM_EXE=rt-hello.exe\nRT_SHIM_VERSION_LIE=WINXPSP3\n\
-             RT_SHIM_ELEVATE=1\narg=oliver\n"
+             RT_SHIM_ELEVATE=1\nRT_SHOW=unset\narg=oliver\n"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1451,7 +1742,7 @@ mod tests {
         assert_eq!(
             wait_marker(&root),
             "NT_SESSION=1\n__COMPAT_LAYER=unset\nRT_SHIM_EXE=unset\n\
-             RT_SHIM_VERSION_LIE=unset\nRT_SHIM_ELEVATE=unset\narg=oliver\n"
+             RT_SHIM_VERSION_LIE=unset\nRT_SHIM_ELEVATE=unset\nRT_SHOW=unset\narg=oliver\n"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1496,6 +1787,278 @@ mod tests {
             "refused shim env still spawned"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_process_rt_show_exact_and_bad_refused() {
+        let (mut s, root) = env_fixture("rtshow");
+        let exe = "C:\\Windows\\System32\\rt-hello.exe";
+        // Shortcut Run: state rides the env block exact.
+        let payload = format!(
+            "{exe}\0\0{ENV_BLOCK_BEGIN}\0RT_SHOW=maximized\0{ENV_BLOCK_END}\0oliver"
+        );
+        let (st, v) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+        assert_eq!(st, STATUS_OK, "{}", String::from_utf8_lossy(&v));
+        assert!(wait_marker(&root).contains("RT_SHOW=maximized\n"));
+        let _ = std::fs::remove_file(root.join("env-marker.txt"));
+        // Invalid / duplicate RT_SHOW refuses whole, no spawn.
+        for block in [
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHOW=hidden\0{ENV_BLOCK_END}"),
+            format!("{ENV_BLOCK_BEGIN}\0RT_SHOW=7\0{ENV_BLOCK_END}"),
+            format!(
+                "{ENV_BLOCK_BEGIN}\0RT_SHOW=normal\0RT_SHOW=minimized\0{ENV_BLOCK_END}"
+            ),
+        ] {
+            let payload = format!("{exe}\0\0{block}\0oliver");
+            let (st, v) = s.dispatch(SVC_CREATE_PROCESS, payload.as_bytes());
+            assert_eq!(st, STATUS_INVALID_PARAMETER, "block {block:?}");
+            assert!(v.is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !root.join("env-marker.txt").exists(),
+            "refused RT_SHOW still spawned"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Own-code Shell Link fixture builder (no Microsoft
+    /// binary): header + optional IDList + LinkInfo (ANSI and
+    /// Unicode base/suffix) + StringData + ExtraData tail.
+    struct LnkFixture {
+        flags: u32,
+        show: u32,
+        idlist: Option<Vec<u8>>,
+        base: Option<String>,
+        suffix: Option<String>,
+        unicode_linkinfo: bool,
+        name: Option<String>,
+        relative: Option<String>,
+        working_dir: Option<String>,
+        arguments: Option<String>,
+        icon: Option<String>,
+    }
+    impl Default for LnkFixture {
+        fn default() -> Self {
+            LnkFixture {
+                // HasLinkInfo | HasWorkingDir | HasArguments | IsUnicode
+                flags: 0x2 | 0x10 | 0x20 | 0x80,
+                show: 1,
+                idlist: None,
+                base: Some("C:\\Windows\\System32\\rt-hello.exe".into()),
+                suffix: Some(String::new()),
+                unicode_linkinfo: true,
+                name: None,
+                relative: None,
+                working_dir: Some("C:\\Users\\Public".into()),
+                arguments: Some("/open \"hello world\"".into()),
+                icon: None,
+            }
+        }
+    }
+    fn lnk_fixture(f: &LnkFixture) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x4cu32.to_le_bytes());
+        out.extend_from_slice(&LNK_CLSID);
+        out.extend_from_slice(&f.flags.to_le_bytes());
+        out.extend_from_slice(&[0u8; 28]); // attrs + 3 FILETIMEs
+        out.extend_from_slice(&0u32.to_le_bytes()); // FileSize
+        out.extend_from_slice(&0i32.to_le_bytes()); // IconIndex
+        out.extend_from_slice(&f.show.to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]); // HotKey + reserved
+        assert_eq!(out.len(), 76);
+        if f.flags & 0x1 != 0 {
+            let id = f.idlist.clone().unwrap_or_default();
+            out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+            out.extend_from_slice(&id);
+        }
+        if f.flags & 0x2 != 0 {
+            let header_size: u32 = if f.unicode_linkinfo { 0x24 } else { 0x1c };
+            let base = f.base.clone().unwrap_or_default();
+            let suffix = f.suffix.clone().unwrap_or_default();
+            let mut info = vec![0u8; header_size as usize];
+            let put = |info: &mut Vec<u8>, bytes: &[u8]| -> u32 {
+                let off = info.len() as u32;
+                info.extend_from_slice(bytes);
+                info.push(0);
+                off
+            };
+            let base_off = put(&mut info, base.as_bytes());
+            let suffix_off = put(&mut info, suffix.as_bytes());
+            let (base_u_off, suffix_u_off) = if f.unicode_linkinfo {
+                let b: Vec<u8> = base.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                let bo = info.len() as u32;
+                info.extend_from_slice(&b);
+                info.extend_from_slice(&[0, 0]);
+                let sf: Vec<u8> = suffix
+                    .encode_utf16()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                let so = info.len() as u32;
+                info.extend_from_slice(&sf);
+                info.extend_from_slice(&[0, 0]);
+                (bo, so)
+            } else {
+                (0, 0)
+            };
+            let size = info.len() as u32;
+            info[0..4].copy_from_slice(&size.to_le_bytes());
+            info[4..8].copy_from_slice(&header_size.to_le_bytes());
+            let info_flags: u32 = if f.base.is_some() { 0x1 } else { 0x2 };
+            info[8..12].copy_from_slice(&info_flags.to_le_bytes());
+            info[16..20].copy_from_slice(&base_off.to_le_bytes());
+            info[24..28].copy_from_slice(&suffix_off.to_le_bytes());
+            if f.unicode_linkinfo {
+                info[28..32].copy_from_slice(&base_u_off.to_le_bytes());
+                info[32..36].copy_from_slice(&suffix_u_off.to_le_bytes());
+            }
+            out.extend_from_slice(&info);
+        }
+        let unicode = f.flags & 0x80 != 0;
+        for (bit, field) in [
+            (0x4, &f.name),
+            (0x8, &f.relative),
+            (0x10, &f.working_dir),
+            (0x20, &f.arguments),
+            (0x40, &f.icon),
+        ] {
+            if f.flags & bit == 0 {
+                continue;
+            }
+            let s = field.clone().unwrap_or_default();
+            if unicode {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+                out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+            } else {
+                out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // ExtraData terminal
+        out
+    }
+
+    #[test]
+    fn shell_link_parse_exact() {
+        // Unicode StringData + Unicode LinkInfo, minimized.
+        let link = parse_shell_link(&lnk_fixture(&LnkFixture {
+            show: 7,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(link.target, "C:\\Windows\\System32\\rt-hello.exe");
+        assert_eq!(link.show, "minimized");
+        assert_eq!(link.working_dir.as_deref(), Some("C:\\Users\\Public"));
+        assert_eq!(link.arguments.as_deref(), Some("/open \"hello world\""));
+        // IDList skipped, name/relative/icon in spec order,
+        // maximized, base dir + suffix joined with separator.
+        let link = parse_shell_link(&lnk_fixture(&LnkFixture {
+            flags: 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80,
+            show: 3,
+            idlist: Some(vec![0x14, 0x00, 0x1f, 0x50]),
+            base: Some("C:\\Program Files\\App".into()),
+            suffix: Some("app.exe".into()),
+            name: Some("My App".into()),
+            relative: Some("..\\App\\app.exe".into()),
+            icon: Some("C:\\Program Files\\App\\app.exe".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(link.target, "C:\\Program Files\\App\\app.exe");
+        assert_eq!(link.show, "maximized");
+        assert_eq!(link.name.as_deref(), Some("My App"));
+        assert_eq!(link.relative_path.as_deref(), Some("..\\App\\app.exe"));
+        assert_eq!(
+            link.icon_location.as_deref(),
+            Some("C:\\Program Files\\App\\app.exe")
+        );
+        // ANSI form (no IsUnicode, 0x1C LinkInfo header).
+        let link = parse_shell_link(&lnk_fixture(&LnkFixture {
+            flags: 0x2 | 0x10 | 0x20,
+            unicode_linkinfo: false,
+            base: Some("C:\\Windows\\System32\\".into()),
+            suffix: Some("\\rt-hello.exe".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(link.target, "C:\\Windows\\System32\\rt-hello.exe");
+        assert_eq!(link.show, "normal");
+    }
+
+    #[test]
+    fn shell_link_parse_refused() {
+        let good = lnk_fixture(&LnkFixture::default());
+        assert_eq!(parse_shell_link(&good[..40]), Err("too-small"));
+        let mut bad = good.clone();
+        bad[4] = 0xff;
+        assert_eq!(parse_shell_link(&bad), Err("bad-clsid"));
+        let mut bad = good.clone();
+        bad[0] = 0x50;
+        assert_eq!(parse_shell_link(&bad), Err("bad-header-size"));
+        // ShowCommand outside 1/3/7 refuses (stricter than
+        // MS-SHLLINK normalize-to-normal, fail closed).
+        for show in [0u32, 2, 5, 0xffff] {
+            assert_eq!(
+                parse_shell_link(&lnk_fixture(&LnkFixture {
+                    show,
+                    ..Default::default()
+                })),
+                Err("bad-show-command"),
+                "show {show}"
+            );
+        }
+        // Relative-path only, no LinkInfo target.
+        assert_eq!(
+            parse_shell_link(&lnk_fixture(&LnkFixture {
+                flags: 0x8 | 0x80,
+                base: None,
+                relative: Some("..\\rt-hello.exe".into()),
+                working_dir: None,
+                arguments: None,
+                ..Default::default()
+            })),
+            Err("relative-target-only")
+        );
+        // Network-only LinkInfo (no local base path flag).
+        assert_eq!(
+            parse_shell_link(&lnk_fixture(&LnkFixture {
+                base: None,
+                ..Default::default()
+            })),
+            Err("no-target")
+        );
+        // Truncated StringData / LinkInfo / IDList.
+        assert_eq!(
+            parse_shell_link(&good[..good.len() - 8]),
+            Err("truncated-stringdata")
+        );
+        assert_eq!(parse_shell_link(&good[..90]), Err("truncated-linkinfo"));
+        assert_eq!(
+            parse_shell_link(&lnk_fixture(&LnkFixture {
+                flags: 0x1 | 0x2 | 0x80,
+                idlist: Some(vec![0u8; 300]),
+                working_dir: None,
+                arguments: None,
+                ..Default::default()
+            })[..100]),
+            Err("truncated-idlist")
+        );
+        // Control char in working dir; oversize string count.
+        assert_eq!(
+            parse_shell_link(&lnk_fixture(&LnkFixture {
+                working_dir: Some("C:\\Bad\u{1}Dir".into()),
+                ..Default::default()
+            })),
+            Err("control-char")
+        );
+        assert_eq!(
+            parse_shell_link(&lnk_fixture(&LnkFixture {
+                arguments: Some("x".repeat(4097)),
+                ..Default::default()
+            })),
+            Err("string-too-long")
+        );
     }
 
     fn utf16_bytes(s: &str) -> Vec<u8> {

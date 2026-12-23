@@ -46,3 +46,25 @@
 #SETTINGS=rt-settings.exe /open "C:\Program Files\settings.ini"
 #SETTINGS.cwd="C:\Users\Public\My Docs"
 #RUN=rt-run.exe
+# Shortcut form: LABEL="C:\Users\Public\Start Menu\Programs\My App.lnk"
+#   First token names a real Windows Shell Link (.lnk) inside
+#   the seat create root ($RT_LX_CREATE_ROOT must be recorded
+#   for menu-launch, same root the seat launches from; no
+#   root, missing file, symlink, or .. escape refuses
+#   status=lnk-refused). Target, arguments, "Start in", and
+#   "Run:" window state are read from the shortcut itself
+#   (MS-SHLLINK via lx-direct lnk-parse). Target must be an
+#   absolute guest .exe path; the launch-plan is recorded for
+#   the target basename and the seat allowlist/root still
+#   decide. Precedence: conf args after the .lnk token
+#   replace the shortcut arguments, a LABEL.cwd directive
+#   replaces the shortcut working directory; absent either,
+#   the shortcut value applies (args split with the same
+#   quoting rules above, CLI args append after). "Run:" is
+#   forwarded as RT_SHOW=normal|minimized|maximized in the
+#   seat child env for the guest agent to apply. Bad CLSID,
+#   truncated/oversize/control-char strings, relative/UNC/
+#   network/IDList-only targets, and ShowCommand outside
+#   1/3/7 refuse whole (status=lnk-refused, nothing spawned).
+#   LOG OFF / SHUT DOWN mapped to a shortcut never spawn.
+#SETTINGS="C:\Users\Public\Start Menu\Programs\Settings.lnk"
