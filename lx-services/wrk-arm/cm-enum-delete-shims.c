@@ -154,6 +154,8 @@ BOOLEAN CmpFreeKeyBody(PHHIVE hive, HCELL_INDEX cell) {
     return TRUE;
 }
 
+#ifndef RT_CM_SECURITY_REAL
+/* Security lane links real cmsecache.o/cmse.o versions. */
 VOID CmpRemoveFromSecurityCache(PCMHIVE cmhive,
                                 HCELL_INDEX security_cell) {
     ULONG i;
@@ -211,6 +213,8 @@ VOID CmpFreeSecurityDescriptor(PHHIVE hive, HCELL_INDEX cell) {
     HvReleaseCell(hive, cell);
     HvReleaseCell(hive, security_cell);
 }
+
+#endif /* RT_CM_SECURITY_REAL */
 
 static BOOLEAN rt_body_ok(PVOID object) {
     PCM_KEY_BODY body = (PCM_KEY_BODY)object;
@@ -311,7 +315,9 @@ LOUD(KeSetEvent)
 #endif
 LOUD(MmSecureVirtualMemory)
 LOUD(MmUnsecureVirtualMemory)
+#ifndef RT_CM_SECURITY_REAL
 LOUD(ObAssignObjectSecurityDescriptor)
+#endif
 LOUD(ObOpenObjectByName)
 LOUD(ObReferenceObjectByHandle)
 #ifndef RT_CM_NOTIFY_REAL
@@ -319,22 +325,36 @@ LOUD(ObReferenceObjectSafe)
 #endif
 LOUD(PsGetProcessImageFileName)
 LOUD(PsLookupProcessByProcessId)
+#ifndef RT_CM_SECURITY_REAL
 LOUD(SeAccessCheck)
+#endif
 #ifndef RT_CM_NOTIFY_REAL
 LOUD(SeCaptureSubjectContext)
 #endif
 LOUD(SeCreateClientSecurity)
+#ifndef RT_CM_SECURITY_REAL
 LOUD(SeLockSubjectContext)
+#endif
+#ifndef RT_CM_SECURITY_REAL
 LOUD(SeQuerySecurityDescriptorInfo)
+#endif
 #ifndef RT_CM_NOTIFY_REAL
 LOUD(SeReleaseSubjectContext)
 #endif
+#ifndef RT_CM_SECURITY_REAL
 LOUD(SeSetSecurityDescriptorInfo)
+#endif
 LOUD(SeTokenType)
+#ifndef RT_CM_SECURITY_REAL
 LOUD(SeUnlockSubjectContext)
+#endif
+#ifndef RT_CM_SECURITY_REAL
 LOUD(SeValidSecurityDescriptor)
+#endif
 
+#ifndef RT_CM_SECURITY_REAL
 LOUD(CmpBuildSecurityCellMappingArray)
+#endif
 #ifndef RT_CM_RENAME_REAL
 /* Rename lane defines RT_CM_RENAME_REAL and links the own
  * helpers in cm-rename-shims.c (real CmRenameKey reaches
@@ -349,26 +369,46 @@ LOUD(CmpRemoveKeyHash)
 LOUD(CmpSearchForOpenSubKeys)
 #endif
 LOUD(CmpCleanUpKCBCacheTable)
+#ifndef RT_CM_SECURITY_REAL
 LOUD(CmpDestroySecurityCache)
+#endif
 LOUD(CmpRebuildKcbCache)
 LOUD(CmpSearchKeyControlBlockTree)
 
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlAddAccessAllowedAce = (PVOID)rt_loud;
+#endif
 #ifndef RT_CM_VALUE_REAL
 /* Value lane supplies a real RtlCompareMemory (identical
  * re-set reaches it via CmpCompareNewValueDataAgainstKCBCache). */
 PVOID __imp_RtlCompareMemory = (PVOID)rt_loud;
 #endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlCreateAcl = (PVOID)rt_loud;
+#endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlCreateSecurityDescriptor = (PVOID)rt_loud;
+#endif
 PVOID __imp_RtlEqualUnicodeString = (PVOID)rt_loud;
 PVOID __imp_RtlFreeUnicodeString = (PVOID)rt_loud;
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlGetAce = (PVOID)rt_loud;
+#endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlInitializeSid = (PVOID)rt_loud;
+#endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlLengthRequiredSid = (PVOID)rt_loud;
+#endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlLengthSecurityDescriptor = (PVOID)rt_loud;
+#endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlSetDaclSecurityDescriptor = (PVOID)rt_loud;
+#endif
+#ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlSubAuthoritySid = (PVOID)rt_loud;
+#endif
 PVOID __imp_ZwClose = (PVOID)rt_loud;
 
 /* Zeroed data referenced by unreached TU-mates. */

@@ -119,6 +119,8 @@ static ULONG rt_sd_length(PSECURITY_DESCRIPTOR sd) {
     return len;
 }
 
+#ifndef RT_CM_SECURITY_REAL
+/* Security lane links real cmse.o CmpCheckCreateAccess. */
 BOOLEAN CmpCheckCreateAccess(PUNICODE_STRING name,
                              PSECURITY_DESCRIPTOR desc,
                              PACCESS_STATE access,
@@ -136,6 +138,8 @@ BOOLEAN CmpCheckCreateAccess(PUNICODE_STRING name,
     *status = STATUS_ACCESS_DENIED;
     return FALSE;
 }
+
+#endif /* RT_CM_SECURITY_REAL */
 
 NTSTATUS SeAssignSecurity(PSECURITY_DESCRIPTOR parent,
                           PSECURITY_DESCRIPTOR explicit_desc,
@@ -160,6 +164,8 @@ NTSTATUS SeDeassignSecurity(PSECURITY_DESCRIPTOR *desc) {
     return STATUS_SUCCESS;
 }
 
+#ifndef RT_CM_SECURITY_REAL
+/* Security lane links real cmse.o wrapper. */
 NTSTATUS CmpAssignSecurityDescriptorWrapper(
     PVOID object, PSECURITY_DESCRIPTOR desc) {
     PCM_KEY_BODY body = (PCM_KEY_BODY)object;
@@ -208,6 +214,8 @@ NTSTATUS CmpAssignSecurityDescriptorWrapper(
     kcb->CachedSecurity = cache;
     return STATUS_SUCCESS;
 }
+
+#endif /* RT_CM_SECURITY_REAL */
 
 #ifndef RT_CM_NOTIFY_REAL
 /* Notify lane defines RT_CM_NOTIFY_REAL and links the real

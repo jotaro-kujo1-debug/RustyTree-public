@@ -168,7 +168,9 @@ static VOID rt_destroy_kcb(PCM_KEY_CONTROL_BLOCK kcb) {
     CmpRemoveKeyControlBlock(kcb);
     CmpCleanUpSubKeyInfo(kcb);
     CmpCleanUpKcbValueCache(kcb);
+#ifndef RT_CM_SECURITY_REAL
     rt_free(kcb->CachedSecurity);
+#endif
     rt_free(kcb->NameBlock);
     rt_free(kcb);
     if (parent) CmpDereferenceKeyControlBlockWithLock(parent, FALSE);
@@ -238,6 +240,30 @@ static BOOLEAN rt_name_equal(PCM_KEY_CONTROL_BLOCK kcb,
     return TRUE;
 }
 
+#ifdef RT_CM_SECURITY_REAL
+/* Security lane: CachedSecurity is owned by the real hive
+ * security cache (cmsecache.o); link the KCB to the cache
+ * entry for the node's security cell, adding it to the
+ * cache first if the load-time rebuild did not cover it. */
+static VOID rt_fill_cached_security(PCM_KEY_CONTROL_BLOCK kcb,
+                                    PCM_KEY_NODE node) {
+    ULONG index;
+    PCMHIVE cmhive;
+    if (!kcb || !node || kcb->CachedSecurity) return;
+    if (node->Security == HCELL_NIL) return;
+    cmhive = (PCMHIVE)kcb->KeyHive;
+    if (!CmpFindSecurityCellCacheIndex(cmhive, node->Security,
+                                       &index)) {
+        if (!NT_SUCCESS(CmpAddSecurityCellToCache(
+                cmhive, node->Security, FALSE, NULL)))
+            return;
+        if (!CmpFindSecurityCellCacheIndex(cmhive, node->Security,
+                                           &index))
+            return;
+    }
+    kcb->CachedSecurity = cmhive->SecurityCache[index].CachedSecurity;
+}
+#else
 static VOID rt_fill_cached_security(PCM_KEY_CONTROL_BLOCK kcb,
                                     PCM_KEY_NODE node) {
     PCM_KEY_SECURITY ks;
@@ -258,6 +284,8 @@ static VOID rt_fill_cached_security(PCM_KEY_CONTROL_BLOCK kcb,
     kcb->CachedSecurity = cache;
     HvReleaseCell(kcb->KeyHive, node->Security);
 }
+
+#endif /* RT_CM_SECURITY_REAL */
 
 PCM_KEY_CONTROL_BLOCK CmpCreateKeyControlBlock(
     PHHIVE hive, HCELL_INDEX cell, PCM_KEY_NODE node,

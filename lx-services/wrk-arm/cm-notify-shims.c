@@ -142,6 +142,12 @@ VOID SeReleaseSubjectContext(PSECURITY_SUBJECT_CONTEXT ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
+BOOLEAN rt_cm_is_kernel_subject(PSECURITY_SUBJECT_CONTEXT ctx) {
+    return ctx && ctx->ClientToken == RT_KERNEL_SUBJECT;
+}
+
+#ifndef RT_CM_SECURITY_REAL
+/* Security lane links real cmse.o CmpCheckNotifyAccess. */
 BOOLEAN CmpCheckNotifyAccess(PCM_NOTIFY_BLOCK notify_block,
                              PHHIVE hive, PCM_KEY_NODE node) {
     PCM_KEY_SECURITY security;
@@ -157,6 +163,8 @@ BOOLEAN CmpCheckNotifyAccess(PCM_NOTIFY_BLOCK notify_block,
     return notify_block->SubjectContext.ClientToken ==
            RT_KERNEL_SUBJECT;
 }
+
+#endif /* RT_CM_SECURITY_REAL */
 
 /* ---- post blocks (own glue, cmp.h shape) ---- */
 PCM_POST_BLOCK CmpAllocatePostBlock(POST_BLOCK_TYPE type,

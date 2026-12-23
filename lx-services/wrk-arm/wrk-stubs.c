@@ -35,7 +35,10 @@ STUB0(CmpDereferenceHiveViewWithLock) STUB0(CmpDestroyHiveViewList)
 STUB0(CmpDoFileSetSize) STUB0(CmpFileWriteThroughCache)
 STUB0(CmpFreeCmView) STUB0(CmpLogError) STUB0(CmpMapCmView)
 STUB0(CmpMapThisBin) STUB0(CmpPinCmView) STUB0(CmpPrefetchHiveFile)
-STUB0(CmpRebuildSecurityCache) STUB0(CmpReferenceHiveView)
+#ifndef RT_CM_SECURITY_REAL
+STUB0(CmpRebuildSecurityCache)
+#endif
+STUB0(CmpReferenceHiveView)
 STUB0(CmpReleaseGlobalQuota) STUB0(CmpTouchView) STUB0(CmpUnPinCmView)
 STUB0(CmpUnmapCmView) STUB0(CmpUnmapCmViewSurroundingOffset)
 STUB0(CmpUpdateSystemHiveHysteresis)

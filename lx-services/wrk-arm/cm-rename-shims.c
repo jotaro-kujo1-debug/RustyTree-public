@@ -66,6 +66,8 @@ VOID CmpDereferenceNameControlBlockWithLock(
 
 /* ---- access checks (own glue, cmse.c shape) ---- */
 
+#ifndef RT_CM_SECURITY_REAL
+/* Security lane links real cmse.o access checks. */
 NTSTATUS CmpCheckKeyAccess(PHHIVE hive, HCELL_INDEX node_cell,
                            KPROCESSOR_MODE previous_mode,
                            ACCESS_MASK desired_access) {
@@ -154,6 +156,8 @@ NTSTATUS CmpDoAccessCheckOnSubtree(PHHIVE hive, HCELL_INDEX cell,
     ExFreePoolWithTag(stack, 'kcTR');
     return status;
 }
+
+#endif /* RT_CM_SECURITY_REAL */
 
 /* ---- name control block (own glue, membrane layout) ---- */
 
