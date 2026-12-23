@@ -64,3 +64,18 @@ not full semantics for every symbol.
 Test: `python3 test_abi_answerers.py` PASS=32.
 Limits: membrane answerer records/subset translation, no closed
 binary executed, no driver ready, not fully built.
+
+## Real entry execution (entry_exec.py)
+
+Own ELF loader maps PT_LOAD into sparse guest memory, parses
+PT_DYNAMIC symtab/strtab/relocations/PLTGOT, applies relocations
+exact (MIPS REL32/32 + GOT global entries to answerer stubs;
+SPARC RELATIVE/GLOB_DAT/JMP_SLOT/32, PLT slot to stub), then
+executes real entry words through the MIPS/SPARC translator.
+Guest GOT/PLT call stops at the stub, ABI answerer answers,
+guest resumes. Record-only symbols deepened to stateful bodies:
+heap, streams, stat/dir, atoms/events/callbacks/timers/GC/draw,
+GL/audio/media/terminal/help/RPC/socket buffers, dl handles.
+Test: `python3 test_entry_exec.py` PASS=14 (own synthetic ELFs).
+Limits: subset translation, stub args are guest registers not
+marshalled strings yet, no driver ready, not fully built.

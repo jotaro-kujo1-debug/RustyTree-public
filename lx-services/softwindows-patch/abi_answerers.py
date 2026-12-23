@@ -169,6 +169,40 @@ def _family(lib):
             return fam
     return None
 
+class SparseMem:
+    """Sparse guest memory: page dict, reads of unmapped pages are
+    zero (loader-mapped image + stack only; writes allocate)."""
+    def __init__(self, size=0x100000000):
+        self.size = size
+        self.pages = {}
+    def __len__(self):
+        return self.size
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop = key.start or 0, key.stop or 0
+            out = bytearray(max(0, stop - start))
+            for i in range(len(out)):
+                page = self.pages.get((start + i) >> 12)
+                if page is not None:
+                    out[i] = page[(start + i) & 0xFFF]
+            return bytes(out)
+        page = self.pages.get(key >> 12)
+        return page[key & 0xFFF] if page is not None else 0
+    def __setitem__(self, key, value):
+        if isinstance(key, slice):
+            start = key.start or 0
+            for i, b in enumerate(value):
+                addr = start + i
+                page = self.pages.setdefault(addr >> 12, bytearray(4096))
+                page[addr & 0xFFF] = b
+        else:
+            page = self.pages.setdefault(key >> 12, bytearray(4096))
+            page[key & 0xFFF] = value & 0xFF
+    def write32(self, addr, val, endian="big"):
+        self[addr:addr+4] = (val & 0xFFFFFFFF).to_bytes(4, endian)
+    def read32(self, addr, endian="big"):
+        return int.from_bytes(self[addr:addr+4], endian)
+
 class AbiAnswerer:
     """One foreign ABI answered host-side. Session state is real:
     virtual files, env, window records, present count."""
@@ -184,6 +218,38 @@ class AbiAnswerer:
         self.presents = 0
         self.calls = 0
         self.refused = 0
+        # Stateful bodies for formerly record-only symbols.
+        self.heap = {}           # addr -> bytearray
+        self.next_heap = 0x20000000
+        self.streams = {}        # id -> [path, pos]
+        self.next_stream = 1
+        self.dirs = {"/opt", "/"}
+        self.cwd = "/opt"
+        self.dir_iters = {}
+        self.atoms = {}
+        self.next_atom = 100
+        self.events = []
+        self.callbacks = {}
+        self.timers = {}
+        self.gcs = {}
+        self.next_gc = 1
+        self.draws = 0
+        self.colors = {}
+        self.next_color = 1
+        self.audio_ports = {}
+        self.audio_frames = 0
+        self.sock_bufs = {}
+        self.dl_handles = {}
+        self.next_dl = 1
+        self.errno_val = 0
+        self.signal_handlers = {}
+        self.atexit_handlers = []
+        self.screen = []
+        self.rpc_clients = {}
+        self.media = {}
+        self.gl_state = {"clear": 0, "enabled": set(), "viewport": None}
+        self.help_msgs = []
+        self.kvm_records = {}
 
     def _refuse(self, reason, lib=None, symbol=None):
         self.refused += 1
@@ -199,7 +265,11 @@ class AbiAnswerer:
         handler = getattr(self, "_fam_" + fam.replace("-", "_"), None)
         if handler is None:
             return self._refuse("no-answerer-body", lib, symbol)
-        result = handler(symbol, args)
+        try:
+            result = handler(symbol, args)
+        except (TypeError, IndexError, ValueError, KeyError,
+                AttributeError, ZeroDivisionError):
+            return self._refuse("handler-args", lib, symbol)
         if result is None and _symbol_family(symbol) is not None:
             result = {"record": symbol, "family": _symbol_family(symbol),
                       "owner": "rt-abi-answerer"}
@@ -224,8 +294,96 @@ class AbiAnswerer:
     def _fam_posix_core(self, sym, args):
         if sym == "getenv":
             return self.env.get(args[0])
-        if sym == "setenv":
-            self.env[args[0]] = args[1]; return 0
+        if sym in ("setenv", "putenv"):
+            if sym == "putenv":
+                k, _, v = str(args[0]).partition("=")
+                self.env[k] = v
+            else:
+                self.env[args[0]] = args[1]
+            return 0
+        if sym == "unsetenv":
+            self.env.pop(args[0], None); return 0
+        if sym == "errno":
+            return self.errno_val
+        if sym in ("oserror", "__oserror"):
+            return self.errno_val
+        if sym == "setoserror":
+            self.errno_val = int(args[0]); return self.errno_val
+        if sym == "atexit":
+            self.atexit_handlers.append(args[0])
+            return len(self.atexit_handlers)
+        if sym in ("signal", "BSDsignal"):
+            old = self.signal_handlers.get(args[0], 0)
+            self.signal_handlers[args[0]] = args[1] if len(args) > 1 else 0
+            return old
+        if sym == "sigaction":
+            old = self.signal_handlers.get(args[0], 0)
+            if len(args) > 1 and args[1] is not None:
+                self.signal_handlers[args[0]] = args[1]
+            return old
+        if sym == "kill":
+            return 0 if args[0] in (4242, 0) else -3  # ESRCH honest
+        if sym == "getcwd":
+            return self.cwd
+        if sym == "chdir":
+            if args[0] in self.dirs or args[0] == "/opt":
+                self.cwd = args[0]; return 0
+            self.errno_val = 2; return -2
+        if sym == "mkdir":
+            self.dirs.add(args[0]); return 0
+        if sym == "rmdir":
+            if args[0] in self.dirs:
+                self.dirs.discard(args[0]); return 0
+            return -2
+        if sym == "unlink" or sym == "remove":
+            if args[0] in self.files:
+                del self.files[args[0]]; return 0
+            return -2
+        if sym == "rename":
+            if args[0] in self.files:
+                self.files[args[1]] = self.files.pop(args[0]); return 0
+            if args[0] in self.dirs:
+                self.dirs.discard(args[0]); self.dirs.add(args[1]); return 0
+            return -2
+        if sym == "access":
+            return 0 if args[0] in self.files or args[0] in self.dirs else -2
+        if sym in ("stat", "lstat"):
+            path = args[0]
+            if path in self.files:
+                return {"path": path, "size": len(self.files[path]),
+                        "mode": 0o100644, "owner": "rt-abi-answerer"}
+            if path in self.dirs:
+                return {"path": path, "size": 0, "mode": 0o40755,
+                        "owner": "rt-abi-answerer"}
+            self.errno_val = 2; return -2
+        if sym == "fstat":
+            fd = args[0]
+            if fd in self.fds:
+                path = self.fds[fd][0]
+                return {"path": path, "size": len(self.files.get(path, b"")),
+                        "mode": 0o100644, "owner": "rt-abi-answerer"}
+            return -9
+        if sym == "lseek":
+            fd, off = args[0], args[1]
+            whence = args[2] if len(args) > 2 else 0
+            if fd not in self.fds: return -9
+            path, pos = self.fds[fd]
+            base = (0, pos, len(self.files[path]))[whence]
+            self.fds[fd][1] = max(0, base + off)
+            return self.fds[fd][1]
+        if sym in ("dup", "dup2"):
+            if args[0] not in self.fds: return -9
+            fd = args[1] if sym == "dup2" and len(args) > 1 else self.next_fd
+            self.next_fd = max(self.next_fd, fd + 1)
+            self.fds[fd] = list(self.fds[args[0]])
+            return fd
+        if sym == "pipe":
+            rfd, wfd = self.next_fd, self.next_fd + 1
+            self.next_fd += 2
+            self.files["pipe:%d" % rfd] = b""
+            self.fds[rfd] = ["pipe:%d" % rfd, 0]
+            self.fds[wfd] = ["pipe:%d" % rfd, 0]
+            return (rfd, wfd)
         if sym == "open":
             path = args[0]
             if path not in self.files:
@@ -258,14 +416,45 @@ class AbiAnswerer:
             return 0 if self.fds.pop(args[0], None) is not None else -9
         if sym == "getpid":
             return 4242
-        if sym in ("malloc", "calloc"):
-            return 0x10000000 + self.calls * 16
-        if sym == "free":
-            return 0
+        if sym in ("malloc", "calloc", "mdAlloc"):
+            size = args[0] * args[1] if sym == "calloc" and len(args) > 1 \
+                else (args[0] if args else 0)
+            addr = self.next_heap
+            self.next_heap += max(16, (int(size) + 15) & ~15)
+            self.heap[addr] = bytearray(int(size))
+            return addr
+        if sym == "realloc":
+            old, size = args[0], int(args[1])
+            data = bytes(self.heap.pop(old, b""))
+            addr = self.next_heap
+            self.next_heap += max(16, (size + 15) & ~15)
+            buf = bytearray(size)
+            buf[:min(len(data), size)] = data[:size]
+            self.heap[addr] = buf
+            return addr
+        if sym in ("free", "mdFree"):
+            return 0 if self.heap.pop(args[0], None) is not None else -1
+        if sym == "strdup":
+            addr = self.next_heap
+            data = str(args[0]).encode() + b"\0"
+            self.next_heap += max(16, (len(data) + 15) & ~15)
+            self.heap[addr] = bytearray(data)
+            return addr
         if sym == "strlen":
             return len(args[0])
-        if sym in ("strcpy", "strdup", "strcat"):
+        if sym in ("strcpy", "strcat"):
             return "".join(str(a) for a in args)
+        if sym in ("strncpy", "strncat"):
+            return str(args[0])[:args[2]] if len(args) > 2 else str(args[0])
+        if sym in ("strchr", "index"):
+            i = str(args[0]).find(str(args[1]))
+            return i if i >= 0 else -1
+        if sym in ("strrchr", "rindex"):
+            return str(args[0]).rfind(str(args[1]))
+        if sym == "strstr":
+            return str(args[0]).find(str(args[1]))
+        if sym == "strtok":
+            return str(args[0]).split(str(args[1]))[0] if args[0] else None
         if sym in ("strcmp", "strncmp", "strcasecmp"):
             a, b = str(args[0]), str(args[1])
             return (a > b) - (a < b)
@@ -286,25 +475,109 @@ class AbiAnswerer:
         if sym in ("getuid", "getgid", "geteuid", "getegid"):
             return 1000
         if sym in ("opendir", "BSDopendir"):
-            return {"dir": args[0], "entries": sorted(self.files)}
+            if args[0] not in self.dirs and args[0] != "/opt":
+                return -2
+            entries = sorted(p for p in self.files
+                             if p.rsplit("/", 1)[0] == args[0].rstrip("/"))
+            self.dir_iters[args[0]] = list(entries)
+            return {"dir": args[0], "entries": entries}
         if sym in ("readdir", "BSDreaddir"):
-            return None if not self.files else sorted(self.files)[0]
-        if sym in ("closedir", "BSDclosedir", "fflush", "fclose", "atexit",
-                   "signal", "sigaction", "sigemptyset", "sigaddset",
-                   "sigprocmask", "setlocale", "lseek", "access", "unlink",
-                   "mkdir", "rmdir", "chmod", "rename", "chdir", "isatty",
-                   "tcgetattr", "tcsetattr", "tcflow", "mprotect", "munmap",
-                   "waitpid", "sleep", "usleep", "alarm", "setjmp"):
+            key = args[0]["dir"] if isinstance(args[0], dict) else args[0]
+            it = self.dir_iters.get(key, [])
+            return it.pop(0) if it else None
+        if sym in ("closedir", "BSDclosedir"):
+            key = args[0]["dir"] if isinstance(args[0], dict) else args[0]
+            self.dir_iters.pop(key, None)
             return 0
-        if sym in ("fopen", "fdopen", "popen"):
-            return {"stream": args[0] if args else "rt-stream"}
-        if sym in ("sprintf", "snprintf", "printf", "fprintf"):
+        if sym in ("sigemptyset", "sigaddset", "sigfillset", "sigprocmask",
+                   "setlocale", "chmod", "isatty", "tcgetattr", "tcsetattr",
+                   "tcflow", "tcflush", "tcdrain", "mprotect", "munmap",
+                   "waitpid", "sleep", "usleep", "alarm", "setjmp", "fsync",
+                   "umask", "fcntl", "ioctl", "select", "poll"):
+            return 0
+        if sym in ("fopen", "fdopen", "popen", "freopen"):
+            path = args[0]
+            mode = str(args[1]) if len(args) > 1 else "r"
+            if path not in self.files:
+                if "w" in mode or "a" in mode:
+                    self.files[path] = b""
+                else:
+                    self.errno_val = 2; return -2
+            sid = self.next_stream; self.next_stream += 1
+            self.streams[sid] = [path, len(self.files[path]) if "a" in mode else 0]
+            return sid
+        if sym in ("fwrite", "fputs", "fputc"):
+            sid = args[-1] if sym == "fwrite" else args[1]
+            if sid not in self.streams: return -9
+            data = args[0] if isinstance(args[0], (bytes, bytearray)) \
+                else str(args[0]).encode()
+            if sym == "fwrite" and len(args) > 2:
+                data = bytes(data)[:args[1] * args[2]]
+            path, pos = self.streams[sid]
+            buf = bytearray(self.files[path])
+            end = pos + len(data)
+            if end > len(buf): buf.extend(b"\0" * (end - len(buf)))
+            buf[pos:end] = data
+            self.files[path] = bytes(buf)
+            self.streams[sid][1] = end
+            return len(data)
+        if sym in ("fread", "fgets", "fgetc", "getchar"):
+            sid = args[-1] if sym in ("fread", "fgets") else \
+                (args[0] if args else None)
+            if sid not in self.streams: return -9
+            path, pos = self.streams[sid]
+            count = args[1] * args[2] if sym == "fread" and len(args) > 2 \
+                else (args[1] if sym == "fgets" and len(args) > 1 else 1)
+            chunk = self.files[path][pos:pos + count]
+            self.streams[sid][1] = pos + len(chunk)
+            return chunk
+        if sym in ("fseek", "rewind"):
+            sid = args[0]
+            if sid not in self.streams: return -9
+            self.streams[sid][1] = 0 if sym == "rewind" else args[1]
+            return 0
+        if sym == "ftell":
+            return self.streams[args[0]][1] if args[0] in self.streams else -9
+        if sym in ("feof", "ferror"):
+            sid = args[0]
+            if sid not in self.streams: return 1
+            path, pos = self.streams[sid]
+            return 1 if pos >= len(self.files[path]) else 0
+        if sym == "fclose":
+            return 0 if self.streams.pop(args[0], None) is not None else -9
+        if sym == "fflush":
+            return 0
+        if sym in ("sprintf", "snprintf", "printf", "fprintf", "vprintf",
+                   "vfprintf", "vsprintf"):
             return len(str(args[-1])) if args else 0
-        if sym in ("getcwd", "gethostname", "strerror", "tempnam", "realpath"):
-            return "/opt" if sym == "getcwd" else "rt-host"
-        if sym in ("stat", "fstat", "lstat", "statvfs", "uname", "sysinfo",
-                   "getpwuid", "getpwnam", "localtime", "gmtime"):
-            return {"record": sym, "owner": "rt-abi-answerer"}
+        if sym in ("gethostname", "tempnam", "realpath", "ttyname"):
+            return args[0] if sym == "realpath" and args else "rt-host"
+        if sym == "strerror":
+            return {0: "Success", 2: "No such file or directory",
+                    9: "Bad file number"}.get(args[0], "rt-error-%s" % (args[0],))
+        if sym in ("statvfs", "fstatvfs"):
+            return {"bsize": 4096, "blocks": 262144, "bfree": 131072,
+                    "owner": "rt-abi-answerer"}
+        if sym == "uname":
+            return {"sysname": self.abi, "machine": "rt-guest",
+                    "release": "rt", "owner": "rt-abi-answerer"}
+        if sym in ("getpwuid", "getpwnam"):
+            return {"name": "rt-user", "uid": 1000, "home": "/opt"}
+        if sym in ("localtime", "gmtime", "ctime"):
+            return {"tm_year": 126, "tm_mon": 11, "tm_mday": 23,
+                    "owner": "rt-abi-answerer"}
+        if sym == "mktime":
+            return 1798060000
+        if sym == "sysconf":
+            return 4096
+        if sym in ("brk", "sbrk"):
+            return self.next_heap
+        if sym == "mmap":
+            addr = self.next_heap
+            size = int(args[1]) if len(args) > 1 else 4096
+            self.next_heap += max(4096, (size + 4095) & ~4095)
+            self.heap[addr] = bytearray(size)
+            return addr
         return None
 
     def _fam_math(self, sym, args):
@@ -316,35 +589,184 @@ class AbiAnswerer:
 
     def _fam_loader(self, sym, args):
         if sym in ("dlopen", "elf_begin"):
-            return {"handle": args[0], "answerer": self.abi}
+            hid = self.next_dl; self.next_dl += 1
+            self.dl_handles[hid] = {"path": args[0] if args else "",
+                                    "symbols": {}}
+            return hid
         if sym == "dlsym":
-            return {"symbol": args[1], "route": "abi-answerer"}
+            hid, name = args[0], args[1]
+            if hid not in self.dl_handles: return -9
+            self.dl_handles[hid]["symbols"][name] = \
+                0x60000000 + len(self.dl_handles[hid]["symbols"]) * 16
+            return self.dl_handles[hid]["symbols"][name]
         if sym == "dlclose":
-            return 0
+            return 0 if self.dl_handles.pop(args[0], None) is not None else -9
+        if sym == "dlerror":
+            return None if self.errno_val == 0 else "rt-dl-error"
+        if sym in ("elf_end", "elf_next", "elf_getdata", "elf_getshdr",
+                   "elf32_getehdr"):
+            return {"elf": sym, "owner": "rt-abi-answerer"}
         return None
 
     def _fam_x11_window(self, sym, args):
-        if sym in ("XOpenDisplay", "XtOpenDisplay"):
-            return {"display": args[0] or ":0", "owner": "kwin-qt-present"}
-        if sym in ("XCreateWindow", "XCreateSimpleWindow", "XtCreateManagedWidget"):
+        if sym in ("XOpenDisplay", "XtOpenDisplay", "XtCreateApplicationContext"):
+            return {"display": args[0] if args and args[0] else ":0",
+                    "owner": "kwin-qt-present"}
+        if sym in ("XCreateWindow", "XCreateSimpleWindow",
+                   "XtCreateManagedWidget", "XtVaCreateManagedWidget",
+                   "XtAppCreateShell", "XtVaCreatePopupShell",
+                   "XmCreateForm", "XmCreateFrame", "XmCreateLabel",
+                   "XmCreatePushButton", "XmCreateToggleButton",
+                   "XmCreateText", "XmCreateTextField", "XmCreateRowColumn",
+                   "XmCreateMenuBar", "XmCreateCascadeButton",
+                   "XmCreateSeparator", "XmCreateScale", "XmCreateScrollBar",
+                   "XmCreateBulletinBoard", "XmCreateFileSelectionDialog",
+                   "XmCreateMessageBox", "XmCreateInformationDialog",
+                   "XmCreateWarningDialog", "XmCreateErrorDialog",
+                   "XmCreateQuestionDialog"):
             wid = self.next_win; self.next_win += 1
-            self.windows[wid] = {"title": args[0] if args else "",
-                                 "mapped": False}
+            self.windows[wid] = {"title": str(args[0]) if args else "",
+                                 "mapped": False, "kind": sym,
+                                 "callbacks": {}, "values": {}}
             return wid
-        if sym in ("XMapWindow", "XtRealizeWidget"):
+        if sym in ("XMapWindow", "XMapRaised", "XtRealizeWidget",
+                   "XtManageChild"):
             win = self.windows.get(args[0])
             if win is None: return -1
             win["mapped"] = True
+            return 0
+        if sym in ("XUnmapWindow", "XtUnrealizeWidget", "XtUnmanageChild"):
+            win = self.windows.get(args[0])
+            if win is None: return -1
+            win["mapped"] = False
             return 0
         if sym == "XStoreName":
             win = self.windows.get(args[0])
             if win is None: return -1
             win["title"] = args[1]; return 0
-        if sym in ("XFlush", "XSync"):
+        if sym in ("XMoveWindow", "XResizeWindow", "XMoveResizeWindow",
+                   "XConfigureWindow", "XRaiseWindow", "XLowerWindow",
+                   "XSetWindowBackground", "XSetWindowBorder",
+                   "XChangeWindowAttributes", "XSelectInput",
+                   "XSetWMProperties", "XSetWMNormalHints", "XSetNormalHints",
+                   "XSetWMHints", "XSetWMProtocols", "XSetWMName",
+                   "XmAddProtocols", "XmAddProtocolCallback"):
+            win = self.windows.get(args[0]) if args else None
+            if win is not None:
+                win["values"][sym] = args[1:]
+            return 0
+        if sym in ("XtSetValues", "XtVaSetValues"):
+            win = self.windows.get(args[0])
+            if win is None: return -1
+            win["values"].update(args[1] if len(args) > 1 and
+                                  isinstance(args[1], dict) else {})
+            return 0
+        if sym in ("XtGetValues", "XtVaGetValues"):
+            win = self.windows.get(args[0])
+            return dict(win["values"]) if win else -1
+        if sym in ("XtAddCallback", "XtAddEventHandler"):
+            win = self.windows.get(args[0])
+            if win is None: return -1
+            win["callbacks"].setdefault(args[1], []).append(
+                args[2] if len(args) > 2 else None)
+            self.callbacks.setdefault(args[1], []).append(args[0])
+            return 0
+        if sym in ("XtRemoveCallback", "XtRemoveEventHandler"):
+            win = self.windows.get(args[0])
+            if win is not None:
+                win["callbacks"].pop(args[1], None)
+            return 0
+        if sym in ("XtAppAddTimeOut", "XtAppAddInput", "XtAppAddWorkProc"):
+            tid = len(self.timers) + 1
+            self.timers[tid] = {"kind": sym, "args": args}
+            return tid
+        if sym in ("XFlush", "XSync", "XmUpdateDisplay"):
             self.presents += 1
             return self.presents
-        if sym == "XDestroyWindow":
+        if sym == "XDestroyWindow" or sym == "XtDestroyWidget":
             return 0 if self.windows.pop(args[0], None) is not None else -1
+        if sym == "XInternAtom":
+            name = args[1] if len(args) > 1 else args[0]
+            if name not in self.atoms:
+                self.atoms[name] = self.next_atom; self.next_atom += 1
+            return self.atoms[name]
+        if sym == "XGetAtomName":
+            for name, atom in self.atoms.items():
+                if atom == args[-1]: return name
+            return -1
+        if sym in ("XNextEvent", "XPeekEvent", "XtAppNextEvent"):
+            return self.events.pop(0) if self.events and sym != "XPeekEvent" \
+                else (self.events[0] if self.events else {"type": 0})
+        if sym in ("XPending", "XEventsQueued", "XtAppPending"):
+            return len(self.events)
+        if sym in ("XSendEvent", "XPutBackEvent"):
+            self.events.append(args[-1] if args else {"type": 0})
+            return len(self.events)
+        if sym in ("XCheckMaskEvent", "XCheckTypedEvent", "XCheckWindowEvent",
+                   "XCheckIfEvent", "XMaskEvent", "XWindowEvent"):
+            return 1 if self.events else 0
+        if sym == "XCreateGC":
+            gid = self.next_gc; self.next_gc += 1
+            self.gcs[gid] = {"fg": 0, "bg": 0xFFFFFF}
+            return gid
+        if sym in ("XSetForeground", "XSetBackground", "XSetFunction",
+                   "XSetFillStyle", "XSetLineAttributes", "XSetFont",
+                   "XChangeGC", "XCopyGC", "XSetRegion"):
+            return 0
+        if sym == "XFreeGC":
+            return 0 if self.gcs.pop(args[-1], None) is not None else -1
+        if sym.startswith(("XDraw", "XFill", "XClear", "XCopy")):
+            self.draws += 1
+            return self.draws
+        if sym in ("XAllocColor", "XAllocNamedColor", "XParseColor",
+                   "XLookupColor"):
+            cid = self.next_color; self.next_color += 1
+            self.colors[cid] = args[-1] if args else 0
+            return cid
+        if sym in ("XFreeColors", "XStoreColor", "XStoreColors",
+                   "XQueryColors", "XAllocColorCells"):
+            return 0
+        if sym in ("XCreatePixmap", "XCreateImage", "XCreateColormap",
+                   "XCreateRegion", "XCreateFontCursor", "XCreatePixmapCursor",
+                   "XLoadQueryFont"):
+            cid = self.next_color; self.next_color += 1
+            self.colors[cid] = sym
+            return cid
+        if sym.startswith(("XFree", "XDestroy", "XInstall", "XDefine",
+                           "XUndefine", "XGrab", "XUngrab", "XSetInputFocus",
+                           "XWarpPointer", "XBell", "XAutoRepeat",
+                           "XConvertSelection", "XSetSelectionOwner",
+                           "XChangeProperty", "XDeleteProperty",
+                           "XSynchronize", "XSetErrorHandler",
+                           "XtAppSetErrorHandler", "XtSetErrorHandler",
+                           "XtWarning", "XtError", "XtAddConverter",
+                           "XtAppAddConverter", "XtSetTypeConverter",
+                           "XtAppSetTypeConverter", "XtGetApplicationResources",
+                           "XtGetSubresources", "XtGetSubvalues",
+                           "XtVaGetSubvalues", "XtAppMainLoop", "XtMainLoop",
+                           "XtAppProcessEvent", "XmProcessTraversal",
+                           "XmMenuPosition", "XmTrackingLocate",
+                           "XmIsMotifWMRunning")):
+            return 0
+        if sym in ("XGetWindowProperty", "XGetWindowAttributes",
+                   "XGetGeometry", "XQueryTree", "XTranslateCoordinates",
+                   "XQueryPointer", "XGetInputFocus", "XGetSelectionOwner",
+                   "XGetVisualInfo", "XMatchVisualInfo", "XVisualIDFromVisual",
+                   "XGetDefault", "XDisplayName", "XGetErrorText",
+                   "XListFonts", "XTextWidth", "XStringToKeysym",
+                   "XKeysymToString", "XKeycodeToKeysym", "XKeysymToKeycode",
+                   "XLookupString", "XRectInRegion", "XClipBox",
+                   "XtWindow", "XtParent", "XtDisplay", "XtScreen",
+                   "XmStringWidth", "XmTextGetString", "XmToggleButtonGetState",
+                   "XmToggleButtonSetState", "XmTextFieldSetString"):
+            return {"record": sym, "windows": len(self.windows),
+                    "owner": "rt-abi-answerer"}
+        if sym.startswith(("XmString", "XtMalloc", "XtCalloc", "XtRealloc",
+                           "XtFree", "XtNewString")):
+            return str(args[0]) if args else ""
+        if sym in ("XPutImage", "XGetImage"):
+            self.draws += 1
+            return self.draws
         return None
 
     def _fam_gl_present(self, sym, args):
@@ -353,52 +775,115 @@ class AbiAnswerer:
             return self.presents
         if sym == "glXCreateContext":
             return {"context": "rt-gl", "owner": "kwin-qt-present"}
-        if sym == "glClear":
+        if sym == "glXDestroyContext":
             return 0
+        if sym == "glXMakeCurrent":
+            self.gl_state["current"] = args[-1] if args else None
+            return 1
+        if sym == "glClear":
+            self.gl_state["clear"] += 1
+            return self.gl_state["clear"]
+        if sym == "glViewport":
+            self.gl_state["viewport"] = args
+            return 0
+        if sym in ("glEnable", "glDisable"):
+            (self.gl_state["enabled"].add if sym == "glEnable"
+             else self.gl_state["enabled"].discard)(args[0])
+            return len(self.gl_state["enabled"])
+        if sym.startswith(("glMatrix", "glLoad", "glBegin", "glEnd",
+                           "glVertex", "glColor")):
+            self.draws += 1
+            return self.draws
         return None
 
     def _fam_audio(self, sym, args):
         if sym in ("ALopenport", "alOpenPort"):
-            return {"port": "rt-audio", "owner": "pipewire"}
+            pid = len(self.audio_ports) + 1
+            self.audio_ports[pid] = {"frames": 0, "config": {}}
+            return pid
         if sym in ("ALwritesamps", "alWriteFrames"):
+            frames = args[1] if len(args) > 1 else 0
+            self.audio_frames += int(frames)
+            if args and args[0] in self.audio_ports:
+                self.audio_ports[args[0]]["frames"] += int(frames)
+            return frames
+        if sym in ("ALreadsamps", "alReadFrames"):
             return args[1] if len(args) > 1 else 0
         if sym in ("ALcloseport", "alClosePort"):
+            return 0 if self.audio_ports.pop(args[0], None) is not None else -1
+        if sym in ("ALnewconfig", "alNewConfig"):
+            return {"config": len(self.audio_ports)}
+        if sym.startswith(("ALset", "ALget", "alSet", "alGet", "ALfree",
+                           "alFree")):
             return 0
         return None
 
     def _fam_media(self, sym, args):
-        if sym in ("mvOpenFile", "dmBufferCreate"):
-            return {"media": args[0] if args else "rt-media"}
-        if sym in ("mvClose", "dmBufferDestroy"):
-            return 0
+        if sym in ("mvOpenFile", "dmBufferCreate", "dmParamsCreate"):
+            mid = len(self.media) + 1
+            self.media[mid] = {"kind": sym, "params": {}}
+            return mid
+        if sym in ("mvClose", "dmBufferDestroy", "dmParamsDestroy"):
+            return 0 if self.media.pop(args[0], None) is not None else -1
+        if sym in ("mvReadFrames", "mvWriteFrames"):
+            return args[1] if len(args) > 1 else 0
+        if sym in ("mvGetParams", "mvSetParams", "dmBufferMapData",
+                   "dmBufferGetSize"):
+            return {"media": args[0] if args else 0, "owner": "rt-abi-answerer"}
         return None
 
     def _fam_terminal(self, sym, args):
-        if sym == "initscr":
-            return {"term": "rt-term"}
-        if sym in ("refresh", "endwin"):
+        if sym in ("initscr", "setupterm", "newwin"):
+            return {"term": "rt-term", "screen": self.screen}
+        if sym in ("refresh", "endwin", "wrefresh", "reset_shell_mode"):
             self.presents += 1
             return self.presents
-        if sym == "addstr":
-            return len(args[0])
+        if sym in ("addstr", "mvaddstr", "printw", "mvprintw"):
+            text = str(args[-1])
+            self.screen.append(text)
+            return len(text)
+        if sym in ("clear", "erase"):
+            self.screen = []
+            return 0
+        if sym in ("move", "standout", "standend", "attron", "attroff",
+                   "delwin", "tparm"):
+            return 0
+        if sym == "getch":
+            return -1  # no input queued, honest ERR
         return None
 
     def _fam_help(self, sym, args):
-        if sym in ("SGIHelpInit", "SGIHelpMsg"):
-            return {"help": args[0] if args else "rt-help"}
+        if sym in ("SGIHelpInit", "SGIHelpMsg", "SGIHelpWin"):
+            self.help_msgs.append(args[0] if args else "")
+            return len(self.help_msgs)
         return None
 
     def _fam_rpc(self, sym, args):
-        if sym in ("clnt_create", "svc_register"):
-            return {"rpc": args[0] if args else "rt-rpc"}
+        if sym in ("clnt_create", "svc_register", "xdrmem_create"):
+            rid = len(self.rpc_clients) + 1
+            self.rpc_clients[rid] = {"kind": sym, "calls": 0}
+            return rid
+        if sym == "clnt_call":
+            if args and args[0] in self.rpc_clients:
+                self.rpc_clients[args[0]]["calls"] += 1
+                return self.rpc_clients[args[0]]["calls"]
+            return -1
+        if sym in ("clnt_destroy", "svc_run"):
+            return 0
+        if sym.startswith("xdr_"):
+            return 1
         return None
 
     def _fam_kernel_mem(self, sym, args):
         # Kernel memory truth stays host-side; guest gets records only.
         if sym == "kvm_open":
-            return {"kvm": "rt-kernel-mem", "writable": False}
+            kid = len(self.kvm_records) + 1
+            self.kvm_records[kid] = {"writable": False}
+            return kid
         if sym == "kvm_read":
             return b""
+        if sym in ("kvm_close", "kvm_write", "kvm_nlist", "kvm_getproc"):
+            return 0 if sym != "kvm_write" else -1  # never writable
         return None
 
     def _fam_socket(self, sym, args):
@@ -406,11 +891,43 @@ class AbiAnswerer:
             fd = self.next_fd; self.next_fd += 1
             self.fds[fd] = ["socket:%d" % fd, 0]
             self.files["socket:%d" % fd] = b""
+            self.sock_bufs[fd] = bytearray()
             return fd
-        if sym in ("bind", "listen", "connect", "shutdown"):
+        if sym in ("bind", "listen", "connect", "shutdown", "setsockopt",
+                   "getsockopt", "getsockname", "getpeername"):
             return 0 if args[0] in self.fds else -9
-        if sym == "gethostbyname":
+        if sym in ("send", "sendto"):
+            fd, data = args[0], args[1]
+            if fd not in self.sock_bufs: return -9
+            data = bytes(data) if isinstance(data, (bytes, bytearray)) \
+                else str(data).encode()
+            self.sock_bufs[fd].extend(data)
+            return len(data)
+        if sym in ("recv", "recvfrom"):
+            fd, count = args[0], args[1]
+            if fd not in self.sock_bufs: return -9
+            chunk = bytes(self.sock_bufs[fd][:count])
+            del self.sock_bufs[fd][:count]
+            return chunk
+        if sym == "accept":
+            return self.call("libc.so.1", "socket", 2, 1, 0)["result"] \
+                if args[0] in self.fds else -9
+        if sym in ("gethostbyname", "gethostbyaddr"):
             return {"host": args[0], "addr": "127.0.0.1"}
+        if sym in ("getservbyname", "getservbyport", "getprotobyname",
+                   "getprotobynumber"):
+            return {"name": args[0], "port": 0}
+        if sym in ("htons", "htonl", "ntohs", "ntohl"):
+            bits = 16 if sym.endswith("s") else 32
+            return int.from_bytes(int(args[0]).to_bytes(bits // 8, "little"),
+                                  "big")
+        if sym == "inet_addr":
+            parts = str(args[0]).split(".")
+            return int.from_bytes(bytes(int(p) for p in parts), "little") \
+                if len(parts) == 4 else -1
+        if sym == "inet_ntoa":
+            return ".".join(str(b) for b in
+                            int(args[0]).to_bytes(4, "little"))
         return None
 
 def irix_answerer():
@@ -431,22 +948,59 @@ class MipsTranslator:
     def __init__(self, answerer, mem_size=65536):
         self.r = [0] * 32
         self.hi = self.lo = 0
-        self.mem = bytearray(mem_size)
+        self.mem = SparseMem(mem_size)
         self.answerer = answerer
         self.traps = 0
         self.executed = 0
+        self.origin = 0          # vaddr of words[0] when running an image
+        self.stubs = {}          # stub addr -> (lib, symbol)
+        self.stub_calls = []
+        self._stub_return = None
+
+    def _trap_stub(self, addr):
+        lib, symbol = self.stubs[addr]
+        self.traps += 1
+        res = self.answerer.call(lib, symbol, 0, 0, 0, 0)
+        self.stub_calls.append(symbol)
+        if not res["ok"]:
+            return 0xFFFFFFFF
+        val = res["result"]
+        if isinstance(val, int):
+            return val & 0xFFFFFFFF
+        if isinstance(val, (bytes, bytearray, str)):
+            return len(val)
+        return 0x50000000 + len(self.stub_calls) * 16  # handle record
+
+    def _addr_to_idx(self, addr, words_len):
+        if self.origin and addr >= self.origin:
+            return (addr - self.origin) // 4
+        return addr if addr < words_len else None
 
     @staticmethod
     def _s32(v):
         return v - 0x100000000 if v & 0x80000000 else v
 
-    def run(self, words, max_steps=10000):
-        pc = 0
+    def run(self, words, max_steps=10000, start_pc=0):
+        pc = start_pc
         pending = None  # transfer target after delay slot
         steps = 0
-        while 0 <= pc < len(words) and steps < max_steps:
+        while pc >= 0 and steps < max_steps:
+            if pc < len(words):
+                w = words[pc]
+            elif self.origin:
+                w = self.mem.read32(self.origin + 4 * pc, "big")
+                if w in self.stubs:  # PLT slot relocated to answerer stub
+                    self.r[2] = self._trap_stub(w)
+                    self.executed += 1
+                    pc = self._stub_return
+                    if pc is None:
+                        break
+                    continue
+                if w == 0:
+                    break
+            else:
+                break
             steps += 1
-            w = words[pc]
             op = w >> 26
             rs, rt = (w >> 21) & 31, (w >> 16) & 31
             imm = w & 0xFFFF
@@ -472,10 +1026,25 @@ class MipsTranslator:
                 elif funct == 0x04: self.r[rd] = (b << (a & 31)) & 0xFFFFFFFF
                 elif funct == 0x06: self.r[rd] = b >> (a & 31)
                 elif funct == 0x07: self.r[rd] = (self._s32(b) >> (a & 31)) & 0xFFFFFFFF
-                elif funct == 0x08: transfer = self.r[rs]  # jr
+                elif funct == 0x08:  # jr
+                    transfer = self.r[rs] if self.r[rs] in self.stubs else \
+                        self._addr_to_idx(self.r[rs], len(words))
+                    if transfer is None:
+                        return {"ok": False, "reason": "mips-jr-outside",
+                                "target": hex(self.r[rs]), "pc": pc,
+                                "executed": self.executed,
+                                "stub_calls": self.stub_calls}
                 elif funct == 0x09:  # jalr
-                    self.r[rd or 31] = pc + 2
-                    transfer = self.r[rs]
+                    self.r[rd or 31] = (self.origin + 4 * (pc + 2)) \
+                        if self.origin else pc + 2
+                    self._stub_return = pc + 2
+                    transfer = self.r[rs] if self.r[rs] in self.stubs else \
+                        self._addr_to_idx(self.r[rs], len(words))
+                    if transfer is None:
+                        return {"ok": False, "reason": "mips-jalr-outside",
+                                "target": hex(self.r[rs]), "pc": pc,
+                                "executed": self.executed,
+                                "stub_calls": self.stub_calls}
                 elif funct == 0x0C:  # syscall -> ABI answerer trap
                     self.traps += 1
                     res = self.answerer.call("libc.so.1", "getpid")
@@ -510,7 +1079,9 @@ class MipsTranslator:
                 if rt not in (0, 1, 0x10, 0x11):
                     return {"ok": False, "reason": "unknown-mips-regimm",
                             "rt": rt, "pc": pc}
-                if rt >= 0x10: self.r[31] = pc + 2
+                if rt >= 0x10:
+                    self.r[31] = (self.origin + 4 * (pc + 2)) \
+                        if self.origin else pc + 2
                 if take: transfer = pc + 1 + simm
             elif op in (0x08, 0x09): self.r[rt] = (self.r[rs] + simm) & 0xFFFFFFFF
             elif op == 0x0A: self.r[rt] = 1 if self._s32(self.r[rs]) < simm else 0
@@ -543,23 +1114,42 @@ class MipsTranslator:
                 if self._s32(self.r[rs]) <= 0: transfer = pc + 1 + simm
             elif op == 0x07:  # bgtz
                 if self._s32(self.r[rs]) > 0: transfer = pc + 1 + simm
-            elif op == 0x02:
-                transfer = w & 0x3FFFFFF
-            elif op == 0x03:
-                self.r[31] = pc + 2
-                transfer = w & 0x3FFFFFF
+            elif op in (0x02, 0x03):
+                if op == 0x03:
+                    self.r[31] = (self.origin + 4 * (pc + 2)) \
+                        if self.origin else pc + 2
+                    self._stub_return = pc + 2
+                field = w & 0x3FFFFFF
+                if self.origin:
+                    target = ((self.origin + 4 * pc) & 0xF0000000) | (field << 2)
+                    transfer = self._addr_to_idx(target, len(words))
+                    if transfer is None and target in self.stubs:
+                        transfer = target
+                else:
+                    transfer = field
             else:
                 return {"ok": False, "reason": "unknown-mips-op",
                         "op": op, "pc": pc}
             self.r[0] = 0
             self.executed += 1
             if pending is not None:
-                pc, pending = pending, None
+                if pending in self.stubs:
+                    self.r[2] = self._trap_stub(pending)
+                    pc = self._stub_return if self._stub_return is not None \
+                        else self._addr_to_idx(self.r[31], len(words))
+                    if pc is None:
+                        return {"ok": False, "reason": "mips-stub-no-return",
+                                "executed": self.executed,
+                                "stub_calls": self.stub_calls}
+                else:
+                    pc = pending
+                pending = None
             else:
                 pending = transfer
                 pc = npc
         return {"ok": True, "regs": self.r, "executed": self.executed,
-                "traps": self.traps, "hi": self.hi, "lo": self.lo}
+                "traps": self.traps, "hi": self.hi, "lo": self.lo,
+                "stub_calls": self.stub_calls}
 
 # --- SPARC instruction translation (V8 entry subset, beside TWIN x86) -
 class SparcTranslator:
@@ -572,12 +1162,35 @@ class SparcTranslator:
     """
     def __init__(self, answerer, mem_size=65536):
         self.r = [0] * 32
-        self.mem = bytearray(mem_size)
+        self.mem = SparseMem(mem_size)
         self.answerer = answerer
         self.traps = 0
         self.executed = 0
         self.z = False
         self.n = False
+        self.origin = 0
+        self.stubs = {}
+        self.stub_calls = []
+        self._stub_return = None
+
+    def _trap_stub(self, addr):
+        lib, symbol = self.stubs[addr]
+        self.traps += 1
+        res = self.answerer.call(lib, symbol, 0, 0, 0, 0)
+        self.stub_calls.append(symbol)
+        if not res["ok"]:
+            return 0xFFFFFFFF
+        val = res["result"]
+        if isinstance(val, int):
+            return val & 0xFFFFFFFF
+        if isinstance(val, (bytes, bytearray, str)):
+            return len(val)
+        return 0x50000000 + len(self.stub_calls) * 16
+
+    def _addr_to_idx(self, addr, words_len):
+        if self.origin and addr >= self.origin:
+            return (addr - self.origin) // 4
+        return addr if addr < words_len else None
 
     def _save(self, rd, value):
         # out regs become in regs; local/out cleared (one window deep
@@ -593,13 +1206,27 @@ class SparcTranslator:
         self.r[16:32] = [0] * 16
         self.r[rd - 16 if rd >= 16 else rd] = value & 0xFFFFFFFF
 
-    def run(self, words, max_steps=10000):
-        pc = 0
+    def run(self, words, max_steps=10000, start_pc=0):
+        pc = start_pc
         pending = None
         steps = 0
-        while 0 <= pc < len(words) and steps < max_steps:
+        while pc >= 0 and steps < max_steps:
+            if pc < len(words):
+                w = words[pc]
+            elif self.origin:
+                w = self.mem.read32(self.origin + 4 * pc, "big")
+                if w in self.stubs:  # PLT slot relocated to answerer stub
+                    self.r[8] = self._trap_stub(w)
+                    self.executed += 1
+                    pc = self._stub_return
+                    if pc is None:
+                        break
+                    continue
+                if w == 0:
+                    break
+            else:
+                break
             steps += 1
-            w = words[pc]
             op = w >> 30
             npc = pc + 1
             transfer = None
@@ -629,7 +1256,8 @@ class SparcTranslator:
             elif op == 1:  # call
                 disp = w & 0x3FFFFFFF
                 if disp & 0x20000000: disp -= 0x40000000
-                self.r[15] = pc
+                self.r[15] = (self.origin + 4 * pc) if self.origin else pc
+                self._stub_return = pc + 2
                 transfer = pc + disp
             elif op == 2:  # arithmetic/logic
                 rd, rs1 = (w >> 25) & 31, (w >> 14) & 31
@@ -645,8 +1273,15 @@ class SparcTranslator:
                 base = op3 & 0x0F if cc else op3
                 if op3 == 0x38:  # jmpl
                     target = (a + src2) & 0xFFFFFFFF
-                    self.r[rd] = pc
-                    transfer = target
+                    self.r[rd] = (self.origin + 4 * pc) if self.origin else pc
+                    self._stub_return = pc + 2
+                    transfer = target if target in self.stubs else \
+                        self._addr_to_idx(target, len(words))
+                    if transfer is None:
+                        return {"ok": False, "reason": "sparc-jmpl-outside",
+                                "target": hex(target), "pc": pc,
+                                "executed": self.executed,
+                                "stub_calls": self.stub_calls}
                 elif op3 == 0x3A:  # ta -> ABI answerer trap
                     self.traps += 1
                     res = self.answerer.call("libc.so.1", "getpid")
@@ -707,14 +1342,23 @@ class SparcTranslator:
             self.r[0] = 0
             self.executed += 1
             if pending is not None:
-                pc, pending = pending, None
+                if pending in self.stubs:
+                    self.r[8] = self._trap_stub(pending)
+                    pc = self._stub_return
+                    if pc is None:
+                        return {"ok": False, "reason": "sparc-stub-no-return",
+                                "executed": self.executed,
+                                "stub_calls": self.stub_calls}
+                else:
+                    pc = pending
+                pending = None
             elif transfer is not None and annul_delay:
                 pc = transfer
             else:
                 pending = transfer
                 pc = npc
         return {"ok": True, "regs": self.r, "executed": self.executed,
-                "traps": self.traps}
+                "traps": self.traps, "stub_calls": self.stub_calls}
 
 if __name__ == "__main__":
     irix = irix_answerer()
