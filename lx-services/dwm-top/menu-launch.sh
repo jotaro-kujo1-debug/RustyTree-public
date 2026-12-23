@@ -30,7 +30,9 @@
 #        menu-launch.sh --settings-item '<name>' [-- args...]
 #        menu-launch.sh --list-search '<query>'
 #        menu-launch.sh --search-item '<query>' '<source>' '<name>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Search
+#        menu-launch.sh --list-run '<command>'
+#        menu-launch.sh --run-item '<command>' [-- args...]
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Search/Run
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -893,6 +895,79 @@
 # nothing spawned; bad source/query/name refuse rc=2
 # exact; CLI args append after the shortcut arguments.
 #
+# Run (RT_RUN=1 + RT_RUN_COMMAND in the presenter, helper
+# required): relevance -- UE-V + NK arms + Wine Mono +
+# fences, one root/session/shell/profile; a real Windows
+# Start Menu Run entry lets the user type a program/command
+# and launch it, and without it the shell cannot launch
+# anything not already a discovered shortcut, so wiring RUN
+# through the same fenced launch-plan/seat default-deny
+# path moves RustyTree toward running Windows apps native
+# on Linux. The presenter queries helper --list-run
+# '<command>' (fork/exec argv, no shell; scripted command
+# RT_RUN_COMMAND, unset = empty) before the present loop:
+# validation only, spawns nothing, prints
+# status=run-listed count=1 (valid) or count=0 (empty/
+# whitespace-only) skipped=0 spawned=0, or
+# status=run-refused reason=<exact> spawned=0 exit 2.
+# Clicking the RUN row (menu item 9, second column fourth
+# row; menu two columns of six rows full, indices
+# unchanged) opens a RUN panel in the Programs/Documents/
+# Pictures/Music/Videos/Downloads/Settings/Search geometry
+# (all nine mutually exclusive) rendering the scripted
+# command text clipped over 26 chars with a '>' marker
+# counted, the full command still launches; empty renders
+# NO RUN COMMAND, refused/malformed renders REFUSED +
+# reason; either selects/spawns nothing. Clicking the
+# rendered command row confirms and, after the loop,
+# launches it via helper --run-item '<command>' (fork/exec
+# argv, quotes/$() inert). Without RT_RUN=1 the RUN row
+# keeps its conf-mapped intent behavior unchanged. May
+# combine with every other mode (all selections launch; a
+# Run selection closes the menu, so the scripted Recent /
+# Start-pinned clicks reopen it first, and a Documents/
+# Pictures/Music/Videos/Downloads/Settings/Search
+# selection reopens it for the Run click -- opens/closes
+# each +1 exactly per such reopen). HELP stays unwired.
+# LOG OFF/SHUT DOWN unchanged, never spawn.
+#
+# Run command semantics exact, fail closed: the command is
+# tokenized with the same quoting rules as conf args above
+# (whitespace split, double quotes group and may join
+# unquoted text, \" and \\ escapes inside quotes, any
+# other backslash literal, single quotes always literal;
+# no eval, no shell, never PATH-searched, host binaries
+# never spawned). First token is the program and MUST be
+# an absolute guest .exe path (drive-letter shape
+# C:\... or C:/..., <=160 bytes), forwarded to the seat
+# as-is exactly like a .lnk target path: the launch-plan
+# is recorded for its basename and seat svc5
+# allowlist-by-basename + create-root confinement decide,
+# never bypassed. Remaining tokens are child args
+# (<=16, each 1..120 bytes; CLI args after -- append,
+# combined seat/payload limits in the shared path below
+# refuse whole, never truncated). No cwd directive exists
+# here: cwd is the create root, exactly as a bare mapping.
+# Refusals, exact reason, nothing spawned, exit 2:
+# missing-command / unexpected-args (argv shape),
+# empty-command (--run-item only; --list-run lists
+# count=0), control-char (any control byte incl. tab --
+# spaces are the only separator), command-too-long
+# (>512 bytes whole command), unterminated-quote,
+# empty-arg (""), too-many-args (>16 child args),
+# arg-too-long (>120 bytes), unc-path (\\server\... or
+# //server/...), not-absolute (bare name, relative,
+# drive-relative C:foo, rooted \..., host /... path),
+# exe-path-too-long (>160 bytes), not-exe-path (basename
+# not *.exe, .lnk included), bad-exe-path (empty / . /
+# .. component, < > | ? * or extra : in the path,
+# basename ending dot/space). A .lnk typed in Run is
+# refused, not parsed: shortcuts launch from their own
+# discovered rows. No launch-plan for the basename is
+# status=no-plan exit 3 and seat default-deny is
+# status=denied-not-allowlisted exit 5, exactly as every
+# other fenced launch; the fence actually decides.
+#
 # stdio-drain (svc40 poll + svc43 wait) records the real exit
 # code and proves reaping.
 # Membrane: container/scripted input, not PC, not fully built.
@@ -1183,6 +1258,8 @@ validate_search_query() {
 MODE=item
 PROG_FIELD=""
 SEARCH_MODE=0
+RUN_SET=0
+RUN_COMMAND=""
 case "${1:-}" in
 --list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads|--list-settings)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
@@ -1466,6 +1543,31 @@ $EXE"
     PROFILE_ARGS=""; PROFILE_N=0
   fi
   ;;
+--list-run)
+  if [ $# -lt 2 ]; then
+    echo "menu-launch status=run-refused reason=missing-command spawned=0"; exit 2
+  fi
+  if [ $# -gt 2 ]; then
+    echo "menu-launch status=run-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  MODE=list-run
+  RUN_COMMAND=$2
+  set --
+  ;;
+--run-item)
+  if [ $# -lt 2 ]; then
+    echo "menu-launch status=run-refused reason=missing-command spawned=0"; exit 2
+  fi
+  MODE=run
+  RUN_COMMAND=$2; shift 2
+  if [ $# -gt 0 ]; then
+    if [ "$1" = "--" ]; then shift; else
+      echo "menu-launch status=run-refused reason=unexpected-args spawned=0"; exit 2
+    fi
+  fi
+  # Remaining "$@" are child args, appended after the
+  # command arguments by the shared launch path below.
+  ;;
 *)
   LABEL=${1:-}
   if [ $# -gt 0 ]; then shift; fi
@@ -1579,6 +1681,98 @@ RT_RAW=$1 RT_TOK_MODE=${2:-} LC_ALL=C awk '
     }
   }'
 }
+# Run command validation exact (header): same tokenize()
+# quoting rules as conf args, no second parser. Sets
+# RUN_GUEST_EXE / RUN_EXE / PROFILE_ARGS / PROFILE_N on
+# success, RUN_REASON on refusal; RUN_EMPTY=1 for an
+# empty/whitespace-only command. Spawns nothing.
+RUN_EMPTY=0; RUN_REASON=""; RUN_GUEST_EXE=""; RUN_EXE=""
+validate_run_command() {
+  RUN_EMPTY=0; RUN_REASON=""; RUN_GUEST_EXE=""; RUN_EXE=""
+  PROFILE_ARGS=""; PROFILE_N=0
+  if has_control "$RUN_COMMAND"; then RUN_REASON=control-char; return 1; fi
+  if [ "$(blen "$RUN_COMMAND")" -gt 512 ]; then
+    RUN_REASON=command-too-long; return 1
+  fi
+  PARSED=$(tokenize "$RUN_COMMAND"); rc=$?
+  if [ $rc -ne 0 ]; then
+    case $rc in
+      10) RUN_REASON=unterminated-quote ;;
+      11) RUN_REASON=empty-arg ;;
+      12) RUN_REASON=too-many-args ;;
+      13) RUN_REASON=arg-too-long ;;
+      *)  RUN_REASON=unparseable ;;
+    esac
+    return 1
+  fi
+  if [ -z "$PARSED" ]; then RUN_EMPTY=1; return 1; fi
+  RUN_GUEST_EXE=$(printf '%s\n' "$PARSED" | head -1)
+  PROFILE_ARGS=$(printf '%s\n' "$PARSED" | tail -n +2)
+  [ -n "$PROFILE_ARGS" ] && \
+    PROFILE_N=$(printf '%s\n' "$PROFILE_ARGS" | grep -c '')
+  case "$RUN_GUEST_EXE" in
+    '\\'*|//*) RUN_REASON=unc-path; return 1 ;;
+  esac
+  case "$RUN_GUEST_EXE" in
+    [A-Za-z]:\\*|[A-Za-z]:/*) ;;
+    *) RUN_REASON=not-absolute; return 1 ;;
+  esac
+  if [ "$(blen "$RUN_GUEST_EXE")" -gt 160 ]; then
+    RUN_REASON=exe-path-too-long; return 1
+  fi
+  RUN_EXE=${RUN_GUEST_EXE##*\\}
+  RUN_EXE=${RUN_EXE##*/}
+  case "$RUN_EXE" in
+    *.[Ee][Xx][Ee]) ;;
+    *) RUN_REASON=not-exe-path; return 1 ;;
+  esac
+  # Components exact: no empty / . / .. component, no
+  # Windows-invalid filename chars or extra colon, no
+  # basename trailing dot/space (the .exe check above
+  # already excludes a trailing dot/space after .exe).
+  run_rest=${RUN_GUEST_EXE#??}
+  case "$run_rest" in
+    *'<'*|*'>'*|*'|'*|*'?'*|*'*'*|*:*)
+      RUN_REASON=bad-exe-path; return 1 ;;
+  esac
+  run_norm=$(printf '%s' "$run_rest" | tr '\\' '/')
+  run_norm=${run_norm#/}
+  case "/$run_norm/" in
+    */../*|*/./*|*//*) RUN_REASON=bad-exe-path; return 1 ;;
+  esac
+  case "$RUN_EXE" in
+    .*|' '*|*' ') RUN_REASON=bad-exe-path; return 1 ;;
+  esac
+  return 0
+}
+if [ "$MODE" = list-run ]; then
+  if validate_run_command; then
+    echo "menu-launch status=run-listed count=1 skipped=0 spawned=0"
+    exit 0
+  fi
+  if [ "$RUN_EMPTY" = 1 ]; then
+    echo "menu-launch status=run-listed count=0 skipped=0 spawned=0"
+    exit 0
+  fi
+  echo "menu-launch status=run-refused reason=$RUN_REASON spawned=0"
+  exit 2
+fi
+if [ "$MODE" = run ]; then
+  if ! validate_run_command; then
+    [ "$RUN_EMPTY" = 1 ] && RUN_REASON=empty-command
+    echo "menu-launch status=run-refused reason=$RUN_REASON spawned=0"
+    exit 2
+  fi
+  # Absolute guest .exe path forwarded as-is like a .lnk
+  # target (header): plan + allowlist by basename, seat
+  # root confinement decides. No conf/cwd consulted.
+  RUN_SET=1
+  NORM=RUN
+  EXE=$RUN_EXE
+  GUEST_EXE=$RUN_GUEST_EXE
+  PROG_FIELD=" run='$RUN_GUEST_EXE'"
+  RAW_CWD=""
+fi
 if [ "$MODE" = item ]; then
 PARSED=$(tokenize "$RAW")
 rc=$?
@@ -1700,7 +1894,9 @@ case "$EXE" in
   fi
   ;;
 *)
-  GUEST_EXE="C:\\Windows\\System32\\$EXE"
+  # Run keeps its typed absolute guest path exact (header);
+  # every other bare basename resolves under System32.
+  [ "$RUN_SET" = 1 ] || GUEST_EXE="C:\\Windows\\System32\\$EXE"
   ;;
 esac
 case "$EXE" in
@@ -2045,14 +2241,16 @@ if [ "$SEAT_STATUS" != "0" ] || [ -z "$PID" ]; then
   exit 6
 fi
 
+# Final status lines below use printf, never echo: a Run
+# guest path carries backslashes (\rt-... is not a CR).
 DRAIN=$("$LX_DIRECT" client "$RT_SEAT_SHM" stdio-drain "$PID" 2>&1)
 rc=$?
 EXIT_CODE=$(printf '%s' "$DRAIN" | sed -n 's/.*exit_code=\(-\?[0-9]*\).*/\1/p' | head -1)
 REAPED=$(printf '%s' "$DRAIN" | sed -n 's/.*reaped=\([0-9]\).*/\1/p' | head -1)
 printf '%s\n' "$DRAIN" | sed 's/^/  /'
 if [ $rc -ne 0 ] || [ -z "$EXIT_CODE" ] || [ "$REAPED" != "1" ]; then
-  echo "menu-launch status=launched-unreaped$PROG_FIELD profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
+  printf '%s\n' "menu-launch status=launched-unreaped$PROG_FIELD profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
   exit 7
 fi
-echo "menu-launch status=launched$PROG_FIELD profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
+printf '%s\n' "menu-launch status=launched$PROG_FIELD profile_args=$PROFILE_N cwd_set=$CWD_SET lnk_set=$LNK_SET show=${SHOW:-none} item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
 exit 0

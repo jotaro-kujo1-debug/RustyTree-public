@@ -4104,20 +4104,22 @@ leg 7 0 'launched .*exit_code=7 reaped=1' "SEARCH conf-mapped intent unchanged w
 
 # 265 combined Programs + Desktop + taskbar pinned +
 # Start pinned + Recent + Documents + Pictures + Music
-# + Videos + Downloads + Settings + Search + tray
-# clock: all twelve rendered, all twelve selections
+# + Videos + Downloads + Settings + Search + Run + tray
+# clock: all thirteen rendered, all thirteen selections
 # launch through the fenced path (Settings via
 # rundll32.exe per-exe plan + seat allowlist, Search
-# query shared programs Shared). Documents selection closes
+# query shared programs Shared, Run scripted absolute
+# .exe command). Documents selection closes
 # the menu, Pictures click reopens it, Pictures
 # selection closes it, Music click reopens it, Music
 # selection closes it, Videos click reopens it, Videos
 # selection closes it, Downloads click reopens it,
 # Downloads selection closes it, Settings click reopens
 # it, Settings selection closes it, Search click
-# reopens it, Search selection closes it, Recent click
+# reopens it, Search selection closes it, Run click
+# reopens it, Run selection closes it, Recent click
 # reopens it, Recent selection closes it, Start-pinned
-# click reopens it: opens=12 closes=12.
+# click reopens it: opens=13 closes=13.
 rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
 out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
@@ -4131,6 +4133,7 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_DOWNLOADS=1 RT_DOWNLOADS_INDEX=3 \
       RT_SETTINGS=1 RT_SETTINGS_INDEX=4 \
       RT_SEARCH=1 RT_SEARCH_QUERY=shared RT_SEARCH_INDEX=0 \
+      RT_RUN=1 RT_RUN_COMMAND='C:\Windows\System32\rt-settings.exe /runcombined' \
       RT_TRAY_CLOCK=23:59 \
       RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
       RT_MENU_LAUNCH_EXPECT_RC=0 \
@@ -4140,8 +4143,8 @@ out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
       RT_LX_CREATE_ROOT="$ROOT" \
       NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
-echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q 'opens=12 closes=12 intent=none intent_count=12' \
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|videos|downloads|settings|search|run|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=13 closes=13 intent=none intent_count=13' \
   && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
   && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
   && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
@@ -4154,6 +4157,7 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "downloads state=listed count=5 .*dwn_opens=1 .*selected='Shared'" \
   && echo "$out" | grep -q "settings state=listed count=5 .*cfg_opens=1 .*selected='sysdm'" \
   && echo "$out" | grep -q "search state=listed count=10 skipped=60 .*srch_opens=1 .*selected='Shared' selected_source='programs'" \
+  && printf '%s\n' "$out" | grep -qF "run state=listed count=1 reason=none command='C:\\Windows\\System32\\rt-settings.exe /runcombined' clipped=1 run_opens=1" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
   && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
@@ -4167,12 +4171,14 @@ echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pict
   && echo "$out" | grep -q "status=launched downloads='Shared' .*exit_code=7" \
   && echo "$out" | grep -q "status=launched settings='sysdm' .*exe=rundll32.exe .*exit_code=7" \
   && echo "$out" | grep -q "status=launched search='Shared' source='programs' .*exit_code=7" \
+  && printf '%s\n' "$out" | grep -q "status=launched run='C:.*rt-settings.exe' profile_args=1 .*exit_code=7" \
   && echo "$out" | grep -q 'torn=0' \
   && echo "$out" | grep -q 'restored_diff_px=0' \
   && echo "$out" | grep -q 'PASS start-menu scripted input'
-ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+trayclock intent_count=12 torn=0"
-grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt"
-ok $? "combined final child is search programs Shared (marker, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search)"
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+videos+downloads+settings+search+run+trayclock intent_count=13 torn=0"
+grep -q '^argv1=/user$' "$ROOT/Users/menu-marker.txt" \
+  && grep -q '^argv1=/runcombined$' "$MARKER"
+ok $? "combined final children search programs Shared + run command (markers, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music/videos/downloads/settings/search/run)"
 
 # 266 regressions after search legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
@@ -4181,6 +4187,243 @@ leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapp
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after search legs (no marker)"
 leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (search regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after search legs (no marker)"
+
+
+# 267+ Run items: RUN row (item 9) opens a RUN panel
+# rendering the scripted command (RT_RUN_COMMAND),
+# confirming launches through --run-item -> same fenced
+# launch-plan/seat svc5 default-deny path. Relevance:
+# UE-V + NK arms + Wine Mono + fences, one root/session/
+# shell/profile; a real Windows Start Menu Run entry lets
+# the user type a program/command and launch it, and
+# without it the shell cannot launch anything not already
+# a discovered shortcut. Absolute guest .exe path only,
+# forwarded as-is like a .lnk target; plan + allowlist
+# by basename, seat root confinement decides. HELP (item
+# 8) stays unwired; LOG OFF/SHUT DOWN never spawn.
+
+# 267 list-run validation only: valid count=1, empty/
+# whitespace count=0, relative refused, argv shape exact,
+# spawns nothing
+rm -f "$MARKER"
+out=$(./menu-launch.sh --list-run 'C:\Windows\System32\rt-settings.exe /a "two words"' 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=run-listed count=1 skipped=0 spawned=0" ] && [ ! -f "$MARKER" ]
+ok $? "list-run valid absolute exe+args count=1 spawned nothing"
+out=$(./menu-launch.sh --list-run '' 2>&1); rc=$?
+out2=$(./menu-launch.sh --list-run '   ' 2>&1); rc2=$?
+[ $rc = 0 ] && [ "$out" = "menu-launch status=run-listed count=0 skipped=0 spawned=0" ] \
+  && [ $rc2 = 0 ] && [ "$out2" = "$out" ]
+ok $? "list-run empty/whitespace command count=0"
+out=$(./menu-launch.sh --list-run 'rt-settings.exe' 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=not-absolute'
+ok $? "list-run bare name run-refused not-absolute rc=2"
+out=$(./menu-launch.sh --list-run 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=missing-command'
+ok $? "list-run missing command run-refused rc=2"
+out=$(./menu-launch.sh --list-run 'C:\a.exe' extra 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=unexpected-args'
+ok $? "list-run unexpected args run-refused rc=2"
+
+# 268 run-item valid absolute exe + args + CLI append
+# launches marker-exact argv through the fenced path
+prog --run-item 'C:\Windows\System32\rt-settings.exe /first "two words"' -- extra1
+[ $rc = 0 ] && printf '%s\n' "$out" | grep -q "status=launched run='C:.*rt-settings.exe' profile_args=2 cwd_set=0 lnk_set=0 show=none .*exe=rt-settings.exe .*exit_code=7 reaped=1"
+ok $? "run-item absolute exe+args launched profile_args=2 exit_code=7 reaped=1"
+grep -q '^argc=3$' "$MARKER" && grep -q '^argv1=/first$' "$MARKER" \
+  && grep -q '^argv2=two words$' "$MARKER" && grep -q '^argv3=extra1$' "$MARKER" \
+  && grep -q "^cwd=$ROOT_P\$" "$MARKER"
+ok $? "run-item child exact argv command+CLI, cwd create root (marker)"
+
+# 269 quoted exe path with spaces launches whole exact
+mkdir -p "$ROOT/Program Files/Run App"
+cp "$SYS/rt-settings.exe" "$ROOT/Program Files/Run App/rt-settings.exe"
+chmod +x "$ROOT/Program Files/Run App/rt-settings.exe"
+prog --run-item '"C:\Program Files\Run App\rt-settings.exe" "two words"'
+[ $rc = 0 ] && echo "$out" | grep -q 'status=launched .*exit_code=7' \
+  && grep -q '^argv1=two words$' "$MARKER"
+ok $? "run-item quoted path with spaces launched exact (marker)"
+
+# 270 quote/dollar args are inert argv, never evaluated
+prog --run-item "C:\\Windows\\System32\\rt-settings.exe \"\$(touch pwn)\" \"O'Brien\""
+[ $rc = 0 ] && grep -qF 'argv1=$(touch pwn)' "$MARKER" \
+  && grep -qF "argv2=O'Brien" "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "run-item quoted/\$() args launched exact, no shell eval (marker)"
+
+# 271 refusals spawn nothing (marker-proven), exact reason
+prog --run-item ''
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=empty-command' && [ ! -f "$MARKER" ]
+ok $? "run-item empty run-refused empty-command rc=2 no spawn"
+prog --run-item '   '
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=empty-command' && [ ! -f "$MARKER" ]
+ok $? "run-item whitespace-only run-refused empty-command rc=2 no spawn"
+prog --run-item 'rt-settings.exe /a'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=not-absolute' && [ ! -f "$MARKER" ]
+ok $? "run-item bare name run-refused not-absolute rc=2 no spawn (no PATH search)"
+prog --run-item 'Windows\System32\rt-settings.exe'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=not-absolute' && [ ! -f "$MARKER" ]
+ok $? "run-item relative path run-refused not-absolute rc=2 no spawn"
+prog --run-item '\\server\share\app.exe'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=unc-path' && [ ! -f "$MARKER" ]
+ok $? "run-item UNC backslash run-refused unc-path rc=2 no spawn"
+prog --run-item '//server/share/app.exe'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=unc-path' && [ ! -f "$MARKER" ]
+ok $? "run-item UNC slash run-refused unc-path rc=2 no spawn"
+prog --run-item 'C:rt-settings.exe'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=not-absolute' && [ ! -f "$MARKER" ]
+ok $? "run-item drive-relative run-refused not-absolute rc=2 no spawn"
+prog --run-item '/usr/bin/rt-settings.exe'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=not-absolute' && [ ! -f "$MARKER" ]
+ok $? "run-item host path run-refused not-absolute rc=2 no spawn"
+prog --run-item 'C:\Users\Public\Desktop\Shared.lnk'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=not-exe-path' && [ ! -f "$MARKER" ]
+ok $? "run-item .lnk run-refused not-exe-path rc=2 no spawn"
+prog --run-item 'C:\Windows\..\rt-settings.exe'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=bad-exe-path' && [ ! -f "$MARKER" ]
+ok $? "run-item dotdot component run-refused bad-exe-path rc=2 no spawn"
+prog --run-item "$(printf 'C:\\Windows\\System32\\rt-settings.exe\t/a')"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=control-char' && [ ! -f "$MARKER" ]
+ok $? "run-item tab control-char run-refused rc=2 no spawn"
+prog --run-item "$(printf 'C:\\a.exe /a\n/b')"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=control-char' && [ ! -f "$MARKER" ]
+ok $? "run-item newline control-char run-refused rc=2 no spawn"
+prog --run-item 'C:\Windows\System32\rt-settings.exe "unterminated'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=unterminated-quote' && [ ! -f "$MARKER" ]
+ok $? "run-item unterminated quote run-refused rc=2 no spawn"
+prog --run-item 'C:\Windows\System32\rt-settings.exe ""'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=empty-arg' && [ ! -f "$MARKER" ]
+ok $? "run-item empty arg run-refused rc=2 no spawn"
+prog --run-item "C:\\Windows\\System32\\rt-settings.exe $(seq 1 17 | tr '\n' ' ')"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=too-many-args' && [ ! -f "$MARKER" ]
+ok $? "run-item 17 args run-refused too-many-args rc=2 no spawn"
+prog --run-item "C:\\Windows\\System32\\rt-settings.exe $(printf 'x%.0s' $(seq 1 121))"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=arg-too-long' && [ ! -f "$MARKER" ]
+ok $? "run-item 121-byte arg run-refused arg-too-long rc=2 no spawn"
+prog --run-item "C:\\$(printf 'a%.0s' $(seq 1 170)).exe"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=exe-path-too-long' && [ ! -f "$MARKER" ]
+ok $? "run-item exe path over 160 run-refused exe-path-too-long rc=2 no spawn"
+LONGARG=$(printf 'y%.0s' $(seq 1 110))
+prog --run-item "C:\\Windows\\System32\\rt-settings.exe $LONGARG $LONGARG $LONGARG $LONGARG $LONGARG"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=command-too-long' && [ ! -f "$MARKER" ]
+ok $? "run-item command over 512 run-refused command-too-long rc=2 no spawn"
+prog --run-item
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=missing-command' && [ ! -f "$MARKER" ]
+ok $? "run-item missing command run-refused rc=2 no spawn"
+prog --run-item 'C:\Windows\System32\rt-settings.exe' extra
+[ $rc = 2 ] && echo "$out" | grep -q 'status=run-refused reason=unexpected-args' && [ ! -f "$MARKER" ]
+ok $? "run-item unexpected args run-refused rc=2 no spawn"
+
+# 272 fence actually decides: no launch-plan for the
+# basename, then seat allowlist without it; no spawn
+rm -f "$MARKER"
+out=$(RT_STATE_DIR="$TMP/empty-state" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      ./menu-launch.sh --run-item 'C:\Windows\System32\rt-settings.exe' 2>&1); rc=$?
+echo "$out"
+[ $rc = 3 ] && echo "$out" | grep -q 'status=no-plan .*exe=rt-settings.exe' && [ ! -f "$MARKER" ]
+ok $? "run-item no-plan rc=3 no spawn (fence decides)"
+stop_seat
+start_seat "other.exe"
+prog --run-item 'C:\Windows\System32\rt-settings.exe'
+[ $rc = 5 ] && echo "$out" | grep -q 'status=denied-not-allowlisted .*exe=rt-settings.exe' && [ ! -f "$MARKER" ]
+ok $? "run-item denied-not-allowlisted rc=5 no spawn (seat default-deny)"
+stop_seat
+start_seat "rt-settings.exe,rundll32.exe"
+
+# 273+ RUN panel in the presenter: dwm_top queries the
+# real --list-run validation, the scripted RUN row click
+# opens the panel (pixel-checked vs panel-suppressed
+# compose, torn=0, opens=4/closes=4 unchanged), scripted
+# confirm click launches that exact command via
+# --run-item -> fenced path.
+runleg() { # $1 scripted command
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_RUN=1 RT_RUN_COMMAND="$1" \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER=mikal \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="$ROOT" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'run|menu-launch|presenter|PASS|FAIL'
+}
+
+# 273 valid command rendered clipped=1, RUN row opened
+# panel, confirm launched exact, torn=0 restored exact
+runleg 'C:\Windows\System32\rt-settings.exe /runpanel'
+[ $rc = 0 ] && printf '%s\n' "$out" | grep -q "run state=listed count=1 .*clipped=1 run_opens=1 run_px=[1-9][0-9]* run_diff_px=[1-9][0-9]* run_text_px=[1-9][0-9]*" \
+  && printf '%s\n' "$out" | grep -q "status=launched run='C:.*rt-settings.exe' .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "run panel rendered clipped=1, RUN row opened it, command launched torn=0 restored exact"
+grep -q '^argv1=/runpanel$' "$MARKER"
+ok $? "run panel child exact argv /runpanel (marker)"
+
+# 274 short command renders unclipped clipped=0, launches
+cp "$SYS/rt-settings.exe" "$ROOT/rt-settings.exe"
+chmod +x "$ROOT/rt-settings.exe"
+runleg 'C:\rt-settings.exe'
+[ $rc = 0 ] && printf '%s\n' "$out" | grep -qF "run state=listed count=1 reason=none command='C:\\rt-settings.exe' clipped=0 run_opens=1" \
+  && grep -q '^argc=0$' "$MARKER"
+ok $? "run short command clipped=0 rendered, launched (marker)"
+
+# 275 empty command renders NO RUN COMMAND, spawns nothing
+runleg ''
+[ $rc = 0 ] && printf '%s\n' "$out" | grep -q "run state=listed count=0 .*clipped=0 .*run_diff_px=[1-9][0-9]* run_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'run_launch_skipped reason=run-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "run empty command renders NO RUN COMMAND, launch_skipped, no spawn"
+runleg '   '
+[ $rc = 0 ] && printf '%s\n' "$out" | grep -q "run state=listed count=0 .*selected='none'" \
+  && echo "$out" | grep -q 'run_launch_skipped reason=run-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "run whitespace command renders NO RUN COMMAND, launch_skipped, no spawn"
+
+# 276 refused command renders REFUSED + reason, no spawn
+runleg 'rt-settings.exe'
+[ $rc = 0 ] && echo "$out" | grep -q "run state=refused count=0 reason=not-absolute .*run_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'run_launch_skipped reason=run-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "run refused command rendered REFUSED not-absolute, no spawn"
+
+# 277 malformed helper output renders REFUSED, no spawn
+out=$(RT_RUN=1 RT_RUN_COMMAND='C:\Windows\System32\rt-settings.exe' \
+      RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'run|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "run state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'run_launch_skipped reason=run-refused spawned=0'
+ok $? "run malformed validation rendered REFUSED malformed-list, no spawn"
+
+# 278 run mode without helper / bad flag refuses
+out=$(RT_RUN=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_RUN=1 without helper refuses rc=1"
+out=$(RT_RUN=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_RUN 2 not 1'
+ok $? "RT_RUN=2 refuses rc=1"
+
+# 279 without RT_RUN the RUN row keeps conf-mapped intent
+# behavior unchanged (item 9); HELP (item 8) unmapped
+# stays intent-only, unwired, spawns nothing
+printf 'RUN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 9 0 'launched .*exit_code=7 reaped=1' "RUN conf-mapped intent unchanged without RT_RUN"
+leg 8 0 'intent-only.*reason=no-app-mapped' "HELP unmapped intent-only, unwired (run regression)"
+[ ! -f "$MARKER" ]; ok $? "HELP spawned nothing (no marker)"
+
+# 280 regressions after run legs: LOG OFF / SHUT DOWN
+# intent-only despite mapping, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 10 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (run regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after run legs (no marker)"
+leg 11 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (run regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after run legs (no marker)"
 
 
 stop_seat
