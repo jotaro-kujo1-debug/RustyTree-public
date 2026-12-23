@@ -1,0 +1,102 @@
+# seat-clipboard — seat clipboard membrane
+
+Relevance, plain: UE-V + NK arms + Wine Mono + fences, one
+root/session/shell/profile. Windows apps on Linux need one
+clipboard shared with the one session/profile; format
+advertisement + delayed render over the seat is how guest and
+host agree what can be pasted without copying data up front,
+moving RustyTree toward running Windows apps native-like on
+Linux. This is the thread `donors/sync-suites.md` names best
+next (seat clipboard agent membrane — format advertisement,
+delayed render, format allow-list, fail-closed stale/unknown);
+it rides the existing shell-merge / drawbridge records and the
+svc82-84 session-binding shape. Arm off NK; NK upstream
+untouched; own code, std-only, glue conventions only.
+
+## Exact semantics
+
+- **Session-bound.** Every request names session + user.
+  Session 0 refused (services-only, no session-0 fallback,
+  ever); empty/bad user refused. First `arm` wins and binds
+  the clipboard to that one session+user; re-arm by the same
+  owner is idempotent ok; arm by a different session or user
+  is refused and changes nothing (mirrors nk-logon svc82-84
+  binding). Wrong session/user on any verb is refused whole.
+  Owner transfer / disarm on logoff is the svc85 seam, not
+  faked here: a new session gets a new membrane instance.
+- **Advertisement = formats only, no data** (delayed render,
+  Windows `WM_RENDERFORMAT` shape). Allow-list:
+  `CF_TEXT`=1, `CF_DIB`=8, `CF_UNICODETEXT`=13, `CF_HDROP`=15,
+  registered `PNG` and `FileContents` (by name; registered ids
+  are runtime-assigned >= 0xC000, never fixed here). Unknown
+  token, duplicate, empty, or >8-format advertisement is
+  refused whole and the generation does not move. Each
+  successful advertisement replaces the set and increments
+  the generation (first = 1; 0 = nothing ever advertised).
+- **Delayed render, two-step.** `request_render` (same
+  session+user, one advertised format, current generation)
+  issues the one outstanding single-use ticket;
+  `supply_render` records the owner's bytes for that ticket,
+  cap 1 MiB (`MAX_RENDER_BYTES`). Refused fail-closed: stale
+  generation, unadvertised format, render before any
+  advertisement, second outstanding request, wrong/used/
+  invalidated ticket, empty bytes, oversize bytes. Empty/
+  oversize supply consumes the ticket (re-request to retry).
+  Re-advertise or clear invalidates any outstanding ticket
+  and drops recorded payloads, so nothing stale can be
+  picked up.
+- **Clear.** Owner clears the set, generation increments,
+  renders refused until re-advertise.
+- **Wire codec** mirrors svc82-84: version u32 LE = 1, then
+  `key=value` lines, exact key set per verb
+  (`arm`/`advertise`/`clear`/`request`/`supply`; supply bytes
+  hex in `data-hex`). Malformed, oversize, unknown/duplicate/
+  missing/extra key, bad number/hex, unknown verb/format is
+  refused un-echoed (no input content in the error) with no
+  state change. The svc85 seat wiring maps that to
+  `STATUS_INVALID_PARAMETER` + empty reply, same as svc83/84.
+  Payload bytes never appear in replies or state renders,
+  only lengths.
+
+## Run
+
+```text
+cargo test --offline
+```
+
+## Honest state: membrane, container only
+
+Proven 2026-12-23: `cargo test --offline` 20/20 unit tests in
+both clones (format ids/names/tokens exact; arm first-wins /
+re-arm-same / different-owner, session-0 and empty-user
+refusals; verbs before arm refused; advertise generation
+increments; empty/duplicate/unknown/over-cap advertisement
+refused unchanged; delayed render happy path for
+CF_UNICODETEXT text and CF_HDROP file-list-shaped payload;
+render before advertisement, stale generation, unadvertised
+format refused; oversize/empty supply refused with ticket
+consumed, at-cap accepted; clear increments generation and
+refuses render until re-advertise; wrong session/user refused
+on every verb unchanged; one outstanding ticket, no reuse;
+re-advertise invalidates ticket and drops payloads; wire
+round-trip all five verbs; malformed wire garbage/oversize/
+unknown+duplicate+extra key/bad hex/bad version refused
+un-echoed unchanged; established=false throughout).
+
+NOT proven / not done: no real Wayland/X11/Windows clipboard
+is read or written; no guest agent clipboard listener; no
+svc85 seat wiring yet (this crate is the membrane the seat
+service will answer with); no CF_HDROP <-> `text/uri-list`
+path translation over the shared root; no virtual-file
+`FileContents` streaming (bytes recorded only, capped);
+nothing on a PC/VM. Next seam, in order: svc85 seat wiring
+in vmci-seat answering with this state, guest agent clipboard
+listener (WM_CLIPBOARDUPDATE / delayed-render owner), host
+Wayland data-control bridge, then CF_HDROP <-> text/uri-list
+translation. No driver is ready to test from this lane;
+RustyTree is not fully built.
+
+No web search was needed for this lane: format ids and the
+delayed-render shape are standard Win32 clipboard semantics
+already named in `donors/sync-suites.md`, and the binding/
+wire conventions were read from nk-logon svc82-84 in-tree.

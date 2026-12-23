@@ -1,0 +1,9 @@
+[package]
+name = "seat-clipboard"
+version = "0.1.0"
+edition = "2021"
+description = "Seat clipboard membrane: session-bound format advertisement + delayed render, fail-closed (svc85 seam, membrane only)"
+
+# Detached workspace, like lx-services/shell-merge and nk-logon.
+# Std-only, own code, no dependencies.
+[workspace]
