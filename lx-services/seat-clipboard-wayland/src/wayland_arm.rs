@@ -16,8 +16,8 @@
 //! and container tests cannot prove that. Payload bytes
 //! are never logged; errors carry no payload content.
 
-use crate::{Error, HostSend, HostWaylandBridge, Result, MAX_HOST_TEXT_BYTES, MIME_PLAIN, MIME_UTF8};
-use seat_clipboard::SeatClipboard;
+use crate::{Error, HostSend, HostWaylandBridge, Result, MIME_PLAIN, MIME_URI_LIST, MIME_UTF8};
+use seat_clipboard::{Format, SeatClipboard, MAX_RENDER_BYTES};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -55,8 +55,11 @@ impl ArmState {
     }
 }
 
-impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, wayland_client::globals::GlobalListContents>
-    for ArmState
+impl
+    Dispatch<
+        wayland_client::protocol::wl_registry::WlRegistry,
+        wayland_client::globals::GlobalListContents,
+    > for ArmState
 {
     fn event(
         _state: &mut Self,
@@ -171,10 +174,12 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for ArmState {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
                 let user = state.user.clone();
-                match state
-                    .bridge
-                    .answer_host_send(&mut state.clip, state.session, &user, &mime_type)
-                {
+                match state.bridge.answer_host_send(
+                    &mut state.clip,
+                    state.session,
+                    &user,
+                    &mime_type,
+                ) {
                     Ok(HostSend::Bytes(bytes)) => {
                         let mut file = std::fs::File::from(fd);
                         if file.write_all(&bytes).is_err() {
@@ -294,7 +299,8 @@ impl WaylandHost {
     }
 
     /// Offer the current guest advertisement to the host:
-    /// create a data source, offer its text MIME types,
+    /// create a data source, offer its MIME types (text +
+    /// text/uri-list for CF_HDROP),
     /// set it as the selection. Send events are answered
     /// from the shared svc85 state in `pump`.
     pub fn offer_guest_selection(&mut self) -> Result<()> {
@@ -327,13 +333,24 @@ impl WaylandHost {
             .selection
             .clone()
             .ok_or(Error::Arm("no host selection to receive from"))?;
-        let mime = if self.state.selection_mimes.iter().any(|m| m == MIME_UTF8) {
-            MIME_UTF8
-        } else if self.state.selection_mimes.iter().any(|m| m == MIME_PLAIN) {
-            MIME_PLAIN
-        } else {
-            return Err(Error::UnknownMime);
+        // Receive the MIME the outstanding ticket names:
+        // uri-list for CF_HDROP, text otherwise. No ticket
+        // or MIME not offered = refuse whole, no receive.
+        let ticket = self
+            .state
+            .clip
+            .pending_ticket()
+            .ok_or(Error::NoPendingRender)?;
+        let want = match ticket.format {
+            Format::UnicodeText => MIME_UTF8,
+            Format::Text => MIME_PLAIN,
+            Format::Hdrop => MIME_URI_LIST,
+            _ => return Err(Error::NoPendingRender),
         };
+        if !self.state.selection_mimes.iter().any(|m| m == want) {
+            return Err(Error::UnknownMime);
+        }
+        let mime = want;
         let (mut read_end, write_end) =
             UnixStream::pair().map_err(|_| Error::Arm("pipe creation failed"))?;
         read_end
@@ -351,10 +368,10 @@ impl WaylandHost {
                 Ok(0) => break,
                 Ok(n) => {
                     bytes.extend_from_slice(&buf[..n]);
-                    if bytes.len() > MAX_HOST_TEXT_BYTES {
+                    if bytes.len() > MAX_RENDER_BYTES {
                         return Err(Error::OversizePayload {
                             len: bytes.len(),
-                            cap: MAX_HOST_TEXT_BYTES,
+                            cap: MAX_RENDER_BYTES,
                         });
                     }
                 }
@@ -364,7 +381,7 @@ impl WaylandHost {
         let user = self.state.user.clone();
         self.state
             .bridge
-            .host_supply_text(&mut self.state.clip, self.state.session, &user, &bytes)
+            .host_supply(&mut self.state.clip, self.state.session, &user, &bytes)
     }
 }
 

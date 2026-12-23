@@ -1239,3 +1239,62 @@ fn svc85_guest_supply_offered_to_host() {
         seat_clipboard_wayland::HostSend::Bytes(b"guest text".to_vec()));
     assert!(!st.host.established());
 }
+
+#[test]
+fn svc85_host_uri_list_and_bad_file_list_same_state() {
+    // CF_HDROP <-> text/uri-list through the one svc85 state:
+    // host uri-list selection advertises cf-hdrop, guest wire
+    // request + host supply lands the canonical seat list;
+    // guest POSIX list offered back as uri-list; a relative
+    // guest supply refuses bad-file-list, ticket consumed.
+    let mut st = ClipboardState::default();
+    let _ = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("arm", 1, "mikal", ""));
+    let out = st.host_selection_changed(
+        1, "mikal", 20, &["text/uri-list"]).unwrap();
+    assert_eq!(format!("{out:?}"), "Advertised { generation: 1 }");
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("request", 1, "mikal",
+            "format=cf-hdrop\ngeneration=1\n"));
+    assert_eq!(status, STATUS_OK);
+    assert!(parse_clipboard_result(&data).unwrap().accepted);
+    // Malformed uri-list refused whole, ticket kept.
+    assert!(st.host_supply(1, "mikal",
+        b"https://example.com/a.txt\r\n").is_err());
+    assert!(st.clipboard.pending_ticket().is_some());
+    let n = st.host_supply(1, "mikal",
+        b"file:///home/mikal/a%20b.txt\r\n").unwrap();
+    assert_eq!(n, "/home/mikal/a b.txt\n".len());
+    assert_eq!(
+        st.clipboard.rendered(seat_clipboard::Format::Hdrop)
+            .unwrap().bytes,
+        b"/home/mikal/a b.txt\n");
+    // Same recorded list offered to host as uri-list.
+    assert_eq!(
+        st.answer_host_send(1, "mikal", "text/uri-list").unwrap(),
+        seat_clipboard_wayland::HostSend::Bytes(
+            b"file:///home/mikal/a%20b.txt\r\n".to_vec()));
+    // Guest relative-path supply: semantic refusal travels,
+    // accepted=0, ticket consumed, record unchanged.
+    let _ = answer_clipboard_with_state(&mut st, &clipboard_payload(
+        "advertise", 1, "mikal", "formats=cf-hdrop\n"));
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("request", 1, "mikal",
+            "format=cf-hdrop\ngeneration=2\n"));
+    assert_eq!(status, STATUS_OK);
+    let r = parse_clipboard_result(&data).unwrap();
+    assert!(r.accepted && r.text.contains("ticket=2"));
+    let hex: String = b"relative.txt\n".iter()
+        .map(|b| format!("{b:02x}")).collect();
+    let (status, data) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("supply", 1, "mikal",
+            &format!("ticket=2\ndata-hex={hex}\n")));
+    assert_eq!(status, STATUS_OK);
+    let r = parse_clipboard_result(&data).unwrap();
+    assert!(!r.accepted && !r.established);
+    assert!(r.text.contains("bad CF_HDROP file-list"));
+    assert!(!r.text.contains("relative.txt"));
+    assert!(st.clipboard.pending_ticket().is_none());
+    assert!(st.clipboard.rendered(
+        seat_clipboard::Format::Hdrop).is_none());
+}

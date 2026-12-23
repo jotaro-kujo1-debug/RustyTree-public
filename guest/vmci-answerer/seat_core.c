@@ -636,7 +636,8 @@ enum clip_refusal {
     CLIP_R_UNKNOWN_FORMAT, CLIP_R_NOTHING_ADVERTISED,
     CLIP_R_FORMAT_NOT_ADVERTISED, CLIP_R_STALE_GENERATION,
     CLIP_R_RENDER_PENDING, CLIP_R_NO_SUCH_TICKET,
-    CLIP_R_EMPTY_PAYLOAD, CLIP_R_OVERSIZE_PAYLOAD
+    CLIP_R_EMPTY_PAYLOAD, CLIP_R_OVERSIZE_PAYLOAD,
+    CLIP_R_BAD_FILE_LIST
 };
 
 /* "clipboard refusal: <seat-clipboard Error text>\n", byte
@@ -764,6 +765,14 @@ static int clip_append_refusal(char *buf, size_t cap, size_t *len,
                  "empty render payload refused; ticket consumed, "
                  "re-request to retry (fail closed)");
         break;
+    case CLIP_R_BAD_FILE_LIST:
+        ok = ok && text_append_str(buf, cap, len,
+                 "bad CF_HDROP file-list payload refused "
+                 "whole: canonical seat form is UTF-8 "
+                 "absolute paths, one per LF-terminated "
+                 "line; ticket consumed, re-request to "
+                 "retry (fail closed)");
+        break;
     case CLIP_R_OVERSIZE_PAYLOAD:
         ok = ok && text_append_str(buf, cap, len,
                  "render payload ") &&
@@ -852,6 +861,76 @@ static int clip_binding_refusal(uint32_t session,
         memcmp(clip.user, user, ulen) != 0)
         return CLIP_R_WRONG_USER;
     return -1;
+}
+
+
+/* Canonical CF_HDROP seat payload (mirror seat-clipboard
+ * parse_file_list): UTF-8, 1..256 absolute paths (POSIX
+ * not //, drive, UNC server+share), each LF-terminated
+ * incl. last, no CR/empty/control/dot component, each
+ * path <= 4096 bytes. 1 ok, 0 refuse whole. */
+static int clip_file_list_ok(const uint8_t *p, size_t len)
+{
+    size_t pos = 0, count = 0;
+    if (len == 0 || p[len - 1] != '\n' || !valid_utf8(p, len))
+        return 0;
+    while (pos < len) {
+        size_t start = pos, i, comp;
+        int win = 0;
+        while (pos < len && p[pos] != '\n')
+            pos++;
+        if (pos >= len || pos == start || pos - start > 4096)
+            return 0;
+        if (++count > 256)
+            return 0;
+        for (i = start; i < pos; i++)
+            if (p[i] < 0x20 || p[i] == 0x7f ||
+                (p[i] == 0xc2 && i + 1 < pos &&
+                 p[i + 1] >= 0x80 && p[i + 1] <= 0x9f))
+                return 0; /* incl. UTF-8 C1 controls, as Rust */
+        if (p[start] == '/') {
+            if (pos - start > 1 && p[start + 1] == '/')
+                return 0;
+            comp = start;
+        } else if (pos - start >= 3 &&
+                   ((p[start] >= 'A' && p[start] <= 'Z') ||
+                    (p[start] >= 'a' && p[start] <= 'z')) &&
+                   p[start + 1] == ':' &&
+                   (p[start + 2] == '\\' || p[start + 2] == '/')) {
+            win = 1;
+            comp = start + 2;
+        } else if (pos - start >= 2 && p[start] == '\\' &&
+                   p[start + 1] == '\\') {
+            size_t a = start + 2, b;
+            win = 1;
+            while (a < pos && p[a] != '\\' && p[a] != '/') a++;
+            if (a == start + 2 || a >= pos)
+                return 0;
+            b = a + 1;
+            a = b;
+            while (a < pos && p[a] != '\\' && p[a] != '/') a++;
+            if (a == b)
+                return 0;
+            comp = start;
+        } else {
+            return 0;
+        }
+        i = comp;
+        for (;;) {
+            size_t j = i;
+            while (j < pos && p[j] != '/' &&
+                   (!win || p[j] != '\\'))
+                j++;
+            if ((j - i == 1 && p[i] == '.') ||
+                (j - i == 2 && p[i] == '.' && p[i + 1] == '.'))
+                return 0;
+            if (j >= pos)
+                break;
+            i = j + 1;
+        }
+        pos++; /* consume LF */
+    }
+    return count > 0;
 }
 
 static int32_t handle_clipboard(const uint8_t *payload,
@@ -1129,6 +1208,12 @@ static int32_t handle_clipboard(const uint8_t *payload,
             } else if (dlen > SEAT_CLIPBOARD_MAX_RENDER) {
                 refusal = CLIP_R_OVERSIZE_PAYLOAD;
                 ra = dlen; rb = SEAT_CLIPBOARD_MAX_RENDER;
+                have_refusal = 1;
+            } else if (fmt == 3 &&
+                       !clip_file_list_ok(decoded, dlen)) {
+                /* cf-hdrop canonical form, ticket consumed
+                 * above exactly as host BadFileList. */
+                refusal = CLIP_R_BAD_FILE_LIST;
                 have_refusal = 1;
             } else {
                 for (i = 0; i < clip.rendered_count; i++)

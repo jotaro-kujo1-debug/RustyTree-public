@@ -776,6 +776,15 @@ impl ClipboardState {
             &mut self.clipboard, session, user, sequence)
     }
 
+    /// Host offer bytes answer the outstanding guest ticket
+    /// (text or text/uri-list for CF_HDROP).
+    pub fn host_supply(
+        &mut self, session: u32, user: &str, bytes: &[u8],
+    ) -> seat_clipboard_wayland::Result<usize> {
+        self.host.host_supply(
+            &mut self.clipboard, session, user, bytes)
+    }
+
     /// Host offer bytes answer the outstanding guest ticket.
     pub fn host_supply_text(
         &mut self, session: u32, user: &str, bytes: &[u8],

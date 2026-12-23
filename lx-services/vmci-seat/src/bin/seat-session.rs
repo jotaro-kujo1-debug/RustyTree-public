@@ -339,6 +339,8 @@ fn clipboard_reason(text: &str) -> &'static str {
         "render-pending"
     } else if text.contains("no outstanding render ticket") {
         "no-such-ticket"
+    } else if text.contains("bad CF_HDROP file-list") {
+        "bad-file-list"
     } else if text.contains("empty render payload") {
         "empty-payload"
     } else {

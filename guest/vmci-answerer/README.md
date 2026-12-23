@@ -286,8 +286,9 @@ the header. vsock/VMCI port **27351**.
   coalesced to the latest sequence, never lost or
   duplicated. Examination opens the clipboard and
   captures the sequence while held; text available
-  advertises `cf-unicodetext` only (CF_HDROP deferred,
-  never advertised, render refused), no text after text
+  advertises `cf-unicodetext` and/or `cf-hdrop` (file
+  list examination + DROPFILES render to the canonical
+  seat list, 2026-12-23), neither after advertised
   clears once, repeat non-text/empty updates the
   sequence silently. Delayed render reads
   `CF_UNICODETEXT` under `OpenClipboard`/`GlobalLock`,
@@ -363,8 +364,22 @@ the header. vsock/VMCI port **27351**.
   supply rendered bytes=7 UTF-8, ticket=2,
   established=false). Membrane exact: Wine/container
   only, never run in a Windows guest or on Mikal's PC,
-  no real Wayland clipboard yet. Next seam: host Wayland
-  data-control, then CF_HDROP <-> text/uri-list. Not
+  no real Wayland clipboard yet. CF_HDROP done
+  2026-12-23 (membrane): examine CF_HDROP, render
+  DROPFILES (pFiles honored, fWide required, ANSI
+  refused, double-NUL fully-qualified paths, relative/
+  dot/control/lone-surrogate refused whole) to the
+  canonical seat list; builder renders canonical
+  drive/UNC list to wide DROPFILES for the future
+  write path (no SetClipboardData caller yet, POSIX
+  refused, no fake mapping); svc85 C parity validates
+  the canonical list (bad-file-list refusal byte-
+  identical to host). Harness 218 legs, cross_e2e
+  portable + Wine PASS, mingw PE32+ clean. Research:
+  Microsoft Learn DROPFILES + Shell Clipboard Formats,
+  RFC 2483 (URLs in seat-clipboard README), tvly absent.
+  Next seam: shared-root drive<->POSIX mapping +
+  host->guest SetClipboardData write. Not
   driver-ready, not fully built.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:

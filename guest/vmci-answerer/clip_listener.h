@@ -21,9 +21,11 @@
  * real source (clip_source.c + clip_source_win.c:
  * message-only clipboard-format listener window +
  * sequence-number poll in the guest session) is wired
- * into main_win.c behind the RT_CLIP_LISTEN opt-in. Next
- * seams: host Wayland data-control, then CF_HDROP <->
- * text/uri-list. Nothing here has run in a guest or on a
+ * into main_win.c behind the RT_CLIP_LISTEN opt-in.
+ * CF_HDROP file lists ride the same advertise/supply
+ * path (canonical seat list). Next seam: shared-root
+ * drive<->POSIX mapping + host->guest clipboard write.
+ * Nothing here has run in a guest or on a
  * PC/VM.
  *
  * Shape: the agent loop that already serves seat

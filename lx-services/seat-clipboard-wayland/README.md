@@ -19,21 +19,30 @@ NK upstream untouched; own code.
   with) plus the armed session+user.
   - Host selection changed -> MIME set validated whole,
     then advertised through svc85 (`text/plain;charset=utf-8`
-    -> CF_UNICODETEXT, `text/plain` -> CF_TEXT). Unknown,
+    -> CF_UNICODETEXT, `text/plain` -> CF_TEXT,
+    `text/uri-list` -> CF_HDROP). Unknown,
     duplicate, or empty MIME set refused whole, nothing
     changes, sequence not consumed. Exact-duplicate sequence
     deduped (no generation move); older sequence stale-refused.
   - Host selection cleared -> svc85 clear, same sequence rules.
   - Host offer bytes -> answer the outstanding guest
     delayed-render ticket: UTF-8 -> CF_UNICODETEXT
-    (UTF-16LE + NUL) or CF_TEXT (ASCII + NUL). Malformed /
-    empty / oversize refused whole before the ticket is
-    touched, so the caller may re-receive.
+    (UTF-16LE + NUL) or CF_TEXT (ASCII + NUL);
+    text/uri-list -> canonical CF_HDROP seat list
+    (RFC 2483 CRLF/LF, `#` comments ignored, file://
+    empty/localhost authority only, percent-decoding
+    exact, non-file/query/fragment/relative refused
+    whole). Malformed / empty / oversize refused whole
+    before the ticket is touched, so the caller may
+    re-receive.
   - Guest supply offered to host: `guest_offer_mimes` +
     `answer_host_send` (source `send` event). Advertised but
     not supplied -> svc85 delayed-render ticket issued,
-    caller retries after supply. CF_HDROP is never offered
-    as text; it waits for the text/uri-list seam.
+    caller retries after supply. CF_HDROP offered as
+    text/uri-list only, never plain text; POSIX seat
+    paths percent-encode exact, guest drive/UNC paths
+    refuse whole at conversion (verbatim in seat, no
+    fake drive<->POSIX mapping).
   - Payload bytes never appear in renders or errors, only
     lengths. `established=false` always.
 - **Real protocol arm** (`src/wayland_arm.rs`, feature
@@ -60,8 +69,8 @@ in-tree.
 ## Run
 
 ```text
-cargo test --offline                      # core, 10/10
-cargo test --offline --features wayland   # core + arm, 11/11
+cargo test --offline                      # core, 13/13
+cargo test --offline --features wayland   # core + arm, 14/14
 ```
 
 ## Honest state: membrane, container only
@@ -82,11 +91,22 @@ no compositor in the container. Wired into vmci-seat
 state; host selection/supply/send methods), vmci-seat
 39/39, seat-clipboard 20/20.
 
+CF_HDROP <-> text/uri-list done 2026-12-23 (membrane):
+core 13/13, arm 14/14 (fetch receives the MIME the
+ticket names, uri-list included), vmci-seat 40,
+seat-clipboard 21/21. Translation table exact: host
+file:///home/... <-> seat `/home/...` verbatim;
+guest `C:\...`/`\\server\share\...` verbatim in seat,
+refused at uri-list conversion until shared-root
+mapping exists. Research sources in seat-clipboard
+README (Microsoft Learn DROPFILES/CF_HDROP, RFC 2483).
+
 NOT proven / not done: no real compositor round-trip (no
 compositor in container; a host offer carrying MIME types
 outside the allow-list is refused whole until the list
 grows), no host clipboard read or written on a real
 session, nothing on a PC/VM, `established=false` even after
-a successful bind. Next seam: CF_HDROP <-> text/uri-list
-translation over the shared root. No driver is ready to
-test from this lane; RustyTree is not fully built.
+a successful bind. Next seam: shared-root drive<->POSIX
+path mapping + host->guest clipboard write. No driver is
+ready to test from this lane; RustyTree is not fully
+built.

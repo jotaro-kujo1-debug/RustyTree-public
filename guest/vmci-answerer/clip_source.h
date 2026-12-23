@@ -16,7 +16,13 @@
  * WM_CLIPBOARDUPDATE sets a dirty flag,
  * GetClipboardSequenceNumber polled as fallback/dedupe,
  * OpenClipboard + CF_UNICODETEXT read for delayed
- * render). The portable core here owns every decision —
+ * render). CF_HDROP file lists ride the same path:
+ * examination reports CF_HDROP availability, delayed
+ * render copies the DROPFILES global and the portable
+ * core converts it to the canonical seat file list
+ * (UTF-8 absolute guest paths verbatim, one per
+ * LF-terminated line; raw DROPFILES never crosses the
+ * seat). The portable core here owns every decision —
  * sequence dedupe, dirty/sequence coalescing, fail-closed
  * examination, UTF-16LE -> UTF-8 conversion — so the
  * Linux harness tests the exact logic with fake ops,
@@ -32,8 +38,10 @@
  * change. Membrane exact: established=false always (the
  * listener/svc85 layer owns that flag), payload bytes
  * never logged or echoed, no host Wayland/X11 clipboard
- * touched, CF_HDROP deferred (never advertised, render
- * refused), not proven in a guest or on a PC/VM.
+ * touched, not proven in a guest or on a PC/VM. File
+ * copy/paste between guest Windows apps and host Linux
+ * apps through the one seat clipboard is the point:
+ * the unified shell feels like one machine.
  *
  * Exact semantics:
  * - Sequence numbers are the Windows DWORD counter,
@@ -43,28 +51,34 @@
  *   poll; the sequence is never consumed on failure.
  *   Comparison is equality only, never greater-than, so
  *   DWORD wrap is handled except the 2^32-change alias.
- * - First poll after init: current text (if any) is
- *   emitted once as CHANGED cf-unicodetext so the host
+ * - First poll after init: current text and/or file list
+ *   (if any) is emitted once as CHANGED so the host
  *   learns the clipboard the guest already holds; empty
- *   or non-text baselines silently (no clear churn).
+ *   or unrenderable baselines silently (no clear churn).
  * - A sequence change (dirty message or poll fallback,
  *   coalesced to one event at the latest sequence):
- *   text available -> CHANGED cf-unicodetext (the only
- *   format advertised; CF_HDROP/CF_DIB/PNG are not
- *   renderable yet and are never advertised); no text
- *   after text was advertised -> CLEARED once; repeated
- *   non-text/empty changes update the sequence silently
- *   (seat already clear, no generation churn). Seat
- *   "clear" therefore means "no advertised format", not
- *   literally an empty Windows clipboard.
+ *   text and/or CF_HDROP available -> CHANGED with
+ *   cf-unicodetext and/or cf-hdrop (CF_DIB/PNG are not
+ *   renderable yet and are never advertised); neither
+ *   after something was advertised -> CLEARED once;
+ *   repeated unrenderable/empty changes update the
+ *   sequence silently (seat already clear, no generation
+ *   churn). Seat "clear" therefore means "no advertised
+ *   format", not literally an empty Windows clipboard.
  * - Examination opens the clipboard (OpenClipboard) and
  *   captures the sequence number while it is held, so
  *   the event sequence names the state actually examined.
  *   OpenClipboard failure (another window holds it) =
  *   poll -1, sequence not consumed, retry next poll.
- * - Render (delayed, on host ticket): only
- *   cf-unicodetext; any other token =
- *   STATUS_NOT_IMPLEMENTED. OpenClipboard/lock failure,
+ * - Render (delayed, on host ticket): cf-unicodetext
+ *   (UTF-8 supply) and cf-hdrop (canonical seat file
+ *   list from DROPFILES: pFiles offset honored, fWide
+ *   required -- ANSI lists refuse NOT_IMPLEMENTED, no
+ *   codepage guessed; double-NUL terminated fully
+ *   qualified paths, absolute only, relative/dot-
+ *   component/control/lone-surrogate refused whole);
+ *   any other token = STATUS_NOT_IMPLEMENTED.
+ *   OpenClipboard/lock failure,
  *   vanished text, or a sequence that moved since the
  *   advertisement (stale generation) fail closed with an
  *   error status, which the listener answers with the
@@ -77,7 +91,13 @@
  *   surrogate becomes U+FFFD. Oversize for the caller's
  *   cap (one svc85 frame hex-encoded, enforced by the
  *   listener) = STATUS_BUFFER_TOO_SMALL whole, never
- *   truncated, partial output wiped.
+ *   truncated, partial output wiped. Supply-side render
+ *   clip_file_list_to_dropfiles() builds a wide
+ *   DROPFILES block from a canonical seat list (drive/
+ *   UNC paths only; POSIX refuses, no fake mapping) for
+ *   the future host->guest SetClipboardData write path;
+ *   no caller writes the Windows clipboard yet, exactly
+ *   like text (seat record only), stated exact.
  * - Own-change echo: this source is read-only — it never
  *   calls SetClipboardData, and the svc85 supply path
  *   writes only the seat record, never the Windows
@@ -108,8 +128,12 @@
  *   0 if none, -1 on error. Clears the flag it reports.
  * sequence: GetClipboardSequenceNumber; 0 = no access.
  * examine: OpenClipboard, capture sequence while held,
- *   report CF_UNICODETEXT availability, CloseClipboard.
- *   0 ok, -1 open failure (nothing examined).
+ *   report CF_UNICODETEXT + CF_HDROP availability,
+ *   CloseClipboard. 0 ok, -1 open failure.
+ * read_hdrop: OpenClipboard, capture sequence while held,
+ *   copy the CF_HDROP global (DROPFILES bytes) into
+ *   bytes[0..cap), close. Same result codes as read_text
+ *   (CLIP_READ_NO_TEXT = format absent/vanished).
  * read_text: OpenClipboard, capture sequence while held,
  *   copy CF_UNICODETEXT UTF-16 units (terminator
  *   included when present) into units[0..cap), close.
@@ -133,10 +157,13 @@ struct clip_source_ops {
     int (*pump_dirty)(void *ctx);
     uint32_t (*sequence)(void *ctx);
     int (*examine)(void *ctx, uint32_t *seq_out,
-                   int *has_text_out);
+                   int *has_text_out, int *has_hdrop_out);
     int (*read_text)(void *ctx, uint16_t *units,
                      size_t cap_units, size_t *units_out,
                      uint32_t *seq_out);
+    int (*read_hdrop)(void *ctx, uint8_t *bytes,
+                      size_t cap, size_t *bytes_out,
+                      uint32_t *seq_out);
 };
 
 struct clip_source {
@@ -146,7 +173,7 @@ struct clip_source {
     int have_seq;
     uint32_t last_seq;
     int dirty_pending;
-    int emitted_text; /* last event advertised text */
+    int emitted; /* bit0 text, bit1 hdrop: last advertised */
 };
 
 void clip_source_init(struct clip_source *s,
@@ -188,5 +215,33 @@ int32_t clip_source_render(void *ctx, const char *format_token,
 int32_t clip_utf16_to_utf8(const uint16_t *units, size_t n_units,
                            uint8_t *out, size_t cap,
                            size_t *out_len);
+
+/* DROPFILES block -> canonical seat file list (UTF-8
+ * absolute paths verbatim, one per LF-terminated line).
+ * pFiles offset honored (>= 20, inside the block, even
+ * for wide); fWide (offset 16) must be nonzero, ANSI
+ * refuses STATUS_NOT_IMPLEMENTED. Double-NUL terminated
+ * list must end inside the block (nonzero trailing bytes
+ * refuse); at least one path, at most 256, each at most
+ * 4096 UTF-8 bytes, absolute drive/UNC/POSIX only, no
+ * dot components, no control, no lone surrogate: any
+ * violation refuses whole, partial output wiped.
+ * STATUS_BUFFER_TOO_SMALL when cap is short. */
+int32_t clip_dropfiles_to_file_list(const uint8_t *bytes,
+                                    size_t len,
+                                    uint8_t *out, size_t cap,
+                                    size_t *out_len);
+
+/* Canonical seat file list -> wide DROPFILES block
+ * (pFiles=20, pt=0, fNC=0, fWide=1, UTF-16LE paths,
+ * double-NUL terminated) for the future host->guest
+ * clipboard write. Drive/UNC paths only; a POSIX path
+ * refuses STATUS_NOT_IMPLEMENTED (no fake mapping),
+ * malformed list STATUS_INVALID_PARAMETER, short cap
+ * STATUS_BUFFER_TOO_SMALL whole, partial wiped. */
+int32_t clip_file_list_to_dropfiles(const uint8_t *bytes,
+                                    size_t len,
+                                    uint8_t *out, size_t cap,
+                                    size_t *out_len);
 
 #endif

@@ -91,6 +91,10 @@ struct fake_clip_ops {
     int examine_fails; /* next examines return -1 this many */
     int read_mode;     /* 0 ok, 1 no-text, 2 open error */
     int has_text;
+    int has_hdrop;
+    uint8_t drop[512];
+    size_t drop_len;
+    int drop_mode; /* 0 ok, 2 open error */
     uint16_t units[64];
     size_t units_len;
     size_t big_units; /* when set, read reports this total */
@@ -119,7 +123,8 @@ static uint32_t fake_ops_sequence(void *ctx)
     return ((struct fake_clip_ops *)ctx)->seq;
 }
 static int fake_ops_examine(void *ctx, uint32_t *seq_out,
-                            int *has_text_out)
+                            int *has_text_out,
+                            int *has_hdrop_out)
 {
     struct fake_clip_ops *f = ctx;
     f->examine_calls++;
@@ -129,7 +134,47 @@ static int fake_ops_examine(void *ctx, uint32_t *seq_out,
     }
     *seq_out = f->seq;
     *has_text_out = f->has_text;
+    *has_hdrop_out = f->has_hdrop;
     return 0;
+}
+static int fake_ops_read_hdrop(void *ctx, uint8_t *bytes,
+                               size_t cap, size_t *bytes_out,
+                               uint32_t *seq_out)
+{
+    struct fake_clip_ops *f = ctx;
+    size_t copy;
+    *seq_out = f->seq;
+    if (f->drop_mode == 2)
+        return CLIP_READ_ERROR;
+    if (!f->has_hdrop)
+        return CLIP_READ_NO_TEXT;
+    *bytes_out = f->drop_len;
+    copy = f->drop_len < cap ? f->drop_len : cap;
+    memcpy(bytes, f->drop, copy);
+    return f->drop_len > cap ? CLIP_READ_TOO_SMALL
+                             : CLIP_READ_OK;
+}
+/* Build a wide DROPFILES block from ASCII paths. */
+static void fake_ops_set_hdrop(struct fake_clip_ops *f,
+                               const char *const *paths,
+                               size_t n)
+{
+    size_t len = 20, i;
+    memset(f->drop, 0, sizeof(f->drop));
+    f->drop[0] = 20; /* pFiles */
+    f->drop[16] = 1; /* fWide */
+    for (i = 0; i < n; i++) {
+        const char *p = paths[i];
+        while (*p) {
+            f->drop[len++] = (uint8_t)*p++;
+            f->drop[len++] = 0;
+        }
+        len += 2; /* path NUL */
+    }
+    len += 2; /* list NUL */
+    f->drop_len = len;
+    f->has_hdrop = 1;
+    f->drop_mode = 0;
 }
 static int fake_ops_read(void *ctx, uint16_t *units,
                          size_t cap, size_t *units_out,
@@ -153,7 +198,8 @@ static int fake_ops_read(void *ctx, uint16_t *units,
 }
 static const struct clip_source_ops fake_clip_ops_vt = {
     fake_ops_start, fake_ops_stop, fake_ops_pump,
-    fake_ops_sequence, fake_ops_examine, fake_ops_read
+    fake_ops_sequence, fake_ops_examine, fake_ops_read,
+    fake_ops_read_hdrop
 };
 static void fake_ops_set_text(struct fake_clip_ops *f,
                               const uint16_t *units, size_t n)
@@ -2809,9 +2855,9 @@ int main(void)
                   out_len == 0 &&
                   clip_source_render(&src2, "cf-hdrop",
                       out, sizeof(out), &out_len) ==
-                      STATUS_NOT_IMPLEMENTED,
+                      STATUS_OBJECT_NAME_NOT_FOUND,
                   "clip source non-text render no supply "
-                  "hdrop deferred");
+                  "hdrop absent");
             fake_ops_set_text(&ops, mix16,
                               sizeof(mix16) / sizeof(mix16[0]));
             ops.seq = 506;
@@ -2944,6 +2990,150 @@ int main(void)
                   o.generation == 13 && o.established == 0,
                   "clip source listener clear generation=13 "
                   "established=false");
+            /* CF_HDROP through source + listener + svc85:
+             * seq=514 files only advertises cf-hdrop
+             * generation=14, host ticket=11 supplies the
+             * canonical seat list, bad relative supply on
+             * ticket=12 refuses bad-file-list consumed,
+             * seq=515 text+files advertises both
+             * generation=15, seq=516 neither clears 16. */
+            {
+                const char *paths[2] = {
+                    "C:\\Users\\mikal\\a b.txt", "D:\\b.png" };
+                static const char want[] =
+                    "C:\\Users\\mikal\\a b.txt\nD:\\b.png\n";
+                uint8_t block[512];
+                size_t block_len = 0;
+                ops.seq = 514;
+                ops.has_text = 0;
+                fake_ops_set_hdrop(&ops, paths, 2);
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_ADVERTISED &&
+                      o.generation == 14 &&
+                      seat_clipboard_query(&snap) == 0 &&
+                      snap.format_count == 1 &&
+                      clip_source_render(&src2, "cf-hdrop",
+                          out, sizeof(out), &out_len) ==
+                          STATUS_OK &&
+                      out_len == sizeof(want) - 1 &&
+                      memcmp(out, want, out_len) == 0,
+                      "clip source hdrop advertise render "
+                      "canonical seat list exact");
+                CLIP_CHECK("verb=request\nsession=1\n"
+                           "user=mikal\nformat=cf-hdrop\n"
+                           "generation=14\n",
+                           1, 14, 1,
+                           "clipboard verb=request "
+                           "ticket=11 format=cf-hdrop "
+                           "generation=14\n",
+                           "clip source host request hdrop "
+                           "ticket=11");
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_SUPPLIED &&
+                      o.ticket == 11 &&
+                      o.bytes == sizeof(want) - 1 &&
+                      seat_clipboard_query(&snap) == 0 &&
+                      !snap.pending &&
+                      snap.rendered_count == 1 &&
+                      strcmp(snap.rendered[0].format,
+                             "cf-hdrop") == 0 &&
+                      snap.established == 0,
+                      "clip source listener supplies hdrop "
+                      "canonical bytes");
+                CLIP_CHECK("verb=request\nsession=1\n"
+                           "user=mikal\nformat=cf-hdrop\n"
+                           "generation=14\n",
+                           1, 14, 1,
+                           "ticket=12 format=cf-hdrop",
+                           "clipboard 85 request hdrop "
+                           "ticket=12");
+                CLIP_CHECK("verb=supply\nsession=1\n"
+                           "user=mikal\nticket=12\n"
+                           "data-hex="
+                           "72656c61746976652e7478740a\n",
+                           0, 14, 1,
+                           "clipboard refusal: bad CF_HDROP "
+                           "file-list payload refused whole",
+                           "clipboard 85 relative file list "
+                           "refused bad-file-list");
+                CHECK(seat_clipboard_query(&snap) == 0 &&
+                      !snap.pending,
+                      "clipboard 85 bad file list ticket "
+                      "consumed");
+                /* Parser/builder direct: round-trip exact,
+                 * ANSI/truncated/relative/lone-surrogate
+                 * refuse whole, POSIX builder refuses. */
+                CHECK(clip_file_list_to_dropfiles(
+                          (const uint8_t *)want,
+                          sizeof(want) - 1, block,
+                          sizeof(block), &block_len) ==
+                          STATUS_OK &&
+                      block_len == ops.drop_len &&
+                      memcmp(block, ops.drop, block_len) == 0 &&
+                      clip_dropfiles_to_file_list(
+                          block, block_len, out,
+                          sizeof(out), &out_len) ==
+                          STATUS_OK &&
+                      out_len == sizeof(want) - 1 &&
+                      memcmp(out, want, out_len) == 0,
+                      "clip dropfiles builder parser "
+                      "round-trip exact");
+                block[16] = 0; /* fWide=0 ANSI */
+                CHECK(clip_dropfiles_to_file_list(
+                          block, block_len, out,
+                          sizeof(out), &out_len) ==
+                          STATUS_NOT_IMPLEMENTED &&
+                      out_len == 0,
+                      "clip dropfiles ANSI refused no "
+                      "codepage guessed");
+                block[16] = 1;
+                CHECK(clip_dropfiles_to_file_list(
+                          block, block_len - 2, out,
+                          sizeof(out), &out_len) ==
+                          STATUS_INVALID_PARAMETER &&
+                      clip_file_list_to_dropfiles(
+                          (const uint8_t *)"/home/mikal/a\n",
+                          14, block, sizeof(block),
+                          &block_len) ==
+                          STATUS_NOT_IMPLEMENTED &&
+                      clip_file_list_to_dropfiles(
+                          (const uint8_t *)"relative.txt\n",
+                          13, block, sizeof(block),
+                          &block_len) ==
+                          STATUS_INVALID_PARAMETER,
+                      "clip dropfiles truncated POSIX "
+                      "relative refused whole");
+                {
+                    const char *rel[1] = { "relative.txt" };
+                    fake_ops_set_hdrop(&ops, rel, 1);
+                    CHECK(clip_dropfiles_to_file_list(
+                              ops.drop, ops.drop_len, out,
+                              sizeof(out), &out_len) ==
+                              STATUS_INVALID_PARAMETER &&
+                          out_len == 0,
+                          "clip dropfiles relative path "
+                          "refused whole");
+                    fake_ops_set_hdrop(&ops, paths, 2);
+                }
+                ops.seq = 515;
+                fake_ops_set_text(&ops, hi16, 3);
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_ADVERTISED &&
+                      o.generation == 15 &&
+                      seat_clipboard_query(&snap) == 0 &&
+                      snap.format_count == 2,
+                      "clip source text+hdrop advertise "
+                      "both generation=15");
+                ops.seq = 516;
+                ops.has_text = 0;
+                ops.has_hdrop = 0;
+                CHECK(clip_listener_poll(&lst2, &o) ==
+                          CLIP_LISTENER_CLEARED &&
+                      o.generation == 16 &&
+                      o.established == 0,
+                      "clip source hdrop clear "
+                      "generation=16 established=false");
+            }
             clip_listener_stop(&lst2);
             clip_source_stop(&src2);
         }

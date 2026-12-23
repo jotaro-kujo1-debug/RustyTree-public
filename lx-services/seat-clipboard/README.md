@@ -28,7 +28,15 @@ untouched; own code, std-only, glue conventions only.
   Windows `WM_RENDERFORMAT` shape). Allow-list:
   `CF_TEXT`=1, `CF_DIB`=8, `CF_UNICODETEXT`=13, `CF_HDROP`=15,
   registered `PNG` and `FileContents` (by name; registered ids
-  are runtime-assigned >= 0xC000, never fixed here). Unknown
+  are runtime-assigned >= 0xC000, never fixed here).
+  `CF_HDROP` seat payload is canonical, never raw
+  DROPFILES: UTF-8 absolute paths verbatim (POSIX not
+  `//`, drive `C:\...`/`C:/...`, UNC `\\server\share\...`),
+  1..256 paths, each <=4096 bytes, one per LF-terminated
+  line; relative/dot-component/control/CR/empty refuses
+  whole (`BadFileList`, ticket consumed). No drive<->POSIX
+  mapping claimed; edges convert (guest DROPFILES, host
+  text/uri-list). Unknown
   token, duplicate, empty, or >8-format advertisement is
   refused whole and the generation does not move. Each
   successful advertisement replaces the set and increments
@@ -140,12 +148,34 @@ Relevance plain: one root/session/shell/profile, the
 guest clipboard meets the host clipboard through the seat,
 not a second profile.
 
+CF_HDROP <-> text/uri-list done 2026-12-23 (membrane):
+canonical seat file list above validated in supply
+(Rust + guest C parity, refusal text byte-identical);
+guest clip_source advertises cf-hdrop and renders
+DROPFILES -> canonical list, builder renders canonical
+drive/UNC list -> wide DROPFILES (no SetClipboardData
+caller yet, same as text write path); host bridge
+accepts/offers text/uri-list (file:// only, percent
+exact, drive/UNC refused at uri-list conversion, no
+fake mapping). seat-clipboard 21/21, wayland core
+13/13 arm 14/14, vmci-seat 40, guest harness 218 legs,
+cross_e2e portable + Wine PASS. Research: Tavily tvly
+absent in container; Microsoft Learn DROPFILES
+(https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/ns-shlobj_core-dropfiles)
++ Shell Clipboard Formats CF_HDROP fully-qualified
+double-NUL list (https://learn.microsoft.com/en-us/windows/win32/shell/clipboard),
+RFC 2483 text/uri-list CRLF/comment lines
+(https://2rfc.net/2483); confidence high, unresolved:
+real Explorer/compositor producer quirks unproven.
+
 NOT proven / not done: no real compositor round-trip, no
 host clipboard read or written on a real session; no
-CF_HDROP <-> `text/uri-list` path translation over the
-shared root; no virtual-file `FileContents` streaming
-(bytes recorded only, capped); nothing on a PC/VM. Next
-seam: CF_HDROP <-> text/uri-list translation. No driver
+shared-root drive<->POSIX mapping (drive paths paste
+nowhere on host yet, refused exact); no host->guest
+clipboard write; no virtual-file `FileContents`
+streaming (bytes recorded only, capped); nothing on a
+PC/VM. Next seam: shared-root drive<->POSIX path
+mapping + host->guest SetClipboardData write. No driver
 is ready to test from this lane; RustyTree is not fully
 built.
 

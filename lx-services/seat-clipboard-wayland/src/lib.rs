@@ -16,7 +16,12 @@
 //! - Portable core (this file, std-only): offer/selection
 //!   state machine over injected protocol-shaped events.
 //!   MIME allow-list `text/plain;charset=utf-8` +
-//!   `text/plain` only; supply/request verbs mirror svc85
+//!   `text/plain` + `text/uri-list` (CF_HDROP file list:
+//!   host file:// URIs <-> canonical seat absolute paths,
+//!   percent-encoding exact, non-file/malformed refused
+//!   whole, guest drive/UNC paths carried verbatim in the
+//!   seat and refused at uri-list conversion -- no fake
+//!   drive<->POSIX mapping); supply/request mirror svc85
 //!   advertise/supply semantics; dedupe by host selection
 //!   sequence; malformed / oversize / unknown-MIME refused
 //!   whole with no state change; payload bytes never appear
@@ -35,20 +40,22 @@
 //! host session. Container tests prove the core state
 //! machine and that the binding compiles and fails closed
 //! with no compositor; they do NOT prove a host clipboard
-//! changed. Nothing touches a PC/VM. Next seam:
-//! CF_HDROP <-> text/uri-list translation (not this beat).
+//! changed. Nothing touches a PC/VM. Next seam: shared-root
+//! drive<->POSIX path mapping + host->guest clipboard
+//! write (SetClipboardData), so drive paths can paste.
 
-use seat_clipboard::{Format, SeatClipboard, MAX_RENDER_BYTES};
+use seat_clipboard::{encode_file_list, parse_file_list, Format, SeatClipboard, MAX_RENDER_BYTES};
 use std::fmt;
 
 #[cfg(feature = "wayland")]
 pub mod wayland_arm;
 
 /// Host MIME types this bridge will carry. Anything else is
-/// refused whole (fail closed) until the allow-list grows;
-/// text/uri-list arrives with the CF_HDROP seam.
+/// refused whole (fail closed) until the allow-list grows.
 pub const MIME_UTF8: &str = "text/plain;charset=utf-8";
 pub const MIME_PLAIN: &str = "text/plain";
+/// CF_HDROP file list (RFC 2483 text/uri-list).
+pub const MIME_URI_LIST: &str = "text/uri-list";
 
 /// Host text cap: converted CF_UNICODETEXT (UTF-16LE + NUL)
 /// must fit the svc85 render cap, so UTF-8 input is capped
@@ -67,15 +74,26 @@ pub enum Error {
     EmptyOffer,
     /// Selection sequence not newer than the last processed
     /// one (and not an exact duplicate): stale, refused.
-    StaleSequence { last: u64, named: u64 },
+    StaleSequence {
+        last: u64,
+        named: u64,
+    },
     /// Host supply with no outstanding guest render ticket
-    /// for a text format.
+    /// for a text/file-list format.
     NoPendingRender,
     /// Host supply bytes are not valid UTF-8 / not ASCII
     /// for CF_TEXT / contain an interior NUL.
     BadText,
+    /// Host text/uri-list malformed: non-file URI, bad
+    /// authority, bad percent-encoding, query/fragment,
+    /// relative or dot-component path, empty list. Refused
+    /// whole before the ticket is touched, un-echoed.
+    BadUriList,
     EmptyPayload,
-    OversizePayload { len: usize, cap: usize },
+    OversizePayload {
+        len: usize,
+        cap: usize,
+    },
     /// Guest payload cannot be offered to host (wrong
     /// format recorded, bad UTF-16LE, interior NUL).
     BadGuestPayload,
@@ -92,12 +110,13 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::UnknownMime => write!(f, "unknown host MIME type refused whole: allow-list is text/plain;charset=utf-8 + text/plain (fail closed)"),
+            Error::UnknownMime => write!(f, "unknown host MIME type refused whole: allow-list is text/plain;charset=utf-8 + text/plain + text/uri-list (fail closed)"),
             Error::DuplicateMime => write!(f, "duplicate MIME type in host offer refused whole (fail closed)"),
             Error::EmptyOffer => write!(f, "empty host offer refused: a cleared selection is a clear, not an empty offer (fail closed)"),
             Error::StaleSequence { last, named } => write!(f, "stale host selection sequence {named}, last processed is {last}; refusing (fail closed)"),
             Error::NoPendingRender => write!(f, "host supply with no outstanding text render ticket; refusing (fail closed)"),
             Error::BadText => write!(f, "host text payload malformed (bad UTF-8/ASCII or interior NUL); refused whole (fail closed)"),
+            Error::BadUriList => write!(f, "host text/uri-list malformed (non-file URI, bad authority/percent-encoding, or non-absolute path); refused whole (fail closed)"),
             Error::EmptyPayload => write!(f, "empty host payload refused (fail closed)"),
             Error::OversizePayload { len, cap } => write!(f, "host payload {len} bytes over cap {cap}; refused whole (fail closed)"),
             Error::BadGuestPayload => write!(f, "guest payload cannot be offered to host (bad shape); refusing (fail closed)"),
@@ -171,8 +190,148 @@ fn mime_format(mime: &str) -> Option<Format> {
     match mime {
         MIME_UTF8 => Some(Format::UnicodeText),
         MIME_PLAIN => Some(Format::Text),
+        MIME_URI_LIST => Some(Format::Hdrop),
         _ => None,
     }
+}
+
+fn format_mime(format: Format) -> Option<&'static str> {
+    match format {
+        Format::UnicodeText => Some(MIME_UTF8),
+        Format::Text => Some(MIME_PLAIN),
+        Format::Hdrop => Some(MIME_URI_LIST),
+        _ => None,
+    }
+}
+
+/// RFC 2483 text/uri-list -> canonical seat file list.
+/// Lines CRLF (LF also accepted, bare CR refused), `#`
+/// comment lines ignored, one URI per line. Only
+/// file:// with empty/localhost authority; percent-decoding
+/// exact (decoded bytes must be UTF-8, no control); raw
+/// space/non-ASCII/query/fragment/backslash refused. The
+/// decoded POSIX absolute paths are carried verbatim into
+/// the seat; seat validation (absolute, no dot components)
+/// refuses whole on anything else.
+pub fn uri_list_to_file_list(bytes: &[u8]) -> Result<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::BadUriList)?;
+    if text.is_empty() {
+        return Err(Error::BadUriList);
+    }
+    let mut paths: Vec<String> = Vec::new();
+    // A final terminator yields one empty tail piece; any
+    // other empty line is malformed.
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for raw in body.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.contains('\r') || line.is_empty() {
+            return Err(Error::BadUriList);
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        paths.push(file_uri_to_path(line)?);
+    }
+    if paths.is_empty() {
+        return Err(Error::BadUriList);
+    }
+    let refs: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
+    encode_file_list(&refs).map_err(|_| Error::BadUriList)
+}
+
+fn file_uri_to_path(uri: &str) -> Result<String> {
+    let rest = uri.strip_prefix("file://").ok_or(Error::BadUriList)?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => return Err(Error::BadUriList),
+    };
+    if !(authority.is_empty() || authority.eq_ignore_ascii_case("localhost")) {
+        return Err(Error::BadUriList);
+    }
+    if path.chars().any(|c| {
+        !c.is_ascii()
+            || c.is_ascii_control()
+            || matches!(
+                c,
+                ' ' | '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' | '#' | '?'
+            )
+    }) {
+        return Err(Error::BadUriList);
+    }
+    let raw = path.as_bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hex = raw.get(i + 1..i + 3).ok_or(Error::BadUriList)?;
+            let digit = |c: u8| -> Result<u8> {
+                match c {
+                    b'0'..=b'9' => Ok(c - b'0'),
+                    b'a'..=b'f' => Ok(c - b'a' + 10),
+                    b'A'..=b'F' => Ok(c - b'A' + 10),
+                    _ => Err(Error::BadUriList),
+                }
+            };
+            decoded.push((digit(hex[0])? << 4) | digit(hex[1])?);
+            i += 3;
+        } else {
+            decoded.push(raw[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).map_err(|_| Error::BadUriList)?;
+    if path.chars().any(|c| c.is_control()) {
+        return Err(Error::BadUriList);
+    }
+    Ok(path)
+}
+
+/// Canonical seat file list -> RFC 2483 text/uri-list
+/// (CRLF lines, final CRLF). Only POSIX absolute paths
+/// convert; guest drive/UNC paths refuse whole
+/// (BadGuestPayload) -- no fake drive<->POSIX mapping is
+/// claimed; that is the shared-root seam. Percent-encoding:
+/// unreserved + sub-delims + `:@/` stay raw, every other
+/// byte is %XX uppercase.
+pub fn file_list_to_uri_list(bytes: &[u8]) -> Result<Vec<u8>> {
+    let paths = parse_file_list(bytes).map_err(|_| Error::BadGuestPayload)?;
+    let mut out = Vec::new();
+    for path in &paths {
+        if !path.starts_with('/') {
+            return Err(Error::BadGuestPayload);
+        }
+        out.extend_from_slice(b"file://");
+        for &b in path.as_bytes() {
+            if b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b':'
+                        | b'@'
+                        | b'/'
+                )
+            {
+                out.push(b);
+            } else {
+                out.extend_from_slice(format!("%{b:02X}").as_bytes());
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+    Ok(out)
 }
 
 impl HostWaylandBridge {
@@ -244,11 +403,7 @@ impl HostWaylandBridge {
                 return Err(Error::DuplicateMime);
             }
             formats.push(fmt);
-            canonical.push(if fmt == Format::UnicodeText {
-                MIME_UTF8
-            } else {
-                MIME_PLAIN
-            });
+            canonical.push(format_mime(fmt).ok_or(Error::UnknownMime)?);
         }
         // svc85 advertise is itself refuse-whole; only on
         // success does bridge metadata move.
@@ -286,11 +441,12 @@ impl HostWaylandBridge {
     /// `receive` fd read): answer the outstanding guest
     /// delayed-render ticket. UTF-8 text converts to
     /// CF_UNICODETEXT (UTF-16LE + NUL) or CF_TEXT (ASCII +
-    /// NUL) per the ticket's format. Malformed/empty/
-    /// oversize refuses whole before the ticket is touched,
-    /// so the caller may re-receive; a well-formed supply
-    /// goes through svc85 supply semantics exactly.
-    pub fn host_supply_text(
+    /// NUL); text/uri-list converts to the canonical
+    /// CF_HDROP seat file list. Malformed/empty/oversize
+    /// refuses whole before the ticket is touched, so the
+    /// caller may re-receive; a well-formed supply goes
+    /// through svc85 supply semantics exactly.
+    pub fn host_supply(
         &mut self,
         clip: &mut SeatClipboard,
         session: u32,
@@ -302,29 +458,37 @@ impl HostWaylandBridge {
         if bytes.is_empty() {
             return Err(Error::EmptyPayload);
         }
-        if bytes.len() > MAX_HOST_TEXT_BYTES {
+        let cap = if ticket.format == Format::Hdrop {
+            MAX_RENDER_BYTES
+        } else {
+            MAX_HOST_TEXT_BYTES
+        };
+        if bytes.len() > cap {
             return Err(Error::OversizePayload {
                 len: bytes.len(),
-                cap: MAX_HOST_TEXT_BYTES,
+                cap,
             });
         }
-        let text = std::str::from_utf8(bytes).map_err(|_| Error::BadText)?;
-        if text.contains('\0') {
-            return Err(Error::BadText);
-        }
         let converted: Vec<u8> = match ticket.format {
-            Format::UnicodeText => text
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-            Format::Text => {
-                if !text.is_ascii() {
+            Format::Hdrop => uri_list_to_file_list(bytes)?,
+            Format::UnicodeText | Format::Text => {
+                let text = std::str::from_utf8(bytes).map_err(|_| Error::BadText)?;
+                if text.contains('\0') {
                     return Err(Error::BadText);
                 }
-                let mut v = bytes.to_vec();
-                v.push(0);
-                v
+                if ticket.format == Format::UnicodeText {
+                    text.encode_utf16()
+                        .chain(std::iter::once(0))
+                        .flat_map(u16::to_le_bytes)
+                        .collect()
+                } else {
+                    if !text.is_ascii() {
+                        return Err(Error::BadText);
+                    }
+                    let mut v = bytes.to_vec();
+                    v.push(0);
+                    v
+                }
             }
             _ => return Err(Error::NoPendingRender),
         };
@@ -338,10 +502,22 @@ impl HostWaylandBridge {
         Ok(payload.bytes.len())
     }
 
+    /// Text-named alias kept for existing callers; same
+    /// semantics as host_supply (uri-list included).
+    pub fn host_supply_text(
+        &mut self,
+        clip: &mut SeatClipboard,
+        session: u32,
+        user: &str,
+        bytes: &[u8],
+    ) -> Result<usize> {
+        self.host_supply(clip, session, user, bytes)
+    }
+
     /// MIME types to offer the host for the current guest
     /// advertisement (data-control source `offer` calls).
-    /// Only text formats map this beat; CF_HDROP waits for
-    /// the text/uri-list seam and is never offered as text.
+    /// Text formats + CF_HDROP as text/uri-list. CF_HDROP
+    /// is never offered as plain text.
     pub fn guest_offer_mimes(&self, clip: &SeatClipboard) -> Vec<&'static str> {
         let mut out = Vec::new();
         if clip.formats().contains(&Format::UnicodeText) {
@@ -349,6 +525,9 @@ impl HostWaylandBridge {
         }
         if clip.formats().contains(&Format::Text) {
             out.push(MIME_PLAIN);
+        }
+        if clip.formats().contains(&Format::Hdrop) {
+            out.push(MIME_URI_LIST);
         }
         out
     }
@@ -464,6 +643,7 @@ fn guest_payload_to_host(format: Format, bytes: &[u8]) -> Result<Vec<u8>> {
             }
             Ok(body.to_vec())
         }
+        Format::Hdrop => file_list_to_uri_list(bytes),
         _ => Err(Error::BadGuestPayload),
     }
 }
@@ -530,7 +710,9 @@ mod tests {
             Err(Error::BadText)
         );
         assert!(clip.pending_ticket().is_some());
-        let n = host.host_supply_text(&mut clip, 1, "mikal", b"hello").unwrap();
+        let n = host
+            .host_supply_text(&mut clip, 1, "mikal", b"hello")
+            .unwrap();
         assert_eq!(n, 6); // + NUL
         assert_eq!(clip.rendered(Format::Text).unwrap().bytes, b"hello\0");
     }
@@ -544,7 +726,9 @@ mod tests {
         host.note_guest_advertise();
         assert_eq!(host.guest_offer_mimes(&clip), [MIME_UTF8]);
         // Host send before supply: delayed-render ticket.
-        let first = host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8).unwrap();
+        let first = host
+            .answer_host_send(&mut clip, 1, "mikal", MIME_UTF8)
+            .unwrap();
         let ticket = match first {
             HostSend::RenderRequested { ticket, generation } => {
                 assert_eq!(generation, g);
@@ -554,8 +738,12 @@ mod tests {
         };
         // Second send while pending: same ticket, no new one.
         assert_eq!(
-            host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8).unwrap(),
-            HostSend::RenderRequested { ticket, generation: g }
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8)
+                .unwrap(),
+            HostSend::RenderRequested {
+                ticket,
+                generation: g
+            }
         );
         let bytes: Vec<u8> = "guest text"
             .encode_utf16()
@@ -564,7 +752,8 @@ mod tests {
             .collect();
         clip.supply_render(1, "mikal", ticket, &bytes).unwrap();
         assert_eq!(
-            host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8).unwrap(),
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8)
+                .unwrap(),
             HostSend::Bytes(b"guest text".to_vec())
         );
     }
@@ -677,7 +866,9 @@ mod tests {
         ));
         assert_eq!(clip.generation(), g);
         assert_eq!(host.last_sequence(), Some(1));
-        let out = host.host_selection_cleared(&mut clip, 1, "mikal", 2).unwrap();
+        let out = host
+            .host_selection_cleared(&mut clip, 1, "mikal", 2)
+            .unwrap();
         assert_eq!(out, SelectionOutcome::Cleared { generation: g + 1 });
         assert!(clip.formats().is_empty());
         assert!(host.host_mimes().is_empty());
@@ -688,25 +879,141 @@ mod tests {
         let mut clip = armed();
         let mut host = HostWaylandBridge::new();
         clip.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
-        // CF_HDROP never offered as text (uri-list seam).
-        assert!(host.guest_offer_mimes(&clip).is_empty());
+        // CF_HDROP offered as uri-list, never as plain text.
+        assert_eq!(host.guest_offer_mimes(&clip), [MIME_URI_LIST]);
         assert_eq!(
             host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8),
             Err(Error::MimeNotOffered)
         );
         assert_eq!(
-            host.answer_host_send(&mut clip, 1, "mikal", "text/uri-list"),
+            host.answer_host_send(&mut clip, 1, "mikal", "text/html"),
             Err(Error::UnknownMime)
         );
         // Bad UTF-16LE guest payload refused whole.
         let g = clip.advertise(1, "mikal", &[Format::UnicodeText]).unwrap();
-        let t = clip.request_render(1, "mikal", Format::UnicodeText, g).unwrap();
+        let t = clip
+            .request_render(1, "mikal", Format::UnicodeText, g)
+            .unwrap();
         clip.supply_render(1, "mikal", t.id, &[0x00, 0xD8, 0x00, 0x00])
             .unwrap(); // unpaired surrogate
         assert_eq!(
             host.answer_host_send(&mut clip, 1, "mikal", MIME_UTF8),
             Err(Error::BadGuestPayload)
         );
+    }
+
+    #[test]
+    fn host_uri_list_selection_supply_exact() {
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        let out = host
+            .host_selection_changed(&mut clip, 1, "mikal", 1, &[MIME_URI_LIST, MIME_UTF8])
+            .unwrap();
+        assert_eq!(out, SelectionOutcome::Advertised { generation: 1 });
+        assert_eq!(clip.formats(), [Format::Hdrop, Format::UnicodeText]);
+        assert_eq!(host.host_mimes(), [MIME_URI_LIST, MIME_UTF8]);
+        clip.request_render(1, "mikal", Format::Hdrop, clip.generation())
+            .unwrap();
+        // Comment line ignored, localhost authority, percent
+        // decoding exact (%20 space, %23 #, UTF-8 %C3%A9).
+        let n = host
+            .host_supply(
+                &mut clip,
+                1,
+                "mikal",
+                b"# copied\r\nfile:///home/mikal/a%20b.txt\r\nfile://localhost/home/mikal/caf%C3%A9%23.txt\r\n",
+            )
+            .unwrap();
+        let p = clip.rendered(Format::Hdrop).unwrap();
+        assert_eq!(n, p.bytes.len());
+        assert_eq!(
+            p.bytes,
+            "/home/mikal/a b.txt\n/home/mikal/café#.txt\n".as_bytes()
+        );
+        assert!(!host.established());
+    }
+
+    #[test]
+    fn host_uri_list_malformed_refused_ticket_kept() {
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        host.host_selection_changed(&mut clip, 1, "mikal", 1, &[MIME_URI_LIST])
+            .unwrap();
+        clip.request_render(1, "mikal", Format::Hdrop, clip.generation())
+            .unwrap();
+        for bad in [
+            &b"https://example.com/a.txt\r\n"[..],
+            b"file://otherhost/a.txt\r\n",
+            b"file:///a%2\r\n",
+            b"file:///a%zz\r\n",
+            b"file:///a b.txt\r\n",
+            b"file:///a.txt?x=1\r\n",
+            b"file:///a.txt#frag\r\n",
+            b"file:relative.txt\r\n",
+            b"file:///home/../etc/passwd\r\n",
+            b"# only a comment\r\n",
+            b"file:///a.txt\r\n\r\nfile:///b.txt\r\n",
+            b"file:///a\\b.txt\r\n",
+            b"file:///caf\xc3\xa9.txt\r\n",
+        ] {
+            assert_eq!(
+                host.host_supply(&mut clip, 1, "mikal", bad),
+                Err(Error::BadUriList),
+                "accepted malformed uri-list"
+            );
+            assert!(clip.pending_ticket().is_some());
+        }
+        assert!(host
+            .host_supply(&mut clip, 1, "mikal", b"file:///a.txt\n")
+            .is_ok());
+        assert_eq!(clip.rendered(Format::Hdrop).unwrap().bytes, b"/a.txt\n");
+    }
+
+    #[test]
+    fn guest_file_list_offered_as_uri_list_round_trip() {
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        let g = clip.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
+        host.note_guest_advertise();
+        assert_eq!(host.guest_offer_mimes(&clip), [MIME_URI_LIST]);
+        let first = host
+            .answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST)
+            .unwrap();
+        let ticket = match first {
+            HostSend::RenderRequested { ticket, generation } => {
+                assert_eq!(generation, g);
+                ticket
+            }
+            other => panic!("expected RenderRequested, got {other:?}"),
+        };
+        clip.supply_render(
+            1,
+            "mikal",
+            ticket,
+            "/home/mikal/a b.txt\n/home/mikal/café#.txt\n".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST)
+                .unwrap(),
+            HostSend::Bytes(
+                b"file:///home/mikal/a%20b.txt\r\nfile:///home/mikal/caf%C3%A9%23.txt\r\n".to_vec()
+            )
+        );
+        // Guest drive paths: verbatim in seat, refused at
+        // uri-list conversion, no fake mapping.
+        let g = clip.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
+        let t = clip.request_render(1, "mikal", Format::Hdrop, g).unwrap();
+        clip.supply_render(1, "mikal", t.id, b"C:\\Users\\mikal\\a.txt\n")
+            .unwrap();
+        assert_eq!(
+            host.answer_host_send(&mut clip, 1, "mikal", MIME_URI_LIST),
+            Err(Error::BadGuestPayload)
+        );
+        // Pure converters round-trip.
+        let seat = uri_list_to_file_list(b"file:///a%20b\r\n").unwrap();
+        assert_eq!(seat, b"/a b\n");
+        assert_eq!(file_list_to_uri_list(&seat).unwrap(), b"file:///a%20b\r\n");
     }
 
     #[test]

@@ -11,8 +11,8 @@
  * Membrane exact: real Win32 calls, wired into
  * main_win.c behind the RT_CLIP_LISTEN opt-in, but never
  * run in a guest or on a PC/VM yet; established=false
- * always, no Wayland/X11 clipboard touched, CF_HDROP
- * deferred. Thread affinity: start/poll/render/stop on
+ * always, no Wayland/X11 clipboard touched. CF_HDROP
+ * examined/read as raw DROPFILES bytes; core converts. Thread affinity: start/poll/render/stop on
  * the one accept-loop thread that created the window. */
 #ifndef CLIP_SOURCE_WIN_H
 #define CLIP_SOURCE_WIN_H

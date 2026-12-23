@@ -59,9 +59,12 @@
 //! PC/VM, `established` is always false. svc85 seat wiring
 //! in vmci-seat answers with this state and the guest C
 //! answerer speaks the same svc85 wire (2026-12-23). Next
-//! seam: guest agent clipboard listener + host Wayland
-//! data-control, CF_HDROP <-> text/uri-list path
-//! translation over the shared root, virtual-file
+//! CF_HDROP canonical payload (2026-12-23): UTF-8 absolute
+//! paths, one per LF-terminated line (see parse_file_list);
+//! guest DROPFILES and host text/uri-list convert at the
+//! edges, paths carried verbatim, no drive<->POSIX mapping
+//! claimed. Next seam: shared-root drive<->POSIX path
+//! mapping + host->guest clipboard write, virtual-file
 //! FileContents streaming on demand.
 
 use std::fmt;
@@ -81,6 +84,11 @@ pub const CF_HDROP: u32 = 15;
 pub const MAX_RENDER_BYTES: usize = 1024 * 1024;
 /// Advertisement cap: at most this many formats per set.
 pub const MAX_FORMATS: usize = 8;
+/// CF_HDROP canonical file-list caps: at most this many
+/// paths, each at most this many UTF-8 bytes. The seat
+/// frame cap (66560, hex supply) binds first on the wire.
+pub const MAX_FILE_LIST_PATHS: usize = 256;
+pub const MAX_FILE_LIST_PATH_BYTES: usize = 4096;
 
 pub const WIRE_VERSION: u32 = 1;
 /// Wire cap: hex-encoded supply payload (2x render cap) plus
@@ -98,7 +106,9 @@ pub enum Format {
     Dib,
     /// CF_UNICODETEXT (13): UTF-16LE text.
     UnicodeText,
-    /// CF_HDROP (15): DROPFILES file list.
+    /// CF_HDROP (15): file list. Seat payload is the
+    /// canonical form (parse_file_list), never raw
+    /// DROPFILES bytes: edges convert.
     Hdrop,
     /// Registered format "PNG".
     Png,
@@ -202,6 +212,10 @@ pub enum Error {
     NoSuchTicket,
     EmptyPayload,
     OversizePayload { len: usize, cap: usize },
+    /// CF_HDROP supply is not the canonical seat file list
+    /// (UTF-8 absolute paths, one per LF-terminated line).
+    /// Ticket consumed, like empty/oversize. Input un-echoed.
+    BadFileList,
     /// Malformed wire payload. Never carries input content.
     Wire(&'static str),
 }
@@ -278,6 +292,10 @@ impl fmt::Display for Error {
             Error::OversizePayload { len, cap } => write!(
                 f,
                 "render payload {len} bytes over cap {cap}; refused whole, ticket consumed, re-request to retry (fail closed)"
+            ),
+            Error::BadFileList => write!(
+                f,
+                "bad CF_HDROP file-list payload refused whole: canonical seat form is UTF-8 absolute paths, one per LF-terminated line; ticket consumed, re-request to retry (fail closed)"
             ),
             Error::Wire(m) => write!(f, "wire: {m} (fail closed)"),
         }
@@ -552,6 +570,9 @@ impl SeatClipboard {
                 cap: MAX_RENDER_BYTES,
             });
         }
+        if ticket.format == Format::Hdrop && parse_file_list(bytes).is_err() {
+            return Err(Error::BadFileList);
+        }
         let payload = RenderedPayload {
             generation: ticket.generation,
             format: ticket.format,
@@ -671,6 +692,91 @@ impl SeatClipboard {
             _ => Err(Error::Wire("unknown verb")),
         }
     }
+}
+
+/// One canonical file-list path: absolute only, carried
+/// verbatim. Accepted shapes: POSIX `/...` (not `//`),
+/// Windows drive `C:\\...` or `C:/...`, UNC
+/// `\\\\server\\share\\...`. Relative paths, `.`/`..`
+/// components, and control characters refuse whole: the
+/// seat never guesses a root and never claims a
+/// drive<->POSIX mapping (that is the shared-root seam).
+fn valid_file_list_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_FILE_LIST_PATH_BYTES {
+        return false;
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let (rest, seps): (&str, &[char]) = if path.starts_with('/') {
+        if path.starts_with("//") {
+            return false;
+        }
+        (path, &['/'])
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        (&path[2..], &['\\', '/'])
+    } else if path.starts_with("\\\\") {
+        // UNC needs non-empty server and share components.
+        let mut parts = path[2..].split(['\\', '/']);
+        match (parts.next(), parts.next()) {
+            (Some(server), Some(share))
+                if !server.is_empty() && !share.is_empty() => {}
+            _ => return false,
+        }
+        (path, &['\\', '/'])
+    } else {
+        return false;
+    };
+    !rest
+        .split(|c| seps.contains(&c))
+        .any(|part| part == "." || part == "..")
+}
+
+/// Parse the canonical CF_HDROP seat payload: UTF-8,
+/// 1..=MAX_FILE_LIST_PATHS absolute paths, each terminated
+/// by exactly one LF (including the last), no CR, no empty
+/// line. Anything else is BadFileList, refused whole.
+pub fn parse_file_list(bytes: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::BadFileList)?;
+    if text.is_empty() || !text.ends_with('\n') || text.contains('\r') {
+        return Err(Error::BadFileList);
+    }
+    let mut paths = Vec::new();
+    for line in text[..text.len() - 1].split('\n') {
+        if !valid_file_list_path(line) {
+            return Err(Error::BadFileList);
+        }
+        paths.push(line.to_string());
+        if paths.len() > MAX_FILE_LIST_PATHS {
+            return Err(Error::BadFileList);
+        }
+    }
+    Ok(paths)
+}
+
+/// Encode paths as the canonical CF_HDROP seat payload.
+/// Same validation as parse_file_list; refused whole.
+pub fn encode_file_list(paths: &[&str]) -> Result<Vec<u8>> {
+    if paths.is_empty() || paths.len() > MAX_FILE_LIST_PATHS {
+        return Err(Error::BadFileList);
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        if !valid_file_list_path(path) {
+            return Err(Error::BadFileList);
+        }
+        out.extend_from_slice(path.as_bytes());
+        out.push(b'\n');
+    }
+    if out.len() > MAX_RENDER_BYTES {
+        return Err(Error::BadFileList);
+    }
+    Ok(out)
 }
 
 struct WireRequest {
@@ -961,19 +1067,78 @@ mod tests {
         let mut c = armed();
         let g = c.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
         let ticket = c.request_render(1, "mikal", Format::Hdrop, g).unwrap();
-        // DROPFILES-shaped: u32 header offset + wide paths,
-        // double-null terminated (membrane record only).
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&20u32.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 16]);
-        for p in [r"C:\Users\mikal\a.txt", r"C:\Users\mikal\b.png"] {
-            bytes.extend(p.encode_utf16().flat_map(u16::to_le_bytes));
-            bytes.extend_from_slice(&[0, 0]);
-        }
-        bytes.extend_from_slice(&[0, 0]);
+        // Canonical seat form: UTF-8 absolute guest paths
+        // verbatim, one per LF-terminated line. Raw
+        // DROPFILES bytes never cross the seat.
+        let bytes = encode_file_list(&[
+            r"C:\Users\mikal\a.txt",
+            r"C:\Users\mikal\b.png",
+        ])
+        .unwrap();
+        assert_eq!(
+            bytes,
+            b"C:\\Users\\mikal\\a.txt\nC:\\Users\\mikal\\b.png\n"
+        );
         let payload = c.supply_render(1, "mikal", ticket.id, &bytes).unwrap();
         assert_eq!(payload.format, Format::Hdrop);
-        assert_eq!(payload.bytes.len(), bytes.len());
+        assert_eq!(
+            parse_file_list(&payload.bytes).unwrap(),
+            [r"C:\Users\mikal\a.txt", r"C:\Users\mikal\b.png"]
+        );
+    }
+
+    #[test]
+    fn file_list_canonical_shapes_and_refusals() {
+        // Accepted verbatim shapes: POSIX, drive, UNC.
+        for ok in [
+            "/home/mikal/a b.txt",
+            "/a",
+            r"C:\a.txt",
+            "D:/a/b.txt",
+            r"\\server\share\a.txt",
+        ] {
+            let bytes = encode_file_list(&[ok]).unwrap();
+            assert_eq!(parse_file_list(&bytes).unwrap(), [ok]);
+        }
+        // Refused whole: relative, dot components, CR,
+        // missing final LF, empty line, control, bad UTF-8,
+        // drive-relative, bare UNC server, POSIX //.
+        for bad in [
+            &b"relative/a.txt\n"[..],
+            b"/home/../etc/passwd\n",
+            b"/home/./a\n",
+            b"/a\r\n",
+            b"/a",
+            b"/a\n\n/b\n",
+            b"/a\x01b\n",
+            b"\xff\xfe\n",
+            b"C:a.txt\n",
+            b"\\\\server\n",
+            b"//server/share\n",
+            b"\n",
+        ] {
+            assert_eq!(parse_file_list(bad), Err(Error::BadFileList));
+        }
+        assert_eq!(encode_file_list(&[]), Err(Error::BadFileList));
+        let many: Vec<&str> = vec!["/a"; MAX_FILE_LIST_PATHS + 1];
+        assert_eq!(encode_file_list(&many), Err(Error::BadFileList));
+        // Bad supply refuses semantic, ticket consumed,
+        // nothing recorded; re-request + good supply lands.
+        let mut c = armed();
+        let g = c.advertise(1, "mikal", &[Format::Hdrop]).unwrap();
+        let t = c.request_render(1, "mikal", Format::Hdrop, g).unwrap();
+        assert_eq!(
+            c.supply_render(1, "mikal", t.id, b"relative.txt\n"),
+            Err(Error::BadFileList)
+        );
+        assert_eq!(
+            c.supply_render(1, "mikal", t.id, b"/a.txt\n"),
+            Err(Error::NoSuchTicket)
+        );
+        assert_eq!(c.rendered(Format::Hdrop), None);
+        let t = c.request_render(1, "mikal", Format::Hdrop, g).unwrap();
+        assert!(c.supply_render(1, "mikal", t.id, b"/a.txt\n").is_ok());
+        assert!(!c.established());
     }
 
     #[test]

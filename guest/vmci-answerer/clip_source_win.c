@@ -146,7 +146,7 @@ static uint32_t win_sequence(void *ctx)
 }
 
 static int win_examine(void *ctx, uint32_t *seq_out,
-                       int *has_text_out)
+                       int *has_text_out, int *has_hdrop_out)
 {
     struct clip_source_win *w = ctx;
     if (!w || !w->hwnd)
@@ -156,8 +156,53 @@ static int win_examine(void *ctx, uint32_t *seq_out,
     *seq_out = (uint32_t)GetClipboardSequenceNumber();
     *has_text_out =
         IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
+    *has_hdrop_out =
+        IsClipboardFormatAvailable(CF_HDROP) != 0;
     CloseClipboard();
     return 0;
+}
+
+static int win_read_hdrop(void *ctx, uint8_t *bytes,
+                          size_t cap, size_t *bytes_out,
+                          uint32_t *seq_out)
+{
+    struct clip_source_win *w = ctx;
+    HANDLE h;
+    SIZE_T total_sz;
+    size_t total, copy;
+    const uint8_t *locked;
+
+    *bytes_out = 0;
+    *seq_out = 0;
+    if (!w || !w->hwnd)
+        return CLIP_READ_ERROR;
+    if (!OpenClipboard((HWND)w->hwnd))
+        return CLIP_READ_ERROR;
+    *seq_out = (uint32_t)GetClipboardSequenceNumber();
+    /* Same system-owned handle rules as text: copy the
+     * DROPFILES global while locked and open, never free,
+     * never use after CloseClipboard. Bounds from
+     * GlobalSize only; contents untrusted, core parses. */
+    h = GetClipboardData(CF_HDROP);
+    if (!h) {
+        CloseClipboard();
+        return CLIP_READ_NO_TEXT;
+    }
+    total_sz = GlobalSize(h);
+    total = (size_t)total_sz;
+    *bytes_out = total;
+    locked = (const uint8_t *)GlobalLock(h);
+    if (!locked) {
+        CloseClipboard();
+        return CLIP_READ_ERROR;
+    }
+    copy = total < cap ? total : cap;
+    if (copy > 0)
+        memcpy(bytes, locked, copy);
+    GlobalUnlock(h);
+    CloseClipboard();
+    return total > cap ? CLIP_READ_TOO_SMALL
+                       : CLIP_READ_OK;
 }
 
 static int win_read_text(void *ctx, uint16_t *units,
@@ -205,5 +250,5 @@ static int win_read_text(void *ctx, uint16_t *units,
 
 const struct clip_source_ops clip_source_win_ops = {
     win_start, win_stop, win_pump_dirty, win_sequence,
-    win_examine, win_read_text
+    win_examine, win_read_text, win_read_hdrop
 };

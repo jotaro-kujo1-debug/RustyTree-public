@@ -242,8 +242,14 @@ source wired guest-side (opt-in), host Wayland data-control
 bridge (seat-clipboard-wayland) wired into ClipboardState
 beside the one svc85 state, membrane exact -- no real
 compositor round-trip proven, no host clipboard read or
-written on a real session, guest run unproven. Next seam:
-CF_HDROP <-> text/uri-list.
+written on a real session, guest run unproven.
+CF_HDROP <-> text/uri-list done 2026-12-23 (membrane):
+canonical seat file list validated both implementations
+(relative supply = accepted=0 reason=bad-file-list,
+ticket consumed), host uri-list through ClipboardState
+beside the one svc85 state, guest DROPFILES source.
+Next seam: shared-root drive<->POSIX mapping +
+host->guest clipboard write.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:

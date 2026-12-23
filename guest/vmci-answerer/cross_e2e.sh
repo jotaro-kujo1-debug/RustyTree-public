@@ -30,7 +30,10 @@
 # supply delayed-render round-trip parses host-side
 # (ticket=1, bytes=12, payload never echoed), stale/
 # pending/wrong-ticket/reused-ticket refusals exact,
-# bad-hex and plaintext-password-field legs answer
+# CF_HDROP canonical file-list legs (relative supply
+# refuses bad-file-list ticket consumed, absolute guest
+# path list supplies bytes=21), bad-hex and
+# plaintext-password-field legs answer
 # STATUS_INVALID_PARAMETER un-echoed with no state change,
 # clear increments generation and renders then refuse.
 # Membrane exact: established=false always, ends no NK
@@ -267,6 +270,21 @@ check_clipboard() {
     session_leg 2 "reason=no-such-ticket" \
         clipboard "$ADDR" --verb supply --session 1 --user mikal \
         --ticket 1 --data-hex 6800
+    # CF_HDROP canonical seat file list: relative path
+    # refuses bad-file-list (ticket consumed), absolute
+    # guest path verbatim supplies; payload never echoed.
+    session_leg 0 "svc85: clipboard verb=request ticket=2 format=cf-hdrop generation=1" \
+        clipboard "$ADDR" --verb request --session 1 --user mikal \
+        --format cf-hdrop --generation 1
+    session_leg 2 "verb=supply accepted=0 established=0 generation=1 formats=2 session=1 user=mikal reason=bad-file-list" \
+        clipboard "$ADDR" --verb supply --session 1 --user mikal \
+        --ticket 2 --data-hex 72656c61746976652e7478740a
+    session_leg 0 "svc85: clipboard verb=request ticket=3 format=cf-hdrop generation=1" \
+        clipboard "$ADDR" --verb request --session 1 --user mikal \
+        --format cf-hdrop --generation 1
+    session_leg 0 "svc85: clipboard verb=supply format=cf-hdrop generation=1 bytes=21" \
+        clipboard "$ADDR" --verb supply --session 1 --user mikal \
+        --ticket 3 --data-hex 433a5c55736572735c6d696b616c5c612e7478740a
     # Plaintext password field: INVALID, value un-echoed,
     # generation unchanged (clear below lands at 2).
     rc=0
