@@ -2,9 +2,30 @@
 # Copy to $RT_STATE_DIR/menu-apps.conf or ./menu-apps.conf and
 # point items at real exe basenames under the seat create root
 # (guest shape C:\Windows\System32\<exe>). No mapping = item
-# stays intent-only. LOG OFF / SHUT DOWN never spawn, mapped or not.
+# stays intent-only. LOG OFF / SHUT DOWN never spawn, mapped or
+# not, with or without args.
 # A mapped exe still needs a recorded launch-plan
 # (nk-stack launch-plan <exe>) and a seat allowlist entry
 # (RT_LX_CREATE_ALLOW) before anything spawns.
+#
+# Bare form (unchanged): LABEL=exe-basename
+# Args form: LABEL=exe-basename arg "arg with spaces" /flag=value
+#   First token is the exe; the rest are profile child args,
+#   whitespace-split, never eval'd. Double quotes group (and may
+#   join unquoted text); inside quotes \" and \\ are escapes,
+#   any other backslash is literal; outside quotes backslash and
+#   single quotes are always literal (C:\paths survive). No
+#   inline comments -- a # token is a literal arg.
+#   Fail closed (status=bad-mapping, nothing spawned):
+#   unterminated quote, empty arg "" (seat drops empty argv
+#   fields, cannot be carried exactly), control chars / NUL,
+#   more than 16 profile args, or an arg over 120 bytes (seat
+#   svc5 argv limits).
+#   CLI args (menu-launch.sh ITEM -- args...) APPEND after the
+#   profile args. Combined argv must fit the seat (<=16 args,
+#   each <=120 bytes, exe+shim-env+args within the 240-byte
+#   ring slot) or the launch refuses whole
+#   (status=args-refused), never truncated/dropped to fit.
 #SETTINGS=rt-settings.exe
+#SETTINGS=rt-settings.exe /open "C:\Program Files\settings.ini"
 #RUN=rt-run.exe

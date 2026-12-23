@@ -39,6 +39,8 @@ cat > "$ROOT/Windows/System32/rt-settings.exe" <<'EOF'
   echo "RT_SHIM_FIXES=${RT_SHIM_FIXES-unset}"
   echo "RT_SHIM_ACTIONS=${RT_SHIM_ACTIONS-unset}"
   echo "RT_SHIM_VERSION_LIE=${RT_SHIM_VERSION_LIE-unset}"
+  echo "argc=$#"
+  i=1; for a in "$@"; do printf 'argv%s=%s\n' "$i" "$a"; i=$((i+1)); done
 } > menu-marker.txt
 echo "rt-settings ran"
 exit 7
@@ -115,7 +117,8 @@ RT_SHIM_EXE=rt-settings.exe
 RT_SHIM_LAYERS=WINXPSP3
 RT_SHIM_FIXES=layer:WINXPSP3
 RT_SHIM_ACTIONS=version-lie(WINXPSP3)
-RT_SHIM_VERSION_LIE=WINXPSP3" ]
+RT_SHIM_VERSION_LIE=WINXPSP3
+argc=0" ]
 ok $? "child env exact: NT_SESSION=1 + 6 shim tags incl RT_SHIM_VERSION_LIE=WINXPSP3 (marker)"
 stop_seat
 
@@ -154,7 +157,8 @@ RT_SHIM_EXE=unset
 RT_SHIM_LAYERS=unset
 RT_SHIM_FIXES=unset
 RT_SHIM_ACTIONS=unset
-RT_SHIM_VERSION_LIE=unset" ]
+RT_SHIM_VERSION_LIE=unset
+argc=0" ]
 ok $? "no-tag child env clean, seat poison stripped (marker)"
 
 # 12 unknown / malformed / other-exe tags refused, no spawn.
@@ -187,6 +191,133 @@ stop_seat
 start_seat "rt-settings.exe"
 leg 2 4 'shim-tags-refused' "SETTINGS oversize shim tags refused"
 [ ! -f "$MARKER" ]; ok $? "oversize tags spawned nothing"
+stop_seat
+
+# 14+ profile args: menu-apps.conf item mapping carries child
+# args through menu-launch -> lx-direct -> seat svc5 to the real
+# child argv. No-tag plan, seat allowlisted, direct helper calls
+# except one dwm_top leg. Marker proves argv exact / no-spawn.
+"$NK" --state-dir "$STATE" launch-plan rt-settings.exe >/dev/null 2>&1
+start_seat "rt-settings.exe"
+direct() { # extra args passed to menu-launch.sh after SETTINGS
+  rm -f "$MARKER"
+  out=$(RT_MENU_APPS="$TMP/menu-apps.conf" RT_STATE_DIR="$STATE" \
+        RT_SEAT_SHM="$SHM" NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        ./menu-launch.sh "$@" 2>&1); rc=$?
+  echo "$out" | grep -E 'menu-launch|exit_code' || true
+}
+CLEAN_ENV="NT_SESSION=1
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset"
+
+# 14 bare mapping still works exactly, argc=0
+printf 'SETTINGS=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 0 ] && echo "$out" | grep -q 'status=launched profile_args=0 .*exit_code=7' \
+  && [ "$(cat "$MARKER" 2>/dev/null)" = "$CLEAN_ENV
+argc=0" ]
+ok $? "bare mapping launched profile_args=0 argc=0 exact"
+
+# 15 args mapping via dwm_top leg: quoted space arg, quoted
+# Windows path with spaces, = in arg; marker argv exact
+printf 'SETTINGS=rt-settings.exe /open "hello world" "C:\\Program Files\\app.ini" --flag=value\n' \
+  > "$TMP/menu-apps.conf"
+leg 2 0 'launched profile_args=4 .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS args mapping launched profile_args=4"
+[ "$(cat "$MARKER" 2>/dev/null)" = "$CLEAN_ENV
+argc=4
+argv1=/open
+argv2=hello world
+argv3=C:\Program Files\app.ini
+argv4=--flag=value" ]
+ok $? "profile argv exact incl space arg + quoted path + = arg (marker)"
+
+# 16 CLI args append after profile args, order exact
+printf 'SETTINGS=rt-settings.exe /open "hello world"\n' > "$TMP/menu-apps.conf"
+direct SETTINGS -- extra1 "two words"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=launched profile_args=2' \
+  && [ "$(cat "$MARKER" 2>/dev/null)" = "$CLEAN_ENV
+argc=4
+argv1=/open
+argv2=hello world
+argv3=extra1
+argv4=two words" ]
+ok $? "CLI args append after profile args, argv order exact"
+
+# 17 quoted escapes + single-quote literal
+printf 'SETTINGS=rt-settings.exe "say \\"hi\\" \\\\" %s\n' "'literal'" > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 0 ] && [ "$(cat "$MARKER" 2>/dev/null)" = "$CLEAN_ENV
+argc=2
+argv1=say \"hi\" \\
+argv2='literal'" ]
+ok $? "quoted \\\" \\\\ escapes exact, single quotes literal"
+
+# 18 malformed mappings refused, no spawn (marker-proven)
+printf 'SETTINGS=rt-settings.exe "oops\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=unterminated-quote' && [ ! -f "$MARKER" ]
+ok $? "unterminated quote bad-mapping rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe ""\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=empty-arg' && [ ! -f "$MARKER" ]
+ok $? "empty arg bad-mapping rc=2 no spawn"
+{ printf 'SETTINGS=rt-settings.exe'; i=1; while [ $i -le 17 ]; do printf ' a%s' $i; i=$((i+1)); done; printf '\n'; } > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=too-many-args' && [ ! -f "$MARKER" ]
+ok $? "17 profile args bad-mapping rc=2 no spawn"
+LONG=$(printf 'x%.0s' $(seq 1 121))
+printf 'SETTINGS=rt-settings.exe %s\n' "$LONG" > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=arg-too-long' && [ ! -f "$MARKER" ]
+ok $? "121-byte arg bad-mapping rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe bad\001arg\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=control-char' && [ ! -f "$MARKER" ]
+ok $? "control char in arg bad-mapping rc=2 no spawn"
+printf 'SETTINGS=rt-settings.exe a\000b\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-mapping.*reason=nul-in-mapping' && [ ! -f "$MARKER" ]
+ok $? "NUL in mapping bad-mapping rc=2 no spawn"
+
+# 19 LOG OFF / SHUT DOWN with args still never spawn
+printf 'LOG OFF=rt-settings.exe /x "y z"\nSHUT DOWN=rt-settings.exe /x\n' > "$TMP/menu-apps.conf"
+direct "LOG OFF"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=intent-only.*reason=non-launch-item' && [ ! -f "$MARKER" ]
+ok $? "LOG OFF with args intent-only no spawn"
+direct "SHUT DOWN"
+[ $rc = 0 ] && echo "$out" | grep -q 'status=intent-only.*reason=non-launch-item' && [ ! -f "$MARKER" ]
+ok $? "SHUT DOWN with args intent-only no spawn"
+
+# 20 combined profile+CLI over seat limits refused whole
+{ printf 'SETTINGS=rt-settings.exe'; i=1; while [ $i -le 16 ]; do printf ' a%s' $i; i=$((i+1)); done; printf '\n'; } > "$TMP/menu-apps.conf"
+direct SETTINGS -- one-more
+[ $rc = 2 ] && echo "$out" | grep -q 'status=args-refused.*reason=too-many-args' && [ ! -f "$MARKER" ]
+ok $? "16 profile + 1 CLI args args-refused rc=2 no spawn"
+A110=$(printf 'y%.0s' $(seq 1 110))
+printf 'SETTINGS=rt-settings.exe %s %s\n' "$A110" "$A110" > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 2 ] && echo "$out" | grep -q 'status=args-refused.*reason=payload-[0-9]*-over-ring-max-240' && [ ! -f "$MARKER" ]
+ok $? "args over 240B ring slot args-refused rc=2 no spawn"
+
+# 21 shim tags + profile args both forwarded exact
+"$NK" --state-dir "$STATE" launch-plan rt-settings.exe --layers '~ WINXPSP3' >/dev/null 2>&1
+printf 'SETTINGS=rt-settings.exe /x\n' > "$TMP/menu-apps.conf"
+direct SETTINGS
+[ $rc = 0 ] && echo "$out" | grep -q 'status=launched profile_args=1 .*shim_tags=6' \
+  && [ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
+__COMPAT_LAYER=WINXPSP3
+RT_SHIM_EXE=rt-settings.exe
+RT_SHIM_LAYERS=WINXPSP3
+RT_SHIM_FIXES=layer:WINXPSP3
+RT_SHIM_ACTIONS=version-lie(WINXPSP3)
+RT_SHIM_VERSION_LIE=WINXPSP3
+argc=1
+argv1=/x" ]
+ok $? "shim tags + profile arg both exact (marker)"
 stop_seat
 
 echo "menu-launch legs PASS=$PASS FAIL=$FAIL"

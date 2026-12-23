@@ -12,6 +12,7 @@
 #   LOG OFF / SHUT DOWN      -> status=intent-only           exit 0
 #   no app mapped for item   -> status=intent-only           exit 0
 #   bad mapping value        -> status=bad-mapping           exit 2
+#   profile+CLI args oversize-> status=args-refused          exit 2
 #   no launch-plan for exe   -> status=no-plan               exit 3
 #   plan present, no nk-stack-> status=no-validator          exit 4
 #   malformed launch-plan    -> status=malformed-plan        exit 4
@@ -25,9 +26,28 @@
 # App mapping (which item names a launchable app) is profile config,
 # never hardcoded invention: $RT_MENU_APPS, else
 # $RT_STATE_DIR/menu-apps.conf, else ./menu-apps.conf beside this
-# script. Lines: LABEL=exe-basename  (# comments). No file = no
+# script. Lines (# comments, no inline comments):
+#   LABEL=exe-basename                  bare, as before
+#   LABEL=exe-basename arg "arg with spaces" /flag=value
+# First token is the exe basename; the rest are profile child
+# args, whitespace-split, parsed here, never eval'd. Double
+# quotes group (and may join unquoted text: a"b c"d = ab cd);
+# inside quotes \" and \\ are escapes, any other backslash is
+# literal; outside quotes backslash and single quotes are always
+# literal (C:\paths survive). Fail closed, nothing spawned:
+# unterminated quote, empty arg ("" -- the seat drops empty argv
+# fields, so it cannot be carried exactly), control chars / NUL
+# in the mapping, >16 profile args, or an arg >120 bytes (seat
+# svc5 argv limits) are all status=bad-mapping. No file = no
 # item launches; the menu stays intent-only, as before.
-# LOG OFF / SHUT DOWN never spawn even if mapped.
+# LOG OFF / SHUT DOWN never spawn even if mapped, args or not.
+# CLI args after `--` APPEND after the profile args (profile =
+# shortcut target, CLI = extra). Combined argv must still fit
+# the seat: <=16 args, each <=120 bytes, no empty/control-char
+# arg, and exe+env-block+args within the 240-byte ring slot;
+# overflow is status=args-refused, nothing spawned, never
+# truncated or dropped to fit. (Shim tags alone over the slot
+# keep the existing shim-tags-refused refusal.)
 #
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
@@ -85,20 +105,87 @@ elif [ -n "${RT_STATE_DIR:-}" ] && [ -f "$RT_STATE_DIR/menu-apps.conf" ]; then
 elif [ -f ./menu-apps.conf ]; then
   APPS=./menu-apps.conf
 fi
-EXE=""
+RAW=""
 if [ -n "$APPS" ]; then
   [ -f "$APPS" ] || { echo "menu-launch status=bad-mapping item='$NORM' reason=apps-file-missing spawned=0"; exit 2; }
-  EXE=$(awk -F= -v want="$NORM" '
+  # A NUL anywhere in the profile file is malformed config;
+  # refuse whole rather than parse around it.
+  if ! tr -d '\000' < "$APPS" | cmp -s - "$APPS"; then
+    echo "menu-launch status=bad-mapping item='$NORM' reason=nul-in-mapping spawned=0"; exit 2
+  fi
+  # Split on the FIRST = only: profile args may carry = themselves.
+  RAW=$(awk -v want="$NORM" '
     /^[[:space:]]*#/ { next }
-    NF >= 2 {
-      k=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); k=toupper(k)
-      if (k == want) { v=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", v); print v; exit }
+    {
+      eq = index($0, "="); if (!eq) next
+      k = substr($0, 1, eq - 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); k = toupper(k)
+      if (k == want) {
+        v = substr($0, eq + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", v); print v; exit
+      }
     }' "$APPS")
 fi
-if [ -z "$EXE" ]; then
+if [ -z "$RAW" ]; then
   echo "menu-launch status=intent-only item='$NORM' reason=no-app-mapped spawned=0"
   exit 0
 fi
+# Control chars (tab is the separator, allowed) never reach argv.
+if printf '%s' "$RAW" | tr -d '\t' | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  echo "menu-launch status=bad-mapping item='$NORM' reason=control-char spawned=0"; exit 2
+fi
+# Tokenize exe + profile args (rules in header), no eval. Output:
+# exe, then one arg per line (args carry no newline: control
+# chars refused above). LC_ALL=C so length() counts bytes, the
+# unit of the seat limits. Exit codes name the refusal.
+PARSED=$(RT_RAW=$RAW LC_ALL=C awk '
+  BEGIN {
+    s = ENVIRON["RT_RAW"]; n = length(s); i = 1; ntok = 0
+    while (i <= n) {
+      while (i <= n && (substr(s,i,1) == " " || substr(s,i,1) == "\t")) i++
+      if (i > n) break
+      tok = ""
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == " " || c == "\t") break
+        if (c == "\"") {
+          i++; closed = 0
+          while (i <= n) {
+            c = substr(s, i, 1)
+            if (c == "\\" && i < n) {
+              d = substr(s, i + 1, 1)
+              if (d == "\"" || d == "\\") { tok = tok d; i += 2; continue }
+            }
+            if (c == "\"") { closed = 1; i++; break }
+            tok = tok c; i++
+          }
+          if (!closed) exit 10
+        } else { tok = tok c; i++ }
+      }
+      ntok++
+      if (tok == "") exit 11
+      if (ntok > 1) {
+        if (ntok - 1 > 16) exit 12
+        if (length(tok) > 120) exit 13
+      }
+      print tok
+    }
+  }')
+rc=$?
+if [ $rc -ne 0 ]; then
+  case $rc in
+    10) reason=unterminated-quote ;;
+    11) reason=empty-arg ;;
+    12) reason=too-many-args ;;
+    13) reason=arg-too-long ;;
+    *)  reason=unparseable ;;
+  esac
+  echo "menu-launch status=bad-mapping item='$NORM' reason=$reason spawned=0"; exit 2
+fi
+EXE=$(printf '%s\n' "$PARSED" | head -1)
+PROFILE_ARGS=$(printf '%s\n' "$PARSED" | tail -n +2)
+PROFILE_N=0
+[ -n "$PROFILE_ARGS" ] && PROFILE_N=$(printf '%s\n' "$PROFILE_ARGS" | grep -c '')
 case "$EXE" in
   *[/\\\ ]*|.*|"")
     echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' spawned=0"; exit 2 ;;
@@ -107,6 +194,36 @@ case "$EXE" in
   *.exe|*.EXE) ;;
   *) echo "menu-launch status=bad-mapping item='$NORM' exe='$EXE' reason=not-exe-basename spawned=0"; exit 2 ;;
 esac
+
+# CLI args append after profile args; combined argv must fit the
+# seat exactly (<=16, each 1..120 bytes, no control chars).
+blen() { printf '%s' "$1" | wc -c | tr -d ' '; }
+if [ $((PROFILE_N + $#)) -gt 16 ]; then
+  echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N cli_args=$# reason=too-many-args spawned=0"; exit 2
+fi
+for a in "$@"; do
+  if [ -z "$a" ]; then
+    echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N reason=empty-arg spawned=0"; exit 2
+  fi
+  if printf '%s' "$a" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N reason=control-char spawned=0"; exit 2
+  fi
+  if [ "$(blen "$a")" -gt 120 ]; then
+    echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N reason=arg-too-long spawned=0"; exit 2
+  fi
+done
+# Merge: profile args first, CLI args after. IFS=newline split of
+# PROFILE_ARGS is exact (no empty args, no newlines inside);
+# set -f keeps glob chars in args literal.
+if [ -n "$PROFILE_ARGS" ]; then
+  OLDIFS=$IFS; IFS='
+'
+  set -f
+  # shellcheck disable=SC2086
+  set -- $PROFILE_ARGS "$@"
+  set +f
+  IFS=$OLDIFS
+fi
 
 # --- launch-plan: required, recorded for this exe, validated ----
 PLAN=""
@@ -219,6 +336,30 @@ if [ -z "$LX_DIRECT" ] || [ -z "${RT_SEAT_SHM:-}" ]; then
   exit 6
 fi
 
+# Ring-slot fit, exact: guest exe + NUL + empty cwd, env block
+# (begin marker 7B + per-tag NUL+KEY=VAL + NUL + end marker 1B),
+# per-arg NUL+arg, against DATA_MAX=240 (lx-direct lib.rs). Args
+# that push it over refuse here; tags alone over keep the
+# existing shim-tags-refused path below, unchanged.
+PAYLOAD=$((20 + $(blen "$EXE") + 1))
+if [ "$SHIM_TAGS" -gt 0 ]; then
+  PAYLOAD=$((PAYLOAD + 1 + 7 + 1 + 1))
+  OLDIFS=$IFS; IFS='
+'
+  set -f
+  for kv in $ENV_ARGS; do
+    [ -n "$kv" ] && PAYLOAD=$((PAYLOAD + 1 + $(blen "$kv")))
+  done
+  set +f
+  IFS=$OLDIFS
+fi
+PAYLOAD_NOARGS=$PAYLOAD
+for a in "$@"; do PAYLOAD=$((PAYLOAD + 1 + $(blen "$a"))); done
+if [ "$PAYLOAD" -gt 240 ] && [ "$PAYLOAD_NOARGS" -le 240 ]; then
+  echo "menu-launch status=args-refused item='$NORM' exe=$EXE profile_args=$PROFILE_N shim_tags=$SHIM_TAGS reason=payload-$PAYLOAD-over-ring-max-240 spawned=0"
+  exit 2
+fi
+
 # Forward tags: --env KEY=VAL ... -- <child args>. No tags = no
 # --env pairs; the seat strips inherited shim vars either way.
 set -- -- "$@"
@@ -269,8 +410,8 @@ EXIT_CODE=$(printf '%s' "$DRAIN" | sed -n 's/.*exit_code=\(-\?[0-9]*\).*/\1/p' |
 REAPED=$(printf '%s' "$DRAIN" | sed -n 's/.*reaped=\([0-9]\).*/\1/p' | head -1)
 printf '%s\n' "$DRAIN" | sed 's/^/  /'
 if [ $rc -ne 0 ] || [ -z "$EXIT_CODE" ] || [ "$REAPED" != "1" ]; then
-  echo "menu-launch status=launched-unreaped item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
+  echo "menu-launch status=launched-unreaped profile_args=$PROFILE_N item='$NORM' exe=$EXE pid=$PID shim_tags=$SHIM_TAGS spawned=1"
   exit 7
 fi
-echo "menu-launch status=launched item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
+echo "menu-launch status=launched profile_args=$PROFILE_N item='$NORM' exe=$EXE pid=$PID exit_code=$EXIT_CODE reaped=1 shim_tags=$SHIM_TAGS spawned=1"
 exit 0
