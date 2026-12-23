@@ -141,5 +141,79 @@ hid = sol.call("libdl.so.1", "dlopen", "x.so")["result"]
 check("dl-stateful", sol.call("libdl.so.1", "dlsym", hid, "foo")["result"]
       >= 0x60000000 and sol.call("libdl.so.1", "dlclose", hid)["result"] == 0)
 
+
+# guest string marshalling + widened stop-point ops (own synthetic)
+from abi_answerers import MipsTranslator, SparcTranslator
+mt = MipsTranslator(irix_answerer())
+mt.mem[0x10000:0x10005] = b"HOME\0"
+mt.mem[0x10080:0x10085] = b"swin\0"
+mt.mem[0x10090:0x10098] = b"x=%d %s\0"
+mt.stubs = {0x60000000 + 16 * i: ("libc.so.1", sym) for i, sym in
+            enumerate(["getenv", "strcpy", "sprintf", "exit"])}
+mt.r[29] = 0x20000
+def m_lui(rt, imm): return 0x3C000000 | (rt << 16) | imm
+def m_addiu(rt, rs, imm): return 0x24000000 | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
+def m_jalr_stub(i):
+    return [m_lui(25, 0x6000), m_addiu(25, 25, 16 * i), 0x0320F809, 0]
+mcode = []
+mcode += [m_lui(4, 1)] + m_jalr_stub(0)          # getenv("HOME")
+mcode += [0x00408021]                             # addu s0,v0,zero
+mcode += [m_lui(4, 1), m_addiu(4, 4, 0x100),
+          m_lui(5, 1), m_addiu(5, 5, 0x80)] + m_jalr_stub(1)  # strcpy
+mcode += [m_lui(4, 1), m_addiu(4, 4, 0x200),
+          m_lui(5, 1), m_addiu(5, 5, 0x90),
+          m_addiu(6, 0, 42),
+          m_lui(7, 1), m_addiu(7, 7, 0x80)] + m_jalr_stub(2)  # sprintf
+mcode += [m_addiu(8, 0, 1),                       # t0=1
+          0x51000002,                             # beql t0,zero,+2
+          m_addiu(17, 0, 99),                     # annulled delay slot
+          m_addiu(17, 0, 7)]                      # s1=7
+mcode += [m_addiu(4, 0, 3)] + m_jalr_stub(3)      # exit(3)
+mcode += [m_addiu(18, 0, 99)]                     # never reached
+mout = mt.run(mcode, max_steps=200)
+check("mips-marshal-getenv", mt.mem[mt.r[16]:mt.r[16]+5] == b"/opt\0")
+check("mips-marshal-strcpy", mt.mem[0x10100:0x10105] == b"swin\0")
+check("mips-marshal-sprintf", mt.mem[0x10200:0x1020A] == b"x=42 swin\0")
+check("mips-beql-annul", mt.r[17] == 7)
+check("mips-guest-exit", mout.get("reason") == "guest-exit"
+      and mout.get("exit_code") == 3 and mt.r[18] == 0)
+check("mips-marshal-args-log", mt.stub_arg_log[0][1][0] == "HOME")
+
+st = SparcTranslator(solaris_answerer())
+st.mem[0x10000:0x10005] = b"HOME\0"
+st.stubs = {0x60000000 + 16 * i: ("libc.so.1", sym) for i, sym in
+            enumerate(["getenv", ".div", "exit"])}
+st.r[14] = 0x20000
+def s_arith(rd, op3, rs1, imm):
+    return (2 << 30) | (rd << 25) | (op3 << 19) | (rs1 << 14) | 0x2000 | (imm & 0x1FFF)
+def s_jmpl_stub(i):
+    # sethi %g1,0x60000000>>10 ; jmpl %g1+16i,%o7 ; nop
+    return [(0 << 30) | (1 << 25) | (4 << 22) | (0x60000000 >> 10),
+            (2 << 30) | (15 << 25) | (0x38 << 19) | (1 << 14) | 0x2000 | (16 * i),
+            0x01000000]
+scode = []
+scode += [(0 << 30) | (8 << 25) | (4 << 22) | (0x10000 >> 10)]  # sethi o0
+scode += s_jmpl_stub(0)                          # getenv("HOME")
+scode += [0xA0100008]                             # mov o0,l0
+scode += [s_arith(8, 0x02, 0, -1),                # or o0,g0,-1
+          s_arith(8, 0x10, 8, 1),                 # addcc o0,o0,1 -> 0 carry
+          s_arith(9, 0x08, 0, 0)]                 # addx o1,g0,0 -> 1
+scode += [s_arith(0, 0x14, 8, 0),                 # subcc g0,o0,0
+          (0x0B << 25) | (2 << 22) | 2,           # bge +2 (cond 11)
+          0x01000000,
+          s_arith(17, 0x02, 0, 7)]                # mov 7,l1 (skipped? no: target)
+scode += [0xA6100009]  # mov o1,l3 (addx result)
+scode += [s_arith(8, 0x02, 0, 100), s_arith(9, 0x02, 0, 7)]
+scode += s_jmpl_stub(1)                          # .div 100/7
+scode += [0xA0100008, 0xA2100009]                 # mov o0,l0 ; mov o1,l1
+scode += [s_arith(8, 0x02, 0, 5)] + s_jmpl_stub(2)  # exit(5)
+scode += [s_arith(20, 0x02, 0, 99)]
+sout = st.run(scode, max_steps=200)
+check("sparc-marshal-getenv", st.stub_arg_log[0][1][0] == "HOME")
+check("sparc-addx-carry", st.r[19] == 1)
+check("sparc-div-rem", st.r[16] == 14 and st.r[17] == 2)
+check("sparc-guest-exit", sout.get("reason") == "guest-exit"
+      and sout.get("exit_code") == 5 and st.r[20] == 0)
+
 print("entry_exec PASS=%d FAIL=%d" % (passed, failed))
 raise SystemExit(1 if failed else 0)

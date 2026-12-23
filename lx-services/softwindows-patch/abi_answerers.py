@@ -11,6 +11,7 @@ Own code. Foreign binaries install through RustyTree's own loader
   guest resumes. Unknown library/symbol/instruction fail closed,
   no zero placeholder, original binary untouched.
 """
+from guest_marshal import StubMarshal
 
 IRIX_LIBS = [
     "libmd.so", "libhelpmsg.so", "libXm.so.1", "libgen.so", "libXt.so",
@@ -163,6 +164,10 @@ def _symbol_family(symbol):
         return "posix-core"  # compiler runtime helpers
     return None
 
+class _Null:
+    """Genuine C NULL result (getenv missing etc.), not a record."""
+NULL = _Null()
+
 def _family(lib):
     for prefix, fam in sorted(_FAMILIES.items(), key=lambda kv: -len(kv[0])):
         if lib.startswith(prefix):
@@ -270,10 +275,12 @@ class AbiAnswerer:
         except (TypeError, IndexError, ValueError, KeyError,
                 AttributeError, ZeroDivisionError):
             return self._refuse("handler-args", lib, symbol)
-        if result is None and _symbol_family(symbol) is not None:
+        if isinstance(result, _Null):
+            result = None  # genuine C NULL, still a successful answer
+        elif result is None and _symbol_family(symbol) is not None:
             result = {"record": symbol, "family": _symbol_family(symbol),
                       "owner": "rt-abi-answerer"}
-        if result is None:
+        elif result is None:
             return self._refuse("unknown-symbol", lib, symbol)
         self.calls += 1
         return {"ok": True, "abi": self.abi, "lib": lib, "symbol": symbol,
@@ -293,7 +300,7 @@ class AbiAnswerer:
     # --- family bodies -------------------------------------------------
     def _fam_posix_core(self, sym, args):
         if sym == "getenv":
-            return self.env.get(args[0])
+            return self.env.get(args[0], NULL)
         if sym in ("setenv", "putenv"):
             if sym == "putenv":
                 k, _, v = str(args[0]).partition("=")
@@ -442,8 +449,10 @@ class AbiAnswerer:
             return addr
         if sym == "strlen":
             return len(args[0])
-        if sym in ("strcpy", "strcat"):
-            return "".join(str(a) for a in args)
+        if sym == "strcpy":
+            return str(args[1])
+        if sym == "strcat":
+            return str(args[0]) + str(args[1])
         if sym in ("strncpy", "strncat"):
             return str(args[0])[:args[2]] if len(args) > 2 else str(args[0])
         if sym in ("strchr", "index"):
@@ -454,7 +463,7 @@ class AbiAnswerer:
         if sym == "strstr":
             return str(args[0]).find(str(args[1]))
         if sym == "strtok":
-            return str(args[0]).split(str(args[1]))[0] if args[0] else None
+            return str(args[0]).split(str(args[1]))[0] if args[0] else NULL
         if sym in ("strcmp", "strncmp", "strcasecmp"):
             a, b = str(args[0]), str(args[1])
             return (a > b) - (a < b)
@@ -484,7 +493,7 @@ class AbiAnswerer:
         if sym in ("readdir", "BSDreaddir"):
             key = args[0]["dir"] if isinstance(args[0], dict) else args[0]
             it = self.dir_iters.get(key, [])
-            return it.pop(0) if it else None
+            return it.pop(0) if it else NULL
         if sym in ("closedir", "BSDclosedir"):
             key = args[0]["dir"] if isinstance(args[0], dict) else args[0]
             self.dir_iters.pop(key, None)
@@ -507,7 +516,7 @@ class AbiAnswerer:
             self.streams[sid] = [path, len(self.files[path]) if "a" in mode else 0]
             return sid
         if sym in ("fwrite", "fputs", "fputc"):
-            sid = args[-1] if sym == "fwrite" else args[1]
+            sid = args[3] if sym == "fwrite" else args[1]
             if sid not in self.streams: return -9
             data = args[0] if isinstance(args[0], (bytes, bytearray)) \
                 else str(args[0]).encode()
@@ -522,7 +531,8 @@ class AbiAnswerer:
             self.streams[sid][1] = end
             return len(data)
         if sym in ("fread", "fgets", "fgetc", "getchar"):
-            sid = args[-1] if sym in ("fread", "fgets") else \
+            sid = (args[3] if sym == "fread" else args[2]) \
+                if sym in ("fread", "fgets") else \
                 (args[0] if args else None)
             if sid not in self.streams: return -9
             path, pos = self.streams[sid]
@@ -549,7 +559,7 @@ class AbiAnswerer:
             return 0
         if sym in ("sprintf", "snprintf", "printf", "fprintf", "vprintf",
                    "vfprintf", "vsprintf"):
-            return len(str(args[-1])) if args else 0
+            return len(str(args[1])) if len(args) > 1 else 0
         if sym in ("gethostname", "tempnam", "realpath", "ttyname"):
             return args[0] if sym == "realpath" and args else "rt-host"
         if sym == "strerror":
@@ -602,7 +612,7 @@ class AbiAnswerer:
         if sym == "dlclose":
             return 0 if self.dl_handles.pop(args[0], None) is not None else -9
         if sym == "dlerror":
-            return None if self.errno_val == 0 else "rt-dl-error"
+            return NULL if self.errno_val == 0 else "rt-dl-error"
         if sym in ("elf_end", "elf_next", "elf_getdata", "elf_getshdr",
                    "elf32_getehdr"):
             return {"elf": sym, "owner": "rt-abi-answerer"}
@@ -692,7 +702,7 @@ class AbiAnswerer:
             return self.atoms[name]
         if sym == "XGetAtomName":
             for name, atom in self.atoms.items():
-                if atom == args[-1]: return name
+                if atom == args[1]: return name
             return -1
         if sym in ("XNextEvent", "XPeekEvent", "XtAppNextEvent"):
             return self.events.pop(0) if self.events and sym != "XPeekEvent" \
@@ -700,7 +710,7 @@ class AbiAnswerer:
         if sym in ("XPending", "XEventsQueued", "XtAppPending"):
             return len(self.events)
         if sym in ("XSendEvent", "XPutBackEvent"):
-            self.events.append(args[-1] if args else {"type": 0})
+            self.events.append(args[3] if len(args) > 3 else {"type": 0})
             return len(self.events)
         if sym in ("XCheckMaskEvent", "XCheckTypedEvent", "XCheckWindowEvent",
                    "XCheckIfEvent", "XMaskEvent", "XWindowEvent"):
@@ -714,14 +724,14 @@ class AbiAnswerer:
                    "XChangeGC", "XCopyGC", "XSetRegion"):
             return 0
         if sym == "XFreeGC":
-            return 0 if self.gcs.pop(args[-1], None) is not None else -1
+            return 0 if self.gcs.pop(args[1], None) is not None else -1
         if sym.startswith(("XDraw", "XFill", "XClear", "XCopy")):
             self.draws += 1
             return self.draws
         if sym in ("XAllocColor", "XAllocNamedColor", "XParseColor",
                    "XLookupColor"):
             cid = self.next_color; self.next_color += 1
-            self.colors[cid] = args[-1] if args else 0
+            self.colors[cid] = args[2] if len(args) > 2 else 0
             return cid
         if sym in ("XFreeColors", "XStoreColor", "XStoreColors",
                    "XQueryColors", "XAllocColorCells"):
@@ -778,7 +788,7 @@ class AbiAnswerer:
         if sym == "glXDestroyContext":
             return 0
         if sym == "glXMakeCurrent":
-            self.gl_state["current"] = args[-1] if args else None
+            self.gl_state["current"] = args[2] if len(args) > 2 else None
             return 1
         if sym == "glClear":
             self.gl_state["clear"] += 1
@@ -802,7 +812,7 @@ class AbiAnswerer:
             self.audio_ports[pid] = {"frames": 0, "config": {}}
             return pid
         if sym in ("ALwritesamps", "alWriteFrames"):
-            frames = args[1] if len(args) > 1 else 0
+            frames = args[2] if len(args) > 2 else 0
             self.audio_frames += int(frames)
             if args and args[0] in self.audio_ports:
                 self.audio_ports[args[0]]["frames"] += int(frames)
@@ -839,7 +849,8 @@ class AbiAnswerer:
             self.presents += 1
             return self.presents
         if sym in ("addstr", "mvaddstr", "printw", "mvprintw"):
-            text = str(args[-1])
+            text = str(args[2] if sym.startswith("mv") and len(args) > 2
+                       else args[0])
             self.screen.append(text)
             return len(text)
         if sym in ("clear", "erase"):
@@ -937,7 +948,7 @@ def solaris_answerer():
     return AbiAnswerer("Solaris", SOLARIS_LIBS)
 
 # --- MIPS instruction translation (o32 entry subset, beside TWIN x86) -
-class MipsTranslator:
+class MipsTranslator(StubMarshal):
     """Translate/execute MIPS guest words; syscall stops to answerer.
 
     Entry-code shape covered: lui/addiu address build, addu/or/sll
@@ -948,6 +959,8 @@ class MipsTranslator:
     def __init__(self, answerer, mem_size=65536):
         self.r = [0] * 32
         self.hi = self.lo = 0
+        self.f = [0.0] * 32
+        self.fp_cond = False
         self.mem = SparseMem(mem_size)
         self.answerer = answerer
         self.traps = 0
@@ -956,20 +969,18 @@ class MipsTranslator:
         self.stubs = {}          # stub addr -> (lib, symbol)
         self.stub_calls = []
         self._stub_return = None
+        self._init_marshal()
 
     def _trap_stub(self, addr):
-        lib, symbol = self.stubs[addr]
-        self.traps += 1
-        res = self.answerer.call(lib, symbol, 0, 0, 0, 0)
-        self.stub_calls.append(symbol)
-        if not res["ok"]:
-            return 0xFFFFFFFF
-        val = res["result"]
-        if isinstance(val, int):
-            return val & 0xFFFFFFFF
-        if isinstance(val, (bytes, bytearray, str)):
-            return len(val)
-        return 0x50000000 + len(self.stub_calls) * 16  # handle record
+        # o32: $a0-$a3, then stack args at $sp+16..
+        raw = [self.r[4], self.r[5], self.r[6], self.r[7]]
+        raw += [self.mem.read32(self.r[29] + 16 + 4 * i, "big")
+                for i in range(4)]
+        val = self._trap_stub_common(addr, raw)
+        if self._stub_secondary is not None:
+            self.r[3] = self._stub_secondary
+            self._stub_secondary = None
+        return val
 
     def _addr_to_idx(self, addr, words_len):
         if self.origin and addr >= self.origin:
@@ -992,6 +1003,8 @@ class MipsTranslator:
                 if w in self.stubs:  # PLT slot relocated to answerer stub
                     self.r[2] = self._trap_stub(w)
                     self.executed += 1
+                    if self._exit_result() is not None:
+                        return self._exit_result()
                     pc = self._stub_return
                     if pc is None:
                         break
@@ -1001,12 +1014,14 @@ class MipsTranslator:
             else:
                 break
             steps += 1
+            self.pc = pc
             op = w >> 26
             rs, rt = (w >> 21) & 31, (w >> 16) & 31
             imm = w & 0xFFFF
             simm = imm - 0x10000 if imm & 0x8000 else imm
             npc = pc + 1
             transfer = None
+            annul_delay = False
             if w == 0:  # nop / sll zero
                 pass
             elif op == 0:  # R-type
@@ -1070,19 +1085,36 @@ class MipsTranslator:
                     else:
                         q, rem = a // b, a % b
                     self.lo, self.hi = q & 0xFFFFFFFF, rem & 0xFFFFFFFF
+                elif funct == 0x0A:  # movz
+                    if b == 0: self.r[rd] = a
+                elif funct == 0x0B:  # movn
+                    if b != 0: self.r[rd] = a
+                elif funct == 0x0D:  # break
+                    return {"ok": False, "reason": "mips-break", "pc": pc,
+                            "executed": self.executed}
+                elif funct == 0x0F:  # sync
+                    pass
+                elif funct in (0x30, 0x31, 0x32, 0x33, 0x34, 0x36):
+                    take = {0x30: self._s32(a) >= self._s32(b),
+                            0x31: a >= b, 0x32: self._s32(a) < self._s32(b),
+                            0x33: a < b, 0x34: a == b, 0x36: a != b}[funct]
+                    if take:
+                        return {"ok": False, "reason": "mips-trap", "pc": pc,
+                                "executed": self.executed}
                 else:
                     return {"ok": False, "reason": "unknown-mips-funct",
                             "funct": funct, "pc": pc}
-            elif op == 0x01:  # regimm: bltz/bgez (+link forms)
-                take = self._s32(self.r[rs]) < 0 if rt in (0, 0x10) \
-                    else self._s32(self.r[rs]) >= 0
-                if rt not in (0, 1, 0x10, 0x11):
+            elif op == 0x01:  # regimm: bltz/bgez (+link/likely forms)
+                if rt not in (0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13):
                     return {"ok": False, "reason": "unknown-mips-regimm",
                             "rt": rt, "pc": pc}
+                take = self._s32(self.r[rs]) < 0 if rt in (0, 2, 0x10, 0x12) \
+                    else self._s32(self.r[rs]) >= 0
                 if rt >= 0x10:
                     self.r[31] = (self.origin + 4 * (pc + 2)) \
                         if self.origin else pc + 2
                 if take: transfer = pc + 1 + simm
+                elif rt in (2, 3, 0x12, 0x13): annul_delay = True
             elif op in (0x08, 0x09): self.r[rt] = (self.r[rs] + simm) & 0xFFFFFFFF
             elif op == 0x0A: self.r[rt] = 1 if self._s32(self.r[rs]) < simm else 0
             elif op == 0x0B: self.r[rt] = 1 if self.r[rs] < (simm & 0xFFFFFFFF) else 0
@@ -1127,6 +1159,143 @@ class MipsTranslator:
                         transfer = target
                 else:
                     transfer = field
+            elif op in (0x14, 0x15, 0x16, 0x17):  # beql/bnel/blezl/bgtzl
+                take = {0x14: self.r[rs] == self.r[rt],
+                        0x15: self.r[rs] != self.r[rt],
+                        0x16: self._s32(self.r[rs]) <= 0,
+                        0x17: self._s32(self.r[rs]) > 0}[op]
+                if take: transfer = pc + 1 + simm
+                else: annul_delay = True  # likely: delay slot annulled
+            elif op in (0x2F, 0x33):  # cache / pref: no guest state
+                pass
+            elif op in (0x22, 0x26, 0x2A, 0x2E):  # lwl/lwr/swl/swr (BE)
+                addr = (self.r[rs] + simm) & 0xFFFFFFFF
+                aligned = addr & ~3
+                off = addr & 3
+                word = self.mem.read32(aligned, "big")
+                if op == 0x22:  # lwl: bytes addr..end -> high bytes
+                    keep = (1 << (8 * off)) - 1
+                    self.r[rt] = ((word << (8 * off)) & 0xFFFFFFFF) | \
+                        (self.r[rt] & keep)
+                elif op == 0x26:  # lwr: bytes start..addr -> low bytes
+                    shift = 8 * (3 - off)
+                    keep = (0xFFFFFFFF << (8 * (off + 1))) & 0xFFFFFFFF
+                    self.r[rt] = (word >> shift) | (self.r[rt] & keep)
+                elif op == 0x2A:  # swl
+                    shift = 8 * off
+                    keep = (1 << shift) - 1 if shift else 0
+                    word = ((self.r[rt] >> shift) & ~keep) | (word & keep)
+                    self.mem.write32(aligned, word, "big")
+                else:  # swr
+                    shift = 8 * (3 - off)
+                    keep = (0xFFFFFFFF << (8 * (off + 1))) & 0xFFFFFFFF
+                    word = ((self.r[rt] << shift) & 0xFFFFFFFF & ~keep) | \
+                        (word & keep)
+                    self.mem.write32(aligned, word, "big")
+            elif op in (0x30, 0x31, 0x35, 0x38, 0x39, 0x3D):
+                # ll / lwc1 / ldc1 / sc / swc1 / sdc1
+                import struct as _st
+                addr = (self.r[rs] + simm) & 0xFFFFFFFF
+                if op == 0x30:
+                    self.r[rt] = self.mem.read32(addr, "big")
+                elif op == 0x38:
+                    self.mem.write32(addr, self.r[rt], "big")
+                    self.r[rt] = 1
+                elif op == 0x31:
+                    self.f[rt] = _st.unpack(
+                        ">f", self.mem[addr:addr+4])[0]
+                elif op == 0x39:
+                    self.mem[addr:addr+4] = _st.pack(">f", self.f[rt])
+                elif op == 0x35:
+                    self.f[rt & ~1] = _st.unpack(
+                        ">d", self.mem[addr:addr+8])[0]
+                else:
+                    self.mem[addr:addr+8] = _st.pack(">d", self.f[rt & ~1])
+            elif op == 0x11:  # COP1 floating point
+                import struct as _st
+                fmt = rs
+                fd, fs = (w >> 6) & 31, (w >> 11) & 31
+                funct = w & 0x3F
+                if fmt == 0:  # mfc1
+                    self.r[rt] = _st.unpack(">I", _st.pack(">f", self.f[fs]))[0]
+                elif fmt == 2:  # cfc1
+                    self.r[rt] = 0x800000 if self.fp_cond else 0
+                elif fmt == 4:  # mtc1
+                    self.f[fs] = _st.unpack(">f", _st.pack(">I", self.r[rt]))[0]
+                elif fmt == 6:  # ctc1
+                    pass
+                elif fmt == 8:  # bc1f/bc1t (+likely)
+                    if rt not in (0, 1, 2, 3):
+                        return {"ok": False, "reason": "unknown-mips-bc1",
+                                "rt": rt, "pc": pc}
+                    take = self.fp_cond if rt in (1, 3) else not self.fp_cond
+                    if take: transfer = pc + 1 + simm
+                    elif rt in (2, 3): annul_delay = True
+                elif fmt in (16, 17, 20, 21):
+                    a, b = self.f[fs], self.f[rt]
+                    if funct == 0: self.f[fd] = a + b
+                    elif funct == 1: self.f[fd] = a - b
+                    elif funct == 2: self.f[fd] = a * b
+                    elif funct == 3: self.f[fd] = a / b if b else float("inf")
+                    elif funct == 4: self.f[fd] = a ** 0.5 if a >= 0 else float("nan")
+                    elif funct == 5: self.f[fd] = abs(a)
+                    elif funct == 6: self.f[fd] = a
+                    elif funct == 7: self.f[fd] = -a
+                    elif funct in (0x20, 0x21): self.f[fd] = a
+                    elif funct == 0x24: self.f[fd] = float(int(a))
+                    elif funct >= 0x30:  # c.cond: eq/lt/le in low bits
+                        cond = funct & 0xF
+                        self.fp_cond = {2: a == b, 3: a != b, 4: a < b,
+                                        5: a >= b, 6: a <= b,
+                                        7: a > b}.get(cond, False)
+                    else:
+                        return {"ok": False, "reason": "unknown-mips-cop1",
+                                "funct": funct, "pc": pc}
+                else:
+                    return {"ok": False, "reason": "unknown-mips-cop1-fmt",
+                            "fmt": fmt, "pc": pc}
+            elif op == 0x1C:  # SPECIAL2: madd/mul/clz/clo
+                rd, funct = (w >> 11) & 31, w & 0x3F
+                a, b = self.r[rs], self.r[rt]
+                if funct in (0, 1, 4, 5):
+                    prod = (self._s32(a) * self._s32(b) if funct in (0, 4)
+                            else a * b)
+                    cur = (self.hi << 32) | self.lo
+                    cur = cur - prod if funct in (4, 5) else cur + prod
+                    self.lo = cur & 0xFFFFFFFF
+                    self.hi = (cur >> 32) & 0xFFFFFFFF
+                elif funct == 2:
+                    self.r[rd] = (a * b) & 0xFFFFFFFF
+                elif funct in (0x20, 0x21):
+                    v = a if funct == 0x20 else (~a) & 0xFFFFFFFF
+                    self.r[rd] = 32 - v.bit_length() if v else 32
+                else:
+                    return {"ok": False, "reason": "unknown-mips-special2",
+                            "funct": funct, "pc": pc}
+            elif op == 0x1F:  # SPECIAL3: ext/ins/bshfl/rdhwr
+                rd, sh, funct = (w >> 11) & 31, (w >> 6) & 31, w & 0x3F
+                if funct == 0:  # ext rt, rs, pos=sh, size=rd+1
+                    self.r[rt] = (self.r[rs] >> sh) & ((1 << (rd + 1)) - 1)
+                elif funct == 4:  # ins rt, rs, pos=sh, size=rd-sh+1
+                    size = rd - sh + 1
+                    mask = ((1 << size) - 1) << sh
+                    self.r[rt] = (self.r[rt] & ~mask) | \
+                        ((self.r[rs] << sh) & mask)
+                elif funct == 0x20 and sh == 0x10:  # seb
+                    v = self.r[rt] & 0xFF
+                    self.r[rd] = v | 0xFFFFFF00 if v & 0x80 else v
+                elif funct == 0x20 and sh == 0x18:  # seh
+                    v = self.r[rt] & 0xFFFF
+                    self.r[rd] = v | 0xFFFF0000 if v & 0x8000 else v
+                elif funct == 0x20 and sh == 2:  # wsbh
+                    v = self.r[rt]
+                    self.r[rd] = ((v & 0xFF00FF00) >> 8) | \
+                        ((v & 0x00FF00FF) << 8)
+                elif funct == 0x3B:  # rdhwr
+                    self.r[rt] = 0
+                else:
+                    return {"ok": False, "reason": "unknown-mips-special3",
+                            "funct": funct, "pc": pc}
             else:
                 return {"ok": False, "reason": "unknown-mips-op",
                         "op": op, "pc": pc}
@@ -1135,6 +1304,8 @@ class MipsTranslator:
             if pending is not None:
                 if pending in self.stubs:
                     self.r[2] = self._trap_stub(pending)
+                    if self._exit_result() is not None:
+                        return self._exit_result()
                     pc = self._stub_return if self._stub_return is not None \
                         else self._addr_to_idx(self.r[31], len(words))
                     if pc is None:
@@ -1144,6 +1315,8 @@ class MipsTranslator:
                 else:
                     pc = pending
                 pending = None
+            elif annul_delay:
+                pc = npc + 1  # likely branch not taken: skip delay slot
             else:
                 pending = transfer
                 pc = npc
@@ -1152,7 +1325,7 @@ class MipsTranslator:
                 "stub_calls": self.stub_calls}
 
 # --- SPARC instruction translation (V8 entry subset, beside TWIN x86) -
-class SparcTranslator:
+class SparcTranslator(StubMarshal):
     """Translate/execute SPARC guest words; ta stops to answerer.
 
     Entry-code shape covered: save/restore register windows,
@@ -1168,24 +1341,28 @@ class SparcTranslator:
         self.executed = 0
         self.z = False
         self.n = False
+        self.v = False
+        self.c = False
+        self.y = 0
+        self.f = [0.0] * 32
+        self.fcc = 'e'
+        self.window_stack = []
         self.origin = 0
         self.stubs = {}
         self.stub_calls = []
         self._stub_return = None
+        self._init_marshal()
 
     def _trap_stub(self, addr):
-        lib, symbol = self.stubs[addr]
-        self.traps += 1
-        res = self.answerer.call(lib, symbol, 0, 0, 0, 0)
-        self.stub_calls.append(symbol)
-        if not res["ok"]:
-            return 0xFFFFFFFF
-        val = res["result"]
-        if isinstance(val, int):
-            return val & 0xFFFFFFFF
-        if isinstance(val, (bytes, bytearray, str)):
-            return len(val)
-        return 0x50000000 + len(self.stub_calls) * 16
+        # SPARC: %o0-%o5, then stack args at %sp+92..
+        raw = [self.r[8 + i] for i in range(6)]
+        raw += [self.mem.read32(self.r[14] + 92 + 4 * i, "big")
+                for i in range(2)]
+        val = self._trap_stub_common(addr, raw)
+        if self._stub_secondary is not None:
+            self.r[9] = self._stub_secondary
+            self._stub_secondary = None
+        return val
 
     def _addr_to_idx(self, addr, words_len):
         if self.origin and addr >= self.origin:
@@ -1193,18 +1370,42 @@ class SparcTranslator:
         return addr if addr < words_len else None
 
     def _save(self, rd, value):
-        # out regs become in regs; local/out cleared (one window deep
-        # record -- full window stack is answerer state, not faked).
-        # rd is encoded in the old window: %o6 (14) lands as %i6 (30).
+        # Caller in/local pushed; caller out becomes callee in.
+        # rd encoded in old window: %o6 (14) lands as %i6 (30).
+        self.window_stack.append((list(self.r[24:32]), list(self.r[16:24])))
         self.r[24:32] = self.r[8:16]
         self.r[16:24] = [0] * 8
         self.r[8:16] = [0] * 8
-        self.r[rd + 16 if rd < 16 else rd] = value & 0xFFFFFFFF
+        self.r[rd + 16 if 8 <= rd < 16 else rd] = value & 0xFFFFFFFF
 
     def _restore(self, rd, value):
-        self.r[8:16] = self.r[24:32]
-        self.r[16:32] = [0] * 16
-        self.r[rd - 16 if rd >= 16 else rd] = value & 0xFFFFFFFF
+        # Callee in becomes caller out; pushed in/local restored.
+        # rd encoded in callee window: %i0 (24) lands as %o0 (8).
+        out = list(self.r[24:32])
+        if self.window_stack:
+            ins, locals_ = self.window_stack.pop()
+        else:
+            ins, locals_ = [0] * 8, [0] * 8
+        self.r[8:16] = out
+        self.r[16:24] = locals_
+        self.r[24:32] = ins
+        self.r[rd - 16 if rd >= 24 else rd] = value & 0xFFFFFFFF
+
+    def _cond(self, cond):
+        n, z, v, c = self.n, self.z, self.v, self.c
+        return {0x0: False, 0x1: z, 0x2: z or (n != v), 0x3: n != v,
+                0x4: c or z, 0x5: c, 0x6: n, 0x7: v, 0x8: True,
+                0x9: not z, 0xA: not (z or (n != v)), 0xB: n == v,
+                0xC: not (c or z), 0xD: not c, 0xE: not n,
+                0xF: not v}[cond]
+
+    def _fbcond(self, cond):
+        f = self.fcc
+        return {0x0: False, 0x1: f != 'e', 0x2: f in 'lg', 0x3: f == 'u',
+                0x4: f == 'l', 0x5: f in 'ug', 0x6: f == 'g',
+                0x7: f == 'u', 0x8: True, 0x9: f == 'e',
+                0xA: f in 'ue', 0xB: f in 'ge', 0xC: f in 'uge',
+                0xD: f in 'le', 0xE: f in 'ule', 0xF: f != 'u'}[cond]
 
     def run(self, words, max_steps=10000, start_pc=0):
         pc = start_pc
@@ -1218,6 +1419,8 @@ class SparcTranslator:
                 if w in self.stubs:  # PLT slot relocated to answerer stub
                     self.r[8] = self._trap_stub(w)
                     self.executed += 1
+                    if self._exit_result() is not None:
+                        return self._exit_result()
                     pc = self._stub_return
                     if pc is None:
                         break
@@ -1227,6 +1430,7 @@ class SparcTranslator:
             else:
                 break
             steps += 1
+            self.pc = pc
             op = w >> 30
             npc = pc + 1
             transfer = None
@@ -1241,18 +1445,22 @@ class SparcTranslator:
                 annul = bool(w & 0x20000000)
                 disp = w & 0x3FFFFF
                 if disp & 0x200000: disp -= 0x400000
-                take = {0x8: True, 0x0: False, 0x1: self.z,
-                        0x9: not self.z, 0x6: self.n, 0xE: not self.n,
-                        0x2: self.z or self.n,
-                        0xA: not self.z and not self.n}.get(cond)
-                if take is None:
-                    return {"ok": False, "reason": "unknown-sparc-cond",
-                            "cond": cond, "pc": pc}
+                take = self._cond(cond)
                 if take:
                     transfer = pc + disp
                     annul_delay = annul and cond == 0x8
                 elif annul:
                     npc = pc + 2  # annulled delay slot skipped
+            elif op == 0 and ((w >> 22) & 7) == 6:  # fbcc
+                cond = (w >> 25) & 0xF
+                annul = bool(w & 0x20000000)
+                disp = w & 0x3FFFFF
+                if disp & 0x200000: disp -= 0x400000
+                if self._fbcond(cond):
+                    transfer = pc + disp
+                    annul_delay = annul and cond == 0x8
+                elif annul:
+                    npc = pc + 2
             elif op == 1:  # call
                 disp = w & 0x3FFFFFFF
                 if disp & 0x20000000: disp -= 0x40000000
@@ -1282,14 +1490,95 @@ class SparcTranslator:
                                 "target": hex(target), "pc": pc,
                                 "executed": self.executed,
                                 "stub_calls": self.stub_calls}
-                elif op3 == 0x3A:  # ta -> ABI answerer trap
-                    self.traps += 1
-                    res = self.answerer.call("libc.so.1", "getpid")
-                    self.r[8] = res["result"] if res["ok"] else 0xFFFFFFFF
+                elif op3 == 0x3A:  # tcc/ta -> ABI answerer trap if cond
+                    if self._cond(rd):
+                        self.traps += 1
+                        res = self.answerer.call("libc.so.1", "getpid")
+                        self.r[8] = res["result"] if res["ok"] else 0xFFFFFFFF
                 elif op3 == 0x3C:  # save
                     self._save(rd, (a + src2) & 0xFFFFFFFF)
                 elif op3 == 0x3D:  # restore
                     self._restore(rd, (a + src2) & 0xFFFFFFFF)
+                elif op3 in (0x08, 0x18, 0x0C, 0x1C):  # addx/subx(+cc)
+                    carry = 1 if self.c else 0
+                    if op3 in (0x08, 0x18):
+                        full = a + src2 + carry
+                        self.r[rd] = full & 0xFFFFFFFF
+                        if op3 == 0x18:
+                            self.c = full > 0xFFFFFFFF
+                            self.v = bool(((a ^ self.r[rd]) &
+                                           (src2 ^ self.r[rd])) & 0x80000000)
+                    else:
+                        full = a - src2 - carry
+                        self.r[rd] = full & 0xFFFFFFFF
+                        if op3 == 0x1C:
+                            self.c = full < 0
+                            self.v = bool(((a ^ src2) &
+                                           (a ^ self.r[rd])) & 0x80000000)
+                    cc = op3 in (0x18, 0x1C)
+                elif op3 in (0x0A, 0x1A, 0x0B, 0x1B):  # umul/smul(+cc)
+                    if op3 in (0x0B, 0x1B):
+                        sa = a - 0x100000000 if a & 0x80000000 else a
+                        sb = src2 - 0x100000000 if src2 & 0x80000000 else src2
+                        prod = sa * sb
+                    else:
+                        prod = a * src2
+                    self.r[rd] = prod & 0xFFFFFFFF
+                    self.y = (prod >> 32) & 0xFFFFFFFF
+                    cc = op3 in (0x1A, 0x1B)
+                    if cc: self.v = self.c = False
+                elif op3 in (0x0E, 0x1E, 0x0F, 0x1F):  # udiv/sdiv(+cc)
+                    if src2 == 0:
+                        return {"ok": False, "reason": "sparc-div-zero",
+                                "pc": pc, "executed": self.executed}
+                    dvd = (self.y << 32) | a
+                    if op3 in (0x0F, 0x1F):
+                        if dvd & (1 << 63): dvd -= 1 << 64
+                        sb = src2 - 0x100000000 if src2 & 0x80000000 else src2
+                        q = abs(dvd) // abs(sb)
+                        if (dvd < 0) != (sb < 0): q = -q
+                    else:
+                        q = dvd // src2
+                    self.r[rd] = q & 0xFFFFFFFF
+                    cc = op3 in (0x1E, 0x1F)
+                    if cc:
+                        self.v = q > 0xFFFFFFFF or q < -0x80000000
+                        self.c = False
+                elif op3 == 0x28:  # rd %y (rs1=0) / stbar (rs1=15)
+                    if rs1 == 0: self.r[rd] = self.y
+                elif op3 == 0x30:  # wr %y
+                    if rd == 0: self.y = (a ^ src2) & 0xFFFFFFFF
+                elif op3 == 0x3B:  # flush
+                    pass
+                elif op3 == 0x39:  # rett
+                    target = (a + src2) & 0xFFFFFFFF
+                    self._stub_return = pc + 2
+                    transfer = target if target in self.stubs else \
+                        self._addr_to_idx(target, len(words))
+                    if transfer is None:
+                        return {"ok": False, "reason": "sparc-rett-outside",
+                                "target": hex(target), "pc": pc}
+                elif op3 in (0x34, 0x35):  # fpop1/fpop2
+                    import math as _math
+                    opf = (w >> 5) & 0x1FF
+                    rs2 = w & 31
+                    fa, fb = self.f[rs1], self.f[rs2]
+                    if opf in (0x01, 0x02): self.f[rd] = fa
+                    elif opf in (0x05, 0x06): self.f[rd] = -fa
+                    elif opf in (0x09, 0x0A): self.f[rd] = abs(fa)
+                    elif opf in (0x29, 0x2A): self.f[rd] = _math.sqrt(fa) if fa >= 0 else float("nan")
+                    elif opf in (0x41, 0x42): self.f[rd] = fa + fb
+                    elif opf in (0x45, 0x46): self.f[rd] = fa - fb
+                    elif opf in (0x49, 0x4A): self.f[rd] = fa * fb
+                    elif opf in (0x4D, 0x4E): self.f[rd] = fa / fb if fb else float("inf")
+                    elif opf in (0x51, 0x52):
+                        self.fcc = 'u' if fa != fa or fb != fb else \
+                            ('e' if fa == fb else 'l' if fa < fb else 'g')
+                    elif opf in (0xC4, 0xC8, 0xCC, 0xD0, 0xD1, 0xD2):
+                        self.f[rd] = fa  # cvt between precisions/int record
+                    else:
+                        return {"ok": False, "reason": "unknown-sparc-fpop",
+                                "opf": opf, "pc": pc}
                 elif op3 in (0x25, 0x26, 0x27):  # sll srl sra
                     sh = src2 & 31
                     if op3 == 0x25: self.r[rd] = (a << sh) & 0xFFFFFFFF
@@ -1311,6 +1600,16 @@ class SparcTranslator:
                 if cc:
                     self.z = self.r[rd] == 0
                     self.n = bool(self.r[rd] & 0x80000000)
+                    if op3 == 0x10:  # addcc carry/overflow
+                        self.c = a + src2 > 0xFFFFFFFF
+                        self.v = bool(((a ^ self.r[rd]) &
+                                       (src2 ^ self.r[rd])) & 0x80000000)
+                    elif op3 == 0x14:  # subcc borrow/overflow
+                        self.c = a < src2
+                        self.v = bool(((a ^ src2) &
+                                       (a ^ self.r[rd])) & 0x80000000)
+                    elif op3 in (0x11, 0x12, 0x13, 0x15, 0x16, 0x17):
+                        self.v = self.c = False
             elif op == 3:  # load/store
                 rd, rs1 = (w >> 25) & 31, (w >> 14) & 31
                 op3 = (w >> 19) & 0x3F
@@ -1321,20 +1620,53 @@ class SparcTranslator:
                 else:
                     addr = (self.r[rs1] + self.r[w & 31]) & 0xFFFFFFFF
                 sizes = {0x00: 4, 0x01: 1, 0x02: 2, 0x09: 1, 0x0A: 2,
-                         0x04: 4, 0x05: 1, 0x06: 2}
+                         0x04: 4, 0x05: 1, 0x06: 2, 0x03: 8, 0x07: 8,
+                         0x0D: 1, 0x0F: 4, 0x10: 4, 0x11: 1, 0x12: 2,
+                         0x13: 8, 0x14: 4, 0x15: 1, 0x16: 2, 0x17: 8,
+                         0x19: 1, 0x1A: 2, 0x1D: 1, 0x1F: 4,
+                         0x20: 4, 0x22: 16, 0x23: 8, 0x24: 4, 0x26: 16,
+                         0x27: 8}
                 if op3 not in sizes:
                     return {"ok": False, "reason": "unknown-sparc-mem",
                             "op3": op3, "pc": pc}
                 size = sizes[op3]
                 if addr + size > len(self.mem):
                     return {"ok": False, "reason": "sparc-mem-oob", "pc": pc}
-                if op3 in (0x04, 0x05, 0x06):  # st stb sth
+                import struct as _st
+                if op3 in (0x04, 0x05, 0x06, 0x14, 0x15, 0x16):
                     self.mem[addr:addr+size] = \
                         (self.r[rd] & ((1 << (8 * size)) - 1)).to_bytes(size, "big")
+                elif op3 in (0x07, 0x17):  # std
+                    self.mem.write32(addr, self.r[rd], "big")
+                    self.mem.write32(addr + 4, self.r[(rd + 1) & 31], "big")
+                elif op3 in (0x03, 0x13):  # ldd
+                    self.r[rd] = self.mem.read32(addr, "big")
+                    self.r[(rd + 1) & 31] = self.mem.read32(addr + 4, "big")
+                elif op3 in (0x0D, 0x1D):  # ldstub
+                    self.r[rd] = self.mem[addr]
+                    self.mem[addr] = 0xFF
+                elif op3 in (0x0F, 0x1F):  # swap
+                    old = self.mem.read32(addr, "big")
+                    self.mem.write32(addr, self.r[rd], "big")
+                    self.r[rd] = old
+                elif op3 == 0x20:  # ldf
+                    self.f[rd] = _st.unpack(">f", self.mem[addr:addr+4])[0]
+                elif op3 == 0x24:  # stf
+                    self.mem[addr:addr+4] = _st.pack(">f", self.f[rd])
+                elif op3 == 0x23:  # lddf
+                    self.f[rd & ~1] = _st.unpack(">d", self.mem[addr:addr+8])[0]
+                elif op3 == 0x27:  # stdf
+                    self.mem[addr:addr+8] = _st.pack(">d", self.f[rd & ~1])
+                elif op3 in (0x22, 0x26):  # ldqf/stqf record pair
+                    if op3 == 0x22:
+                        self.f[rd & ~3] = _st.unpack(
+                            ">d", self.mem[addr:addr+8])[0]
+                    else:
+                        self.mem[addr:addr+8] = _st.pack(">d", self.f[rd & ~3])
                 else:
                     val = int.from_bytes(self.mem[addr:addr+size], "big")
-                    if op3 == 0x09 and val & 0x80: val |= 0xFFFFFF00
-                    if op3 == 0x0A and val & 0x8000: val |= 0xFFFF0000
+                    if op3 in (0x09, 0x19) and val & 0x80: val |= 0xFFFFFF00
+                    if op3 in (0x0A, 0x1A) and val & 0x8000: val |= 0xFFFF0000
                     self.r[rd] = val & 0xFFFFFFFF
             else:
                 return {"ok": False, "reason": "unknown-sparc-op",
@@ -1344,6 +1676,8 @@ class SparcTranslator:
             if pending is not None:
                 if pending in self.stubs:
                     self.r[8] = self._trap_stub(pending)
+                    if self._exit_result() is not None:
+                        return self._exit_result()
                     pc = self._stub_return
                     if pc is None:
                         return {"ok": False, "reason": "sparc-stub-no-return",

@@ -76,6 +76,17 @@ Guest GOT/PLT call stops at the stub, ABI answerer answers,
 guest resumes. Record-only symbols deepened to stateful bodies:
 heap, streams, stat/dir, atoms/events/callbacks/timers/GC/draw,
 GL/audio/media/terminal/help/RPC/socket buffers, dl handles.
-Test: `python3 test_entry_exec.py` PASS=14 (own synthetic ELFs).
-Limits: subset translation, stub args are guest registers not
-marshalled strings yet, no driver ready, not fully built.
+Guest string args marshalled (`guest_marshal.py`): pointer args
+reading as C strings in mapped guest memory become host strings,
+string results copied back to guest memory with guest address
+returned, dest-buffer calls (strcpy/sprintf/read/fread/getcwd)
+write back exact, exit/abort stop the guest, compiler-runtime
+.div/.rem/.mul exact with remainder in the secondary register.
+Stop-point ops widened: MIPS likely branches with annulled delay
+slot, COP1 FP, SPECIAL2/3, unaligned lwl/lwr/swl/swr, ll/sc;
+SPARC full branch conds with N/Z/V/C flags, addx/subx carry,
+umul/smul/udiv/sdiv with Y, register-window stack, ldd/std/
+ldstub/swap, FP load/store/fpop/fbcc.
+Test: `python3 test_entry_exec.py` PASS=24 (own synthetic ELFs).
+Limits: subset translation, guest loops hit the step cap exact,
+no driver ready, not fully built.

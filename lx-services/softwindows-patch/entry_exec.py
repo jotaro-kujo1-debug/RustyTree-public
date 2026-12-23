@@ -229,11 +229,19 @@ def execute_entry(path, max_steps=2000):
         tr.mem.write32(sp + 72, 0, "big")
         tr.mem[sp+128:sp+136] = b"rt-guest\0"
     out = tr.run(run_words, max_steps=max_steps, start_pc=entry_idx)
+    stop_pc = out.get("pc")
     return {"ok": out["ok"], "machine": machine, "entry": hex(img["entry"]),
             "interp": img["interp"], "symbols": len(img["symbols"]),
             "reloc": reloc, "executed": out.get("executed", tr.executed),
             "traps": tr.traps, "stub_calls": tr.stub_calls[:32],
+            "stub_args": tr.stub_arg_log[:16],
+            "stub_refused": tr.stub_refused[:16],
             "stop": out.get("reason", "ran-off-end-or-step-cap"),
+            "stop_addr": hex(seg["va"] + 4 * stop_pc)
+                if isinstance(stop_pc, int) else None,
+            "stop_word": hex(run_words[stop_pc])
+                if isinstance(stop_pc, int) and 0 <= stop_pc < len(run_words)
+                else None,
             "answerer_calls": answerer.calls,
             "answerer_refused": answerer.refused}
 
