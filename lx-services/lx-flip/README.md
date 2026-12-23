@@ -177,16 +177,28 @@ container (/tmp only, check_cat 34/34, osslsigncode catalog
 verify ok, never loaded). Staging for step (3) — DONE in
 container: `stage_pkg.py` (wired into build.sh) assembles
 `/tmp/rt_lxcore-pkg` (INF/SYS/CAT, public-only DER
-`rt_testsign.cer`, `rt_lxprobe.exe`, `install.ps1`/
+`rt_testsign.cer`, `rt_lxprobe.exe`, `rt_lxagent.exe`,
+`install.ps1`/
 `verify.ps1`/`rollback.ps1`, `MANIFEST.txt` SHA-256 per
 member; catalog osslsigncode-verified before staging, private
 key never packaged) and `check_pkg.py` asserts exact member
 set, manifest hashes, no private-key material, packaged cert
 == catalog embedded cert, staged payloads byte-identical to
 build outputs, script fail-closed markers, tamper detection:
-64/64 PASS. verify.ps1 step 6 runs the packaged probe and
+74/74 PASS. verify.ps1 step 6 runs the packaged probe and
 fails unless it prints RT_LXPROBE_OK with exit 0, reporting
-its exact lines/exit either way.
+its exact lines/exit either way. Step 7 runs the packaged
+agent bounded (`--max-requests 16 --max-idle-polls 50`) and
+fails unless exit 0 plus its exact
+`rt_lxagent: exit=0 handled=N failed=M` line, reporting
+RT_LXCORE_AGENT_EXIT / RT_LXCORE_AGENT_MAILBOX either way:
+exit 0 proves register 0x805 / get-pending 0x806 poll /
+unregister 0x808 in-guest; complete 0x807 is proven only
+when handled>=1 (host posted a reverse request during the
+bounded window), handled=0 says complete_proven=False and
+claims no more. Agent nonzero exit (2 open / 3 register /
+4 get-pending / 5 complete / 6 unregister / 7 bad args)
+fails verify, never success.
 Guest scripts are written, not run (no pwsh in container;
 `check_ps1.py` static lex/balance 21/21 PASS incl. mutation
 self-tests, not a PowerShell parse; guest run is the proof).
@@ -220,16 +232,18 @@ driver+core+ring+bar object compile ok (-Werror clean), mingw
 link rt_lxcore.sys to /tmp ok + check_sys 45/45 PASS (PE32+
 x86-64, native subsystem, entry DriverEntry RVA 0x1b50,
 imports 19: ntoskrnl.exe 18 + HAL.dll 1, no exports, unsigned),
-mingw agent + probe exe PE32+ compile ok (/tmp only, probe
+mingw agent + probe exe PE32+ compile ok (/tmp only, both
 staged into package, neither run in a guest).
 INF checker 43/43 PASS (container text validation only).
 Catalog: make_cat + check_cat 34/34 PASS, osslsigncode verify
 catalog + verify -catalog .sys ok (test cert/catalog /tmp
 only, ephemeral, never committed).
-Package staging: stage_pkg + check_pkg 64/64 PASS
-(/tmp/rt_lxcore-pkg, 8 members + MANIFEST.txt incl.
-rt_lxprobe.exe; install/verify/rollback ps1 written, not run
-anywhere, verify probe step not run anywhere).
+Package staging: stage_pkg + check_pkg 74/74 PASS
+(/tmp/rt_lxcore-pkg, 9 members + MANIFEST.txt incl.
+rt_lxprobe.exe + rt_lxagent.exe, agent byte-identical to
+/tmp build + PE signature checked; install/verify/rollback
+ps1 written, not run anywhere, verify probe + agent steps
+not run anywhere).
 Did not run: driver load (never, anywhere), PnP start in a guest,
 actual ivshmem BAR mapping, TESTSIGNING guest trust/install,
 pico provider registration, agent or probe exe in any guest,

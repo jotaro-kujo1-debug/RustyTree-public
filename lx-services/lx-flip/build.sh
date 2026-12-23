@@ -53,6 +53,14 @@ if command -v "$MINGW" >/dev/null 2>&1; then
     "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 \
         -o /tmp/rt_lxprobe.exe rt_lxprobe.c rt_lxflip.c
     echo "mingw guest probe exe compile ok (/tmp only, not run/committed)"
+    # Guest agent exe for gate step (4): mailbox register/
+    # get-pending/complete/unregister speaker, bounded
+    # --max-requests/--max-idle-polls, exact exit line/codes.
+    # Compiled before staging so stage_pkg can package it.
+    # /tmp only, never run in a guest, never committed.
+    "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 \
+        -o /tmp/rt_lxagent.exe rt_lxagent.c rt_lxflip.c
+    echo "mingw guest agent exe compile ok (/tmp only, not run/committed)"
     # Test-signed catalog over INF+SYS (gate step 2): own-code
     # MakeCat equivalent + ephemeral test cert + osslsigncode
     # signing, all /tmp only, never committed, driver never
@@ -79,9 +87,6 @@ if command -v "$MINGW" >/dev/null 2>&1; then
     else
         echo "SKIP catalog generation: osslsigncode/openssl/cryptography absent"
     fi
-    "$MINGW" -std=c11 -Wall -Wextra -Werror -O2 \
-        -o /tmp/rt_lxagent.exe rt_lxagent.c rt_lxflip.c
-    echo "mingw guest agent exe compile ok (/tmp only, not run/committed)"
 else
     echo "SKIP mingw driver/agent compile: toolchain absent"
 fi

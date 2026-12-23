@@ -18,7 +18,8 @@ import check_cat  # parse() DER walker, main() guarded
 
 STAGE = "/tmp/rt_lxcore-pkg"
 MEMBERS = ["rt_lxcore.inf", "rt_lxcore.sys", "rt_lxcore.cat",
-           "rt_testsign.cer", "rt_lxprobe.exe", "install.ps1",
+           "rt_testsign.cer", "rt_lxprobe.exe", "rt_lxagent.exe",
+           "install.ps1",
            "verify.ps1", "rollback.ps1"]
 CHECKS = []
 
@@ -122,6 +123,14 @@ def main():
     check("staged probe exe == /tmp build probe exe",
           open(os.path.join(STAGE, "rt_lxprobe.exe"), "rb").read()
           == open("/tmp/rt_lxprobe.exe", "rb").read())
+    agent = open(os.path.join(STAGE, "rt_lxagent.exe"), "rb").read()
+    check("staged agent exe == /tmp build agent exe",
+          agent == open("/tmp/rt_lxagent.exe", "rb").read())
+    pe_off = int.from_bytes(agent[0x3c:0x40], "little") \
+        if len(agent) > 0x40 else -1
+    check("staged agent exe is PE (MZ + PE signature)",
+          agent[:2] == b"MZ" and 0 <= pe_off < len(agent) - 4
+          and agent[pe_off:pe_off + 4] == b"PE\x00\x00")
     # Guest scripts: required fail-closed checks + markers.
     scripts = {n: open(os.path.join(STAGE, n)).read()
                for n in ("install.ps1", "verify.ps1",
@@ -142,6 +151,10 @@ def main():
             "CreateFileW", "\\\\.\\lxcore",
             "RT_LXCORE_DEVICE_OPEN_OK", "rt_lxprobe.exe",
             "RT_LXPROBE_OK", "RT_LXCORE_PROBE_EXIT",
+            "rt_lxagent.exe", "--max-requests",
+            "--max-idle-polls", "RT_LXCORE_AGENT_EXIT",
+            "RT_LXCORE_AGENT_MAILBOX", "agent-exit-ok",
+            "agent-mailbox-line-ok",
             "RT_LXCORE_VERIFY_FAIL",
             "RT_LXCORE_VERIFY_OK"],
         "rollback.ps1": [

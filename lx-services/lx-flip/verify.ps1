@@ -9,6 +9,13 @@
 # IOCTLs, so its RT_LXPROBE_* lines + exit code distinguish
 # open fail / IOCTL fail / ring timeout / fail-closed status /
 # real ring reply. Probe nonzero exit fails verify.
+# Then rt_lxagent.exe bounded (--max-requests 16
+# --max-idle-polls 50): registers mailbox 0x805, polls
+# get-pending 0x806, completes 0x807 any host-posted reverse
+# request, unregisters 0x808. Pass is exact exit 0 plus its
+# 'rt_lxagent: exit=0 handled=N failed=M' line; handled>=1
+# is the only complete-pending proof, handled=0 proves
+# register/poll-timeout/unregister only and says so.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -102,6 +109,47 @@ if (Test-Path -LiteralPath $probe) {
     Check 'probe-ring-reply-ok' `
         (($probeOut -join "`n") -match '(?m)^RT_LXPROBE_OK\s*$') `
         'RT_LXPROBE_OK line from rt_lxprobe.exe'
+}
+
+# 7. Run rt_lxagent.exe bounded from this package dir; report
+# its exact output lines and exit code. Agent prints its exit
+# line to stderr, so redirect stderr to a temp file (PS 5.1
+# wraps native stderr as errors under ErrorActionPreference
+# Stop). Exit 0 + exact exit line is the only pass: open (2),
+# register (3), get-pending (4), complete (5), unregister (6),
+# bad args (7) all fail verify, never claimed as success.
+$agent = Join-Path $PSScriptRoot 'rt_lxagent.exe'
+Check 'agent-exe-present' (Test-Path -LiteralPath $agent) $agent
+if (Test-Path -LiteralPath $agent) {
+    $agentErr = Join-Path $env:TEMP 'rt_lxagent-verify.txt'
+    $agentOut = @()
+    $agentExit = -1
+    try {
+        $agentOut = @(& $agent --max-requests 16 --max-idle-polls 50 2>$agentErr)
+        $agentExit = $LASTEXITCODE
+    } catch {
+        Write-Host "RT_LXCORE_AGENT_EXCEPTION $($_.Exception.Message)"
+    }
+    if (Test-Path -LiteralPath $agentErr) {
+        $agentOut += @(Get-Content -LiteralPath $agentErr)
+        Remove-Item -LiteralPath $agentErr -Force
+    }
+    foreach ($line in $agentOut) {
+        Write-Host $line
+    }
+    Write-Host "RT_LXCORE_AGENT_EXIT exit=$agentExit"
+    Check 'agent-exit-ok' ($agentExit -eq 0) `
+        "rt_lxagent.exe exit=$agentExit (2 open, 3 register, 4 get-pending, 5 complete, 6 unregister, 7 bad args)"
+    $agentText = $agentOut -join "`n"
+    $agentLine = [regex]::Match($agentText,
+        '(?m)^rt_lxagent: exit=0 handled=(\d+) failed=(\d+)\s*$')
+    Check 'agent-mailbox-line-ok' $agentLine.Success `
+        'rt_lxagent: exit=0 handled=N failed=M line from rt_lxagent.exe'
+    if ($agentLine.Success) {
+        $handled = [int]$agentLine.Groups[1].Value
+        $completeProven = $handled -ge 1
+        Write-Host "RT_LXCORE_AGENT_MAILBOX handled=$handled failed=$($agentLine.Groups[2].Value) complete_proven=$completeProven (register 0x805/get-pending 0x806/unregister 0x808 proven by exit 0; complete 0x807 proven only if handled>=1)"
+    }
 }
 
 if ($failures.Count -gt 0) {
