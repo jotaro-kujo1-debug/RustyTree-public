@@ -1746,6 +1746,246 @@ int main(void)
               OUT_HAS("duplicate/second autologon session") &&
               OUT_HAS("logon-arm established=false"),
               "logon 82 second arm single-session guard");
+
+        /* Services 83/84 session lifecycle on the recorded
+         * svc82 arm (session 1, user mikal, force-auto 0).
+         * Header: ver, logged_off/shut_down, steps_ok,
+         * steps_total, established=0 always, text_len. */
+        #define END_CHECK(svc, txt, acc, okc, tot, needle, name) \
+            do { n = 0; n += ARM_FRAME(svc, 1, txt); SERVE(); \
+                CHECK(rc == 0 && resp_service(&m) == (svc) && \
+                      resp_status(&m) == STATUS_OK && \
+                      resp_u32(&m, 0) == 1 && \
+                      resp_u32(&m, 1) == (acc) && \
+                      resp_u32(&m, 2) == (okc) && \
+                      resp_u32(&m, 3) == (tot) && \
+                      resp_u32(&m, 4) == 0 && \
+                      m.out_len == 12 + 24 + resp_u32(&m, 5) && \
+                      OUT_HAS(needle) && \
+                      !OUT_HAS("established=true"), name); \
+            } while (0)
+        /* 83/84 malformed batch: bad version, unknown/dup/
+         * missing key, bad number, bad force, plaintext
+         * (un-echoed). All INVALID, empty data, armed
+         * session untouched (refusals/accept below prove). */
+        n = 0;
+        n += ARM_FRAME(SVC_LOGOFF, 99,
+            "session=1\nuser=mikal\nforce=0\n");
+        n += ARM_FRAME(SVC_LOGOFF, 1,
+            "session=1\nuser=mikal\nforce=0\nextra=1\n");
+        n += ARM_FRAME(SVC_SHUTDOWN, 1,
+            "session=1\nsession=1\nuser=mikal\nforce=0\n");
+        n += ARM_FRAME(SVC_LOGOFF, 1, "session=1\nuser=mikal\n");
+        n += ARM_FRAME(SVC_SHUTDOWN, 1,
+            "session=x\nuser=mikal\nforce=0\n");
+        n += ARM_FRAME(SVC_LOGOFF, 1,
+            "session=1\nuser=mikal\nforce=2\n");
+        n += ARM_FRAME(SVC_SHUTDOWN, 1,
+            "session=1\nuser=mikal\nforce=0\n"
+            "password=hunter2secret\n");
+        SERVE();
+        {
+            int ok = rc == 0 && m.out_len == 7 * 12, i;
+            for (i = 0; i < 7 && ok; i++) {
+                struct mem t; memset(&t, 0, sizeof(t));
+                memcpy(t.out, m.out + i * 12, 12);
+                ok = resp_status(&t) == STATUS_INVALID_PARAMETER;
+            }
+            CHECK(ok && !OUT_HAS("hunter2secret"),
+                  "logoff/shutdown 83/84 malformed batch INVALID "
+                  "plaintext un-echoed no state");
+        }
+        /* 83 oversize (>4096 payload) + truncated/non-utf8:
+         * INVALID, no state touched. */
+        {
+            static uint8_t big_in[8192];
+            static uint8_t big_pl[5000];
+            size_t bn;
+            memset(big_pl, 'a', sizeof(big_pl));
+            big_pl[0] = 1; big_pl[1] = big_pl[2] = big_pl[3] = 0;
+            memcpy(big_pl + 4, "session=1\nuser=", 15);
+            memcpy(big_pl + 4090, "\nforce=0\n", 9);
+            bn = build_frame(big_in, SVC_LOGOFF, big_pl, 4099);
+            memset(&m, 0, sizeof(m)); m.in = big_in; m.in_len = bn;
+            rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL,
+                fake_reg_set, &reg_store, fake_win_list, &win_mode,
+                fake_surface_list, &win_mode, fake_event, &events,
+                fake_spawn, &spawner, fake_input, &input_rec,
+                fake_file, &file_store, fake_state, &state_rec,
+                fake_reg_enum, &enum_rec);
+            CHECK(rc == 0 && m.out_len == 12 &&
+                  resp_service(&m) == SVC_LOGOFF &&
+                  resp_status(&m) == STATUS_INVALID_PARAMETER,
+                  "logoff 83 oversize INVALID no state");
+        }
+        n = 0;
+        pl[0] = 1; pl[1] = pl[2] = pl[3] = 0;
+        n += build_frame(in + n, SVC_SHUTDOWN, pl, 4);
+        pl[4] = 0xff; pl[5] = 'x';
+        n += build_frame(in + n, SVC_LOGOFF, pl, 6);
+        SERVE();
+        CHECK(rc == 0 && m.out_len == 24 &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER,
+              "logoff/shutdown 83/84 truncated/non-utf8 INVALID");
+        /* 83/84 semantic refusals, armed session unchanged:
+         * session 0, no user, bad user, wrong session,
+         * wrong user (both verbs). */
+        END_CHECK(SVC_LOGOFF, "session=0\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal bad target session 0: interactive "
+                  "logon is session >= 1; session 0 is "
+                  "services-only",
+                  "logoff 83 session-zero refused established=false");
+        END_CHECK(SVC_SHUTDOWN, "session=0\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal bad target session 0",
+                  "shutdown 84 session-zero refused established=false");
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal no user: DefaultUserName is "
+                  "required (fail closed)",
+                  "logoff 83 no-user refused established=false");
+        END_CHECK(SVC_SHUTDOWN, "session=1\nuser=\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal no user: DefaultUserName is "
+                  "required (fail closed)",
+                  "shutdown 84 no-user refused established=false");
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=bad\\name\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal bad user name \"bad\\\\name\" "
+                  "(fail closed)",
+                  "logoff 83 bad-user refused established=false");
+        END_CHECK(SVC_SHUTDOWN,
+                  "session=1\nuser=bad\\name\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal bad user name \"bad\\\\name\" "
+                  "(fail closed)",
+                  "shutdown 84 bad-user refused established=false");
+        END_CHECK(SVC_LOGOFF, "session=2\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal armed interactive session is 1, "
+                  "logoff names session 2; refusing: one "
+                  "root/session/shell/profile",
+                  "logoff 83 wrong-session refused established=false");
+        END_CHECK(SVC_SHUTDOWN, "session=2\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal armed interactive session is 1, "
+                  "shutdown names session 2",
+                  "shutdown 84 wrong-session refused established=false");
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=other\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal session 1 belongs to a different "
+                  "user; refusing logoff for \"other\" (fail closed)",
+                  "logoff 83 wrong-user refused established=false");
+        END_CHECK(SVC_SHUTDOWN, "session=1\nuser=other\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal session 1 belongs to a different "
+                  "user; refusing shutdown for \"other\"",
+                  "shutdown 84 wrong-user refused established=false");
+        /* arm -> logoff accepted (force=0): 3/3 steps,
+         * logged_off=1, established=0, exact render lines,
+         * no ForceAutoLogon warning (not armed). */
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=mikal\nforce=0\n",
+                  1, 3, 3,
+                  "logoff step validate ok\n"
+                  "logoff step logoff-session ok\n"
+                  "logoff step disarm-session ok\n"
+                  "logoff session=1 user=mikal force=0 "
+                  "logged_off=true\n"
+                  "logoff established=false (membrane stub NK; "
+                  "no NK guest session was logged off)\n",
+                  "logoff 83 arm->logoff accepted established=false");
+        CHECK(!OUT_HAS("WARNING ForceAutoLogon"),
+              "logoff 83 no force-auto warning when not armed");
+        /* Second lifecycle call + exclusivity logoff ->
+         * shutdown: both refuse no-session-armed. */
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal no interactive session is armed; "
+                  "refusing logoff of session 1",
+                  "logoff 83 second logoff refused no-session-armed");
+        END_CHECK(SVC_SHUTDOWN, "session=1\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal no interactive session is "
+                  "armed; refusing shutdown of session 1",
+                  "shutdown 84 after logoff refused exclusive");
+        /* Re-arm via svc82, then arm -> shutdown accepted
+         * (force=1): shut_down=1, established=0, nothing
+         * powered off. */
+        n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 0 && resp_u32(&m, 2) == 1 &&
+              resp_u32(&m, 3) == 2 &&
+              OUT_HAS("logon-arm established=false"),
+              "logon 82 re-arm after logoff recorded");
+        END_CHECK(SVC_SHUTDOWN, "session=1\nuser=mikal\nforce=1\n",
+                  1, 3, 3,
+                  "shutdown step validate ok\n"
+                  "shutdown step shutdown-session ok\n"
+                  "shutdown step disarm-session ok\n"
+                  "shutdown session=1 user=mikal force=1 "
+                  "shut_down=true\n"
+                  "shutdown established=false (membrane stub NK; "
+                  "no NK guest session was shut down and nothing "
+                  "was powered off)\n",
+                  "shutdown 84 arm->shutdown force=1 accepted "
+                  "established=false");
+        /* Exclusivity shutdown -> logoff + second shutdown. */
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "logoff refusal no interactive session is armed",
+                  "logoff 83 after shutdown refused exclusive");
+        END_CHECK(SVC_SHUTDOWN, "session=1\nuser=mikal\nforce=0\n",
+                  0, 0, 1,
+                  "shutdown refusal no interactive session is armed",
+                  "shutdown 84 second shutdown refused "
+                  "no-session-armed");
+        /* Re-arm with ForceAutoLogon=1: logoff (force=1)
+         * warns immediate re-logon; re-arm force-auto again,
+         * shutdown (force=0) warns values persist/next boot. */
+        n = 0;
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=1\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\n");
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 2) == 1 && resp_u32(&m, 3) == 2,
+              "logon 82 re-arm force-auto recorded");
+        END_CHECK(SVC_LOGOFF, "session=1\nuser=mikal\nforce=1\n",
+                  1, 3, 3,
+                  "logoff session=1 user=mikal force=1 "
+                  "logged_off=true\n"
+                  "WARNING ForceAutoLogon=1 was armed: this logoff "
+                  "immediately re-logons; Shift-key bypass remains "
+                  "the escape hatch\n"
+                  "logoff established=false",
+                  "logoff 83 force-auto relogon warning "
+                  "established=false");
+        n = 0;
+        n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=1\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\n");
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 2) == 1 && resp_u32(&m, 3) == 2,
+              "logon 82 re-arm force-auto again recorded");
+        END_CHECK(SVC_SHUTDOWN, "session=1\nuser=mikal\nforce=0\n",
+                  1, 3, 3,
+                  "shutdown session=1 user=mikal force=0 "
+                  "shut_down=true\n"
+                  "WARNING ForceAutoLogon=1 was armed: autologon "
+                  "values persist across shutdown; next boot "
+                  "autologons, Shift-key bypass remains the escape "
+                  "hatch\n"
+                  "shutdown established=false",
+                  "shutdown 84 force-auto next-boot warning "
+                  "established=false");
+        #undef END_CHECK
         #undef ARM_FRAME
         #undef SERVE
         #undef OUT_HAS

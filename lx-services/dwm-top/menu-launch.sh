@@ -1096,8 +1096,9 @@
 # bad-user / seat-refused, exit 2, session still up, nothing
 # spawned. No seat address, no client, unreachable seat, or
 # a malformed reply = status=no-seat exit 6, nothing spawned,
-# never a fake logoff. The guest C answerer does not speak
-# svc83 yet (unknown service there fails closed).
+# never a fake logoff. The guest C answerer now speaks
+# svc83 in the same recorded svc82 state (membrane,
+# established=false, guest run unproven).
 #
 # Shut Down (RT_SHUTDOWN=1 in the presenter, helper required):
 # relevance -- UE-V + NK arms + Wine Mono + fences, one
@@ -1159,8 +1160,10 @@
 # spawned. No seat address, no client, unreachable seat, or
 # a malformed reply = status=no-seat exit 6, nothing spawned,
 # never a fake shutdown, and nothing is powered off in
-# any outcome. The guest C answerer does not speak
-# svc84 yet (unknown service there fails closed).
+# any outcome. The guest C answerer now speaks svc84 in
+# the same recorded svc82 state (membrane,
+# established=false, guest run unproven, powers nothing
+# off).
 #
 # stdio-drain (svc40 poll + svc43 wait) records the real exit
 # code and proves reaping.

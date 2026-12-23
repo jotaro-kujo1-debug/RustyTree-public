@@ -171,22 +171,44 @@ the header. vsock/VMCI port **27351**.
   over frame cap fails whole `STATUS_BUFFER_TOO_SMALL`.
   Membrane: harness fake tree + mingw build only, PC guest
   run unproven.
-- Services **81/82** NK arm answerer: 81 fence-establish
-  (version 1 + fence-root plan text) and 82 logon-arm
-  (version 1 + nk-logon key=value config, plaintext password
-  key refused un-echoed). Guest validates exactly as the
-  host stub NK arms, records the arm for the answerer
-  lifetime (duplicate fence / second logon session refused),
-  and answers `established=false` honestly: mount (81) /
+- Services **81/82/83/84** NK arm answerer: 81
+  fence-establish (version 1 + fence-root plan text), 82
+  logon-arm (version 1 + nk-logon key=value config,
+  plaintext password key refused un-echoed), 83 logoff and
+  84 shutdown (version 1 + nk-logon session/user/force
+  request). Relevance plain: UE-V + NK arms + Wine Mono +
+  fences, one root/session/shell/profile; LOG OFF/SHUT DOWN
+  rows request session lifecycle over svc83/84, and wiring
+  them into the same guest state svc82 armed completes one
+  session lifecycle (arm -> logoff/shutdown) on the guest
+  side toward one real session on Linux. Guest validates
+  exactly as the host stub NK arms, records the arm
+  (session+user+ForceAutoLogon) for the answerer lifetime
+  (duplicate fence / second logon session refused), and
+  answers `established=false` honestly: mount (81) /
   fragment (82) FAILED, no NK hive mount, SOFTWARE merge,
   LSA secret or autologon wired in the guest answerer yet.
-  Response is the host 24-byte header + render text shape.
-  Membrane: harness + mingw build + cross-implementation E2E
-  (`cross_e2e.sh`: host Rust rope-launch `--seat-tcp` refuses
-  launch at svc82, seat-arm-probe sends svc82 then svc81 on
-  one connection, both `established=false`; portable
-  `seat_tcp_linux` wrapper in Actions, real mingw exe under
-  Wine with `CROSS_E2E_WINE=1`). PC guest run unproven.
+  Svc83/84 are session+user bound to the svc82-armed session
+  (session 0, no/bad user, no session armed, wrong
+  session/user refuse whole and change nothing; malformed/
+  bad-version/oversize/plaintext = INVALID_PARAMETER,
+  un-echoed); accepted logoff/shutdown disarms the recorded
+  session (re-arm via svc82 works, second lifecycle call
+  refuses no-session-armed, logoff/shutdown exclusive both
+  orders, armed ForceAutoLogon warns). Response is the host
+  24-byte header + render text shape (83/84 header:
+  logged_off/shut_down, steps, established=0). Membrane
+  exact: `established=false` always, 83/84 end no NK guest
+  session and power nothing off. Proof: harness (109 legs)
+  + mingw build + cross-implementation E2E (`cross_e2e.sh`:
+  host Rust rope-launch `--seat-tcp` refuses launch at
+  svc82, seat-arm-probe sends svc82 then svc81 on one
+  connection, seat-session drives svc82->svc83 and
+  re-arm->svc84 with exact refusals, all
+  `established=false`; portable `seat_tcp_linux` wrapper in
+  Actions, real mingw exe under Wine with
+  `CROSS_E2E_WINE=1`). PC guest run unproven, not fully
+  built, no driver-ready claim.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -209,10 +231,12 @@ the header. vsock/VMCI port **27351**.
 - `reg_win.c` — real registry lookup/set/enumerate (services 1/2/80).
 - `test_harness.c` — Linux harness, fake registry map.
 - `seat_tcp_linux.c` — portable loopback TCP wrapper around
-  `seat_core.c` (NULL callbacks; 70/81/82 answer, rest
+  `seat_core.c` (NULL callbacks; 70/81/82/83/84 answer, rest
   NOT_IMPLEMENTED) for container/Actions cross-impl E2E.
-- `cross_e2e.sh` — Rust rope/probe <-> guest C core regression
-  (svc82+svc81, established=false, rope refuses launch).
+- `cross_e2e.sh` — Rust rope/probe/seat-session <-> guest C
+  core regression (svc82+svc81 established=false, rope
+  refuses launch; svc83 logoff + svc84 shutdown lifecycle
+  accepted/refused exact, established=false, exclusive).
 - `build.sh` — harness + tests, then mingw exe.
 
 ## Guest install steps (PC proof, not done yet)

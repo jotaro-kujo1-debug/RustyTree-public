@@ -170,8 +170,10 @@ REGF.
 NOT proven: NK guest autologon (needs an overlay boot with the
 fragment merged into a real SOFTWARE hive + LSA secret stored,
 reaching userinit/explorer), LSA secret storage under NK,
-NK guest logoff/shutdown (guest answerer does not speak
-svc83/svc84 yet; winlogon session teardown unproven),
+NK guest logoff/shutdown (guest C answerer now speaks
+svc83/svc84 in the same recorded svc82 state, membrane
+harness + cross-impl E2E established=false; winlogon
+session teardown unproven, guest run unproven),
 anything on a PC/VM. Mikal is the bare-metal tester. No driver
 is ready to test from this lane; RustyTree is not fully built.
 

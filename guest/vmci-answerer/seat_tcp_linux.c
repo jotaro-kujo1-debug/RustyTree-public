@@ -8,8 +8,10 @@
  * callback is NULL, so services needing registry/windows/
  * events/spawn/input/file/state answer STATUS_NOT_IMPLEMENTED
  * fail-closed from the core. Services 70 (ping), 81
- * (fence-establish) and 82 (logon-arm) need no callback and
- * answer from seat_core.c itself, established=false.
+ * (fence-establish), 82 (logon-arm), 83 (logoff) and 84
+ * (shutdown) need no callback and answer from seat_core.c
+ * itself, established=false (83/84 end no guest session and
+ * power nothing off).
  *
  * Usage: seat_tcp_linux --tcp <port> [--once]
  *   port 0 = ephemeral; the bound port is printed as

@@ -273,6 +273,50 @@
  *                      a second arm hits the single-session
  *                      guard. Response header/text shape as
  *                      service 81. Membrane: guest run unproven.
+ *   83  SVC_LOGOFF     payload = version u32 LE (1) + nk-logon
+ *                      logoff key=value request (<=4096 total,
+ *                      exact keys session/user/force).
+ *                      Relevance plain: UE-V + NK arms + Wine
+ *                      Mono + fences, one root/session/shell/
+ *                      profile; LOG OFF requests session
+ *                      lifecycle over the seat, and wiring
+ *                      svc83 into the same guest state svc82
+ *                      armed completes arm -> logoff on the
+ *                      guest side toward one real session on
+ *                      Linux. Session+user bound to the
+ *                      svc82-armed session (session 0, no/bad
+ *                      user, no session armed, wrong session,
+ *                      wrong user refuse whole, change
+ *                      nothing, no session-0 fallback);
+ *                      plaintext password key, unknown/
+ *                      duplicate/missing key, bad number/
+ *                      force/version/oversize =
+ *                      STATUS_INVALID_PARAMETER, empty reply,
+ *                      password value never echoed, no state
+ *                      touched. Accepted: steps validate ->
+ *                      logoff-session -> disarm-session ok,
+ *                      recorded session disarmed (re-arm via
+ *                      svc82 works; a second lifecycle call
+ *                      refuses no-session-armed, so logoff/
+ *                      shutdown are exclusive both orders),
+ *                      armed ForceAutoLogon warns the logoff
+ *                      immediately re-logons. Response
+ *                      24-byte header (version, logged_off,
+ *                      steps_ok, steps_total, established=0,
+ *                      text_len) + nk-logon logoff render
+ *                      text, same shape host parse_logoff_
+ *                      result checks. Membrane exact:
+ *                      established=false always, ends no NK
+ *                      guest session, guest run unproven.
+ *   84  SVC_SHUTDOWN   same shape as 83 with shutdown verb/
+ *                      steps (validate -> shutdown-session ->
+ *                      disarm-session), shut_down header
+ *                      field, armed ForceAutoLogon warns
+ *                      autologon values persist across
+ *                      shutdown into the next boot. Membrane
+ *                      exact: established=false always,
+ *                      powers nothing off, ends no NK guest
+ *                      session, guest run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -411,6 +455,16 @@
 #define SEAT_LOGON_ARM_MAX 4096u
 #define SEAT_LOGON_ARM_HDR_SIZE 24u
 #define SEAT_LOGON_ARM_STEPS 6u
+#define SVC_LOGOFF 83u
+#define SEAT_LOGOFF_VERSION 1u
+#define SEAT_LOGOFF_MAX 4096u
+#define SEAT_LOGOFF_HDR_SIZE 24u
+#define SEAT_LOGOFF_STEPS 3u
+#define SVC_SHUTDOWN 84u
+#define SEAT_SHUTDOWN_VERSION 1u
+#define SEAT_SHUTDOWN_MAX 4096u
+#define SEAT_SHUTDOWN_HDR_SIZE 24u
+#define SEAT_SHUTDOWN_STEPS 3u
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u

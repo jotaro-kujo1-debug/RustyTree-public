@@ -484,9 +484,11 @@ pub const SVC_LOGOFF: u32 = 83;
 /// duplicate/missing key, plaintext password field) =
 /// STATUS_INVALID_PARAMETER, no state touched, password value
 /// never echoed. Membrane: loopback seat transport + stub NK
-/// answerer; actual NK guest logoff over vsock unproven, and
-/// the guest C answerer does not speak 83 yet (unknown
-/// service there fails closed, never a fake logoff).
+/// answerer; actual NK guest logoff over vsock unproven.
+/// The guest C answerer now speaks 83 in the same recorded
+/// svc82 state (membrane harness + cross-impl E2E,
+/// established=false, guest run unproven, never a fake
+/// logoff).
 pub const LOGOFF_MAX: usize = 4096;
 pub const LOGOFF_HDR_SIZE: usize = 24;
 pub const LOGOFF_STEPS: u32 = 3;
@@ -577,9 +579,11 @@ pub const SVC_SHUTDOWN: u32 = 84;
 /// duplicate/missing key, plaintext password field) =
 /// STATUS_INVALID_PARAMETER, no state touched, password value
 /// never echoed. Membrane: loopback seat transport + stub NK
-/// answerer; actual NK guest shutdown over vsock unproven, and
-/// the guest C answerer does not speak 84 yet (unknown
-/// service there fails closed, never a fake shutdown).
+/// answerer; actual NK guest shutdown over vsock unproven.
+/// The guest C answerer now speaks 84 in the same recorded
+/// svc82 state (membrane harness + cross-impl E2E,
+/// established=false, guest run unproven, never a fake
+/// shutdown, nothing powered off).
 pub const SHUTDOWN_MAX: usize = 4096;
 pub const SHUTDOWN_HDR_SIZE: usize = 24;
 pub const SHUTDOWN_STEPS: u32 = 3;

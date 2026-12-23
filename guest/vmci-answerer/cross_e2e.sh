@@ -1,9 +1,11 @@
 #!/bin/bash
 # cross_e2e.sh — cross-implementation seat E2E regression.
 #
-# Host Rust (rope-launch --seat-tcp, seat-arm-probe) talking to
-# the real guest C core (seat_core.c) over a real loopback TCP
-# socket, svc82 logon-arm then svc81 fence-establish. The two
+# Host Rust (rope-launch --seat-tcp, seat-arm-probe,
+# seat-session) talking to the real guest C core (seat_core.c)
+# over a real loopback TCP socket, svc82 logon-arm then svc81
+# fence-establish, plus the svc83 logoff / svc84 shutdown
+# session lifecycle against the same guest C state. The two
 # implementations were only ever tested against their own
 # stubs; this catches wire drift here instead of on Mikal's PC.
 #
@@ -13,6 +15,15 @@
 # logon-arm stage and never sends svc81; seat-arm-probe sends
 # svc82 then svc81 on one connection (rope order) and checks
 # both replies parse host-side with established=false.
+# seat-session lifecycle (separate connections, guest state
+# persistent): logoff/shutdown before arm refuse
+# no-session-armed, svc82 arm records (established=false),
+# wrong-user/wrong-session/session-zero logoff refuse exact,
+# logoff accepted logged_off=1 established=0, shutdown after
+# logoff refuses (exclusive), re-arm then shutdown accepted
+# shut_down=1 established=0 (powers nothing off), logoff
+# after shutdown refuses. Membrane exact: established=false
+# always, ends no NK guest session, guest run unproven.
 #
 # Membrane exact: container/Actions loopback, portable C core
 # with no Windows layer (seat_tcp_linux, NULL callbacks). Not
@@ -48,27 +59,37 @@ echo "== build guest C core (portable Linux TCP wrapper) =="
 gcc -O2 -Wall -Wextra -std=c11 -o "$TMP/seat_tcp_linux" \
     "$HERE/seat_tcp_linux.c" "$HERE/seat_core.c"
 
-echo "== build host Rust (rope-launch + seat-arm-probe) =="
+echo "== build host Rust (rope-launch + seat-arm-probe + seat-session) =="
 (cd "$ROOT/lx-services/rope-launch" && cargo build --quiet)
-(cd "$ROOT/lx-services/vmci-seat" && cargo build --quiet --bin seat-arm-probe)
+(cd "$ROOT/lx-services/vmci-seat" && cargo build --quiet --bin seat-arm-probe --bin seat-session)
 ROPE="$ROOT/lx-services/rope-launch/target/debug/rope-launch"
 PROBE="$ROOT/lx-services/vmci-seat/target/debug/seat-arm-probe"
+SESSION="$ROOT/lx-services/vmci-seat/target/debug/seat-session"
 
-# start_server <logfile> [wine-exe]
+# start_server <logfile> [wine-exe] [once=1]
+# once=0 serves connections until stop_server kills it
+# (lifecycle legs are separate seat-session connections
+# against persistent guest state).
 # Sets ADDR and SRV_PID. Portable: ephemeral port read from the
 # listening line. Wine exe: main_win.c treats --tcp 0 as VMCI
 # mode, so a fixed high loopback port is used there.
 start_server() {
-    local log="$1" exe="${2:-}"
+    local log="$1" exe="${2:-}" once="${3:-1}"
     : > "$log"
     if [ -n "$exe" ]; then
         local port=$((28000 + ($$ % 1000)))
         ADDR="127.0.0.1:$port"
+        local once_arg=()
+        [ "$once" = "1" ] && once_arg=(--once)
         env -u TMPDIR WINEARCH=win64 WINEPREFIX="$TMP/wineprefix" WINEDEBUG=-all \
-            timeout 60 wine "$exe" --tcp "$port" --once \
+            timeout 60 wine "$exe" --tcp "$port" "${once_arg[@]}" \
             > "$log" 2>&1 &
     else
-        "$TMP/seat_tcp_linux" --tcp 0 --once > "$log" 2>&1 &
+        if [ "$once" = "1" ]; then
+            "$TMP/seat_tcp_linux" --tcp 0 --once > "$log" 2>&1 &
+        else
+            "$TMP/seat_tcp_linux" --tcp 0 > "$log" 2>&1 &
+        fi
     fi
     SRV_PID=$!
     local i
@@ -129,6 +150,61 @@ check_probe() {
     echo "PASS probe svc82+svc81 established=false ($tag)"
 }
 
+# stop_server <logfile>: kill a multi-connection server
+# (lifecycle legs); its exit is our kill, not a result.
+stop_server() {
+    local log="$1"
+    kill "$SRV_PID" 2>/dev/null || true
+    wait "$SRV_PID" 2>/dev/null || true
+    SRV_PID=""
+    cat "$log"
+}
+
+# session_leg <want-rc> <want-grep> <args...>
+session_leg() {
+    local want_rc="$1" want="$2"; shift 2
+    local out rc=0
+    out="$("$SESSION" "$@" 2>&1)" || rc=$?
+    echo "$out"
+    echo "seat-session $1 exit=$rc"
+    [ "$rc" -eq "$want_rc" ] || {
+        echo "FAIL seat-session $* exit=$rc want $want_rc" >&2
+        return 1; }
+    grep -qF "$want" <<<"$out" || {
+        echo "FAIL seat-session $* missing: $want" >&2; return 1; }
+}
+
+check_lifecycle() {
+    local tag="$1"
+    echo "== seat-session lifecycle $ADDR ($tag: svc83/84 vs guest C) =="
+    session_leg 2 "seat-session svc83 logged_off=0 established=0 steps_ok=0 steps_total=1 session=1 user=mikal force=0 reason=no-session-armed" \
+        logoff "$ADDR" --session 1 --user mikal
+    session_leg 2 "seat-session svc84 shut_down=0 established=0 steps_ok=0 steps_total=1 session=1 user=mikal force=0 reason=no-session-armed" \
+        shutdown "$ADDR" --session 1 --user mikal
+    # svc82 arm: guest records, established=0 (exit 2 exact).
+    session_leg 2 "seat-session svc82 established=0 steps_ok=1 steps_total=2 unwound=0 session=1 user=mikal" \
+        logon-arm "$ADDR" --user mikal --domain RUSTYTREE \
+        --secret-ref lsa:DefaultPassword --session 1
+    session_leg 2 "reason=wrong-user" \
+        logoff "$ADDR" --session 1 --user other
+    session_leg 2 "reason=wrong-session" \
+        logoff "$ADDR" --session 2 --user mikal
+    session_leg 2 "reason=session-zero" \
+        logoff "$ADDR" --session 0 --user mikal
+    session_leg 0 "seat-session svc83 logged_off=1 established=0 steps_ok=3 steps_total=3 session=1 user=mikal force=0 reason=none" \
+        logoff "$ADDR" --session 1 --user mikal
+    session_leg 2 "reason=no-session-armed" \
+        shutdown "$ADDR" --session 1 --user mikal
+    session_leg 2 "seat-session svc82 established=0" \
+        logon-arm "$ADDR" --user mikal --domain RUSTYTREE \
+        --secret-ref lsa:DefaultPassword --session 1
+    session_leg 0 "seat-session svc84 shut_down=1 established=0 steps_ok=3 steps_total=3 session=1 user=mikal force=1 reason=none" \
+        shutdown "$ADDR" --session 1 --user mikal --force
+    session_leg 2 "reason=no-session-armed" \
+        logoff "$ADDR" --session 1 --user mikal
+    echo "PASS lifecycle svc82->svc83 + re-arm->svc84 established=false exclusive ($tag)"
+}
+
 start_server "$TMP/srv-rope.log"
 check_rope_refuses portable
 wait_server "$TMP/srv-rope.log"
@@ -136,6 +212,10 @@ wait_server "$TMP/srv-rope.log"
 start_server "$TMP/srv-probe.log"
 check_probe portable
 wait_server "$TMP/srv-probe.log"
+
+start_server "$TMP/srv-lifecycle.log" "" 0
+check_lifecycle portable
+stop_server "$TMP/srv-lifecycle.log"
 
 if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     echo "== Wine leg: mingw vmci-answerer.exe --tcp under Wine =="
@@ -159,6 +239,9 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     start_server "$TMP/srv-wine-rope.log" "$TMP/vmci-answerer.exe"
     check_rope_refuses wine
     wait_server "$TMP/srv-wine-rope.log"
+    start_server "$TMP/srv-wine-lifecycle.log" "$TMP/vmci-answerer.exe" 0
+    check_lifecycle wine
+    stop_server "$TMP/srv-wine-lifecycle.log"
 fi
 
-echo "PASS cross-e2e seat svc82+svc81 Rust<->C established=false (membrane loopback; fence/logon NOT established)"
+echo "PASS cross-e2e seat svc82+svc81+svc83+svc84 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off)"

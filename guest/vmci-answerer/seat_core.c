@@ -182,25 +182,39 @@ static int32_t parse_file_path(const uint8_t *payload, size_t len,
     return STATUS_OK;
 }
 
-/* ---- services 81/82: NK arm answerer (membrane) ----
+/* ---- services 81/82/83/84: NK arm answerer (membrane) ----
+ * Relevance plain: UE-V + NK arms + Wine Mono + fences, one
+ * root/session/shell/profile. LOG OFF/SHUT DOWN menu rows
+ * request session lifecycle over seat svc83/84; wiring them
+ * into the same guest state svc82 armed completes one
+ * session lifecycle (arm -> logoff/shutdown) on the guest
+ * side and moves RustyTree toward one real session on Linux.
  * Guest mirror of the host stub NK arms (fence-root
- * StubNkArm::establish, nk-logon StubNkLogonArm::apply) wire
- * validation, with one honest difference: no NK hive mount,
- * object dirs, SOFTWARE merge, LSA secret or autologon is
- * wired in this guest answerer yet, so the first step that
- * would do real guest work FAILED and established=false.
+ * StubNkArm::establish, nk-logon StubNkLogonArm::apply/
+ * logoff/shutdown) wire validation, with one honest
+ * difference: no NK hive mount, object dirs, SOFTWARE
+ * merge, LSA secret or autologon is wired in this guest
+ * answerer yet, so the first step that would do real guest
+ * work FAILED and established=false. Svc83/84 acceptance
+ * only disarms the recorded session: it ends no NK guest
+ * session and powers nothing off, established=false always.
  * Validated arm state is recorded for the answerer lifetime
  * (static, like doorbell/dummy-GPU state: one host, one
  * connection at a time) so a duplicate fence establish /
- * second logon arm fails closed instead of re-arming.
+ * second logon arm fails closed instead of re-arming, and
+ * svc83/84 bind to that exact recorded session+user.
  * Response shape is the host's: 24-byte header (version,
  * established, steps_ok, steps_total, unwound, text_len) +
- * render text; header counts agree with the text exactly
- * (host parser counts " ok\n" and unwind lines). */
+ * render text for 81/82; 83/84 header is (version,
+ * logged_off/shut_down, steps_ok, steps_total,
+ * established=0, text_len). Header counts agree with the
+ * text exactly (host parser counts " ok\n" lines). */
 static char fence_recorded_key[1024];
 static char fence_recorded_ipc[1024];
 static int fence_recorded;
 static uint32_t logon_recorded_session;
+static char logon_recorded_user[4097];
+static int logon_recorded_force_auto;
 static int logon_recorded;
 
 static int valid_utf8(const uint8_t *p, size_t len)
@@ -322,6 +336,111 @@ static int32_t arm_reply(uint8_t *out, size_t out_cap, size_t *out_len,
     memcpy(out + SEAT_FENCE_ESTABLISH_HDR_SIZE, text, tl);
     *out_len = SEAT_FENCE_ESTABLISH_HDR_SIZE + tl;
     return STATUS_OK;
+}
+
+/* Pack a svc83/84 result: 24-byte header (version,
+ * logged_off/shut_down, steps_ok, steps_total,
+ * established=0 always, text_len) + render text. */
+static int32_t session_end_reply(uint8_t *out, size_t out_cap,
+                                 size_t *out_len, uint32_t accepted,
+                                 uint32_t steps_ok,
+                                 uint32_t steps_total,
+                                 const char *text)
+{
+    size_t tl = strlen(text);
+    if (out_cap < SEAT_LOGOFF_HDR_SIZE + tl)
+        return STATUS_BUFFER_TOO_SMALL;
+    put_u32le(out, 1);
+    put_u32le(out + 4, accepted);
+    put_u32le(out + 8, steps_ok);
+    put_u32le(out + 12, steps_total);
+    put_u32le(out + 16, 0); /* established=false, never faked */
+    put_u32le(out + 20, (uint32_t)tl);
+    memcpy(out + SEAT_LOGOFF_HDR_SIZE, text, tl);
+    *out_len = SEAT_LOGOFF_HDR_SIZE + tl;
+    return STATUS_OK;
+}
+
+/* Bounded text builder for svc83/84 render text. Returns 0
+ * on overflow (caller fails closed, state untouched: the
+ * reply text is built before any disarm). */
+static int text_append(char *buf, size_t cap, size_t *len,
+                       const char *s, size_t n)
+{
+    if (*len + n >= cap)
+        return 0;
+    memcpy(buf + *len, s, n);
+    *len += n;
+    buf[*len] = '\0';
+    return 1;
+}
+static int text_append_str(char *buf, size_t cap, size_t *len,
+                           const char *s)
+{
+    return text_append(buf, cap, len, s, strlen(s));
+}
+static int text_append_u32(char *buf, size_t cap, size_t *len,
+                           uint32_t v)
+{
+    char tmp[16];
+    size_t n = 0;
+    if (v == 0)
+        tmp[n++] = '0';
+    while (v > 0) {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    /* tmp holds digits reversed */
+    if (*len + n >= cap)
+        return 0;
+    while (n > 0)
+        buf[(*len)++] = tmp[--n];
+    buf[*len] = '\0';
+    return 1;
+}
+/* Rust {:?} quoting of the user in refusal text: double
+ * quotes, backslash/quote/control escaped, other bytes
+ * (valid UTF-8 checked by caller) verbatim. */
+static int text_append_debug_user(char *buf, size_t cap,
+                                  size_t *len, const uint8_t *p,
+                                  size_t n)
+{
+    size_t i;
+    if (!text_append_str(buf, cap, len, "\""))
+        return 0;
+    for (i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c == '"' || c == '\\') {
+            char esc[2] = { '\\', (char)c };
+            if (!text_append(buf, cap, len, esc, 2))
+                return 0;
+        } else if (c == 0) {
+            if (!text_append_str(buf, cap, len, "\\0"))
+                return 0;
+        } else if (c == '\n') {
+            if (!text_append_str(buf, cap, len, "\\n"))
+                return 0;
+        } else if (c == '\r') {
+            if (!text_append_str(buf, cap, len, "\\r"))
+                return 0;
+        } else if (c == '\t') {
+            if (!text_append_str(buf, cap, len, "\\t"))
+                return 0;
+        } else if (c < 0x20 || c == 0x7f) {
+            static const char hex[] = "0123456789abcdef";
+            char esc[8] = { '\\', 'u', '{', 0, 0, '}', 0, 0 };
+            size_t en = 3;
+            if (c >= 0x10)
+                esc[en++] = hex[c >> 4];
+            esc[en++] = hex[c & 0xf];
+            esc[en++] = '}';
+            if (!text_append(buf, cap, len, esc, en))
+                return 0;
+        } else if (!text_append(buf, cap, len, (const char *)p + i, 1)) {
+            return 0;
+        }
+    }
+    return text_append_str(buf, cap, len, "\"");
 }
 
 static int bytes_bad_name(const uint8_t *p, size_t len)
@@ -1352,7 +1471,13 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
         }
         logon_recorded = 1;
         logon_recorded_session = target_session;
-        (void)logon_recorded_session;
+        /* Record user + ForceAutoLogon too: svc83/84 bind to
+         * this exact session+user and warn on force-auto,
+         * same as nk-logon StubNkLogonArm state. User length
+         * is bounded by the 4096 payload cap. */
+        memcpy(logon_recorded_user, val[0], vlen[0]);
+        logon_recorded_user[vlen[0]] = '\0';
+        logon_recorded_force_auto = bytes_eq(val[4], vlen[4], "1");
         return arm_reply(out, out_cap, out_len, 1, 2, 0,
             "logon-arm step validate ok\n"
             "logon-arm step fragment FAILED\n"
@@ -1362,6 +1487,208 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
             "logon-arm established=false (membrane stub NK; "
             "autologon not applied in NK guest, LSA secret not "
             "stored)\n");
+    }
+    case SVC_LOGOFF:
+    case SVC_SHUTDOWN: {
+        /* Services 83/84: decode exactly as nk-logon
+         * decode_logoff_request/decode_shutdown_request
+         * (3 keys session/user/force, plaintext refused
+         * un-echoed), semantic refusals in Rust logoff()/
+         * shutdown() order as validate FAILED /
+         * established=false, accepted disarms the recorded
+         * svc82 session (re-arm works; second lifecycle
+         * call refuses no-session-armed, so logoff/shutdown
+         * are exclusive both orders). Render text mirrors
+         * LogoffResult/ShutdownResult::render byte for byte
+         * for the same inputs. Membrane: acceptance ends
+         * no NK guest session and powers nothing off. */
+        static const char *keys[3] = { "session", "user", "force" };
+        static char buf[49152];
+        const int is_shutdown = service == SVC_SHUTDOWN;
+        const char *verb = is_shutdown ? "shutdown" : "logoff";
+        const uint8_t *val[3];
+        size_t vlen[3], off = 0, tlen, blen = 0;
+        const uint8_t *text;
+        int seen = 0, force = 0, ok = 1;
+        uint32_t session = 0;
+        if (payload_len < 5 || payload_len > SEAT_LOGOFF_MAX ||
+            get_u32le(payload) != SEAT_LOGOFF_VERSION)
+            return STATUS_INVALID_PARAMETER;
+        text = payload + 4; tlen = payload_len - 4;
+        if (!valid_utf8(text, tlen))
+            return STATUS_INVALID_PARAMETER;
+        while (off < tlen) {
+            size_t ll, next = next_line(text, tlen, off, &ll), eq, ki;
+            const uint8_t *line = text + off;
+            for (eq = 0; eq < ll && line[eq] != '='; eq++) ;
+            if (eq >= ll)
+                return STATUS_INVALID_PARAMETER;
+            /* Plaintext on the wire: refused, value never
+             * stored or echoed (empty reply). */
+            if (bytes_ci_eq(line, eq, "password") ||
+                bytes_ci_eq(line, eq, "defaultpassword"))
+                return STATUS_INVALID_PARAMETER;
+            for (ki = 0; ki < 3; ki++)
+                if (bytes_eq(line, eq, keys[ki])) break;
+            if (ki == 3 || (seen & (1 << ki)))
+                return STATUS_INVALID_PARAMETER;
+            seen |= 1 << ki;
+            val[ki] = line + eq + 1;
+            vlen[ki] = ll - eq - 1;
+            if (next == off) break;
+            off = next;
+        }
+        if (seen != 0x7)
+            return STATUS_INVALID_PARAMETER;
+        if (!parse_u32_wire(val[0], vlen[0], &session))
+            return STATUS_INVALID_PARAMETER;
+        if (bytes_eq(val[2], vlen[2], "0"))
+            force = 0;
+        else if (bytes_eq(val[2], vlen[2], "1"))
+            force = 1;
+        else
+            return STATUS_INVALID_PARAMETER;
+        /* Semantic validation, Rust order. Every refusal
+         * changes nothing. */
+        buf[0] = '\0';
+        if (session == 0 || vlen[1] == 0 ||
+            bytes_bad_name(val[1], vlen[1]) || !logon_recorded ||
+            logon_recorded_session != session ||
+            !bytes_eq(val[1], vlen[1], logon_recorded_user)) {
+            ok = text_append_str(buf, sizeof(buf), &blen, verb) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " step validate FAILED\n") &&
+                 text_append_str(buf, sizeof(buf), &blen, verb) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                                 " refusal ");
+            if (ok && session == 0)
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                    "bad target session 0: interactive logon is "
+                    "session >= 1; session 0 is services-only and "
+                    "there is no session-0 fallback (fail closed)");
+            else if (ok && vlen[1] == 0)
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                    "no user: DefaultUserName is required "
+                    "(fail closed)");
+            else if (ok && bytes_bad_name(val[1], vlen[1]))
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                                     "bad user name ") &&
+                     text_append_debug_user(buf, sizeof(buf), &blen,
+                                            val[1], vlen[1]) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " (fail closed)");
+            else if (ok && !logon_recorded)
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                        "no interactive session is armed; refusing ") &&
+                     text_append_str(buf, sizeof(buf), &blen, verb) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " of session ") &&
+                     text_append_u32(buf, sizeof(buf), &blen,
+                                     session) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                        ": there is no session to end and no "
+                        "session-0 fallback (fail closed)");
+            else if (ok && logon_recorded_session != session)
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                        "armed interactive session is ") &&
+                     text_append_u32(buf, sizeof(buf), &blen,
+                                     logon_recorded_session) &&
+                     text_append_str(buf, sizeof(buf), &blen, ", ") &&
+                     text_append_str(buf, sizeof(buf), &blen, verb) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " names session ") &&
+                     text_append_u32(buf, sizeof(buf), &blen,
+                                     session) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                        "; refusing: one root/session/shell/profile, ") &&
+                     text_append_str(buf, sizeof(buf), &blen, verb) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                        " ends the armed session or none "
+                        "(fail closed)");
+            else if (ok)
+                ok = text_append_str(buf, sizeof(buf), &blen,
+                                     "session ") &&
+                     text_append_u32(buf, sizeof(buf), &blen,
+                                     session) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                        " belongs to a different user; refusing ") &&
+                     text_append_str(buf, sizeof(buf), &blen, verb) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " for ") &&
+                     text_append_debug_user(buf, sizeof(buf), &blen,
+                                            val[1], vlen[1]) &&
+                     text_append_str(buf, sizeof(buf), &blen,
+                                     " (fail closed)");
+            ok = ok &&
+                 text_append_str(buf, sizeof(buf), &blen, "\n") &&
+                 text_append_str(buf, sizeof(buf), &blen, verb) &&
+                 text_append_str(buf, sizeof(buf), &blen,
+                     is_shutdown ?
+                     " established=false (membrane stub NK; no NK "
+                     "guest session was shut down and nothing was "
+                     "powered off)\n" :
+                     " established=false (membrane stub NK; no NK "
+                     "guest session was logged off)\n");
+            if (!ok)
+                return STATUS_BUFFER_TOO_SMALL;
+            return session_end_reply(out, out_cap, out_len, 0, 0, 1,
+                                     buf);
+        }
+        /* Accepted: build the full render text first, then
+         * disarm, so a too-small reply buffer changes
+         * nothing. Winlogon values/LSA-secret reference
+         * persist across logoff/shutdown in the Rust stub;
+         * this answerer records none of them. */
+        ok = text_append_str(buf, sizeof(buf), &blen, verb) &&
+             text_append_str(buf, sizeof(buf), &blen,
+                             " step validate ok\n") &&
+             text_append_str(buf, sizeof(buf), &blen, verb) &&
+             text_append_str(buf, sizeof(buf), &blen,
+                 is_shutdown ? " step shutdown-session ok\n"
+                             : " step logoff-session ok\n") &&
+             text_append_str(buf, sizeof(buf), &blen, verb) &&
+             text_append_str(buf, sizeof(buf), &blen,
+                             " step disarm-session ok\n") &&
+             text_append_str(buf, sizeof(buf), &blen, verb) &&
+             text_append_str(buf, sizeof(buf), &blen, " session=") &&
+             text_append_u32(buf, sizeof(buf), &blen, session) &&
+             text_append_str(buf, sizeof(buf), &blen, " user=") &&
+             text_append(buf, sizeof(buf), &blen,
+                         (const char *)val[1], vlen[1]) &&
+             text_append_str(buf, sizeof(buf), &blen, " force=") &&
+             text_append_u32(buf, sizeof(buf), &blen,
+                             (uint32_t)force) &&
+             text_append_str(buf, sizeof(buf), &blen,
+                 is_shutdown ? " shut_down=true\n"
+                             : " logged_off=true\n");
+        if (ok && logon_recorded_force_auto)
+            ok = text_append_str(buf, sizeof(buf), &blen,
+                is_shutdown ?
+                "WARNING ForceAutoLogon=1 was armed: autologon "
+                "values persist across shutdown; next boot "
+                "autologons, Shift-key bypass remains the escape "
+                "hatch\n" :
+                "WARNING ForceAutoLogon=1 was armed: this logoff "
+                "immediately re-logons; Shift-key bypass remains "
+                "the escape hatch\n");
+        ok = ok &&
+             text_append_str(buf, sizeof(buf), &blen, verb) &&
+             text_append_str(buf, sizeof(buf), &blen,
+                 is_shutdown ?
+                 " established=false (membrane stub NK; no NK "
+                 "guest session was shut down and nothing was "
+                 "powered off)\n" :
+                 " established=false (membrane stub NK; no NK "
+                 "guest session was logged off)\n");
+        if (!ok || out_cap < SEAT_LOGOFF_HDR_SIZE + blen)
+            return STATUS_BUFFER_TOO_SMALL;
+        logon_recorded = 0;
+        logon_recorded_session = 0;
+        logon_recorded_user[0] = '\0';
+        logon_recorded_force_auto = 0;
+        return session_end_reply(out, out_cap, out_len, 1,
+                                 SEAT_LOGOFF_STEPS,
+                                 SEAT_LOGOFF_STEPS, buf);
     }
     default:
         return STATUS_NOT_IMPLEMENTED;
