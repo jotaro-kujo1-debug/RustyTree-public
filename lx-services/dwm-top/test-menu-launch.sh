@@ -84,36 +84,36 @@ echo "$out" | grep -E 'startmenu|presenter|PASS|FAIL'
 [ $rc = 0 ] && echo "$out" | grep -q 'intent=SETTINGS' && echo "$out" | grep -q 'torn=0'
 ok $? "baseline intent-only, pixel checks, torn=0"
 
-# 2 LOG OFF mapped to an exe still never spawns (item 7)
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping"
+# 2 LOG OFF mapped to an exe still never spawns (item 8)
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing (no marker)"
 
 # 3 mapped SETTINGS, no launch-plan recorded
 rm -f "$STATE/launch-plan.json"
-leg 3 3 'no-plan' "SETTINGS no-plan refused"
+leg 4 3 'no-plan' "SETTINGS no-plan refused"
 [ ! -f "$MARKER" ]; ok $? "no-plan spawned nothing"
 
 # 4 malformed launch-plan
 echo '{garbage' > "$STATE/launch-plan.json"
-leg 3 4 'malformed-plan' "SETTINGS malformed-plan refused"
+leg 4 4 'malformed-plan' "SETTINGS malformed-plan refused"
 [ ! -f "$MARKER" ]; ok $? "malformed-plan spawned nothing"
 
 # 5 plan recorded for a different exe = no-plan for this exe
 "$NK" --state-dir "$STATE" launch-plan other.exe >/dev/null 2>&1
-leg 3 3 'no-plan.*reason=plan-not-for-exe' "SETTINGS plan-not-for-exe refused"
+leg 4 3 'no-plan.*reason=plan-not-for-exe' "SETTINGS plan-not-for-exe refused"
 [ ! -f "$MARKER" ]; ok $? "plan-not-for-exe spawned nothing"
 
 # 6 plan applies, seat allowlist does not include the exe: denied
 "$NK" --state-dir "$STATE" launch-plan rt-settings.exe --layers '~ WINXPSP3' >/dev/null 2>&1
 start_seat "other.exe"
-leg 3 5 'denied-not-allowlisted' "SETTINGS denied-not-allowlisted"
+leg 4 5 'denied-not-allowlisted' "SETTINGS denied-not-allowlisted"
 [ ! -f "$MARKER" ]; ok $? "denied spawned nothing"
 stop_seat
 
 # 7 plan applies + allowlisted: real spawn, real pid, exit 7, reaped;
 # shim tags forwarded exact into the child env (marker printenv)
 start_seat "rt-settings.exe"
-leg 3 0 'launched .*pid=[0-9][0-9]* exit_code=7 reaped=1 shim_tags=6' "SETTINGS launched pid+exit_code=7+reaped+shim_tags=6"
+leg 4 0 'launched .*pid=[0-9][0-9]* exit_code=7 reaped=1 shim_tags=6' "SETTINGS launched pid+exit_code=7+reaped+shim_tags=6"
 [ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
 cwd=$ROOT_P
 __COMPAT_LAYER=WINXPSP3
@@ -155,7 +155,7 @@ RT_LX_CREATE_ROOT="$ROOT" RT_LX_CREATE_ALLOW="rt-settings.exe" \
   "$LX" seat "$SHM" > "$TMP/seat.log" 2>&1 &
 SEAT_PID=$!
 sleep 0.3
-leg 3 0 'launched .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS no-tag plan launched shim_tags=0"
+leg 4 0 'launched .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS no-tag plan launched shim_tags=0"
 [ "$(cat "$MARKER" 2>/dev/null)" = "NT_SESSION=1
 cwd=$ROOT_P
 __COMPAT_LAYER=unset
@@ -196,7 +196,7 @@ stop_seat
 "$NK" --state-dir "$STATE" launch-plan rt-settings.exe \
   --layers '~ WINXPSP3 RUNASADMIN HIGHDPIAWARE DISABLETHEMES DISABLEDWM' >/dev/null 2>&1
 start_seat "rt-settings.exe"
-leg 3 4 'shim-tags-refused' "SETTINGS oversize shim tags refused"
+leg 4 4 'shim-tags-refused' "SETTINGS oversize shim tags refused"
 [ ! -f "$MARKER" ]; ok $? "oversize tags spawned nothing"
 stop_seat
 
@@ -236,7 +236,7 @@ ok $? "bare mapping launched profile_args=0 argc=0 exact"
 # Windows path with spaces, = in arg; marker argv exact
 printf 'SETTINGS=rt-settings.exe /open "hello world" "C:\\Program Files\\app.ini" --flag=value\n' \
   > "$TMP/menu-apps.conf"
-leg 3 0 'launched profile_args=4 .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS args mapping launched profile_args=4"
+leg 4 0 'launched profile_args=4 .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS args mapping launched profile_args=4"
 [ "$(cat "$MARKER" 2>/dev/null)" = "$CLEAN_ENV
 argc=4
 argv1=/open
@@ -342,7 +342,7 @@ DOCS_P=$(cd "$DOCS" && pwd -P)
 DOCS_MARKER="$DOCS/menu-marker.txt"
 printf 'SETTINGS=rt-settings.exe\nSETTINGS.cwd="C:\\Users\\Public\\My Docs"\n' > "$TMP/menu-apps.conf"
 rm -f "$DOCS_MARKER"
-leg 3 0 'launched profile_args=0 cwd_set=1 .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS cwd directive launched cwd_set=1"
+leg 4 0 'launched profile_args=0 cwd_set=1 .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS cwd directive launched cwd_set=1"
 [ "$(cat "$DOCS_MARKER" 2>/dev/null)" = "NT_SESSION=1
 cwd=$DOCS_P
 __COMPAT_LAYER=unset
@@ -507,7 +507,7 @@ write_lnk "$SM/Settings.lnk" 'C:\Windows\System32\rt-settings.exe' \
   '/open "hello world" --flag=value' 'C:\Users\Public\My Docs' 7
 printf '%s\n' "$LNK_CONF" > "$TMP/menu-apps.conf"
 rm -f "$DOCS_MARKER"
-leg 3 0 'launched profile_args=3 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS lnk launched args/cwd/show from shortcut"
+leg 4 0 'launched profile_args=3 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1 shim_tags=0' "SETTINGS lnk launched args/cwd/show from shortcut"
 [ "$(cat "$DOCS_MARKER" 2>/dev/null)" = "NT_SESSION=1
 cwd=$DOCS_P
 __COMPAT_LAYER=unset
@@ -934,7 +934,7 @@ rm -f "$PD/O'Brien \$(touch pwn).lnk"
 
 # 54 SHUT DOWN main item unchanged after submenu legs
 printf 'SETTINGS=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 8 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (regression)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing (no marker)"
 stop_seat
 
@@ -1172,7 +1172,7 @@ ok $? "RT_DESKTOP_ICONS=1 without helper refuses rc=1"
 # 73 regressions after desktop legs: LOG OFF intent-only,
 # Programs discovery list unchanged exact
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (regression)"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (regression)"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after desktop legs (no marker)"
 out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-programs 2>&1); rc=$?
 [ $rc = 0 ] && [ "$out" = "accessories/notepad
@@ -1448,9 +1448,9 @@ ok $? "combined final child is pinned Shared (marker, launch order programs/desk
 # 91 regressions after pinned legs: LOG OFF / SHUT DOWN
 # intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (pinned regression)"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (pinned regression)"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after pinned legs (no marker)"
-leg 8 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (pinned regression)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (pinned regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after pinned legs (no marker)"
 
 # 92+ Start Menu pinned discovery: per-user pinned folder
@@ -1723,9 +1723,9 @@ ok $? "combined final child is start-pinned Shared (marker, launch order program
 # 109 regressions after start-pinned legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (start-pinned regression)"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (start-pinned regression)"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after start-pinned legs (no marker)"
-leg 8 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (start-pinned regression)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (start-pinned regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after start-pinned legs (no marker)"
 
 # 110+ Recent items discovery: per-user Recent folder
@@ -2015,9 +2015,9 @@ ok $? "combined final child is recent Shared (marker, launch order programs/desk
 # intent-only despite mapping, spawn nothing; conf item
 # still launches exact
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (recent regression)"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (recent regression)"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after recent legs (no marker)"
-leg 8 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (recent regression)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (recent regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after recent legs (no marker)"
 
 # 128 tray clock: always drawn in the reserved tray area
@@ -2390,9 +2390,9 @@ ok $? "combined final child is documents Shared (marker, launch order programs/d
 # 150 regressions after documents legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (documents regression)"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (documents regression)"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after documents legs (no marker)"
-leg 8 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (documents regression)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (documents regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after documents legs (no marker)"
 
 # 151+ Pictures items discovery: per-user Pictures
@@ -2695,10 +2695,319 @@ ok $? "combined final child is pictures Shared (marker, launch order programs/de
 # 169 regressions after pictures legs: LOG OFF / SHUT
 # DOWN intent-only despite mapping, spawn nothing
 printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
-leg 7 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (pictures regression)"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (pictures regression)"
 [ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after pictures legs (no marker)"
-leg 8 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (pictures regression)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (pictures regression)"
 [ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after pictures legs (no marker)"
+
+# 170+ Music items discovery: per-user Music
+# folder Users\<user>\Music (flat .lnk only, no
+# Public source) discovered name-sorted, rendered as a
+# MUSIC submenu beside the Olive start menu when
+# the MUSIC row is clicked, selected row launches
+# through the same fenced .lnk path, no menu-apps.conf
+# consulted. LIMIT exact: regular music files have
+# no fenced association opener yet, so they are counted
+# skipped and never opened/faked. Relevance: UE-V + NK
+# arms + Wine Mono + fences, one root/session/shell/
+# profile; a real Windows Start Menu Music entry
+# opens the user's Music, and without it the shell
+# cannot reach profile music like Windows.
+MUS="$ROOT/Users/mikal/Music"
+mkdir -p "$MUS/SubFolder"
+write_lnk "$MUS/Shared.lnk" 'C:\Windows\System32\rt-settings.exe' '/mus-user "two words"' 'C:\Users' 7
+write_lnk "$MUS/Zebra.lnk" 'C:\Windows\System32\rt-settings.exe' '/mus-zebra' __NONE__ 1
+write_lnk "$MUS/Alpha.lnk" 'C:\Windows\System32\rt-settings.exe' '/mus-alpha' __NONE__ 1
+write_lnk "$MUS/Aaron.lnk" 'C:\Windows\System32\rt-settings.exe' '/mus-aaron' __NONE__ 1
+write_lnk "$MUS/Beta.lnk" 'C:\Windows\System32\rt-settings.exe' '/mus-beta' __NONE__ 1
+write_lnk "$MUS/SubFolder/Inner.lnk" 'C:\Windows\System32\rt-settings.exe' '/inner' __NONE__ 1
+echo not-a-shortcut > "$MUS/song.mp3"
+echo not-a-shortcut > "$MUS/track.flac"
+ln -s "$TMP/outside.lnk" "$MUS/Escape.lnk"
+write_lnk "$MUS/Bad
+Name.lnk" 'C:\Windows\System32\rt-settings.exe' '/badname' __NONE__ 1
+write_lnk "$MUS/Back\\Slash.lnk" 'C:\Windows\System32\rt-settings.exe' '/backslash' __NONE__ 1
+write_lnk "$MUS/$LONGNAME.lnk" 'C:\Windows\System32\rt-settings.exe' '/long' __NONE__ 1
+
+# 170 flat list exact name-sorted: regular music files
+# song.mp3/track.flac counted skipped (no association
+# opener, never faked), subfolder + symlink + control +
+# backslash + 170-byte names excluded skipped=7 exact
+rm -f "$MARKER"
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-music 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "Aaron
+Alpha
+Beta
+Shared
+Zebra
+menu-launch status=music-listed count=5 skipped=7 spawned=0" ]
+ok $? "list-music flat exact name-sorted count=5 skipped=7 (regular-music/subfolder/symlink/control/backslash/long)"
+[ ! -f "$MARKER" ]; ok $? "list-music spawned nothing (no marker)"
+
+# 171 discovered Shared launches its shortcut: args/
+# Start-in/Run from the .lnk, CLI appends, exit 7
+# reaped, no conf, never direct exec of the target
+prog --music-item Shared -- extra1
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched music='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1"
+ok $? "music-item Shared launched profile_args=2 show=minimized exit_code=7 reaped=1"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=3
+argv1=/mus-user
+argv2=two words
+argv3=extra1" ] && [ ! -f "$MARKER" ]
+ok $? "music-item Shared child exact: cwd=Start-in RT_SHOW=minimized argv shortcut+CLI (marker)"
+
+# 172 case + .lnk suffix normalize to the same entry
+prog --music-item 'SHARED.lnk'
+[ $rc = 0 ] && echo "$out" | grep -q "status=launched music='Shared'" \
+  && grep -q '^argv1=/mus-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "music-item SHARED.lnk normalized, launched (marker)"
+
+# 173 refusals spawn nothing (marker-proven): unknown,
+# separator path, dotdot, drive, symlink/subfolder
+# excluded, regular music file not openable
+prog --music-item Nope
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-music-item music='Nope'" && [ ! -f "$MARKER" ]
+ok $? "unknown music item unknown-music-item rc=2 no spawn"
+prog --music-item 'SubFolder/Inner'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-music-name reason=bad-component' && [ ! -f "$MARKER" ]
+ok $? "separator music name bad-music-name bad-component rc=2 no spawn"
+prog --music-item '../Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-music-name reason=escapes-root' && [ ! -f "$MARKER" ]
+ok $? "dotdot music name bad-music-name escapes-root rc=2 no spawn"
+prog --music-item 'C:\Shared'
+[ $rc = 2 ] && echo "$out" | grep -q 'status=bad-music-name reason=absolute' && [ ! -f "$MARKER" ]
+ok $? "drive music name bad-music-name absolute rc=2 no spawn"
+prog --music-item Escape
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-music-item music='Escape'" && [ ! -f "$MARKER" ]
+ok $? "symlink .lnk music item unknown-music-item rc=2 no spawn (never followed)"
+prog --music-item Inner
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-music-item music='Inner'" && [ ! -f "$MARKER" ]
+ok $? "subfolder .lnk music item unknown-music-item rc=2 no spawn (flat, not descended)"
+prog --music-item song
+[ $rc = 2 ] && echo "$out" | grep -q "status=unknown-music-item music='song'" && [ ! -f "$MARKER" ]
+ok $? "regular music song.mp3 unknown-music-item rc=2 no spawn (no association opener, not faked)"
+
+# 174 bad profile user / no create root refuse whole;
+# unset profile user = no source, empty list exact
+out=$(RT_PROFILE_USER='a/b' RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-music 2>&1); rc=$?
+echo "$out"
+out2=$(RT_PROFILE_USER=mikal ./menu-launch.sh --list-music 2>&1); rc2=$?
+echo "$out2"
+[ $rc = 2 ] && echo "$out" | grep -q 'status=music-refused reason=bad-profile-user' \
+  && [ $rc2 = 2 ] && echo "$out2" | grep -q 'status=music-refused reason=no-create-root'
+ok $? "bad RT_PROFILE_USER / no root music-refused rc=2"
+out=$(env -u RT_PROFILE_USER RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-music 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=music-listed count=0 skipped=0 spawned=0" ]
+ok $? "unset RT_PROFILE_USER list-music empty count=0 (per-user source only)"
+
+# 175 entry cap exact: 5 candidates + 257 = 262 > 256
+# refuses whole, no entries printed, never truncation
+i=1; while [ $i -le 257 ]; do : > "$MUS/Cap$i.lnk"; i=$((i+1)); done
+out=$(RT_PROFILE_USER=mikal RT_LX_CREATE_ROOT="$ROOT" ./menu-launch.sh --list-music 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=music-refused reason=too-many-entries limit=256 discovered=262 skipped=7 spawned=0" ]
+ok $? "music cap music-refused too-many-entries discovered=262 no entries rc=2"
+rm -f "$MUS"/Cap*.lnk
+
+# 176+ MUSIC submenu in the presenter: dwm_top
+# queries the real --list-music discovery, the
+# scripted MUSIC row click opens the submenu
+# (pixel-checked vs submenu-suppressed compose,
+# torn=0, opens=4/closes=4 unchanged), scripted row
+# selection launches that exact entry via
+# --music-item -> fenced .lnk path.
+musleg() { # $1 scripted rendered-row index
+  rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+  out=$(RT_MUSIC=1 RT_MUSIC_INDEX=$1 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_PROFILE_USER="${MUS_USER:-mikal}" \
+        RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+        RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+        RT_LX_CREATE_ROOT="${MUS_ROOT:-$ROOT}" \
+        NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'music|menu-launch|presenter|PASS|FAIL'
+}
+
+# 176 rendered Shared row (index 3, name order) launches
+# exact; 5 entries all rendered on page 1
+musleg 3
+[ $rc = 0 ] && echo "$out" | grep -q "music state=listed count=5 skipped=7 .*index=3 page=1 pages=1 rendered=5 clipped=0 mus_opens=1 mus_px=[1-9][0-9]* mus_diff_px=[1-9][0-9]* mus_text_px=[1-9][0-9]* selected='Shared'" \
+  && echo "$out" | grep -q "status=launched music='Shared' profile_args=2 cwd_set=1 lnk_set=1 show=minimized .*exit_code=7 reaped=1" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "music submenu rendered count=5, MUSIC row opened it, Shared row launched exit_code=7 torn=0 restored exact"
+[ "$(cat "$ROOT/Users/menu-marker.txt" 2>/dev/null)" = "NT_SESSION=1
+cwd=$USERS_P
+__COMPAT_LAYER=unset
+RT_SHIM_EXE=unset
+RT_SHIM_LAYERS=unset
+RT_SHIM_FIXES=unset
+RT_SHIM_ACTIONS=unset
+RT_SHIM_VERSION_LIE=unset
+RT_SHOW=minimized
+argc=2
+argv1=/mus-user
+argv2=two words" ] && [ ! -f "$MARKER" ]
+ok $? "music Shared row child exact: cwd=Start-in RT_SHOW=minimized argv (marker)"
+
+# 177 first row is Aaron (name order rendered), launches
+musleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "selected='Aaron'" \
+  && grep -q '^argv1=/mus-aaron$' "$MARKER"
+ok $? "music row 0 is Aaron (name order), launched (marker)"
+
+# 178 empty discovery renders NO MUSIC submenu
+# (diff/text nonzero), spawns nothing
+MUS_ROOT="$TMP/empty-root" musleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "music state=listed count=0 .*rendered=0 .*mus_diff_px=[1-9][0-9]* mus_text_px=[1-9][0-9]* selected='none'" \
+  && echo "$out" | grep -q 'music_launch_skipped reason=music-empty spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "music empty discovery renders NO MUSIC, launch_skipped, no spawn"
+
+# 179 refused discovery renders REFUSED + reason, no spawn
+MUS_USER='a/b' musleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "music state=refused count=0 .*reason=bad-profile-user .*mus_text_px=[1-9][0-9]* .*selected='none'" \
+  && echo "$out" | grep -q 'music_launch_skipped reason=music-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "music refused discovery rendered bad-profile-user, no spawn"
+
+# 180 scripted index past the rendered rows spawns nothing
+musleg 99
+[ $rc = 0 ] && echo "$out" | grep -q "music state=listed count=5 .*index=99 .*rendered=5 .*selected='none'" \
+  && echo "$out" | grep -q 'music_launch_skipped reason=index-out-of-range spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "music index 99 out-of-range rendered rows, no spawn"
+
+# 181 paging: 12 entries, page follows scripted index
+# 11 (page 2, 2 rendered), last row launches exact
+for n in 06 07 08 09 10 11 12; do
+  write_lnk "$MUS/Mus$n.lnk" 'C:\Windows\System32\rt-settings.exe' "/mus-page$n" __NONE__ 1
+done
+musleg 11
+[ $rc = 0 ] && echo "$out" | grep -q "music state=listed count=12 .*index=11 page=2 pages=2 rendered=2 .*selected='Zebra'" \
+  && grep -q '^argv1=/mus-zebra$' "$MARKER"
+ok $? "music paging page=2/2 rendered=2, index 11 Zebra launched (marker)"
+rm -f "$MUS"/Mus*.lnk
+
+# 182 long label clips on the row (counted) but launches
+# whole; name order puts it at row 0
+write_lnk "$MUS/A Very Long Music Name That Clips Here.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/mus-long' __NONE__ 1
+musleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "count=6 .*rendered=6 clipped=1 .*selected='A Very Long Music Name That Clips Here'" \
+  && grep -q '^argv1=/mus-long$' "$MARKER"
+ok $? "music long label clipped=1 rendered, full name launched (marker)"
+rm -f "$MUS/A Very Long Music Name That Clips Here.lnk"
+
+# 183 quote/dollar name is one inert argv, never
+# shell-evaluated; name order puts it at row 3
+write_lnk "$MUS/O'Brien \$(touch pwn).lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/mus-quoted' __NONE__ 1
+musleg 3
+[ $rc = 0 ] && echo "$out" | grep -qF "selected='O'Brien \$(touch pwn)'" \
+  && grep -q '^argv1=/mus-quoted$' "$MARKER" \
+  && [ ! -e ./pwn ] && [ ! -e "$ROOT/pwn" ]
+ok $? "music quoted/\$() name launched exact, no shell eval (marker)"
+rm -f "$MUS/O'Brien \$(touch pwn).lnk"
+
+# 184 malformed discovery output renders REFUSED, no spawn
+out=$(RT_MUSIC=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'music|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "music state=refused .*reason=malformed-list .*selected='none'" \
+  && echo "$out" | grep -q 'music_launch_skipped reason=music-refused spawned=0'
+ok $? "music malformed discovery rendered REFUSED malformed-list, no spawn"
+
+# 185 too-many-entries refusal renders REFUSED too, no spawn
+i=1; while [ $i -le 257 ]; do : > "$MUS/Cap$i.lnk"; i=$((i+1)); done
+musleg 0
+[ $rc = 0 ] && echo "$out" | grep -q "music state=refused .*reason=too-many-entries .*selected='none'" \
+  && echo "$out" | grep -q 'music_launch_skipped reason=music-refused spawned=0' \
+  && [ ! -f "$MARKER" ]
+ok $? "music too-many-entries rendered REFUSED, no spawn"
+rm -f "$MUS"/Cap*.lnk
+
+# 186 music mode without helper refuses to guess a list
+out=$(RT_MUSIC=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_MUSIC=1 without helper refuses rc=1"
+
+# 187 combined Programs + Desktop + taskbar pinned +
+# Start pinned + Recent + Documents + Pictures + Music
+# + tray clock: all eight rendered, all eight
+# selections launch through the fenced path. Documents
+# selection closes the menu, Pictures click reopens it,
+# Pictures selection closes it, Music click reopens it,
+# Music selection closes it, Recent click reopens it,
+# Recent selection closes it, Start-pinned click
+# reopens it: opens=8 closes=8.
+rm -f "$MARKER" "$ROOT/Users/menu-marker.txt"
+out=$(RT_MENU_PROGRAMS=1 RT_MENU_PROGRAM_INDEX=4 \
+      RT_DESKTOP_ICONS=1 RT_DESKTOP_ICON_INDEX=1 \
+      RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=1 \
+      RT_START_PINNED=1 RT_START_PINNED_INDEX=1 \
+      RT_RECENT=1 RT_RECENT_INDEX=0 \
+      RT_DOCUMENTS=1 RT_DOCUMENTS_INDEX=3 \
+      RT_PICTURES=1 RT_PICTURES_INDEX=3 \
+      RT_MUSIC=1 RT_MUSIC_INDEX=3 \
+      RT_TRAY_CLOCK=23:59 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'programs|desktop|pinned|startpinned|recent|documents|pictures|music|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'opens=8 closes=8 intent=none intent_count=8' \
+  && echo "$out" | grep -q "programs state=listed count=6 .*selected='Shared'" \
+  && echo "$out" | grep -q "desktop state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "pinned state=listed count=3 .*blocked=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "startpinned state=listed count=3 .*selected='Shared'" \
+  && echo "$out" | grep -q "recent state=listed count=5 .*selected='Shared'" \
+  && echo "$out" | grep -q "documents state=listed count=5 .*doc_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "pictures state=listed count=5 .*pic_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -q "music state=listed count=5 .*mus_opens=1 .*selected='Shared'" \
+  && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=1 clock_px=2944 clock_diff_px=2944 clock_text_px=216" \
+  && echo "$out" | grep -q "status=launched program='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched desktop='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched start-pinned='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched recent='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched documents='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched pictures='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q "status=launched music='Shared' .*exit_code=7" \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'restored_diff_px=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "combined programs+desktop+pinned+startpinned+recent+documents+pictures+music+trayclock intent_count=8 torn=0"
+grep -q '^argv1=/mus-user$' "$ROOT/Users/menu-marker.txt"
+ok $? "combined final child is music Shared (marker, launch order programs/desktop/pinned/startpinned/recent/documents/pictures/music)"
+
+# 188 regressions after music legs: LOG OFF / SHUT
+# DOWN intent-only despite mapping, spawn nothing
+printf 'SETTINGS=rt-settings.exe\nLOG OFF=rt-settings.exe\nSHUT DOWN=rt-settings.exe\n' > "$TMP/menu-apps.conf"
+leg 8 0 'intent-only.*reason=non-launch-item' "LOG OFF intent-only despite mapping (music regression)"
+[ ! -f "$MARKER" ]; ok $? "LOG OFF spawned nothing after music legs (no marker)"
+leg 9 0 'intent-only.*reason=non-launch-item' "SHUT DOWN intent-only despite mapping (music regression)"
+[ ! -f "$MARKER" ]; ok $? "SHUT DOWN spawned nothing after music legs (no marker)"
 
 stop_seat
 
