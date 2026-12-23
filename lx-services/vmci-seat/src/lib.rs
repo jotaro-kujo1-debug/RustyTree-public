@@ -19,8 +19,8 @@
 //! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
 //! 4 event wait-check, 5 create-process, window 10-15, files
 //! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
-//! 60-63, reverse 101-103, seat block 70-84 (80 reg-enum, 81 fence-establish,
-//! 82 logon-arm, 83 logoff, 84 shutdown).
+//! 60-63, reverse 101-103, seat block 70-85 (80 reg-enum, 81 fence-establish,
+//! 82 logon-arm, 83 logoff, 84 shutdown, 85 clipboard).
 //! This crate adds SVC_SEAT_PING=70
 //! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
 //! for host composition) in the free 70-99 block.
@@ -651,6 +651,135 @@ pub fn answer_shutdown_with_state(
 }
 pub fn answer_shutdown(payload: &[u8]) -> (i32, Vec<u8>) {
     answer_shutdown_with_state(&mut LogonArmState::default(), payload)
+}
+/// Clipboard (seat arm): payload version u32=1 + seat-clipboard
+/// key=value request (verb arm/advertise/clear/request/supply,
+/// session/user bound to the one armed session+user, format
+/// advertisement + delayed render); session 0, wrong
+/// session/user, stale generation, unadvertised format all
+/// refuse whole and change nothing; no session-0 fallback.
+/// Free id in seat block 70-99 after 84. Membrane state in
+/// seat-clipboard crate; no real Wayland/X11/Windows clipboard
+/// is read or written by this service and `established` is
+/// always 0 -- `accepted` is the membrane-acceptance signal,
+/// never a claim a real clipboard changed. Relevance, plain:
+/// UE-V + NK arms + Wine Mono + fences, one
+/// root/session/shell/profile; the clipboard is part of the
+/// one session/profile shared between guest apps and the
+/// Linux shell, session-bound and fail-closed.
+pub const SVC_CLIPBOARD: u32 = 85;
+/// Request bounded by the seat frame cap (MAX_FRAME), which
+/// binds before seat-clipboard's own wire cap: a supply
+/// payload hex-encoded past one frame (~33 KiB of bytes)
+/// refuses whole STATUS_INVALID_PARAMETER, no state touched,
+/// ticket not consumed; chunked/virtual-file streaming is
+/// the next seam, not faked here. Response: 24-byte header
+/// (version, accepted 0/1, generation, formats_count,
+/// established 0, text_len) + seat-clipboard render text,
+/// same shape as svc83/84. A semantic refusal (wrong
+/// session/user, session 0, stale generation, unadvertised
+/// format, second owner, ...) travels as STATUS_OK with
+/// accepted=0 so the refusal record is not lost; the caller
+/// must treat accepted=0 as clipboard unchanged. Malformed
+/// request (bad version/size, unknown/duplicate/missing/
+/// extra key, unknown verb, bad number/hex, a plaintext
+/// password field) = STATUS_INVALID_PARAMETER + empty reply,
+/// no state touched, input never echoed. Payload bytes never
+/// appear in replies, only lengths. Membrane: loopback seat
+/// transport + membrane answerer; guest agent clipboard
+/// listener and host Wayland data-control are not wired yet.
+pub const CLIPBOARD_MAX: usize = MAX_FRAME;
+pub const CLIPBOARD_HDR_SIZE: usize = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardResult {
+    pub accepted: bool,
+    pub generation: u32,
+    pub formats_count: u32,
+    /// Always false in the membrane (header field pinned 0).
+    pub established: bool,
+    pub text: String,
+}
+
+pub fn parse_clipboard_result(d: &[u8]) -> Option<ClipboardResult> {
+    if d.len() < CLIPBOARD_HDR_SIZE { return None; }
+    let f = |i: usize| u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != seat_clipboard::WIRE_VERSION || f(1) > 1 || f(4) != 0
+        || f(3) > seat_clipboard::MAX_FORMATS as u32
+        || d.len() != CLIPBOARD_HDR_SIZE + f(5) as usize
+    { return None; }
+    let (accepted, generation, formats_count) = (f(1) == 1, f(2), f(3));
+    let text = std::str::from_utf8(&d[CLIPBOARD_HDR_SIZE..]).ok()?.to_string();
+    // Header must agree with the membrane's own render,
+    // membrane label included; a lying header fails closed.
+    // established=true is a lie in the membrane.
+    if !text.contains("clipboard established=false")
+        || !text.contains("membrane records only")
+        || !text.contains("no real Wayland/X11/Windows clipboard touched")
+    { return None; }
+    if accepted && (!text.contains("clipboard verb=")
+        || text.contains("clipboard refusal"))
+    { return None; }
+    if !accepted && (!text.contains("clipboard refusal")
+        || text.contains("clipboard verb="))
+    { return None; }
+    // Generation + advertised-format count in the render must
+    // match the header exactly.
+    let gen_line = text.lines()
+        .find(|l| l.starts_with("clipboard generation="))?;
+    let (gen_text, fmts_text) = gen_line
+        .strip_prefix("clipboard generation=")?
+        .split_once(" formats=")?;
+    if gen_text.parse::<u64>().ok()? != generation as u64 { return None; }
+    let fmts = if fmts_text == "none" { 0 }
+               else { fmts_text.split(',').count() as u32 };
+    if fmts != formats_count { return None; }
+    Some(ClipboardResult {
+        accepted, generation, formats_count, established: false, text,
+    })
+}
+
+/// Answerer state for svc85: the seat-clipboard membrane,
+/// persistent across calls so arm -> advertise -> request ->
+/// supply is one clipboard on one seat, bound to the one
+/// session+user that armed it.
+#[derive(Default)]
+pub struct ClipboardState { pub clipboard: seat_clipboard::SeatClipboard }
+
+pub fn answer_clipboard_with_state(
+    st: &mut ClipboardState, payload: &[u8],
+) -> (i32, Vec<u8>) {
+    if payload.len() < 5 || payload.len() > CLIPBOARD_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap())
+            != seat_clipboard::WIRE_VERSION
+    { return (STATUS_INVALID_PARAMETER, Vec::new()); }
+    let (accepted, text) = match st.clipboard.apply_wire(payload) {
+        Ok(text) => (true, text),
+        // Malformed wire (incl. bad hex, unknown key/verb):
+        // INVALID un-echoed, no state change, same as svc83/84.
+        Err(seat_clipboard::Error::Wire(_)) => {
+            return (STATUS_INVALID_PARAMETER, Vec::new());
+        }
+        // Semantic refusal: record travels back, accepted=0,
+        // state unchanged (membrane guarantees it).
+        Err(e) => (false, format!(
+            "clipboard refusal: {e}\n{}", st.clipboard.render_state())),
+    };
+    // Generation past u32 would make the header lie against
+    // the render text; the parser then fails closed. It takes
+    // 4 billion advertise/clear calls to reach, never wrapped.
+    let generation = u32::try_from(st.clipboard.generation())
+        .unwrap_or(u32::MAX);
+    let mut o = Vec::with_capacity(CLIPBOARD_HDR_SIZE + text.len());
+    for v in [seat_clipboard::WIRE_VERSION, accepted as u32,
+              generation, st.clipboard.formats().len() as u32,
+              st.clipboard.established() as u32, text.len() as u32]
+    { o.extend_from_slice(&v.to_le_bytes()); }
+    o.extend_from_slice(text.as_bytes());
+    (STATUS_OK, o)
+}
+pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
+    answer_clipboard_with_state(&mut ClipboardState::default(), payload)
 }
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
@@ -2464,6 +2593,26 @@ impl SeatClient {
         parse_shutdown_result(&data).ok_or(SeatError::Truncated)
     }
 
+    /// Service 85: clipboard over the seat frame. Payload is
+    /// seat_clipboard::encode_wire_request output (version +
+    /// verb/session/user key=value lines, supply bytes hex);
+    /// bad version/size fails client-side, malformed or lying
+    /// reply fails closed. accepted=false is a real answer
+    /// (refusal record in text), not a transport error: caller
+    /// must treat the clipboard as unchanged. established is
+    /// always false in the membrane; no real clipboard is
+    /// touched by this call.
+    pub fn clipboard(&mut self, payload: &[u8])
+        -> Result<ClipboardResult, SeatError>
+    {
+        if payload.len() < 5 || payload.len() > CLIPBOARD_MAX
+            || u32::from_le_bytes(payload[..4].try_into().unwrap())
+                != seat_clipboard::WIRE_VERSION
+        { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
+        let data = self.call(SVC_CLIPBOARD, payload)?;
+        parse_clipboard_result(&data).ok_or(SeatError::Truncated)
+    }
+
     pub fn ping(&mut self) -> Result<(), SeatError> {
         let data = self.call(SVC_SEAT_PING, b"rt-seat")?;
         if data == b"rt-seat" {
@@ -2499,19 +2648,23 @@ pub fn serve_connection(
 
 /// Stub NK seat answerer for the arm services: svc82 logon-arm,
 /// svc83 logoff, svc84 shutdown (same logon state, one session
-/// lifecycle), and
+/// lifecycle), svc85 clipboard (seat-clipboard membrane state,
+/// bound to the one session+user that armed it), and
 /// svc81 fence-establish (plus svc70 ping echo), everything
 /// else STATUS_NOT_IMPLEMENTED. State persists across calls and
 /// across connections, so a second logon arm hits the
-/// single-session guard and any second fence-establish (same
-/// or different root) is refused, exactly as one long-lived
+/// single-session guard, any second fence-establish (same
+/// or different root) is refused, and a second clipboard
+/// owner is refused, exactly as one long-lived
 /// seat with one root/session/shell/profile would.
 /// Membrane: this is the stub NK arm shape, not an NK guest;
-/// established=true here proves the wire round-trip only.
+/// established=true here proves the wire round-trip only, and
+/// svc85 established is always false.
 #[derive(Default)]
 pub struct StubNkSeat {
     pub logon: LogonArmState,
     pub fence: FenceEstablishState,
+    pub clipboard: ClipboardState,
 }
 
 impl StubNkSeat {
@@ -2521,6 +2674,9 @@ impl StubNkSeat {
             SVC_LOGON_ARM => answer_logon_arm_with_state(&mut self.logon, payload),
             SVC_LOGOFF => answer_logoff_with_state(&mut self.logon, payload),
             SVC_SHUTDOWN => answer_shutdown_with_state(&mut self.logon, payload),
+            SVC_CLIPBOARD => {
+                answer_clipboard_with_state(&mut self.clipboard, payload)
+            }
             SVC_FENCE_ESTABLISH => {
                 answer_fence_establish_with_state(&mut self.fence, payload)
             }

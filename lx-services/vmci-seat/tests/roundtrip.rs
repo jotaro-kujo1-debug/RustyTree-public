@@ -24,6 +24,7 @@ fn fake_guest() -> String {
         let mut fence_state = DxgFenceState::default();
         let mut fence_establish_state = FenceEstablishState::default();
         let mut logon_arm_state = LogonArmState::default();
+        let mut clipboard_state = ClipboardState::default();
         // Fake window 12345: visible+foreground 10,20 800x600.
         let mut win = (STATE_FLAG_VISIBLE | STATE_FLAG_FOREGROUND,
                        10i32, 20i32, 800i32, 600i32);
@@ -60,6 +61,8 @@ fn fake_guest() -> String {
                 answer_logoff_with_state(&mut logon_arm_state, payload),
             SVC_SHUTDOWN =>
                 answer_shutdown_with_state(&mut logon_arm_state, payload),
+            SVC_CLIPBOARD =>
+                answer_clipboard_with_state(&mut clipboard_state, payload),
             SVC_SURFACE_LIST => {
                 if payload.is_empty() {
                     (STATUS_OK, b"12345\t4242\t10\t20\t800\t600\tBGRA8\t0\tNotepad\n67890\t4242\t-5\t0\t1920\t1080\tBGRA8\t0\tExplorer\n".to_vec())
@@ -1024,4 +1027,149 @@ fn shutdown_round_trip() {
     let mut lie2 = good.clone(); lie2[8..12].copy_from_slice(&2u32.to_le_bytes());
     assert!(parse_shutdown_result(&lie2).is_none());
     assert!(parse_shutdown_result(&good[..good.len() - 1]).is_none());
+}
+
+fn clipboard_payload(verb: &str, session: u32, user: &str, extra: &str) -> Vec<u8> {
+    // Literal wire text: the seat test pins the wire.
+    let text = format!("verb={verb}\nsession={session}\nuser={user}\n{extra}");
+    let mut v = 1u32.to_le_bytes().to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v
+}
+
+#[test]
+fn clipboard_round_trip() {
+    let addr = fake_guest();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    // Advertise before any arm: refused, accepted=0, generation
+    // 0, established stays false, refusal record travels back.
+    let r = client.clipboard(&clipboard_payload(
+        "advertise", 1, "mikal", "formats=cf-unicodetext\n")).unwrap();
+    assert!(!r.accepted && !r.established);
+    assert_eq!((r.generation, r.formats_count), (0, 0));
+    assert!(r.text.contains("no clipboard owner is armed"));
+    // Session 0 arm refused (no session-0 fallback); exact
+    // session+user arm accepted, generation still 0.
+    let r = client.clipboard(&clipboard_payload("arm", 0, "mikal", "")).unwrap();
+    assert!(!r.accepted && r.text.contains("session 0 is services-only"));
+    let r = client.clipboard(&clipboard_payload("arm", 1, "mikal", "")).unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.generation, r.formats_count), (0, 0));
+    // Second owner (different session or user) refused whole;
+    // same-owner re-arm idempotent ok.
+    assert!(!client.clipboard(&clipboard_payload("arm", 2, "mikal", ""))
+        .unwrap().accepted);
+    assert!(!client.clipboard(&clipboard_payload("arm", 1, "other", ""))
+        .unwrap().accepted);
+    assert!(client.clipboard(&clipboard_payload("arm", 1, "mikal", ""))
+        .unwrap().accepted);
+    // Advertise formats only (delayed render, no data yet).
+    let r = client.clipboard(&clipboard_payload(
+        "advertise", 1, "mikal", "formats=cf-unicodetext,cf-hdrop\n")).unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.generation, r.formats_count), (1, 2));
+    // Unknown format, duplicate, wrong session/user: refused
+    // whole, generation does not move.
+    for p in [
+        clipboard_payload("advertise", 1, "mikal", "formats=text/html\n"),
+        clipboard_payload("advertise", 1, "mikal", "formats=png,png\n"),
+        clipboard_payload("advertise", 2, "mikal", "formats=png\n"),
+        clipboard_payload("advertise", 1, "other", "formats=png\n"),
+        clipboard_payload("clear", 0, "mikal", ""),
+    ] {
+        let r = client.clipboard(&p).unwrap();
+        assert!(!r.accepted && !r.established);
+        assert_eq!((r.generation, r.formats_count), (1, 2));
+    }
+    // Delayed render: stale generation and unadvertised format
+    // refused; current generation + advertised format issues
+    // the one outstanding ticket; second request refused.
+    let r = client.clipboard(&clipboard_payload("request", 1, "mikal",
+        "format=cf-unicodetext\ngeneration=0\n")).unwrap();
+    assert!(!r.accepted && r.text.contains("stale generation"));
+    let r = client.clipboard(&clipboard_payload("request", 1, "mikal",
+        "format=png\ngeneration=1\n")).unwrap();
+    assert!(!r.accepted && r.text.contains("not in the current advertisement"));
+    let r = client.clipboard(&clipboard_payload("request", 1, "mikal",
+        "format=cf-unicodetext\ngeneration=1\n")).unwrap();
+    assert!(r.accepted && r.text.contains("ticket=1"));
+    let r = client.clipboard(&clipboard_payload("request", 1, "mikal",
+        "format=cf-hdrop\ngeneration=1\n")).unwrap();
+    assert!(!r.accepted && r.text.contains("already outstanding"));
+    // Bad-hex supply: invalid parameter, un-echoed, ticket NOT
+    // consumed (malformed wire never reaches the membrane).
+    let evil_hex = clipboard_payload("supply", 1, "mikal",
+        "ticket=1\ndata-hex=zz\n");
+    assert_eq!(client.clipboard(&evil_hex).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    // Wrong ticket refused; the real ticket still supplies.
+    // Payload bytes never appear in the reply, only the length.
+    let bytes: Vec<u8> = "hello".encode_utf16().chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes).collect();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let r = client.clipboard(&clipboard_payload("supply", 1, "mikal",
+        &format!("ticket=99\ndata-hex={hex}\n"))).unwrap();
+    assert!(!r.accepted && r.text.contains("no outstanding render ticket"));
+    let r = client.clipboard(&clipboard_payload("supply", 1, "mikal",
+        &format!("ticket=1\ndata-hex={hex}\n"))).unwrap();
+    assert!(r.accepted && !r.established);
+    assert!(r.text.contains("verb=supply") && r.text.contains("bytes=12"));
+    assert!(!r.text.contains(&hex));
+    // Ticket is single-use; clear increments generation and
+    // renders refuse until re-advertise.
+    let r = client.clipboard(&clipboard_payload("supply", 1, "mikal",
+        &format!("ticket=1\ndata-hex={hex}\n"))).unwrap();
+    assert!(!r.accepted);
+    let r = client.clipboard(&clipboard_payload("clear", 1, "mikal", "")).unwrap();
+    assert!(r.accepted);
+    assert_eq!((r.generation, r.formats_count), (2, 0));
+    let r = client.clipboard(&clipboard_payload("request", 1, "mikal",
+        "format=cf-unicodetext\ngeneration=2\n")).unwrap();
+    assert!(!r.accepted && r.text.contains("nothing advertised"));
+    // Plaintext password field: invalid parameter, un-echoed,
+    // no state change (direct answerer check).
+    let mut st = ClipboardState::default();
+    let _ = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("arm", 1, "mikal", ""));
+    let _ = answer_clipboard_with_state(&mut st, &clipboard_payload(
+        "advertise", 1, "mikal", "formats=cf-unicodetext\n"));
+    let evil = {
+        let t = "verb=clear\nsession=1\nuser=mikal\npassword=hunter2\n";
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(t.as_bytes()); v
+    };
+    assert_eq!(client.clipboard(&evil).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    let (status, data) = answer_clipboard_with_state(&mut st, &evil);
+    assert_eq!(status, STATUS_INVALID_PARAMETER);
+    assert!(data.is_empty());
+    assert_eq!(st.clipboard.generation(), 1);
+    // Oversize past the frame cap: invalid parameter both
+    // sides, no state change, ticket semantics untouched.
+    let mut big = vec![0u8; CLIPBOARD_MAX + 1];
+    big[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(client.clipboard(&big).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(answer_clipboard_with_state(&mut st, &big).0,
+               STATUS_INVALID_PARAMETER);
+    assert_eq!(st.clipboard.generation(), 1);
+    // Bad version never reaches the wire client-side.
+    let mut bad = clipboard_payload("clear", 1, "mikal", ""); bad[0] = 9;
+    assert_eq!(client.clipboard(&bad).unwrap_err(),
+               SeatError::GuestStatus(STATUS_INVALID_PARAMETER));
+    assert_eq!(answer_clipboard(&bad).0, STATUS_INVALID_PARAMETER);
+    // Parser rejects lying headers: established=1, generation
+    // or formats_count disagreeing with the render, truncated.
+    let (_, good) = answer_clipboard_with_state(
+        &mut st, &clipboard_payload("clear", 1, "mikal", ""));
+    let parsed = parse_clipboard_result(&good).unwrap();
+    assert!(parsed.accepted && !parsed.established);
+    assert_eq!((parsed.generation, parsed.formats_count), (2, 0));
+    let mut lie = good.clone(); lie[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(parse_clipboard_result(&lie).is_none());
+    let mut lie2 = good.clone(); lie2[8..12].copy_from_slice(&7u32.to_le_bytes());
+    assert!(parse_clipboard_result(&lie2).is_none());
+    let mut lie3 = good.clone(); lie3[12..16].copy_from_slice(&1u32.to_le_bytes());
+    assert!(parse_clipboard_result(&lie3).is_none());
+    assert!(parse_clipboard_result(&good[..good.len() - 1]).is_none());
 }

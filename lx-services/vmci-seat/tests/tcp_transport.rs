@@ -272,3 +272,45 @@ fn svc82_arm_then_svc84_shutdown_one_tcp_seat() {
     assert!(!client.shutdown(&shutdown(1, "mikal")).unwrap().shut_down);
     assert!(client.logon_arm(&logon_payload()).unwrap().established);
 }
+
+#[test]
+fn svc85_clipboard_one_tcp_seat() {
+    // Clipboard lifecycle over real TCP: arm + advertise on one
+    // connection, delayed-render request + supply on the next
+    // (state persists across connections, same seat), wrong
+    // user refused, clear increments generation; established
+    // false throughout, no real clipboard touched.
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let clip = |verb: &str, session: u32, user: &str, extra: &str| {
+        let text = format!("verb={verb}\nsession={session}\nuser={user}\n{extra}");
+        let mut v = 1u32.to_le_bytes().to_vec();
+        v.extend_from_slice(text.as_bytes());
+        v
+    };
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.clipboard(&clip("advertise", 1, "mikal",
+        "formats=cf-unicodetext\n")).unwrap();
+    assert!(!r.accepted && !r.established);
+    assert!(client.clipboard(&clip("arm", 1, "mikal", "")).unwrap().accepted);
+    let r = client.clipboard(&clip("advertise", 1, "mikal",
+        "formats=cf-unicodetext,cf-hdrop\n")).unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.generation, r.formats_count), (1, 2));
+    // State persists across connections, same seat.
+    drop(client);
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.clipboard(&clip("request", 1, "other",
+        "format=cf-unicodetext\ngeneration=1\n")).unwrap();
+    assert!(!r.accepted && r.text.contains("different user"));
+    let r = client.clipboard(&clip("request", 1, "mikal",
+        "format=cf-unicodetext\ngeneration=1\n")).unwrap();
+    assert!(r.accepted && r.text.contains("ticket=1"));
+    let hex = "680065006c006c006f000000"; // UTF-16LE "hello\0"
+    let r = client.clipboard(&clip("supply", 1, "mikal",
+        &format!("ticket=1\ndata-hex={hex}\n"))).unwrap();
+    assert!(r.accepted && !r.established && r.text.contains("bytes=12"));
+    assert!(!r.text.contains(hex));
+    let r = client.clipboard(&clip("clear", 1, "mikal", "")).unwrap();
+    assert!(r.accepted);
+    assert_eq!((r.generation, r.formats_count), (2, 0));
+}

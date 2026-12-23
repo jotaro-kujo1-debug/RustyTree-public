@@ -83,18 +83,30 @@ round-trip all five verbs; malformed wire garbage/oversize/
 unknown+duplicate+extra key/bad hex/bad version refused
 un-echoed unchanged; established=false throughout).
 
+svc85 seat wiring done 2026-12-23: vmci-seat answers svc85
+with this membrane state (persistent across connections in
+`StubNkSeat`), 24-byte header/render shape mirroring
+svc83/84, semantic refusals STATUS_OK accepted=0,
+malformed/bad-version/oversize/plaintext-password-field
+STATUS_INVALID_PARAMETER un-echoed with no state change,
+established=false always; request bounded by the seat frame
+cap 66560 (supply past ~33 KiB hex-encoded refuses whole,
+ticket not consumed). Proven in vmci-seat tests:
+`clipboard_round_trip` + `svc85_clipboard_one_tcp_seat`.
+
 NOT proven / not done: no real Wayland/X11/Windows clipboard
-is read or written; no guest agent clipboard listener; no
-svc85 seat wiring yet (this crate is the membrane the seat
-service will answer with); no CF_HDROP <-> `text/uri-list`
+is read or written; no guest agent clipboard listener; guest
+C answerer does not speak svc85 yet (guest parity next --
+full clipboard state machine in C, unlike svc83/84's shared
+handler); no CF_HDROP <-> `text/uri-list`
 path translation over the shared root; no virtual-file
 `FileContents` streaming (bytes recorded only, capped);
-nothing on a PC/VM. Next seam, in order: svc85 seat wiring
-in vmci-seat answering with this state, guest agent clipboard
-listener (WM_CLIPBOARDUPDATE / delayed-render owner), host
-Wayland data-control bridge, then CF_HDROP <-> text/uri-list
-translation. No driver is ready to test from this lane;
-RustyTree is not fully built.
+nothing on a PC/VM. Next seam, in order: guest C svc85
+parity (seat_core + harness + cross_e2e leg), guest agent
+clipboard listener (WM_CLIPBOARDUPDATE / delayed-render
+owner), host Wayland data-control bridge, then CF_HDROP
+<-> text/uri-list translation. No driver is ready to test
+from this lane; RustyTree is not fully built.
 
 No web search was needed for this lane: format ids and the
 delayed-render shape are standard Win32 clipboard semantics

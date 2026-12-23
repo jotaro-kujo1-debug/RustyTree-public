@@ -56,11 +56,12 @@
 //! Membrane label, exact: recorded payloads are membrane
 //! records only. NO real Wayland/X11/Windows clipboard is
 //! read or written, no guest agent runs, nothing touches a
-//! PC/VM, `established` is always false. Next seam: svc85
-//! seat wiring + guest agent clipboard listener + host
-//! Wayland data-control, CF_HDROP <-> text/uri-list path
-//! translation over the shared root, virtual-file
-//! FileContents streaming on demand.
+//! PC/VM, `established` is always false. svc85 seat wiring
+//! in vmci-seat answers with this state (2026-12-23). Next
+//! seam: guest C svc85 parity + guest agent clipboard
+//! listener + host Wayland data-control, CF_HDROP <->
+//! text/uri-list path translation over the shared root,
+//! virtual-file FileContents streaming on demand.
 
 use std::fmt;
 

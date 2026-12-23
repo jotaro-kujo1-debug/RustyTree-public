@@ -198,6 +198,43 @@ loopback transport only; NOT in the seat-listen-tcp ledger
 state, membrane harness + cross-impl E2E established=false;
 guest run unproven, never a fake shutdown, nothing powered
 off).
+Service 85 clipboard: relevance -- UE-V + NK arms + Wine
+Mono + fences, one root/session/shell/profile; the clipboard
+is part of the one session/profile shared between guest apps
+and the Linux shell, session-bound fail-closed, no session-0
+fallback. Request version u32=1 + seat-clipboard key=value
+request (verb arm/advertise/clear/request/supply,
+session/user bound to the one session+user that armed it;
+format advertisement + delayed render, allow-list
+CF_TEXT/CF_DIB/CF_UNICODETEXT/CF_HDROP/PNG/FileContents,
+generation + single-use ticket), bounded by the seat frame
+cap 66560 -- a supply payload hex-encoded past one frame
+(~33 KiB of bytes) refuses whole, ticket not consumed;
+chunked/virtual-file streaming is the next seam. Response
+24-byte header (version, accepted, generation,
+formats_count, established=0, text_len) + seat-clipboard
+render text, same shape as svc83/84; established is always
+0 in the membrane -- accepted is the membrane-acceptance
+signal, never a claim a real clipboard changed. Semantic
+refusals (no owner armed, second owner, wrong session/user,
+session 0, stale generation, unadvertised/unknown format,
+second outstanding ticket) travel STATUS_OK accepted=0 with
+the refusal record and change nothing; malformed wire (bad
+version/oversize, unknown/duplicate/missing/extra key,
+unknown verb, bad number/hex, a plaintext password field)
+is STATUS_INVALID_PARAMETER + empty reply, un-echoed, no
+state change. Payload bytes never appear in replies, only
+lengths. Host `client.clipboard(payload)`, answerer
+`answer_clipboard_with_state` over persistent seat-clipboard
+membrane state in `StubNkSeat` (state persists across
+connections); parser rejects header/render lies including
+established=1 and generation/formats_count mismatch.
+Membrane loopback transport only; NOT in the seat-listen-tcp
+ledger; guest C answerer does not speak 85 yet (guest parity
+is the next seam -- the C side needs the full clipboard
+state machine, unlike svc83/84 which shared one handler),
+no guest agent clipboard listener, no host Wayland/X11/
+Windows clipboard read or written, guest run unproven.
 Membrane: loopback fake + C harness only; PC guest run
 unproven, Mikal is bare-metal tester.
 vsock port:
@@ -241,7 +278,7 @@ vsock port:
    then a registry query (service 1) must answer. Only then is
    this heart-backed; until then it is membrane.
 
-## TCP transport (svc81/svc82/svc83/svc84)
+## TCP transport (svc81/svc82/svc83/svc84/svc85)
 
 `SeatClient::connect_tcp(addr, timeout)` is the real socket
 transport for the seat frame: length-prefixed frames over a
@@ -249,13 +286,14 @@ TcpStream, connect/read/write bounded by the timeout, refusal
 = `SeatError::Refused`, short/corrupt/oversize frames and
 timeouts fail closed. `spawn_stub_nk_tcp()` / `serve_stub_nk_tcp()`
 run the stub NK arm seat (svc82 logon-arm + svc83 logoff +
-svc84 shutdown + svc81 fence-establish + svc70 ping, state
+svc84 shutdown + svc85 clipboard + svc81 fence-establish +
+svc70 ping, state
 persistent across connections) on 127.0.0.1 for container
 tests. Membrane exact:
 loopback socket + stub answerer is not PC, not vsock, not an
 NK guest; it proves the wire round-trip on the same framing
 shape as the proven PC TCP seat path. Tests:
-`tests/tcp_transport.rs` (8).
+`tests/tcp_transport.rs` (10).
 
 ## Sources
 
