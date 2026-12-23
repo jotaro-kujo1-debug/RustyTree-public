@@ -181,8 +181,12 @@ the header. vsock/VMCI port **27351**.
   fragment (82) FAILED, no NK hive mount, SOFTWARE merge,
   LSA secret or autologon wired in the guest answerer yet.
   Response is the host 24-byte header + render text shape.
-  Membrane: harness + loopback host-parser cross-check +
-  mingw build only, PC guest run unproven.
+  Membrane: harness + mingw build + cross-implementation E2E
+  (`cross_e2e.sh`: host Rust rope-launch `--seat-tcp` refuses
+  launch at svc82, seat-arm-probe sends svc82 then svc81 on
+  one connection, both `established=false`; portable
+  `seat_tcp_linux` wrapper in Actions, real mingw exe under
+  Wine with `CROSS_E2E_WINE=1`). PC guest run unproven.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -204,6 +208,11 @@ the header. vsock/VMCI port **27351**.
   connection then exit.
 - `reg_win.c` — real registry lookup/set/enumerate (services 1/2/80).
 - `test_harness.c` — Linux harness, fake registry map.
+- `seat_tcp_linux.c` — portable loopback TCP wrapper around
+  `seat_core.c` (NULL callbacks; 70/81/82 answer, rest
+  NOT_IMPLEMENTED) for container/Actions cross-impl E2E.
+- `cross_e2e.sh` — Rust rope/probe <-> guest C core regression
+  (svc82+svc81, established=false, rope refuses launch).
 - `build.sh` — harness + tests, then mingw exe.
 
 ## Guest install steps (PC proof, not done yet)

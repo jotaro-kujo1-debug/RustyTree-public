@@ -4,6 +4,7 @@ on:
     branches: [integration/issue14]
     paths:
       - 'lx-services/vmci-seat/**'
+      - 'lx-services/rope-launch/**'
       - 'guest/vmci-answerer/**'
       - 'pod/rustytree-pod/gui/**'
       - '.github/workflows/vmware-winapps.yml'
@@ -23,6 +24,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64
           bash guest/vmci-answerer/build.sh
+      - name: cross-impl seat E2E (Rust rope/probe <-> guest C core, svc82+svc81 established=false)
+        run: bash guest/vmci-answerer/cross_e2e.sh
       - uses: actions/upload-artifact@v4
         with:
           name: vmci-answerer-exe
