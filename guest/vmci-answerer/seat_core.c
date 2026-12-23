@@ -527,8 +527,10 @@ static int text_append_u64(char *buf, size_t cap, size_t *len,
  * Membrane exact: recorded payloads are membrane records
  * only (bytes kept, never echoed, lengths only in replies);
  * no real Wayland/X11/Windows clipboard is read or written,
- * no guest agent clipboard listener yet, established=false
- * always. A reply that cannot fit the frame rolls the whole
+ * established=false always. The guest agent clipboard
+ * listener membrane (clip_listener.c) drives these verbs
+ * from an injected change source; no real clipboard source
+ * is wired yet. A reply that cannot fit the frame rolls the whole
  * call back (snapshot/restore), state untouched, fail
  * closed: never a truncated render the host could mistake
  * for the record. */
@@ -1184,6 +1186,39 @@ static int32_t handle_clipboard(const uint8_t *payload,
     memcpy(out + SEAT_CLIPBOARD_HDR_SIZE, buf, blen);
     *out_len = SEAT_CLIPBOARD_HDR_SIZE + blen;
     return STATUS_OK;
+}
+
+/* Read-only svc85 snapshot for the guest clipboard listener
+ * (clip_listener.c). Changes nothing; payload bytes are
+ * never copied out, only lengths; established stays 0. */
+int seat_clipboard_query(struct seat_clipboard_snapshot *out)
+{
+    size_t i;
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    out->armed = clip.armed;
+    out->session = clip.armed ? clip.session : 0;
+    out->generation = clip.generation;
+    out->format_count = clip.format_count;
+    out->pending = clip.pending;
+    if (clip.pending) {
+        out->pending_ticket = clip.pending_ticket;
+        out->pending_generation = clip.pending_generation;
+        memcpy(out->pending_format,
+               clip_tokens[clip.pending_format],
+               strlen(clip_tokens[clip.pending_format]) + 1);
+    }
+    out->rendered_count = clip.rendered_count;
+    for (i = 0; i < clip.rendered_count; i++) {
+        memcpy(out->rendered[i].format,
+               clip_tokens[clip.rendered[i].format],
+               strlen(clip_tokens[clip.rendered[i].format]) + 1);
+        out->rendered[i].generation = clip.rendered[i].generation;
+        out->rendered[i].bytes = clip.rendered[i].len;
+    }
+    out->established = 0; /* membrane, never faked */
+    return 0;
 }
 
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,

@@ -15,6 +15,7 @@
  * --once         serve one connection, then exit.
  */
 #include "seat_core.h"
+#include "clip_listener.h"
 #include "reg_win.h"
 #include "win_list.h"
 #include "spawn_win.h"
@@ -270,6 +271,7 @@ int main(int argc, char **argv)
 {
     WSADATA wsa;
     SOCKET listener;
+    static struct clip_listener clip_lst;
     int once = 0, tcp_port = 0, i, connect_mode = 0; const char *tcp_spec = NULL;
 
     for (i = 1; i < argc; i++) {
@@ -317,6 +319,15 @@ int main(int argc, char **argv)
         WSACleanup();
         return 1;
     }
+    /* Clipboard listener membrane: polled from this same
+     * accept loop between connections. No change source
+     * or session owner is wired yet, so it stays stopped
+     * and fail-closed; established=false, no real Windows
+     * clipboard touched. */
+    clip_listener_init(&clip_lst);
+    printf("clipboard listener membrane: no change source "
+           "or owner wired yet, established=false\n");
+    fflush(stdout);
 
     for (;;) {
         SOCKET conn = accept(listener, NULL, NULL);
@@ -338,6 +349,7 @@ int main(int argc, char **argv)
         printf("connection served, rc=%d\n", rc);
         fflush(stdout);
         closesocket(conn);
+        (void)clip_listener_poll(&clip_lst, NULL);
         if (once)
             break;
     }

@@ -199,7 +199,7 @@ the header. vsock/VMCI port **27351**.
   24-byte header + render text shape (83/84 header:
   logged_off/shut_down, steps, established=0). Membrane
   exact: `established=false` always, 83/84 end no NK guest
-  session and power nothing off. Proof: harness (149 legs)
+  session and power nothing off. Proof: harness (178 legs: 149 through svc85, 29 clipboard listener)
   + mingw build + cross-implementation E2E (`cross_e2e.sh`:
   host Rust rope-launch `--seat-tcp` refuses launch at
   svc82, seat-arm-probe sends svc82 then svc81 on one
@@ -235,9 +235,42 @@ the header. vsock/VMCI port **27351**.
   `parse_clipboard_result` checks; `seat-session clipboard`
   is the Rust client. Membrane exact: `established=false`
   always, no real Wayland/X11/Windows clipboard read or
-  written, no guest agent clipboard listener yet (next
-  seam, then host Wayland data-control, then CF_HDROP <->
-  text/uri-list). PC guest run unproven.
+  written. PC guest run unproven.
+- Guest agent clipboard listener membrane
+  (`clip_listener.c`): relevance plain — Windows apps on
+  Linux under one root/session/shell/profile need one
+  clipboard, so the guest agent noticing a copy and
+  speaking svc85 is how that one profile's clipboard
+  crosses the fence toward the Linux side. Injected
+  change source (same callback pattern as registry/
+  window/spawn): one poll step from the existing accept
+  loop answers an outstanding host delayed-render ticket
+  with the svc85 supply verb, else consumes one change
+  notification and translates it to svc85 advertise
+  (formats only) or clear. Every state change goes
+  through the svc85 wire, so binding/generation/ticket/
+  refusal semantics stay the seat state machine's;
+  `seat_clipboard_query` is a read-only in-process
+  snapshot (pending ticket, rendered format/generation/
+  bytes, payload never copied out, established=0).
+  Fail closed: no source/bad session/user/arm refusal =
+  listener does not start; malformed notification refused
+  whole un-sent; unknown/duplicate/over-cap formats
+  refused by svc85 accepted=0 unchanged; render error/
+  empty/oversize-for-one-frame answers empty supply,
+  consuming the ticket exactly once with the refusal
+  recorded, rendered records unchanged; duplicate
+  sequence numbers deduped; stop consumes/clears/
+  disarms nothing, restart re-arms same owner and dedupe
+  survives. Both mains poll it between connections with
+  no source/owner wired yet, so it stays stopped.
+  Membrane exact: `established=false` always, fake source
+  in the harness only, no real Windows clipboard API, no
+  Wayland/X11 clipboard touched. Next seam: real guest
+  change source (clipboard-format listener window +
+  sequence poll in the guest session), then host Wayland
+  data-control, then CF_HDROP <-> text/uri-list. PC guest
+  run unproven, not fully built, no driver-ready claim.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -246,6 +279,9 @@ the header. vsock/VMCI port **27351**.
 
 - `seat_core.h/.c` — portable framing + dispatch, no sockets,
   registry lookup, window lister and spawner injected.
+- `clip_listener.h/.c` — guest agent clipboard listener
+  membrane: injected change source, svc85 verbs for every
+  state change, polled from the existing accept loop.
 - `win_list.c` — real window lister (service 71) + surface lister (72).
 - `spawn_win.c` — real process spawner (service 5).
 - `event_win.c` — real named manual-reset events (services 3/4).

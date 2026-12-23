@@ -360,9 +360,12 @@
  *                      parse_clipboard_result checks.
  *                      Membrane exact: established=false
  *                      always, no real Wayland/X11/Windows
- *                      clipboard read or written, no guest
- *                      agent clipboard listener yet, guest
- *                      run unproven.
+ *                      clipboard read or written; the guest
+ *                      agent clipboard listener membrane
+ *                      (clip_listener.c) drives these verbs
+ *                      from an injected change source, no
+ *                      real clipboard source wired yet,
+ *                      guest run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -696,6 +699,36 @@ typedef int32_t (*seat_file_fn)(void *ctx,
                                 const struct seat_file_op *op,
                                 uint8_t *out, size_t out_cap,
                                 size_t *out_len);
+
+/* Clipboard state query (service 85, in-process agent API,
+ * not a seat service): read-only snapshot of the svc85 state
+ * machine for the guest clipboard listener
+ * (clip_listener.h). Payload bytes are never copied out,
+ * only rendered format/generation/byte-count records;
+ * established is always 0 (membrane records only, no real
+ * clipboard touched). The pending ticket is visible only
+ * inside the guest agent process so the listener can answer
+ * a host delayed-render request with the svc85 supply verb;
+ * on the wire the ticket stays single-use exactly as svc85
+ * defines. Returns 0, or -1 on a NULL snapshot. */
+struct seat_clipboard_snapshot {
+    int armed;
+    uint32_t session;
+    uint64_t generation;
+    size_t format_count;
+    int pending;
+    uint64_t pending_ticket;
+    uint64_t pending_generation;
+    char pending_format[16]; /* token, "" when not pending */
+    size_t rendered_count;
+    struct {
+        char format[16]; /* token */
+        uint64_t generation;
+        size_t bytes;
+    } rendered[6];
+    int established; /* always 0, never faked */
+};
+int seat_clipboard_query(struct seat_clipboard_snapshot *out);
 
 /* Stream callbacks. read_fn returns bytes read (0 = EOF, -1 = error).
  * write_fn returns 0 on success, -1 on error. */

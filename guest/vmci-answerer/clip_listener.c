@@ -1,0 +1,360 @@
+/* clip_listener.c — guest agent clipboard listener membrane.
+ * See clip_listener.h for the shape and the honest limits:
+ * injected change source, svc85 wire for every state
+ * change, established=false always, no real clipboard. */
+#include "clip_listener.h"
+
+#include <string.h>
+
+#define STATUS_UNSUCCESSFUL ((int32_t)0xC0000001u)
+
+/* Wire buffers are static, like seat_core.c: the agent
+ * serves one seat connection at a time and polls the
+ * listener from that same loop, never concurrently. */
+static uint8_t clip_payload[SEAT_MAX_FRAME];
+static uint8_t clip_reply[SEAT_MAX_FRAME];
+static uint8_t clip_data[SEAT_MAX_FRAME / 2];
+
+static int append_bytes(char *buf, size_t cap, size_t *len,
+                        const char *s, size_t n)
+{
+    if (*len + n > cap)
+        return 0;
+    memcpy(buf + *len, s, n);
+    *len += n;
+    return 1;
+}
+
+static int append_str(char *buf, size_t cap, size_t *len,
+                      const char *s)
+{
+    return append_bytes(buf, cap, len, s, strlen(s));
+}
+
+static int append_u64(char *buf, size_t cap, size_t *len,
+                      uint64_t v)
+{
+    char tmp[20];
+    size_t n = 0;
+    if (v == 0)
+        tmp[n++] = '0';
+    while (v > 0) {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    if (*len + n > cap)
+        return 0;
+    while (n > 0)
+        buf[(*len)++] = tmp[--n];
+    return 1;
+}
+
+static uint32_t get_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Listener-side user shape, stricter than svc85 (which
+ * stays the authority): bounded, no wire-unsafe bytes, so
+ * the key=value payload can never be injected through the
+ * user field. */
+static int valid_user(const char *user)
+{
+    size_t i, n;
+    if (!user)
+        return 0;
+    n = strlen(user);
+    if (n == 0 || n > CLIP_LISTENER_MAX_USER)
+        return 0;
+    if (user[0] == ' ' || user[n - 1] == ' ')
+        return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)user[i];
+        if (c < 0x20 || c == 0x7f || c == '\\' || c == '"' ||
+            c == '=')
+            return 0;
+    }
+    return 1;
+}
+
+/* Format token list shape: svc85 tokens are lowercase
+ * [a-z0-9-], comma-joined. Anything else (newline or '='
+ * injection, empty token, oversize) is refused whole
+ * before sending; unknown/duplicate/over-cap tokens are
+ * svc85's own semantic refusal, accepted=0 unchanged. */
+static int valid_formats_csv(const char *csv, size_t cap)
+{
+    size_t i, n = 0;
+    while (n < cap && csv[n] != '\0')
+        n++;
+    if (n == 0 || n >= cap)
+        return 0;
+    if (csv[0] == ',' || csv[n - 1] == ',')
+        return 0;
+    for (i = 0; i < n; i++) {
+        char c = csv[i];
+        if (!((c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == ','))
+            return 0;
+        if (c == ',' && csv[i + 1] == ',')
+            return 0;
+    }
+    return 1;
+}
+
+/* One svc85 verb over the seat dispatch shape. Exactly one
+ * of formats_csv (advertise) / have_supply (supply with
+ * ticket + data, data_len 0 = empty supply) / neither
+ * (arm, clear) applies. On STATUS_OK, *accepted is the
+ * reply header's accepted flag; the header shape and
+ * established=0 are verified, anything else fails closed.
+ * The payload (supply hex included) is wiped after use. */
+static int32_t clip_svc85(struct clip_listener *l,
+                          const char *verb,
+                          const char *formats_csv,
+                          int have_supply, uint64_t ticket,
+                          const uint8_t *data, size_t data_len,
+                          int *accepted)
+{
+    char *text = (char *)clip_payload + 4;
+    size_t cap = SEAT_MAX_FRAME - 4, len = 0, rlen = 0, i;
+    int ok;
+    int32_t st;
+    static const char hexd[] = "0123456789abcdef";
+
+    *accepted = 0;
+    clip_payload[0] = SEAT_CLIPBOARD_VERSION & 0xff;
+    clip_payload[1] = (SEAT_CLIPBOARD_VERSION >> 8) & 0xff;
+    clip_payload[2] = (SEAT_CLIPBOARD_VERSION >> 16) & 0xff;
+    clip_payload[3] = (SEAT_CLIPBOARD_VERSION >> 24) & 0xff;
+    ok = append_str(text, cap, &len, "verb=") &&
+         append_str(text, cap, &len, verb) &&
+         append_str(text, cap, &len, "\nsession=") &&
+         append_u64(text, cap, &len, l->session) &&
+         append_str(text, cap, &len, "\nuser=") &&
+         append_str(text, cap, &len, l->user) &&
+         append_str(text, cap, &len, "\n");
+    if (ok && formats_csv)
+        ok = append_str(text, cap, &len, "formats=") &&
+             append_str(text, cap, &len, formats_csv) &&
+             append_str(text, cap, &len, "\n");
+    if (ok && have_supply) {
+        ok = append_str(text, cap, &len, "ticket=") &&
+             append_u64(text, cap, &len, ticket) &&
+             append_str(text, cap, &len, "\ndata-hex=");
+        if (ok && len + 2 * data_len + 1 > cap)
+            ok = 0; /* past one frame: refuse whole, unsent */
+        for (i = 0; ok && i < data_len; i++) {
+            text[len++] = hexd[data[i] >> 4];
+            text[len++] = hexd[data[i] & 0xf];
+        }
+        if (ok)
+            text[len++] = '\n';
+    }
+    if (!ok) {
+        memset(clip_payload, 0, sizeof(clip_payload));
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    st = seat_dispatch(SVC_CLIPBOARD, clip_payload, 4 + len,
+                       NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, NULL, NULL, NULL, NULL, NULL,
+                       NULL, NULL,
+                       clip_reply, sizeof(clip_reply), &rlen);
+    memset(clip_payload, 0, sizeof(clip_payload));
+    if (st != STATUS_OK)
+        return st;
+    if (rlen < SEAT_CLIPBOARD_HDR_SIZE ||
+        get_u32le(clip_reply) != SEAT_CLIPBOARD_VERSION ||
+        get_u32le(clip_reply + 16) != 0 || /* established */
+        (size_t)get_u32le(clip_reply + 20) !=
+            rlen - SEAT_CLIPBOARD_HDR_SIZE)
+        return STATUS_UNSUCCESSFUL;
+    *accepted = get_u32le(clip_reply + 4) != 0;
+    return STATUS_OK;
+}
+
+static void refresh_generation(struct clip_listener *l,
+                               struct clip_listener_outcome *o)
+{
+    struct seat_clipboard_snapshot snap;
+    if (seat_clipboard_query(&snap) == 0)
+        l->generation = snap.generation;
+    if (o)
+        o->generation = l->generation;
+}
+
+void clip_listener_init(struct clip_listener *l)
+{
+    if (l)
+        memset(l, 0, sizeof(*l));
+}
+
+int clip_listener_start(struct clip_listener *l,
+                        uint32_t session, const char *user,
+                        clip_poll_fn poll,
+                        clip_render_fn render, void *ctx)
+{
+    int accepted = 0;
+    if (!l || l->running || session == 0 ||
+        !valid_user(user) || !poll || !render)
+        return -1;
+    if (l->session != session || strcmp(l->user, user) != 0) {
+        /* New owner identity: old seq dedupe must not skip
+         * this owner's first notification. */
+        l->have_seq = 0;
+        l->last_seq = 0;
+    }
+    l->session = session;
+    memcpy(l->user, user, strlen(user) + 1);
+    l->poll = poll;
+    l->render = render;
+    l->ctx = ctx;
+    /* Bind through svc85 arm: first arm wins, same owner
+     * idempotent, different owner refused whole. */
+    if (clip_svc85(l, "arm", NULL, 0, 0, NULL, 0,
+                   &accepted) != STATUS_OK || !accepted) {
+        l->running = 0;
+        l->poll = NULL;
+        l->render = NULL;
+        l->ctx = NULL;
+        refresh_generation(l, NULL);
+        return -1;
+    }
+    l->running = 1;
+    refresh_generation(l, NULL);
+    return 0;
+}
+
+void clip_listener_stop(struct clip_listener *l)
+{
+    if (l)
+        l->running = 0;
+}
+
+/* Answer the host's outstanding delayed-render ticket:
+ * render the one requested format, supply through svc85.
+ * Render error / empty / oversize answers with an empty
+ * supply, consuming the ticket exactly once with the
+ * svc85 empty-payload refusal recorded; rendered records
+ * unchanged either way on refusal. */
+static int poll_supply(struct clip_listener *l,
+                       const struct seat_clipboard_snapshot *snap,
+                       struct clip_listener_outcome *o)
+{
+    int accepted = 0;
+    size_t dlen = 0, overhead, cap;
+    int32_t rst;
+    char num[20];
+    size_t nlen = 0;
+
+    o->ticket = snap->pending_ticket;
+    if (!snap->armed || snap->session != l->session) {
+        o->kind = CLIP_LISTENER_REFUSED;
+        return o->kind;
+    }
+    /* Largest payload whose hex fits one svc85 frame with
+     * this session/user/ticket, exact overhead. */
+    overhead = strlen("verb=supply\nsession=\nuser=\n"
+                      "ticket=\ndata-hex=\n") +
+               strlen(l->user);
+    nlen = 0;
+    append_u64(num, sizeof(num), &nlen, l->session);
+    overhead += nlen;
+    nlen = 0;
+    append_u64(num, sizeof(num), &nlen, snap->pending_ticket);
+    overhead += nlen;
+    cap = (SEAT_MAX_FRAME - 4 - overhead) / 2;
+    if (cap > sizeof(clip_data))
+        cap = sizeof(clip_data);
+    rst = l->render(l->ctx, snap->pending_format,
+                    clip_data, cap, &dlen);
+    if (rst == STATUS_OK && dlen >= 1 && dlen <= cap &&
+        clip_svc85(l, "supply", NULL, 1,
+                   snap->pending_ticket, clip_data, dlen,
+                   &accepted) == STATUS_OK && accepted) {
+        o->kind = CLIP_LISTENER_SUPPLIED;
+        o->bytes = dlen;
+    } else if (rst == STATUS_OK && dlen >= 1 && dlen <= cap) {
+        /* Supply itself refused (binding): svc85 kept the
+         * ticket and changed nothing. */
+        o->kind = CLIP_LISTENER_REFUSED;
+    } else {
+        /* Render failed/empty/oversize: empty supply
+         * consumes the ticket once, refusal recorded. */
+        accepted = 0;
+        (void)clip_svc85(l, "supply", NULL, 1,
+                         snap->pending_ticket, NULL, 0,
+                         &accepted);
+        o->kind = CLIP_LISTENER_REFUSED;
+    }
+    memset(clip_data, 0, sizeof(clip_data));
+    refresh_generation(l, o);
+    return o->kind;
+}
+
+int clip_listener_poll(struct clip_listener *l,
+                       struct clip_listener_outcome *outcome)
+{
+    struct clip_listener_outcome o;
+    struct seat_clipboard_snapshot snap;
+    struct clip_change_event ev;
+    int accepted = 0, rc;
+
+    if (!l)
+        return -1;
+    memset(&o, 0, sizeof(o));
+    o.kind = CLIP_LISTENER_REFUSED;
+    o.generation = l->generation;
+    o.established = 0;
+    if (!l->running) {
+        o.kind = CLIP_LISTENER_STOPPED;
+        if (outcome)
+            *outcome = o;
+        return o.kind;
+    }
+    if (seat_clipboard_query(&snap) != 0) {
+        if (outcome)
+            *outcome = o;
+        return o.kind;
+    }
+    l->generation = snap.generation;
+    o.generation = snap.generation;
+    if (snap.pending) {
+        rc = poll_supply(l, &snap, &o);
+        if (outcome)
+            *outcome = o;
+        return rc;
+    }
+    rc = l->poll(l->ctx, &ev);
+    if (rc == 0) {
+        o.kind = CLIP_LISTENER_IDLE;
+    } else if (rc < 0) {
+        o.kind = CLIP_LISTENER_REFUSED;
+    } else if (l->have_seq && ev.seq == l->last_seq) {
+        o.kind = CLIP_LISTENER_DUPLICATE;
+    } else {
+        /* Processed exactly once, accepted or refused:
+         * record the seq so a re-delivery dedupes instead
+         * of retrying a refused notification forever. */
+        l->have_seq = 1;
+        l->last_seq = ev.seq;
+        if (ev.kind == CLIP_CHANGE_CHANGED &&
+            valid_formats_csv(ev.formats_csv,
+                              sizeof(ev.formats_csv))) {
+            if (clip_svc85(l, "advertise", ev.formats_csv,
+                           0, 0, NULL, 0, &accepted) ==
+                    STATUS_OK && accepted)
+                o.kind = CLIP_LISTENER_ADVERTISED;
+        } else if (ev.kind == CLIP_CHANGE_CLEARED) {
+            if (clip_svc85(l, "clear", NULL, 0, 0, NULL, 0,
+                           &accepted) == STATUS_OK && accepted)
+                o.kind = CLIP_LISTENER_CLEARED;
+        }
+        refresh_generation(l, &o);
+    }
+    if (outcome)
+        *outcome = o;
+    return o.kind;
+}

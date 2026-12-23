@@ -69,7 +69,8 @@ trap cleanup EXIT
 
 echo "== build guest C core (portable Linux TCP wrapper) =="
 gcc -O2 -Wall -Wextra -std=c11 -o "$TMP/seat_tcp_linux" \
-    "$HERE/seat_tcp_linux.c" "$HERE/seat_core.c"
+    "$HERE/seat_tcp_linux.c" "$HERE/seat_core.c" \
+    "$HERE/clip_listener.c"
 
 echo "== build host Rust (rope-launch + seat-arm-probe + seat-session) =="
 (cd "$ROOT/lx-services/rope-launch" && cargo build --quiet)
@@ -312,6 +313,7 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
         "$HERE/main_win.c" "$HERE/reg_win.c" "$HERE/win_list.c" \
         "$HERE/spawn_win.c" "$HERE/event_win.c" "$HERE/input_win.c" \
         "$HERE/file_win.c" "$HERE/state_win.c" "$HERE/seat_core.c" \
+        "$HERE/clip_listener.c" \
         -lws2_32 -ladvapi32 -luser32
     # Pre-create the prefix: first-run prefix creation inside
     # the server invocation aborts in some containers

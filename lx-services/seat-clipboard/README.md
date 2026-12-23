@@ -108,16 +108,35 @@ cross_e2e Rust vmci-seat <-> guest C svc85 round-trip
 (arm/advertise/request/supply/clear + refusals, portable
 and Wine legs), `seat-session clipboard` client verb.
 
+Guest agent clipboard listener membrane done 2026-12-23:
+guest/vmci-answerer `clip_listener.c` polls an injected
+change source from the existing accept loop and translates
+notifications into svc85 advertise/clear, answering an
+outstanding host delayed-render ticket with svc85 supply;
+read-only `seat_clipboard_query` snapshot (pending ticket,
+rendered lengths, payload never copied out,
+established=0). Relevance plain: one root/session/shell/
+profile needs one clipboard, and the guest agent noticing
+a copy and speaking svc85 is how that profile's clipboard
+crosses the fence. Fail closed throughout (no source/arm
+refusal = not started; malformed notification refused
+un-sent; svc85 semantic refusals unchanged; render
+error/empty/oversize consumes the ticket once via empty
+supply; duplicate sequence deduped; stop/restart corrupts
+nothing). Proven: guest harness 178 legs (29 listener).
+Wire render text unchanged for host/guest parity.
+
 NOT proven / not done: no real Wayland/X11/Windows clipboard
-is read or written; no guest agent clipboard listener; no
-CF_HDROP <-> `text/uri-list` path translation over the
-shared root; no virtual-file `FileContents` streaming
-(bytes recorded only, capped); nothing on a PC/VM. Next
-seam, in order: guest agent clipboard listener
-(WM_CLIPBOARDUPDATE / delayed-render owner), host Wayland
-data-control bridge, then CF_HDROP <-> text/uri-list
-translation. No driver is ready to test from this lane;
-RustyTree is not fully built.
+is read or written; the listener's change source is fake
+in the harness and unwired in both mains (stopped,
+fail-closed); no CF_HDROP <-> `text/uri-list` path
+translation over the shared root; no virtual-file
+`FileContents` streaming (bytes recorded only, capped);
+nothing on a PC/VM. Next seam, in order: real guest change
+source (clipboard-format listener window + sequence poll
+in the guest session), host Wayland data-control bridge,
+then CF_HDROP <-> text/uri-list translation. No driver is
+ready to test from this lane; RustyTree is not fully built.
 
 No web search was needed for this lane: format ids and the
 delayed-render shape are standard Win32 clipboard semantics

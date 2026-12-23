@@ -5,6 +5,7 @@
  * and dispatch only; it is not a Windows or VMCI proof. */
 #define _GNU_SOURCE
 #include "seat_core.h"
+#include "clip_listener.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,68 @@ static int failures = 0;
     if (cond) { printf("PASS %s\n", name); } \
     else { printf("FAIL %s\n", name); failures++; } \
 } while (0)
+
+/* ---- fake clipboard change source for the guest agent
+ * listener membrane: queued notifications + render modes.
+ * No real clipboard anywhere near this. ---- */
+struct fake_clip_source {
+    struct clip_change_event queue[16];
+    int qlen, qpos, poll_calls, render_calls;
+    int poll_error;   /* next poll returns -1 once */
+    int render_mode;  /* 0 good, 1 oversize, 2 empty, 3 error */
+};
+static int fake_clip_poll(void *ctx, struct clip_change_event *ev)
+{
+    struct fake_clip_source *f = ctx;
+    f->poll_calls++;
+    if (f->poll_error) { f->poll_error = 0; return -1; }
+    if (f->qpos >= f->qlen)
+        return 0;
+    *ev = f->queue[f->qpos++];
+    return 1;
+}
+static int32_t fake_clip_render(void *ctx, const char *format,
+                                uint8_t *out, size_t cap,
+                                size_t *out_len)
+{
+    static const uint8_t hello16[12] = {
+        'h',0,'e',0,'l',0,'l',0,'o',0,0,0 };
+    struct fake_clip_source *f = ctx;
+    f->render_calls++;
+    *out_len = 0;
+    if (f->render_mode == 1) {
+        *out_len = cap + 1;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (f->render_mode == 2)
+        return STATUS_OK; /* empty payload */
+    if (f->render_mode == 3)
+        return STATUS_NOT_IMPLEMENTED;
+    if (strcmp(format, "cf-unicodetext") == 0) {
+        if (cap < sizeof(hello16))
+            return STATUS_BUFFER_TOO_SMALL;
+        memcpy(out, hello16, sizeof(hello16));
+        *out_len = sizeof(hello16);
+        return STATUS_OK;
+    }
+    if (cap < 3)
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(out, "hi", 3); /* "hi\0" */
+    *out_len = 3;
+    return STATUS_OK;
+}
+static void fake_clip_push(struct fake_clip_source *f,
+                           uint32_t kind, uint64_t seq,
+                           const char *csv)
+{
+    struct clip_change_event *ev = &f->queue[f->qlen++];
+    memset(ev, 0, sizeof(*ev));
+    ev->kind = kind;
+    ev->seq = seq;
+    if (csv)
+        snprintf(ev->formats_csv, sizeof(ev->formats_csv),
+                 "%s", csv);
+}
 
 /* ---- fake registry: static hits + writable store for set ---- */
 struct fake_reg_store { int calls; enum seat_hive hive;
@@ -2314,6 +2377,257 @@ int main(void)
                    "clipboard owner session=1 user=mikal\n"
                    "clipboard generation=5 formats=none\n",
                    "clipboard 85 state intact after malformed");
+        /* Guest agent clipboard listener membrane on the
+         * svc85 state above (armed session=1 user=mikal,
+         * generation=5, cleared, tickets 1-3 issued): fake
+         * change source drives arm/advertise/clear/supply
+         * through the svc85 wire; host request frames above
+         * the listener issue the delayed-render tickets.
+         * established=false throughout, payload lengths
+         * only, no real clipboard. */
+        {
+            struct fake_clip_source src;
+            struct clip_listener lst;
+            struct clip_listener_outcome o;
+            struct seat_clipboard_snapshot snap;
+            int polls_before;
+            memset(&src, 0, sizeof(src));
+            clip_listener_init(&lst);
+            CHECK(clip_listener_start(&lst, 0, "mikal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == -1 &&
+                  clip_listener_start(&lst, 1, "",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == -1 &&
+                  clip_listener_start(&lst, 1, "mi\nkal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == -1 &&
+                  clip_listener_start(&lst, 1, "mikal",
+                      NULL, fake_clip_render, &src) == -1 &&
+                  clip_listener_start(&lst, 1, "mikal",
+                      fake_clip_poll, NULL, &src) == -1 &&
+                  !lst.running &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.generation == 5 &&
+                  snap.format_count == 0 &&
+                  snap.established == 0,
+                  "clip listener start refusals fail closed "
+                  "state unchanged");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_STOPPED &&
+                  src.poll_calls == 0 && o.established == 0,
+                  "clip listener poll stopped source untouched");
+            CHECK(clip_listener_start(&lst, 1, "mikal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == 0 && lst.running,
+                  "clip listener start arm same owner");
+            CHECK(clip_listener_start(&lst, 1, "mikal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == -1 && lst.running,
+                  "clip listener start while running refused");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_IDLE &&
+                  o.generation == 5 && o.established == 0,
+                  "clip listener idle poll generation=5");
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 100,
+                           "cf-unicodetext,cf-hdrop");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_ADVERTISED &&
+                  o.generation == 6 && o.established == 0 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 2 && !snap.pending,
+                  "clip listener change advertises generation=6");
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 100,
+                           "png");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_DUPLICATE &&
+                  o.generation == 6 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 2,
+                  "clip listener duplicate seq skipped unchanged");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-unicodetext\ngeneration=6\n",
+                       1, 6, 2,
+                       "clipboard verb=request ticket=4 "
+                       "format=cf-unicodetext generation=6\n",
+                       "clip listener host request ticket=4");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_SUPPLIED &&
+                  o.ticket == 4 && o.bytes == 12 &&
+                  o.generation == 6 && o.established == 0 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  !snap.pending && snap.rendered_count == 1 &&
+                  strcmp(snap.rendered[0].format,
+                         "cf-unicodetext") == 0 &&
+                  snap.rendered[0].generation == 6 &&
+                  snap.rendered[0].bytes == 12 &&
+                  snap.established == 0,
+                  "clip listener supply lands query returns "
+                  "rendered bytes=12");
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 101,
+                           "cf-foo");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED &&
+                  o.generation == 6 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 2 &&
+                  snap.rendered_count == 1,
+                  "clip listener unknown format refused "
+                  "unchanged");
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 102,
+                           "png\nverb=clear");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED &&
+                  o.generation == 6 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 2 &&
+                  snap.rendered_count == 1,
+                  "clip listener malformed notification "
+                  "refused un-sent unchanged");
+            src.poll_error = 1;
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED &&
+                  o.generation == 6,
+                  "clip listener source error refused unchanged");
+            fake_clip_push(&src, 99, 103, "png");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED &&
+                  o.generation == 6 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 2,
+                  "clip listener bad kind refused unchanged");
+            fake_clip_push(&src, CLIP_CHANGE_CLEARED, 104,
+                           NULL);
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_CLEARED &&
+                  o.generation == 7 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 0 &&
+                  snap.rendered_count == 0,
+                  "clip listener cleared generation=7");
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 105,
+                           "cf-text");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_ADVERTISED &&
+                  o.generation == 8,
+                  "clip listener re-advertise generation=8");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-text\ngeneration=8\n",
+                       1, 8, 1,
+                       "clipboard verb=request ticket=5 "
+                       "format=cf-text generation=8\n",
+                       "clip listener host request ticket=5");
+            src.render_mode = 1; /* oversize render */
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED && o.ticket == 5 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  !snap.pending && snap.rendered_count == 0 &&
+                  snap.generation == 8,
+                  "clip listener oversize render refused "
+                  "ticket consumed unchanged");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-text\ngeneration=8\n",
+                       1, 8, 1,
+                       "clipboard verb=request ticket=6 "
+                       "format=cf-text generation=8\n",
+                       "clip listener re-request ticket=6");
+            src.render_mode = 2; /* empty render */
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED && o.ticket == 6 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  !snap.pending && snap.rendered_count == 0,
+                  "clip listener empty render refused "
+                  "ticket consumed unchanged");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-text\ngeneration=8\n",
+                       1, 8, 1,
+                       "clipboard verb=request ticket=7 "
+                       "format=cf-text generation=8\n",
+                       "clip listener re-request ticket=7");
+            src.render_mode = 3; /* render error */
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_REFUSED && o.ticket == 7 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  !snap.pending && snap.rendered_count == 0,
+                  "clip listener render error refused "
+                  "ticket consumed unchanged");
+            CLIP_CHECK("verb=request\nsession=1\nuser=mikal\n"
+                       "format=cf-text\ngeneration=8\n",
+                       1, 8, 1,
+                       "clipboard verb=request ticket=8 "
+                       "format=cf-text generation=8\n",
+                       "clip listener re-request ticket=8");
+            src.render_mode = 0;
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_SUPPLIED &&
+                  o.ticket == 8 && o.bytes == 3 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.rendered_count == 1 &&
+                  strcmp(snap.rendered[0].format,
+                         "cf-text") == 0 &&
+                  snap.rendered[0].bytes == 3,
+                  "clip listener supply after refusals lands "
+                  "bytes=3");
+            clip_listener_stop(&lst);
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 106,
+                           "png");
+            polls_before = src.poll_calls;
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_STOPPED &&
+                  src.poll_calls == polls_before &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.generation == 8 &&
+                  snap.format_count == 1 &&
+                  snap.rendered_count == 1,
+                  "clip listener stop consumes nothing "
+                  "state intact");
+            CHECK(clip_listener_start(&lst, 1, "mikal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == 0 &&
+                  clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_ADVERTISED &&
+                  o.generation == 9 &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.format_count == 1 &&
+                  snap.rendered_count == 0,
+                  "clip listener restart delivers queued "
+                  "change generation=9");
+            fake_clip_push(&src, CLIP_CHANGE_CHANGED, 106,
+                           "cf-text");
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_DUPLICATE &&
+                  o.generation == 9,
+                  "clip listener dedupe survives restart");
+            clip_listener_stop(&lst);
+            CHECK(clip_listener_start(&lst, 2, "mikal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == -1 && !lst.running &&
+                  clip_listener_start(&lst, 1, "other",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == -1 && !lst.running &&
+                  seat_clipboard_query(&snap) == 0 &&
+                  snap.generation == 9 &&
+                  snap.format_count == 1,
+                  "clip listener different owner start refused "
+                  "unchanged");
+            CHECK(clip_listener_start(&lst, 1, "mikal",
+                      fake_clip_poll, fake_clip_render,
+                      &src) == 0,
+                  "clip listener restart same owner again");
+            fake_clip_push(&src, CLIP_CHANGE_CLEARED, 107,
+                           NULL);
+            CHECK(clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_CLEARED &&
+                  o.generation == 10 &&
+                  clip_listener_poll(&lst, &o) ==
+                      CLIP_LISTENER_IDLE &&
+                  o.generation == 10 && o.established == 0 &&
+                  seat_clipboard_query(NULL) == -1 &&
+                  clip_listener_poll(NULL, &o) == -1,
+                  "clip listener final clear idle "
+                  "established=false");
+            clip_listener_stop(&lst);
+        }
         #undef CLIP_CHECK
         #undef END_CHECK
         #undef ARM_FRAME
