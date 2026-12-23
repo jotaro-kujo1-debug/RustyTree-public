@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install wayland dev
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwayland-dev gcc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libwayland-dev libwayland-bin wayland-protocols gcc
       - name: dwm-top build + tear-free presenter run
         run: |
           cd lx-services/dwm-top
