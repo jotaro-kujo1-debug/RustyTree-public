@@ -5,7 +5,7 @@
 #
 # Usage: menu-launch.sh <ITEM LABEL> [-- args...]
 #   ITEM LABEL is one of the dwm_top.c menu labels (case-insensitive):
-#   PROGRAMS DOCUMENTS PICTURES MUSIC VIDEOS SETTINGS SEARCH HELP RUN LOG OFF SHUT DOWN
+#   PROGRAMS DOCUMENTS PICTURES MUSIC VIDEOS DOWNLOADS SETTINGS SEARCH HELP RUN LOG OFF SHUT DOWN
 #        menu-launch.sh --list-programs
 #        menu-launch.sh --program '<relative name>' [-- args...]
 #        menu-launch.sh --list-desktop
@@ -24,7 +24,9 @@
 #        menu-launch.sh --music-item '<name>' [-- args...]
 #        menu-launch.sh --list-videos
 #        menu-launch.sh --videos-item '<name>' [-- args...]
-#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos
+#        menu-launch.sh --list-downloads
+#        menu-launch.sh --downloads-item '<name>' [-- args...]
+#   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads
 #   discovery,
 #   below;
 #   no menu-apps.conf
@@ -648,6 +650,68 @@
 # selected row via --videos-item (fork/exec argv,
 # no shell).
 #
+# Downloads discovery: relevance -- UE-V + NK arms +
+# Wine Mono + fences, one root/session/shell/profile; a
+# real Windows Start Menu Downloads entry opens the
+# user's Downloads, and without it the shell cannot
+# reach profile downloads like Windows, so wiring
+# discovery+render+select through the same fenced path
+# moves RustyTree toward Windows apps native on Linux.
+#   --list-downloads prints one discovered entry per
+#   line (display name, basename minus .lnk; flat),
+#   deterministic ASCII case-insensitive sort, then:
+#     menu-launch status=downloads-listed count=N skipped=M spawned=0
+#   Listing spawns nothing and parses no shortcut.
+#   --downloads-item '<name>' launches that discovered
+#   shortcut through the exact same fenced .lnk path as
+#   --videos-item/--music-item/--pictures-item/--documents-item/--recent-item/--start-pinned-item/
+#   --pinned-item/--desktop-item/--program (target/args/
+#   "Start in"/"Run:" from the shortcut, launch-plan +
+#   seat svc5 default-deny unchanged, CLI args append
+#   after shortcut args; no menu-apps.conf consulted,
+#   never a direct exec of the target). Name matching
+#   is ASCII case-insensitive, trailing .lnk optional;
+#   a name carrying a path separator is
+#   bad-downloads-name.
+# Source, inside $RT_LX_CREATE_ROOT only (no root =
+# status=downloads-refused reason=no-create-root, exit
+# 2), single per-user source, no Public Downloads
+# source merged here:
+#   Users\<user>\Downloads
+# only when $RT_PROFILE_USER is set (same validation as
+# Programs/Desktop/Pinned/Start-pinned/Recent/
+# Documents/Pictures/Music/Videos; set-but-bad refuses whole
+# downloads-refused reason=bad-profile-user; unset = no
+# source, empty list). LIMIT exact: flat .lnk
+# shortcuts only. There is no fenced file-association
+# opener yet, so regular downloaded files (.zip/.pdf/...)
+# are never opened or faked; each non-.lnk regular
+# file, non-regular entry, and symlink in Downloads
+# counts once in skipped=M, a subfolder is never
+# descended and counts once in skipped=M (so .lnks
+# inside it are neither listed nor launchable), and a
+# missing folder contributes nothing. Same fail-closed
+# exclusions as Documents, counted in skipped=M, never
+# silent: symlinked .lnk/subfolder never followed,
+# control-char/backslash names, names or guest .lnk
+# paths over 160 bytes, a source root resolving
+# outside the create root (counts once, contributes
+# nothing). More than 256 candidate shortcuts refuses
+# whole with no entries printed (downloads-refused
+# reason=too-many-entries), never truncated. An empty/
+# absolute/drive/dotdot/control/separator name refuses
+# status=bad-downloads-name; a clean name with no
+# discovered entry (including a regular downloaded file
+# or excluded entry) refuses
+# status=unknown-downloads-item; both exit 2, nothing
+# spawned.
+# Presenter submenu: dwm_top (RT_DOWNLOADS=1) renders
+# this list in a DOWNLOADS submenu panel beside the
+# Olive start menu when the DOWNLOADS row is clicked
+# (empty renders NO DOWNLOADS) and launches the
+# selected row via --downloads-item (fork/exec argv,
+# no shell).
+#
 # Launch-plan: same lookup as run-dwm.sh ($RT_LAUNCH_PLAN explicit,
 # else $RT_STATE_DIR/launch-plan.json, else
 # /var/lib/nk-stack/launch-plan.json), but stricter than run-dwm:
@@ -712,8 +776,8 @@ walk_programs() {
     if [ -L "$p" ]; then
       # Symlinked .lnk / directory: never followed out of (or
       # within) the root; counted, never silent.
-      if [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ]; then
-        # Documents/Pictures/Music/Videos: any symlink is an
+      if [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
+        # Documents/Pictures/Music/Videos/Downloads: any symlink is an
         # unopenable entry, counted, never followed
         # (header limit).
         PROG_SKIPPED=$((PROG_SKIPPED+1))
@@ -728,7 +792,7 @@ walk_programs() {
     if [ -d "$p" ]; then
       # Desktop is flat: a subfolder is a folder icon (out
       # of scope), never descended, counted once in skipped.
-      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ]; then
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
         PROG_SKIPPED=$((PROG_SKIPPED+1)); continue
       fi
       if has_control "$name"; then PROG_SKIPPED=$((PROG_SKIPPED+1)); continue; fi
@@ -738,7 +802,7 @@ walk_programs() {
       continue
     fi
     if [ ! -f "$p" ]; then
-      if [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ]; then
+      if [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
         PROG_SKIPPED=$((PROG_SKIPPED+1))
       else
         case "$name" in *.[Ll][Nn][Kk]) PROG_SKIPPED=$((PROG_SKIPPED+1)) ;; esac
@@ -748,12 +812,12 @@ walk_programs() {
     case "$name" in
       *.[Ll][Nn][Kk]) ;;
       *)
-        # Documents/Pictures/Music/Videos: a regular
-        # document/picture/music/video file has no fenced association
+        # Documents/Pictures/Music/Videos/Downloads: a regular
+        # document/picture/music/video/downloaded file has no fenced association
         # opener yet; counted in skipped, never opened
         # or faked (header limit). Other kinds ignore
         # non-shortcut files as before.
-        { [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ]; } && PROG_SKIPPED=$((PROG_SKIPPED+1))
+        { [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; } && PROG_SKIPPED=$((PROG_SKIPPED+1))
         continue ;;
     esac
     base=${name%????}
@@ -850,6 +914,10 @@ discover_entries() {
       scan_programs_source \
         "$PROG_ROOT_P/Users/$u/Videos" \
         "C:\\Users\\$u\\Videos" 1
+    elif [ "$DISC_KIND" = downloads ]; then
+      scan_programs_source \
+        "$PROG_ROOT_P/Users/$u/Downloads" \
+        "C:\\Users\\$u\\Downloads" 1
     else
       scan_programs_source \
         "$PROG_ROOT_P/Users/$u/AppData/Roaming/Microsoft/Windows/Start Menu/Programs" \
@@ -860,8 +928,8 @@ discover_entries() {
     scan_programs_source \
       "$PROG_ROOT_P/Users/Public/Desktop" \
       'C:\Users\Public\Desktop' 2
-  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ]; then
-    : # per-user only; no all-users/Public pinned/recent/documents/pictures/music/videos source
+  elif [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
+    : # per-user only; no all-users/Public pinned/recent/documents/pictures/music/videos/downloads source
   else
     scan_programs_source \
       "$PROG_ROOT_P/ProgramData/Microsoft/Windows/Start Menu/Programs" \
@@ -897,7 +965,7 @@ discover_entries() {
 MODE=item
 PROG_FIELD=""
 case "${1:-}" in
---list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos)
+--list-programs|--list-desktop|--list-pinned|--list-start-pinned|--list-recent|--list-documents|--list-pictures|--list-music|--list-videos|--list-downloads)
   [ "$1" = --list-desktop ] && DISC_KIND=desktop
   [ "$1" = --list-pinned ] && DISC_KIND=pinned
   [ "$1" = --list-start-pinned ] && DISC_KIND=start-pinned
@@ -906,6 +974,7 @@ case "${1:-}" in
   [ "$1" = --list-pictures ] && DISC_KIND=pictures
   [ "$1" = --list-music ] && DISC_KIND=music
   [ "$1" = --list-videos ] && DISC_KIND=videos
+  [ "$1" = --list-downloads ] && DISC_KIND=downloads
   if [ $# -ne 1 ]; then
     echo "menu-launch status=$DISC_KIND-refused reason=unexpected-args spawned=0"; exit 2
   fi
@@ -913,7 +982,7 @@ case "${1:-}" in
   if [ -n "$PROG_ENTRIES" ]; then printf '%s\n' "$PROG_ENTRIES" | cut -f3; fi
   echo "menu-launch status=$DISC_KIND-listed count=$PROG_COUNT skipped=$PROG_SKIPPED spawned=0"
   exit 0 ;;
---program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item)
+--program|--desktop-item|--pinned-item|--start-pinned-item|--recent-item|--documents-item|--pictures-item|--music-item|--videos-item|--downloads-item)
   MODE=program
   [ "$1" = --desktop-item ] && DISC_KIND=desktop
   [ "$1" = --pinned-item ] && DISC_KIND=pinned
@@ -923,6 +992,7 @@ case "${1:-}" in
   [ "$1" = --pictures-item ] && DISC_KIND=pictures
   [ "$1" = --music-item ] && DISC_KIND=music
   [ "$1" = --videos-item ] && DISC_KIND=videos
+  [ "$1" = --downloads-item ] && DISC_KIND=downloads
   if [ $# -lt 2 ]; then
     if [ "$DISC_KIND" = desktop ]; then
       echo "menu-launch status=desktop-refused reason=missing-desktop-name spawned=0"
@@ -940,6 +1010,8 @@ case "${1:-}" in
       echo "menu-launch status=music-refused reason=missing-music-name spawned=0"
     elif [ "$DISC_KIND" = videos ]; then
       echo "menu-launch status=videos-refused reason=missing-videos-name spawned=0"
+    elif [ "$DISC_KIND" = downloads ]; then
+      echo "menu-launch status=downloads-refused reason=missing-downloads-name spawned=0"
     else
       echo "menu-launch status=programs-refused reason=missing-program-name spawned=0"
     fi
@@ -971,8 +1043,8 @@ case "${1:-}" in
     esac
     if [ -z "$prog_bad" ]; then
       slashes=$(printf '%s' "$PROG_REL" | tr -cd '/' | wc -c | tr -d ' ')
-      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ]; then
-        # Flat: any separator is a path, not a desktop/pinned/recent/documents/pictures/music/videos name.
+      if [ "$DISC_KIND" = desktop ] || [ "$DISC_KIND" = pinned ] || [ "$DISC_KIND" = start-pinned ] || [ "$DISC_KIND" = recent ] || [ "$DISC_KIND" = documents ] || [ "$DISC_KIND" = pictures ] || [ "$DISC_KIND" = music ] || [ "$DISC_KIND" = videos ] || [ "$DISC_KIND" = downloads ]; then
+        # Flat: any separator is a path, not a desktop/pinned/recent/documents/pictures/music/videos/downloads name.
         [ "$slashes" -gt 0 ] && prog_bad=bad-component
       else
         [ "$slashes" -gt 4 ] && prog_bad=too-deep
@@ -996,6 +1068,8 @@ case "${1:-}" in
       echo "menu-launch status=bad-music-name reason=$prog_bad spawned=0"
     elif [ "$DISC_KIND" = videos ]; then
       echo "menu-launch status=bad-videos-name reason=$prog_bad spawned=0"
+    elif [ "$DISC_KIND" = downloads ]; then
+      echo "menu-launch status=bad-downloads-name reason=$prog_bad spawned=0"
     else
       echo "menu-launch status=bad-program-name reason=$prog_bad spawned=0"
     fi
@@ -1022,6 +1096,8 @@ case "${1:-}" in
       echo "menu-launch status=unknown-music-item music='$PROG_REL' spawned=0"
     elif [ "$DISC_KIND" = videos ]; then
       echo "menu-launch status=unknown-videos-item videos='$PROG_REL' spawned=0"
+    elif [ "$DISC_KIND" = downloads ]; then
+      echo "menu-launch status=unknown-downloads-item downloads='$PROG_REL' spawned=0"
     else
       echo "menu-launch status=unknown-program program='$PROG_REL' spawned=0"
     fi
@@ -1053,6 +1129,9 @@ case "${1:-}" in
   elif [ "$DISC_KIND" = videos ]; then
     PROG_FIELD=" videos='$PROG_DISPLAY'"
     NORM=VIDEOS
+  elif [ "$DISC_KIND" = downloads ]; then
+    PROG_FIELD=" downloads='$PROG_DISPLAY'"
+    NORM=DOWNLOADS
   else
     PROG_FIELD=" program='$PROG_DISPLAY'"
     NORM=PROGRAMS
@@ -1067,7 +1146,7 @@ case "${1:-}" in
   # Normalize: uppercase, squeeze whitespace, trim.
   NORM=$(printf '%s' "$LABEL" | tr 'a-z' 'A-Z' | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
   case "$NORM" in
-    PROGRAMS|DOCUMENTS|PICTURES|MUSIC|VIDEOS|SETTINGS|SEARCH|HELP|RUN|"LOG OFF"|"SHUT DOWN") ;;
+    PROGRAMS|DOCUMENTS|PICTURES|MUSIC|VIDEOS|DOWNLOADS|SETTINGS|SEARCH|HELP|RUN|"LOG OFF"|"SHUT DOWN") ;;
     *) echo "menu-launch status=unknown-item item='$LABEL' spawned=0"; exit 2 ;;
   esac
   case "$NORM" in
