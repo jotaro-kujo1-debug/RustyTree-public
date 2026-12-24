@@ -2249,7 +2249,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (parts[2] + 0 != swins || parts[3] + 0 != stray) bad()
         next
       }
-      if (line == "shell established=false (membrane records only; no real ManagedShell agent or guest window touched, no guest agent, no PC/VM)") {
+      if (line == "shell established=false (membrane records only; guest shell agent may originate records, no established guest session, no PC/VM)") {
         if (stage != 3) bad(); stage = 4; next
       }
       bad()

@@ -1,0 +1,338 @@
+/* shell_agent.c — portable origination core. See
+ * shell_agent.h for relevance, wire shape, fail-closed
+ * rules. Own code; ManagedShell pattern credit only
+ * (GroupedWindows + NotificationArea shape), no donor
+ * code. Established=false always. */
+#include "shell_agent.h"
+
+#include <stdio.h>
+#include <string.h>
+
+void shell_agent_init(struct shell_agent *a)
+{
+    memset(a, 0, sizeof(*a));
+}
+
+/* Flatten to printable ASCII, clip at max. Returns 1 if
+ * anything changed (flattened or clipped). */
+static int sanitize(char *dst, size_t dst_cap, const char *src,
+                    size_t max)
+{
+    size_t i, n = strlen(src);
+    int changed = 0;
+    if (n > max) {
+        n = max;
+        changed = 1;
+    }
+    if (n >= dst_cap)
+        n = dst_cap - 1;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '|') {
+            dst[i] = '/';
+            changed = 1;
+        } else if (c < 0x20 || c > 0x7e) {
+            dst[i] = '?';
+            changed = 1;
+        } else {
+            dst[i] = (char)c;
+        }
+    }
+    dst[n] = '\0';
+    /* Trailing spaces carry no truth and would break
+     * exact title compare churn; trim, counted. */
+    while (n > 0 && dst[n - 1] == ' ') {
+        dst[--n] = '\0';
+        changed = 1;
+    }
+    return changed;
+}
+
+/* Group: exe basename -> lowercase [a-z0-9._-], strip
+ * trailing .exe, empty -> "unknown". */
+static int sanitize_group(char *dst, const char *src)
+{
+    char tmp[64];
+    size_t i, n;
+    int changed = sanitize(tmp, sizeof(tmp), src,
+                           sizeof(tmp) - 1);
+    n = strlen(tmp);
+    if (n > 4 && strcmp(tmp + n - 4, ".exe") == 0) {
+        tmp[n - 4] = '\0';
+        n -= 4;
+        changed = 1;
+    }
+    for (i = 0; i < n; i++) {
+        char c = tmp[i];
+        if (c >= 'A' && c <= 'Z') {
+            tmp[i] = (char)(c - 'A' + 'a');
+            changed = 1;
+        } else if (!((c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '.' ||
+                     c == '_' || c == '-')) {
+            tmp[i] = '-';
+            changed = 1;
+        }
+    }
+    if (n == 0) {
+        strcpy(tmp, "unknown");
+        changed = 1;
+    }
+    if (strlen(tmp) > SHELL_AGENT_MAX_GROUP) {
+        tmp[SHELL_AGENT_MAX_GROUP] = '\0';
+        changed = 1;
+    }
+    strcpy(dst, tmp);
+    return changed;
+}
+
+static int sid_ok(const char *sid)
+{
+    size_t i, n = strlen(sid);
+    if (n < 5 || n > 120)
+        return 0;
+    if (strncmp(sid, "S-1-", 4) != 0)
+        return 0;
+    for (i = 4; i < n; i++) {
+        char c = sid[i];
+        if (!((c >= '0' && c <= '9') || c == '-'))
+            return 0;
+    }
+    return sid[n - 1] != '-';
+}
+
+struct cur_win {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char group[SHELL_AGENT_MAX_GROUP + 1];
+    char title[SHELL_AGENT_MAX_TITLE + 1];
+    uint32_t focused;
+    uint32_t surface;
+};
+
+static uint32_t surface_of(uint64_t hwnd)
+{
+    uint32_t s = (uint32_t)(hwnd ^ (hwnd >> 32));
+    return s ? s : 1u;
+}
+
+static int prev_find(struct shell_agent *a, const char *id)
+{
+    uint32_t i;
+    for (i = 0; i < a->nprev; i++)
+        if (strcmp(a->prev[i].id, id) == 0)
+            return (int)i;
+    return -1;
+}
+
+static void prev_remove_at(struct shell_agent *a, uint32_t at)
+{
+    if (at + 1 < a->nprev)
+        memmove(&a->prev[at], &a->prev[at + 1],
+                (a->nprev - at - 1) * sizeof(a->prev[0]));
+    a->nprev--;
+}
+
+/* Send one record; on accept count it. Returns sink rc. */
+static int send_rec(struct shell_agent *a,
+                    shell_agent_sink_fn sink, void *ctx,
+                    const char *rec,
+                    struct shell_agent_result *res)
+{
+    int rc = sink(ctx, rec);
+    if (rc == 1) {
+        res->originated++;
+        a->originated_total++;
+    } else if (rc == 0) {
+        res->refused++;
+        a->refused_total++;
+    }
+    return rc;
+}
+
+int shell_agent_poll(struct shell_agent *a,
+                     shell_agent_read_fn read_fn,
+                     void *read_ctx,
+                     shell_agent_sink_fn sink_fn,
+                     void *sink_ctx,
+                     struct shell_agent_result *result)
+{
+    static struct shell_agent_window raw[SHELL_AGENT_MAX_WINS];
+    static struct cur_win cur[SHELL_AGENT_MAX_WINS];
+    struct shell_agent_identity ident;
+    struct shell_agent_result res;
+    uint32_t nraw = 0, ncur = 0, i, j;
+    int focused_seen = 0;
+    char rec[SHELL_AGENT_MAX_ID + SHELL_AGENT_MAX_GROUP +
+             SHELL_AGENT_MAX_TITLE + 64];
+    char identity_tip[SHELL_AGENT_MAX_TITLE + 1];
+    char profile_tip[SHELL_AGENT_MAX_TITLE + 1];
+
+    memset(&res, 0, sizeof(res));
+    res.established = 0;
+    if (result)
+        *result = res;
+    if (!a || !read_fn || !sink_fn)
+        return 1;
+    a->polls++;
+
+    memset(&ident, 0, sizeof(ident));
+    if (read_fn(read_ctx, &ident, raw, SHELL_AGENT_MAX_WINS,
+                &nraw) != 0)
+        return 1;
+    if (nraw > SHELL_AGENT_MAX_WINS)
+        return 1;
+    /* Identity first, established session or nothing:
+     * session 0, bad SID, empty profile refuse whole. */
+    if (ident.session == 0 || !sid_ok(ident.sid))
+        return 1;
+    if (sanitize(profile_tip, sizeof(profile_tip),
+                 ident.profile, SHELL_AGENT_MAX_TITLE))
+        res.clipped++;
+    if (profile_tip[0] == '\0')
+        return 1;
+    {
+        int n = snprintf(identity_tip, sizeof(identity_tip),
+                         "sid=%s session=%u", ident.sid,
+                         ident.session);
+        if (n < 0 || (size_t)n >= sizeof(identity_tip))
+            return 1; /* identity tip cannot ride svc86 */
+    }
+
+    /* Build current set; duplicate hwnd refuses whole. */
+    for (i = 0; i < nraw; i++) {
+        struct cur_win *c;
+        if (raw[i].hwnd == 0)
+            return 1;
+        for (j = 0; j < i; j++)
+            if (raw[j].hwnd == raw[i].hwnd)
+                return 1;
+        c = &cur[ncur];
+        snprintf(c->id, sizeof(c->id), "hwnd:%llu",
+                 (unsigned long long)raw[i].hwnd);
+        if (sanitize_group(c->group, raw[i].group))
+            res.clipped++;
+        if (sanitize(c->title, sizeof(c->title),
+                     raw[i].title, SHELL_AGENT_MAX_TITLE))
+            res.clipped++;
+        if (c->title[0] == '\0') {
+            res.skipped++;
+            continue;
+        }
+        c->focused = raw[i].focused ? 1u : 0u;
+        if (c->focused && focused_seen) {
+            c->focused = 0;
+            res.focus_cleared++;
+        }
+        if (c->focused)
+            focused_seen = 1;
+        c->surface = surface_of(raw[i].hwnd);
+        ncur++;
+    }
+
+    /* win-remove: gone or changed (no win-update verb). */
+    i = 0;
+    while (i < a->nprev) {
+        int keep = 0;
+        for (j = 0; j < ncur; j++) {
+            if (strcmp(cur[j].id, a->prev[i].id) == 0 &&
+                strcmp(cur[j].group, a->prev[i].group) == 0 &&
+                strcmp(cur[j].title, a->prev[i].title) == 0 &&
+                cur[j].focused == a->prev[i].focused &&
+                cur[j].surface == a->prev[i].surface) {
+                keep = 1;
+                break;
+            }
+        }
+        if (keep) {
+            i++;
+            continue;
+        }
+        snprintf(rec, sizeof(rec), "win-remove|%.64s",
+                 a->prev[i].id);
+        {
+            int rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+            if (rc != 1) {
+                if (result)
+                    *result = res;
+                return rc == 0 ? 2 : -1;
+            }
+        }
+        prev_remove_at(a, i);
+    }
+
+    /* win: new or changed. */
+    for (j = 0; j < ncur; j++) {
+        int rc;
+        if (prev_find(a, cur[j].id) >= 0)
+            continue;
+        snprintf(rec, sizeof(rec), "win|%.64s|%.32s|%.128s|%u|%u",
+                 cur[j].id, cur[j].group, cur[j].title,
+                 cur[j].focused, cur[j].surface);
+        rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+        if (rc != 1) {
+            if (result)
+                *result = res;
+            return rc == 0 ? 2 : -1;
+        }
+        strcpy(a->prev[a->nprev].id, cur[j].id);
+        strcpy(a->prev[a->nprev].group, cur[j].group);
+        strcpy(a->prev[a->nprev].title, cur[j].title);
+        a->prev[a->nprev].focused = cur[j].focused;
+        a->prev[a->nprev].surface = cur[j].surface;
+        a->nprev++;
+    }
+
+    /* Reserved tray markers: start / identity / profile. */
+    {
+        struct marker {
+            const char *id;
+            const char *tip; /* NULL = must be absent */
+            int *present;
+            char *prev_tip;
+        } markers[3];
+        markers[0].id = "tray:start";
+        markers[0].tip = ident.start_present ? "Start" : NULL;
+        markers[0].present = &a->start_present;
+        markers[0].prev_tip = NULL;
+        markers[1].id = "tray:identity";
+        markers[1].tip = identity_tip;
+        markers[1].present = &a->identity_present;
+        markers[1].prev_tip = a->identity_tip;
+        markers[2].id = "tray:profile";
+        markers[2].tip = profile_tip;
+        markers[2].present = &a->profile_present;
+        markers[2].prev_tip = a->profile_tip;
+        for (i = 0; i < 3; i++) {
+            struct marker *m = &markers[i];
+            int rc;
+            if (!m->tip && !*m->present)
+                continue;
+            if (!m->tip) {
+                snprintf(rec, sizeof(rec), "tray-remove|%.64s",
+                         m->id);
+            } else if (!*m->present) {
+                snprintf(rec, sizeof(rec), "tray-add|%.64s|%.128s",
+                         m->id, m->tip);
+            } else if (m->prev_tip &&
+                       strcmp(m->prev_tip, m->tip) != 0) {
+                snprintf(rec, sizeof(rec),
+                         "tray-update|%.64s|%.128s", m->id, m->tip);
+            } else {
+                continue; /* already exact */
+            }
+            rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+            if (rc != 1) {
+                if (result)
+                    *result = res;
+                return rc == 0 ? 2 : -1;
+            }
+            *m->present = m->tip != NULL;
+            if (m->prev_tip && m->tip)
+                strcpy(m->prev_tip, m->tip);
+        }
+    }
+
+    if (result)
+        *result = res;
+    return 0;
+}

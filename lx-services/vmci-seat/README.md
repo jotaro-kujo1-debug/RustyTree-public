@@ -322,6 +322,22 @@ real ManagedShell agent in guest originates the records;
 host snapshot/click then cross to the guest (Mikal exact
 yes for any guest run). 46 tests (32 roundtrip + 11 tcp +
 3 bin).
+Guest shell agent origination done 2026-12-23
+(membrane): guest/vmci-answerer/shell_agent.c +
+shell_agent_win.c (EnumWindows/focus/group, token
+SID/session/profile, Shell_TrayWnd Start marker),
+opt-in RT_SHELL_AGENT=1, records into the same svc86
+state via seat_shell_apply, grammar unchanged,
+identity/start/profile as reserved tray markers.
+Render label now "guest shell agent may originate
+records, no established guest session" in Rust, guest
+C, and the dwm-top presenter validator. Harness 317
+legs, test_shell_agent.sh 16 legs (Wine leg SKIP,
+system wine absent, labelled exact), vmci-seat 46
+tests unchanged. established=false always, no
+guest/PC run. Next seam: presenter lifts markers out
+of the tray, focus/taskbar sync both sides (Mikal
+exact yes for any guest run).
 
 ## Addressing (researched)
 

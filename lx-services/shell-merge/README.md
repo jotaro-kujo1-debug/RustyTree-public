@@ -50,3 +50,24 @@ fully built, no driver-ready claim. Next seam unchanged:
 real ManagedShell agent in guest originates the records
 over svc86; presenter/snapshot/click then cross to the
 guest. Guest run only Mikal exact yes.
+
+2026-12-23 guest shell agent leg (membrane): the guest
+answerer now originates the records itself --
+guest/vmci-answerer/shell_agent.c diff core +
+shell_agent_win.c real Win32 source (EnumWindows,
+foreground focus, process-image group, token
+SID/session/profile identity, Shell_TrayWnd Start
+marker), opt-in RT_SHELL_AGENT=1, feeding the same
+svc86 state via seat_shell_apply. Grammar unchanged;
+identity/Start/profile ride as reserved tray markers
+(tray:identity/tray:profile/tray:start) so taskbar
+reconstruction stays byte-exact; presenter renders
+them as tray tiles until it lifts them (next seam).
+Harness 317 legs, test_shell_agent.sh 16 legs
+(probe origination -> Rust stub -> presenter
+validation exact; Wine leg SKIP, system wine absent
+this run, labelled exact). established=false always,
+no guest/PC run, not driver-ready, not fully built.
+Next seam: presenter lifts identity/start markers out
+of the tray + focus/taskbar sync both sides; guest
+run only Mikal exact yes.

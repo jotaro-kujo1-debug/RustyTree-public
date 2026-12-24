@@ -454,6 +454,40 @@ the header. vsock/VMCI port **27351**.
   Next seam: real ManagedShell agent in guest originates
   records (Mikal exact yes for any guest run). Not
   driver-ready, not fully built.
+- Guest **shell agent** originates svc86 (2026-12-23,
+  membrane): `shell_agent.c` portable diff core +
+  `shell_agent_win.c` real Win32 source (EnumWindows
+  visible titled top-level windows, GetForegroundWindow
+  focus, process-image basename group, token SID +
+  session id + profile directory identity, Shell_TrayWnd
+  Start marker), wired in `main_win.c` behind
+  `RT_SHELL_AGENT=1` (`RT_SHELL_SESSION` logical-session
+  override, same shape as `RT_CLIP_SESSION`), polled at
+  start and between connections beside the clipboard
+  listener. Records are the existing svc86 grammar
+  verbatim; identity/Start/profile ride as reserved
+  tray markers (`tray:identity` sid+session,
+  `tray:profile`, `tray:start`) so presenter taskbar
+  reconstruction stays byte-exact; surface is the hwnd
+  folded nonzero until RAIL assigns real ids. Session 0,
+  bad SID, empty profile, duplicate hwnd, overflow, or
+  source error refuse the whole poll with zero records;
+  sink refusal stops the poll and the next poll retries
+  from last accepted truth. Proof: harness 317 legs
+  (295 + 22 agent), `test_shell_agent.sh` 16 legs
+  (probe origination exact, session-0/bad-SID refused,
+  records -> Rust stub seat -> dwm-top presenter
+  validation exact, clicks route, stale/duplicate
+  refused, mingw PE32+ cross-compile clean; Wine leg
+  SKIP this run -- system wine vanished from the
+  container mid-lane, labelled exact, not claimed).
+  Render label updated both implementations + presenter:
+  "guest shell agent may originate records, no
+  established guest session". Membrane exact:
+  established=false always, no guest/PC run, presenter
+  renders markers as tray tiles until it lifts them
+  (next seam), driver not ready, not fully built.
+  Guest run only on Mikal exact yes.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -472,6 +506,14 @@ the header. vsock/VMCI port **27351**.
   format-listener window, sequence number, OpenClipboard
   CF_UNICODETEXT read. Wired in `main_win.c` behind
   `RT_CLIP_LISTEN=1`.
+- `shell_agent.h/.c` — guest shell agent origination core:
+  identity + window diff to svc86 records, fail-closed,
+  injected source/sink. `shell_agent_win.h/.c` — real
+  Win32 source, wired in `main_win.c` behind
+  `RT_SHELL_AGENT=1`. `shell_agent_probe.c` +
+  `test_shell_agent.sh` — fixture origination -> Rust
+  stub seat -> presenter validation chain (+ Wine leg
+  when present).
 - `win_list.c` — real window lister (service 71) + surface lister (72).
 - `spawn_win.c` — real process spawner (service 5).
 - `event_win.c` — real named manual-reset events (services 3/4).

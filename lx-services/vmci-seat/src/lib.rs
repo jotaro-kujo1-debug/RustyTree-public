@@ -1005,11 +1005,13 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// guest records, not recorded stand-ins; presenter paint
 /// boxes carry no truth. UE-V + NK arms + Wine Mono +
 /// fences, one root/session/shell/profile. Membrane: the
-/// answerer state is fed by a stub/recorded agent, not a
-/// real guest ManagedShell agent, so `established` is
-/// always 0 -- `accepted` is the membrane-acceptance
-/// signal, never a claim a real guest window or tray icon
-/// was touched. Semantic refusals mirror shell-merge
+/// guest shell agent (guest/vmci-answerer/shell_agent.c,
+/// opt-in RT_SHELL_AGENT=1) may originate the records
+/// from real guest windows/identity, but no guest session
+/// is established, so `established` is always 0 --
+/// `accepted` is the membrane-acceptance signal, never a
+/// claim an established guest session exists. Semantic
+/// refusals mirror shell-merge
 /// apply_guest exact (duplicate-window, stale-window,
 /// duplicate-tray, stale-tray, unknown-record,
 /// rail-surface-zero, bad-surface) plus bounded-shape
@@ -1024,8 +1026,10 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// (version, accepted 0/1, wins_count, tray_count,
 /// established 0, text_len) + render text, same shape as
 /// svc83-85. The guest C answerer speaks the same svc86
-/// wire byte-exact (cross_e2e Rust<->C); guest run
-/// unproven, no PC/VM touched.
+/// wire byte-exact (cross_e2e Rust<->C) and its shell
+/// agent originates records into that state in-process
+/// (seat_shell_apply); guest run unproven, no PC/VM
+/// touched.
 pub const SVC_SHELL: u32 = 86;
 pub const SHELL_VERSION: u32 = 1;
 pub const SHELL_MAX: usize = 4096;
@@ -1061,7 +1065,7 @@ pub fn parse_shell_result(d: &[u8]) -> Option<ShellResult> {
     // established=true is a lie in the membrane.
     if !text.contains("shell established=false")
         || !text.contains("membrane records only")
-        || !text.contains("no real ManagedShell agent or guest window touched")
+        || !text.contains("guest shell agent may originate records")
     { return None; }
     if accepted && (!text.contains("shell verb=")
         || text.contains("shell refusal"))
@@ -1118,8 +1122,8 @@ impl ShellState {
         format!(
             "{head}\n{detail}\nshell wins={} tray={} refused={} gen={}\n\
              shell established=false (membrane records only; \
-             no real ManagedShell agent or guest window touched, \
-             no guest agent, no PC/VM)\n",
+             guest shell agent may originate records, \
+             no established guest session, no PC/VM)\n",
             self.wins.len(), self.tray.len(), self.refused, self.gen)
     }
     fn refuse(&mut self, reason: String) -> (bool, String) {

@@ -401,11 +401,13 @@
  *                      established=0, text_len) + render
  *                      text byte-exact with host
  *                      parse_shell_result. Membrane exact:
- *                      stub/recorded agent feeds the state,
- *                      not a real guest ManagedShell
- *                      agent, established=false always, no
- *                      real guest window/tray touched,
- *                      guest run unproven.
+ *                      the guest shell agent
+ *                      (shell_agent.c, RT_SHELL_AGENT=1)
+ *                      may originate records into this
+ *                      state via seat_shell_apply, but
+ *                      no guest session is established,
+ *                      established=false always, guest
+ *                      run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -800,6 +802,15 @@ struct seat_clipboard_snapshot {
     int established; /* always 0, never faked */
 };
 int seat_clipboard_query(struct seat_clipboard_snapshot *out);
+
+/* In-process svc86 origination for the guest shell agent
+ * (shell_agent.c, opt-in RT_SHELL_AGENT=1 in main_win.c):
+ * applies one shell-merge record verbatim to the same
+ * svc86 state host snapshot/click read over the wire.
+ * Returns 1 accepted, 0 refused by svc86 state, -1
+ * malformed. established=false always, membrane exact;
+ * guest run only on Mikal exact yes. */
+int seat_shell_apply(const char *record);
 
 /* In-process rendered-payload read for the host->guest
  * clipboard write (clip_listener.c): copies the recorded

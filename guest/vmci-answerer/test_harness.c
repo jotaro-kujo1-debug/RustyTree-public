@@ -7,6 +7,7 @@
 #include "seat_core.h"
 #include "clip_listener.h"
 #include "clip_source.h"
+#include "shell_agent.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -79,6 +80,69 @@ static void fake_clip_push(struct fake_clip_source *f,
     if (csv)
         snprintf(ev->formats_csv, sizeof(ev->formats_csv),
                  "%s", csv);
+}
+
+/* ---- fake shell-agent source: injected identity +
+ * window set, no real guest window anywhere near this.
+ * The real source is shell_agent_win.c (EnumWindows +
+ * token SID/session/profile), proven under Wine by
+ * test_shell_agent.sh. ---- */
+struct fake_shell_source {
+    struct shell_agent_identity ident;
+    struct shell_agent_window wins[8];
+    uint32_t nwins;
+    int read_error;
+    int overflow; /* report nwins > cap */
+};
+static int fake_shell_read(void *ctx,
+                           struct shell_agent_identity *ident,
+                           struct shell_agent_window *wins,
+                           uint32_t cap, uint32_t *nwins)
+{
+    struct fake_shell_source *f = ctx;
+    uint32_t i, n = f->nwins < cap ? f->nwins : cap;
+    if (f->read_error)
+        return -1;
+    *ident = f->ident;
+    for (i = 0; i < n; i++)
+        wins[i] = f->wins[i];
+    *nwins = f->overflow ? cap + 1 : f->nwins;
+    return 0;
+}
+static int seat_sink(void *ctx, const char *record)
+{
+    (void)ctx;
+    return seat_shell_apply(record);
+}
+struct counting_sink {
+    int calls;
+    int refuse_at; /* 1-based call to refuse once, 0=never */
+    int transport_at; /* 1-based call to fail -1, 0=never */
+};
+static int counting_sink_fn(void *ctx, const char *record)
+{
+    struct counting_sink *s = ctx;
+    (void)record;
+    s->calls++;
+    if (s->refuse_at && s->calls == s->refuse_at) {
+        s->refuse_at = 0;
+        return 0;
+    }
+    if (s->transport_at && s->calls == s->transport_at)
+        return -1;
+    return 1;
+}
+static void fake_shell_win(struct fake_shell_source *f,
+                           uint64_t hwnd, const char *group,
+                           const char *title, int focused)
+{
+    struct shell_agent_window *w = &f->wins[f->nwins++];
+    memset(w, 0, sizeof(*w));
+    w->hwnd = hwnd;
+    w->pid = 4242;
+    snprintf(w->group, sizeof(w->group), "%s", group);
+    snprintf(w->title, sizeof(w->title), "%s", title);
+    w->focused = focused;
 }
 
 /* ---- fake Windows clipboard ops for the real change
@@ -3769,10 +3833,10 @@ int main(void)
                       m.out_len == 12 + 24 + resp_u32(&m, 5) && \
                       OUT_HAS(needle) && \
                       OUT_HAS("shell established=false " \
-                          "(membrane records only; no real " \
-                          "ManagedShell agent or guest window " \
-                          "touched, no guest agent, " \
-                          "no PC/VM)\n") && \
+                          "(membrane records only; guest " \
+                          "shell agent may originate " \
+                          "records, no established guest " \
+                          "session, no PC/VM)\n") && \
                       !OUT_HAS("established=true"), name); \
             } while (0)
         SHELL_CHECK("snapshot", 1, 0, 0,
@@ -3881,6 +3945,263 @@ int main(void)
         SHELL_CHECK("snapshot", 1, 2, 1,
                     "shell wins=2 tray=1 refused=12 gen=22\n",
                     "shell 86 malformed left state untouched");
+        /* Guest shell agent origination (shell_agent.c)
+         * into the same svc86 state above (wins
+         * hwnd:1001/1002, tray:volume already recorded):
+         * fake source identity + windows diff to records,
+         * seat_shell_apply sink, snapshot reads merged
+         * truth back. Identity/Start/profile ride as
+         * reserved tray markers; grammar unchanged.
+         * established=false throughout, no real guest
+         * window touched by this harness. */
+        {
+            static struct shell_agent ag;
+            static struct fake_shell_source fs;
+            struct shell_agent_result res;
+            int arc;
+            shell_agent_init(&ag);
+            memset(&fs, 0, sizeof(fs));
+            snprintf(fs.ident.sid, sizeof(fs.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fs.ident.session = 1;
+            snprintf(fs.ident.profile,
+                     sizeof(fs.ident.profile),
+                     "C:\\Users\\mikal");
+            fs.ident.start_present = 1;
+            fake_shell_win(&fs, 7001, "notepad.exe",
+                           "agent notes - Notepad", 1);
+            fake_shell_win(&fs, 7002, "explorer.exe",
+                           "Documents", 0);
+            fake_shell_win(&fs, 7003, "brave.exe",
+                           "a|b\x01" "c", 1);
+            fake_shell_win(&fs, 7004, "ghost.exe", "", 0);
+            arc = shell_agent_poll(&ag, fake_shell_read,
+                                   &fs, seat_sink, NULL,
+                                   &res);
+            CHECK(arc == 0 && res.originated == 6 &&
+                  res.refused == 0 && res.skipped == 1 &&
+                  res.focus_cleared == 1 &&
+                  res.established == 0,
+                  "shell agent originates win+tray markers");
+            SHELL_CHECK("snapshot", 1, 5, 4,
+                        "taskbar groups=brave:[hwnd:7003] "
+                        "explorer:[hwnd:7002] "
+                        "notepad:[hwnd:1001,hwnd:1002,"
+                        "hwnd:7001] tray=[tray:identity,"
+                        "tray:profile,tray:start,"
+                        "tray:volume] wins=5\n"
+                        "win hwnd:1001 group=notepad "
+                        "title=Untitled - Notepad "
+                        "focused=1 surface=7\n"
+                        "win hwnd:1002 group=notepad "
+                        "title=notes.txt - Notepad "
+                        "focused=0 surface=8\n"
+                        "win hwnd:7001 group=notepad "
+                        "title=agent notes - Notepad "
+                        "focused=1 surface=7001\n"
+                        "win hwnd:7002 group=explorer "
+                        "title=Documents focused=0 "
+                        "surface=7002\n"
+                        "win hwnd:7003 group=brave "
+                        "title=a/b?c focused=0 "
+                        "surface=7003\n"
+                        "tray tray:identity "
+                        "tip=sid=S-1-5-21-111-222-333-1001 "
+                        "session=1\n"
+                        "tray tray:profile "
+                        "tip=C:\\Users\\mikal\n"
+                        "tray tray:start tip=Start\n",
+                        "shell agent snapshot merged exact");
+            arc = shell_agent_poll(&ag, fake_shell_read,
+                                   &fs, seat_sink, NULL,
+                                   &res);
+            CHECK(arc == 0 && res.originated == 0 &&
+                  res.established == 0,
+                  "shell agent no-change poll originates 0");
+            /* Change: 7001 retitled, focus to 7002, 7003
+             * gone, Start tray gone. Remove+re-add both
+             * changed windows, remove 7003 + tray:start. */
+            fs.nwins = 0;
+            fake_shell_win(&fs, 7001, "notepad.exe",
+                           "agent notes v2 - Notepad", 0);
+            fake_shell_win(&fs, 7002, "explorer.exe",
+                           "Documents", 1);
+            fs.ident.start_present = 0;
+            arc = shell_agent_poll(&ag, fake_shell_read,
+                                   &fs, seat_sink, NULL,
+                                   &res);
+            CHECK(arc == 0 && res.originated == 6 &&
+                  res.refused == 0,
+                  "shell agent diff change originates 6");
+            SHELL_CHECK("snapshot", 1, 4, 3,
+                        "taskbar groups=explorer:[hwnd:7002] "
+                        "notepad:[hwnd:1001,hwnd:1002,"
+                        "hwnd:7001] tray=[tray:identity,"
+                        "tray:profile,tray:volume] wins=4\n"
+                        "win hwnd:1001 group=notepad "
+                        "title=Untitled - Notepad "
+                        "focused=1 surface=7\n"
+                        "win hwnd:1002 group=notepad "
+                        "title=notes.txt - Notepad "
+                        "focused=0 surface=8\n"
+                        "win hwnd:7001 group=notepad "
+                        "title=agent notes v2 - Notepad "
+                        "focused=0 surface=7001\n"
+                        "win hwnd:7002 group=explorer "
+                        "title=Documents focused=1 "
+                        "surface=7002\n",
+                        "shell agent snapshot after diff exact");
+            SHELL_CHECK("click|hwnd:7002", 1, 4, 3,
+                        "click hwnd:7002 "
+                        "route=guest-focus "
+                        "group=explorer rail_surface=7002\n",
+                        "shell agent window click routes");
+            SHELL_CHECK("tray-click|tray:start", 0, 4, 3,
+                        "shell refusal: stale-tray "
+                        "tray:start\n",
+                        "shell agent gone start stale refused");
+            SHELL_CHECK("tray-click|tray:identity", 1, 4, 3,
+                        "tray-click tray:identity "
+                        "route=guest-tray\n",
+                        "shell agent identity marker clickable");
+            /* Fail-closed identity/source legs: counting
+             * sink proves zero records sent. */
+            {
+                static struct shell_agent ag2;
+                struct counting_sink cs;
+                shell_agent_init(&ag2);
+                memset(&cs, 0, sizeof(cs));
+                fs.ident.session = 0;
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 1 && cs.calls == 0 &&
+                      res.originated == 0,
+                      "shell agent session 0 refused whole");
+                fs.ident.session = 1;
+                snprintf(fs.ident.sid, sizeof(fs.ident.sid),
+                         "X-1-2");
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 1 && cs.calls == 0,
+                      "shell agent bad sid refused whole");
+                snprintf(fs.ident.sid, sizeof(fs.ident.sid),
+                         "S-1-5-21-111-222-333-1001");
+                fs.ident.profile[0] = '\0';
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 1 && cs.calls == 0,
+                      "shell agent empty profile refused");
+                snprintf(fs.ident.profile,
+                         sizeof(fs.ident.profile),
+                         "C:\\Users\\mikal");
+                fake_shell_win(&fs, 7001, "dup.exe",
+                               "duplicate hwnd", 0);
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 1 && cs.calls == 0,
+                      "shell agent duplicate hwnd refused");
+                fs.nwins--;
+                fs.read_error = 1;
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 1 && cs.calls == 0,
+                      "shell agent source error refused");
+                fs.read_error = 0;
+                fs.overflow = 1;
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 1 && cs.calls == 0,
+                      "shell agent overflow refused whole");
+                fs.overflow = 0;
+                /* Sink refusal partway: stop, retry diff
+                 * from last accepted, never double-send.
+                 * Set is 2 wins + identity/profile
+                 * markers (start absent) = 4 records. */
+                cs.refuse_at = 2;
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 2 && res.originated == 1 &&
+                      res.refused == 1 && cs.calls == 2,
+                      "shell agent sink refusal stops poll");
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 0 && res.originated == 3 &&
+                      cs.calls == 5,
+                      "shell agent retry lands remainder");
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 0 && res.originated == 0 &&
+                      cs.calls == 5,
+                      "shell agent retry no double-send");
+                /* Identity change: session + profile move
+                 * = two tray-update markers, nothing else. */
+                fs.ident.session = 2;
+                snprintf(fs.ident.profile,
+                         sizeof(fs.ident.profile),
+                         "C:\\Users\\mikal2");
+                arc = shell_agent_poll(&ag2,
+                                       fake_shell_read,
+                                       &fs,
+                                       counting_sink_fn,
+                                       &cs, &res);
+                CHECK(arc == 0 && res.originated == 2 &&
+                      cs.calls == 7,
+                      "shell agent identity change updates");
+                /* Transport error: no seat, stop exact. */
+                {
+                    static struct shell_agent ag3;
+                    struct counting_sink cs3;
+                    shell_agent_init(&ag3);
+                    memset(&cs3, 0, sizeof(cs3));
+                    cs3.transport_at = 1;
+                    arc = shell_agent_poll(&ag3,
+                                           fake_shell_read,
+                                           &fs,
+                                           counting_sink_fn,
+                                           &cs3, &res);
+                    CHECK(arc == -1 &&
+                          res.originated == 0 &&
+                          cs3.calls == 1,
+                          "shell agent no-seat transport "
+                          "refused");
+                }
+            }
+            CHECK(seat_shell_apply("bogus|record") == 0,
+                  "shell apply unknown record refused");
+            CHECK(seat_shell_apply(
+                      "win-remove|hwnd:424242") == 0,
+                  "shell apply stale win-remove refused");
+            CHECK(seat_shell_apply("") == -1 &&
+                  seat_shell_apply(NULL) == -1,
+                  "shell apply malformed refused");
+        }
         #undef SHELL_CHECK
         #undef CLIP_CHECK
         #undef END_CHECK

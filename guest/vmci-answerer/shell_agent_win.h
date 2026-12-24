@@ -1,0 +1,32 @@
+/* shell_agent_win.h — real Win32 source for the guest
+ * shell agent (shell_agent.h). EnumWindows top-level
+ * windows + GetForegroundWindow focus + process image
+ * basename as group; token SID + session id + profile
+ * directory as the one user's identity; Shell_TrayWnd
+ * presence as the Start marker. Membrane exact:
+ * established=false, guest run only on Mikal exact yes;
+ * container proof is Wine, labelled exact. */
+#ifndef SHELL_AGENT_WIN_H
+#define SHELL_AGENT_WIN_H
+
+#include "shell_agent.h"
+
+/* session_override: 0 = read the real guest session
+ * (ProcessIdToSessionId); nonzero = logical session to
+ * match the svc82-armed session, same override shape as
+ * RT_CLIP_SESSION for the clipboard listener. Session 0
+ * either way refuses the poll in the core. */
+struct shell_agent_win {
+    uint32_t session_override;
+};
+
+void shell_agent_win_init(struct shell_agent_win *w,
+                          uint32_t session_override);
+
+/* shell_agent_read_fn shape. */
+int shell_agent_win_read(void *ctx,
+                         struct shell_agent_identity *identity,
+                         struct shell_agent_window *wins,
+                         uint32_t cap, uint32_t *nwins);
+
+#endif

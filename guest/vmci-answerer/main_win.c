@@ -18,6 +18,8 @@
 #include "clip_listener.h"
 #include "clip_source.h"
 #include "clip_source_win.h"
+#include "shell_agent.h"
+#include "shell_agent_win.h"
 #include "reg_win.h"
 #include "win_list.h"
 #include "spawn_win.h"
@@ -419,6 +421,89 @@ static int start_clipboard(struct clip_listener *lst)
     return 1;
 }
 
+/* Guest shell agent wiring (membrane). Relevance plain:
+ * the seat ring owns shared shell truth and both
+ * taskbars paint from it, so the guest arm originates
+ * real window/tray/focus truth with the one user's
+ * SID/session/profile into svc86 state (shell_agent.c +
+ * shell_agent_win.c) instead of stub/recorded records.
+ * Opt-in only: RT_SHELL_AGENT=1 starts it; unset, the
+ * agent stays stopped exactly as before and the seat
+ * serves alone. RT_SHELL_SESSION overrides the logical
+ * session to match the svc82-armed session (same shape
+ * as RT_CLIP_SESSION); otherwise the real guest session
+ * is read and session 0 refuses every poll fail-closed.
+ * Records land through seat_shell_apply into the same
+ * svc86 state host snapshot/click read over the wire.
+ * Polled at start and between connections, beside the
+ * clipboard listener; no parallel thread.
+ * established=false always; guest run only on Mikal
+ * exact yes. */
+static struct shell_agent shell_ag;
+static struct shell_agent_win shell_ag_win;
+static int shell_ag_on;
+
+static int shell_sink(void *ctx, const char *record)
+{
+    (void)ctx;
+    return seat_shell_apply(record);
+}
+
+static void shell_agent_poll_now(const char *when)
+{
+    struct shell_agent_result res;
+    int rc;
+    if (!shell_ag_on)
+        return;
+    rc = shell_agent_poll(&shell_ag, shell_agent_win_read,
+                          &shell_ag_win, shell_sink, NULL,
+                          &res);
+    printf("shell agent poll %s rc=%d originated=%u "
+           "refused=%u skipped=%u clipped=%u "
+           "established=false\n",
+           when, rc, res.originated, res.refused,
+           res.skipped, res.clipped);
+    fflush(stdout);
+}
+
+static int start_shell_agent(void)
+{
+    const char *env = getenv("RT_SHELL_AGENT");
+    const char *sess_env;
+    uint32_t session_override = 0;
+
+    shell_agent_init(&shell_ag);
+    shell_ag_on = 0;
+    if (!env || strcmp(env, "1") != 0) {
+        printf("shell agent: RT_SHELL_AGENT unset, "
+               "stopped, established=false\n");
+        fflush(stdout);
+        return 0;
+    }
+    sess_env = getenv("RT_SHELL_SESSION");
+    if (sess_env) {
+        char *end = NULL;
+        long parsed = strtol(sess_env, &end, 10);
+        if (!end || *end != '\0' || parsed <= 0 ||
+            parsed > 0x7fffffffL) {
+            fprintf(stderr, "shell agent: bad "
+                            "RT_SHELL_SESSION, stopped, "
+                            "established=false\n");
+            return 0;
+        }
+        session_override = (uint32_t)parsed;
+    }
+    shell_agent_win_init(&shell_ag_win, session_override);
+    shell_ag_on = 1;
+    printf("shell agent: real guest source running "
+           "session_override=%u, established=false\n",
+           session_override);
+    fflush(stdout);
+    /* Originate the truth the guest already holds. */
+    shell_agent_poll_now("start");
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     WSADATA wsa;
@@ -480,6 +565,13 @@ int main(int argc, char **argv)
      * mode above does not start it (single connection,
      * no poll boundary to answer tickets from). */
     (void)start_clipboard(&clip_lst);
+    /* Shell agent: real guest window/tray/identity
+     * origination into svc86 behind RT_SHELL_AGENT,
+     * polled between connections beside the clipboard
+     * listener. Unset or refused = stopped, fail-closed,
+     * established=false. Connect mode above does not
+     * start it (single connection, same as clipboard). */
+    (void)start_shell_agent();
 
     for (;;) {
         SOCKET conn = accept(listener, NULL, NULL);
@@ -502,6 +594,7 @@ int main(int argc, char **argv)
         fflush(stdout);
         closesocket(conn);
         (void)clip_listener_poll(&clip_lst, NULL);
+        shell_agent_poll_now("between-connections");
         if (once)
             break;
     }

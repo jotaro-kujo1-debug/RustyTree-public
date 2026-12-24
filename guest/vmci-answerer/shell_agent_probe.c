@@ -1,0 +1,116 @@
+/* shell_agent_probe.c — fixture driver for the guest
+ * shell agent core (shell_agent.c), container proof
+ * only. Reads one source snapshot from stdin:
+ *   identity|<sid>|<session>|<profile>|<start 0/1>
+ *   win|<hwnd>|<pid>|<group>|<title>|<focused 0/1>
+ * and prints the svc86 records the agent originates, one
+ * per line, through the real diff/sanitize/fail-closed
+ * code path. The fixture is a labelled stand-in for the
+ * Win32 source (shell_agent_win.c); the Wine leg of
+ * test_shell_agent.sh proves that source for real.
+ * Exit 0 = poll landed, 2 = whole poll refused (zero
+ * records printed), established=false always. */
+#include "shell_agent.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static struct shell_agent_identity ident;
+static struct shell_agent_window wins[SHELL_AGENT_MAX_WINS];
+static uint32_t nwins;
+static int have_identity;
+
+static int probe_read(void *ctx,
+                      struct shell_agent_identity *out_ident,
+                      struct shell_agent_window *out_wins,
+                      uint32_t cap, uint32_t *out_n)
+{
+    uint32_t i;
+    (void)ctx;
+    if (!have_identity)
+        return -1;
+    *out_ident = ident;
+    for (i = 0; i < nwins && i < cap; i++)
+        out_wins[i] = wins[i];
+    *out_n = nwins;
+    return 0;
+}
+
+static int probe_sink(void *ctx, const char *record)
+{
+    (void)ctx;
+    printf("%s\n", record);
+    fflush(stdout);
+    return 1;
+}
+
+/* Split line on '|' into at most max fields, in place. */
+static int split(char *line, char **f, int max)
+{
+    int n = 0;
+    char *p = line;
+    while (n < max) {
+        char *bar = strchr(p, '|');
+        f[n++] = p;
+        if (!bar)
+            break;
+        *bar = '\0';
+        p = bar + 1;
+    }
+    return n;
+}
+
+int main(void)
+{
+    char line[1024];
+    static struct shell_agent ag;
+    struct shell_agent_result res;
+    int rc;
+    while (fgets(line, sizeof(line), stdin)) {
+        char *f[7];
+        int n;
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' ||
+                       line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (!len)
+            continue;
+        n = split(line, f, 7);
+        if (n == 5 && strcmp(f[0], "identity") == 0) {
+            memset(&ident, 0, sizeof(ident));
+            snprintf(ident.sid, sizeof(ident.sid), "%s",
+                     f[1]);
+            ident.session = (uint32_t)strtoul(f[2], NULL, 10);
+            snprintf(ident.profile, sizeof(ident.profile),
+                     "%s", f[3]);
+            ident.start_present = strcmp(f[4], "1") == 0;
+            have_identity = 1;
+        } else if (n == 6 && strcmp(f[0], "win") == 0) {
+            struct shell_agent_window *w;
+            if (nwins >= SHELL_AGENT_MAX_WINS) {
+                fprintf(stderr, "probe: too many windows\n");
+                return 2;
+            }
+            w = &wins[nwins++];
+            memset(w, 0, sizeof(*w));
+            w->hwnd = strtoull(f[1], NULL, 10);
+            w->pid = (uint32_t)strtoul(f[2], NULL, 10);
+            snprintf(w->group, sizeof(w->group), "%s", f[3]);
+            snprintf(w->title, sizeof(w->title), "%s", f[4]);
+            w->focused = strcmp(f[5], "1") == 0;
+        } else {
+            fprintf(stderr, "probe: bad fixture line\n");
+            return 2;
+        }
+    }
+    shell_agent_init(&ag);
+    rc = shell_agent_poll(&ag, probe_read, NULL, probe_sink,
+                          NULL, &res);
+    fprintf(stderr,
+            "probe rc=%d originated=%u refused=%u "
+            "skipped=%u clipped=%u established=false\n",
+            rc, res.originated, res.refused, res.skipped,
+            res.clipped);
+    return rc == 0 ? 0 : 2;
+}

@@ -1,0 +1,159 @@
+/* shell_agent.h — guest shell agent: originates svc86
+ * shell-merge records from real guest window/tray truth.
+ *
+ * Relevance, plain: the seat ring owns shared shell truth
+ * and both taskbars (guest Olive shape, host Olive bar)
+ * paint from it, so the guest arm must originate the real
+ * window/tray/focus truth with the one user's
+ * SID/session/profile or the two sides disagree about
+ * whose session this is. One root/session/shell/profile,
+ * established identity first (ring-between-rings plan,
+ * Mikal 2026-12-23). svc86 already carries the records
+ * and the dwm-top presenter already renders them; until
+ * now only stub/recorded records fed the state. This
+ * agent is the originating half, glued beside the
+ * clipboard listener (clip_listener.c) in the same guest
+ * answerer process, opt-in RT_SHELL_AGENT=1 in
+ * main_win.c.
+ *
+ * Membrane exact: established=false in every outcome.
+ * The agent code is real (Win32 source in
+ * shell_agent_win.c: EnumWindows, GetForegroundWindow,
+ * token SID, session id, profile directory,
+ * Shell_TrayWnd), but it has not run in a real guest or
+ * on a PC/VM; container proof is the portable harness
+ * plus Wine. Guest run only on Mikal exact yes.
+ *
+ * Wire shape is the existing svc86 grammar verbatim, no
+ * extension: win|hwnd:<n>|group|title|focused|surface,
+ * win-remove|id, tray-add/update/remove|id|tip. Identity
+ * and the Start marker ride as reserved tray records so
+ * the byte-exact taskbar reconstruction the presenter
+ * already validates keeps passing unchanged:
+ *   tray:start    tip "Start" (only while the guest
+ *                 Shell_TrayWnd exists; removed when it
+ *                 goes away)
+ *   tray:identity tip "sid=<SID> session=<n>"
+ *   tray:profile  tip "<profile directory>"
+ * The presenter renders these as tray tiles until it
+ * learns to lift them out; that is the next seam, named
+ * exact, not hidden. surface is the hwnd folded to a
+ * nonzero u32 routing token until the RAIL arm assigns
+ * real surface ids; click|id returns it as rail_surface.
+ *
+ * One poll = one source read + one diff against the last
+ * accepted set, in this order: win-remove for gone or
+ * changed windows (the grammar has no win-update, so a
+ * title/focus/group change is remove + re-add), win for
+ * new/changed, then the three tray markers
+ * add/update/remove. A no-change poll originates zero
+ * records. Prev state advances per accepted record only:
+ * a sink refusal or transport error stops the poll at
+ * that record and the next poll re-diffs from the last
+ * accepted truth, so a refused record is retried, never
+ * silently dropped and never double-sent.
+ *
+ * Fail closed, whole poll, zero records sent: source
+ * error, session 0 (no session-0 fallback, same rule as
+ * svc82/85), SID not S-1-... shaped, empty profile,
+ * duplicate hwnd in one source read, more windows than
+ * the svc86 cap. Sanitizing is bounded and counted, not
+ * silent: titles/groups/tips flatten to printable ASCII
+ * ('|' -> '/', other non-printable -> '?'), group is
+ * lowercased to [a-z0-9._-] with a trailing .exe
+ * stripped (empty -> "unknown", the honest label when
+ * the process image could not be read), fields clip at
+ * the svc86 bounds (id 64, group 32, title/tip 128).
+ * Empty-title windows are skipped and counted, matching
+ * win_list.c. More than one focused window: first wins,
+ * the rest clear, counted.
+ */
+#ifndef SHELL_AGENT_H
+#define SHELL_AGENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define SHELL_AGENT_MAX_WINS 128u /* svc86 SEAT_SHELL_MAX_WINS */
+#define SHELL_AGENT_MAX_ID 64u
+#define SHELL_AGENT_MAX_GROUP 32u
+#define SHELL_AGENT_MAX_TITLE 128u
+
+struct shell_agent_identity {
+    char sid[128];
+    uint32_t session; /* 0 = refuse whole poll */
+    char profile[256];
+    int start_present; /* Shell_TrayWnd exists */
+};
+
+struct shell_agent_window {
+    uint64_t hwnd;
+    uint32_t pid;
+    char group[64];  /* exe basename, core sanitizes */
+    char title[256]; /* core sanitizes + clips */
+    int focused;
+};
+
+/* Source read: fill identity + up to cap windows.
+ * Returns 0 ok, -1 error (whole poll refused). Setting
+ * *nwins > cap is also a whole-poll refusal (overflow
+ * is never truncated into a partial truth). */
+typedef int (*shell_agent_read_fn)(
+    void *ctx, struct shell_agent_identity *identity,
+    struct shell_agent_window *wins, uint32_t cap,
+    uint32_t *nwins);
+
+/* Sink: one svc86 record, no version prefix.
+ * Returns 1 accepted, 0 refused by svc86 state,
+ * -1 transport/malformed (no seat). */
+typedef int (*shell_agent_sink_fn)(void *ctx,
+                                   const char *record);
+
+struct shell_agent_result {
+    uint32_t originated; /* records accepted this poll */
+    uint32_t refused;    /* sink refusals this poll (0/1) */
+    uint32_t skipped;    /* empty-title windows skipped */
+    uint32_t clipped;    /* fields clipped/flattened */
+    uint32_t focus_cleared;
+    int established; /* always 0 */
+};
+
+struct shell_agent_win_prev {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char group[SHELL_AGENT_MAX_GROUP + 1];
+    char title[SHELL_AGENT_MAX_TITLE + 1];
+    uint32_t focused;
+    uint32_t surface;
+};
+
+struct shell_agent {
+    struct shell_agent_win_prev prev[SHELL_AGENT_MAX_WINS];
+    uint32_t nprev;
+    /* Reserved tray markers, last accepted tips.
+     * present=0 means not currently in svc86 state. */
+    int start_present;
+    char identity_tip[SHELL_AGENT_MAX_TITLE + 1];
+    int identity_present;
+    char profile_tip[SHELL_AGENT_MAX_TITLE + 1];
+    int profile_present;
+    uint64_t polls;
+    uint64_t originated_total;
+    uint64_t refused_total;
+};
+
+void shell_agent_init(struct shell_agent *a);
+
+/* Poll once. Returns 0 when the diff fully landed
+ * (including zero records), 1 when the whole poll was
+ * refused before sending (bad identity/source; result
+ * zeroed apart from established=0), 2 when a sink
+ * refusal stopped the poll partway, -1 on sink
+ * transport error. established is 0 in every outcome. */
+int shell_agent_poll(struct shell_agent *a,
+                     shell_agent_read_fn read_fn,
+                     void *read_ctx,
+                     shell_agent_sink_fn sink_fn,
+                     void *sink_ctx,
+                     struct shell_agent_result *result);
+
+#endif

@@ -1,0 +1,282 @@
+#!/bin/bash
+# test_shell_agent.sh — guest shell agent origination
+# proof chain (membrane, container only).
+#
+# Relevance, plain: the seat ring owns shared shell
+# truth and both taskbars paint from it, so the guest
+# arm must originate real window/tray/focus truth with
+# the one user's SID/session/profile into svc86. This
+# script proves the joined chain end to end:
+#   1. shell_agent_probe (fixture source, labelled
+#      stand-in) originates records through the real
+#      shell_agent.c diff/sanitize/fail-closed path;
+#      session-0 and bad-SID fixtures refuse whole.
+#   2. Those records cross the seat wire into the Rust
+#      stub answerer (seat-session serve-stub), snapshot
+#      reads merged truth back, and the dwm-top
+#      presenter path (menu-launch.sh
+#      --list-shell-taskbar) validates + reconstruction-
+#      checks it byte-exact; clicks route back, stale
+#      and duplicate refuse exact.
+#   3. Wine leg (when wine + mingw + xvfb present): the
+#      real Windows exe (main_win.c + shell_agent_win.c
+#      EnumWindows/token SID/session/profile) runs under
+#      Wine with RT_SHELL_AGENT=1 beside a real Wine
+#      notepad window, originates into its own svc86
+#      state, and the same presenter validation passes
+#      against it. RT_SHELL_SESSION=1 is the logical-
+#      session override (Wine reports no session id);
+#      labelled exact. Agent-off leg: no env, snapshot
+#      stays empty.
+#
+# Membrane exact: established=false everywhere, no PC,
+# no VM, no real guest run, driver not ready, RustyTree
+# not fully built. Guest run only on Mikal exact yes.
+# Scratch lives under $HOME: container /tmp is a 512M
+# tmpfs and a Wine prefix does not fit.
+set -uo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+TMP="$(mktemp -d "$HOME/.shell-agent-test.XXXXXX")"
+PASS=0; FAIL=0; SKIP=0
+PIDS=""
+cleanup() {
+    for p in $PIDS; do kill "$p" 2>/dev/null || true; done
+    if [ -d "$TMP/wineprefix" ]; then
+        env -u TMPDIR WINEPREFIX="$TMP/wineprefix" \
+            wineserver -k 2>/dev/null || true
+        sleep 1
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+leg() { # leg <name> <0=pass>
+    if [ "$2" = 0 ]; then PASS=$((PASS+1)); echo "PASS $1";
+    else FAIL=$((FAIL+1)); echo "FAIL $1"; fi
+}
+has() { grep -qF "$2" "$1"; }
+
+echo "== build probe + seat-session =="
+gcc -O2 -Wall -Wextra -std=c11 -o "$TMP/shell_agent_probe" \
+    "$HERE/shell_agent_probe.c" "$HERE/shell_agent.c" \
+    || { echo "FAIL probe build"; exit 1; }
+(cd "$ROOT/lx-services/vmci-seat" && \
+    cargo build --quiet --bin seat-session) \
+    || { echo "FAIL seat-session build"; exit 1; }
+SESSION="$ROOT/lx-services/vmci-seat/target/debug/seat-session"
+MENU="$ROOT/lx-services/dwm-top/menu-launch.sh"
+
+cat > "$TMP/fixture.txt" <<'EOF'
+identity|S-1-5-21-111-222-333-1001|1|C:\Users\mikal|1
+win|7001|4242|notepad.exe|agent notes - Notepad|1
+win|7002|4243|explorer.exe|Documents|0
+win|7003|4244|brave.exe|RustyTree - Brave|0
+EOF
+cat > "$TMP/expected-records.txt" <<'EOF'
+win|hwnd:7001|notepad|agent notes - Notepad|1|7001
+win|hwnd:7002|explorer|Documents|0|7002
+win|hwnd:7003|brave|RustyTree - Brave|0|7003
+tray-add|tray:start|Start
+tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1
+tray-add|tray:profile|C:\Users\mikal
+EOF
+"$TMP/shell_agent_probe" < "$TMP/fixture.txt" \
+    > "$TMP/records.txt" 2> "$TMP/probe.log"; rc=$?
+[ $rc = 0 ] && cmp -s "$TMP/records.txt" \
+    "$TMP/expected-records.txt" && \
+    has "$TMP/probe.log" "originated=6"
+leg "probe originates exact 6 records" $?
+
+sed 's/|1|C:/|0|C:/' "$TMP/fixture.txt" | \
+    "$TMP/shell_agent_probe" > "$TMP/rec0.txt" 2>/dev/null
+rc=$?
+[ $rc = 2 ] && [ ! -s "$TMP/rec0.txt" ]
+leg "probe session 0 refused whole, 0 records" $?
+
+sed 's/S-1-5-21/X-9-9/' "$TMP/fixture.txt" | \
+    "$TMP/shell_agent_probe" > "$TMP/rec1.txt" 2>/dev/null
+rc=$?
+[ $rc = 2 ] && [ ! -s "$TMP/rec1.txt" ]
+leg "probe bad sid refused whole, 0 records" $?
+
+echo "== agent records -> Rust stub seat -> presenter =="
+PORT=$((29000 + ($$ % 900)))
+ADDR="127.0.0.1:$PORT"
+"$SESSION" serve-stub "$ADDR" > "$TMP/stub.log" 2>&1 &
+PIDS="$PIDS $!"
+for i in $(seq 1 100); do
+    grep -q "stub listening" "$TMP/stub.log" && break
+    sleep 0.1
+done
+while IFS= read -r rec; do
+    out="$("$SESSION" shell "$ADDR" --record "$rec" 2>&1)"
+    rc=$?
+    [ $rc = 0 ] && printf '%s' "$out" | \
+        grep -q "accepted=1 established=0"
+    leg "seat accepts agent record ${rec%%|*}" $?
+done < "$TMP/records.txt"
+
+out="$("$SESSION" shell "$ADDR" --record snapshot 2>&1)"
+printf '%s' "$out" | grep -qF \
+  "svc86: taskbar groups=brave:[hwnd:7003] explorer:[hwnd:7002] notepad:[hwnd:7001] tray=[tray:identity,tray:profile,tray:start] wins=3"
+leg "snapshot taskbar reconstruction exact" $?
+
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
+printf '%s\n' "$out" > "$TMP/list.txt"
+[ $rc = 0 ] && \
+    has "$TMP/list.txt" "group|notepad|1|1|hwnd:7001|hwnd:7001" && \
+    has "$TMP/list.txt" "tray|tray:start|Start" && \
+    has "$TMP/list.txt" \
+      "tray|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1" && \
+    has "$TMP/list.txt" \
+      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=3 established=false spawned=0"
+leg "presenter validates agent snapshot exact" $?
+
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --shell-window-click hwnd:7001 2>&1)"
+rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "status=shell-window-clicked id='hwnd:7001' route=guest-focus rail_surface=7001"
+leg "presenter window click routes guest-focus" $?
+
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --shell-tray-click tray:start 2>&1)"
+rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "status=shell-tray-clicked id='tray:start' route=guest-tray"
+leg "presenter start marker click routes guest-tray" $?
+
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --shell-window-click hwnd:9999 2>&1)"
+rc=$?
+[ $rc = 2 ] && printf '%s' "$out" | grep -q \
+  "status=shell-click-refused reason=stale-window"
+leg "stale window click refused exact" $?
+
+out="$("$SESSION" shell "$ADDR" --record \
+  "win|hwnd:7001|notepad|dup|0|7001" 2>&1)"; rc=$?
+[ $rc = 2 ] && printf '%s' "$out" | grep -q \
+  "accepted=0 established=0 wins=3 tray=3 reason=duplicate-window"
+leg "duplicate agent record refused exact" $?
+
+echo "== guest exe cross-compile (mingw) =="
+# System mingw first; workspace mingw-root extract is
+# the fallback (container system layer can reset).
+MINGW=""; MINGW_FLAGS=""
+if command -v x86_64-w64-mingw32-gcc >/dev/null; then
+    MINGW=x86_64-w64-mingw32-gcc
+elif [ -x "$HOME/workspace/mingw-root/usr/bin/x86_64-w64-mingw32-gcc-posix" ]; then
+    MINGW="$HOME/workspace/mingw-root/usr/bin/x86_64-w64-mingw32-gcc-posix"
+    MINGW_FLAGS="--sysroot=$HOME/workspace/mingw-root"
+fi
+if [ -n "$MINGW" ]; then
+    # shellcheck disable=SC2086
+    "$MINGW" $MINGW_FLAGS -O2 -Wall -Wextra -std=c11 \
+        -o "$TMP/vmci-answerer.exe" \
+        "$HERE/main_win.c" "$HERE/reg_win.c" \
+        "$HERE/win_list.c" "$HERE/spawn_win.c" \
+        "$HERE/event_win.c" "$HERE/input_win.c" \
+        "$HERE/file_win.c" "$HERE/state_win.c" \
+        "$HERE/seat_core.c" "$HERE/clip_listener.c" \
+        "$HERE/clip_source.c" "$HERE/clip_source_win.c" \
+        "$HERE/shell_agent.c" "$HERE/shell_agent_win.c" \
+        -lws2_32 -ladvapi32 -luser32 -lole32 -luserenv \
+        2> "$TMP/mingw.log"
+    leg "guest exe cross-compiles with shell agent" $?
+else
+    SKIP=$((SKIP+1))
+    echo "SKIP cross-compile leg: no mingw found"
+fi
+
+echo "== Wine leg: real Win32 source in the guest exe =="
+if command -v wine >/dev/null && [ -n "$MINGW" ] && \
+   command -v xvfb-run >/dev/null; then
+
+    WPORT=$((30000 + ($$ % 900)))
+    WADDR="127.0.0.1:$WPORT"
+    # Real Wine notepad window first, same prefix/session,
+    # so EnumWindows in the answerer sees a real window.
+    env -u TMPDIR WINEARCH=win64 \
+        WINEPREFIX="$TMP/wineprefix" WINEDEBUG=-all \
+        timeout 120 xvfb-run -a wine notepad \
+        > "$TMP/notepad.log" 2>&1 &
+    PIDS="$PIDS $!"
+    sleep 8
+    env -u TMPDIR WINEARCH=win64 \
+        WINEPREFIX="$TMP/wineprefix" WINEDEBUG=-all \
+        RT_SHELL_AGENT=1 RT_SHELL_SESSION=1 \
+        timeout 90 xvfb-run -a wine \
+        "$TMP/vmci-answerer.exe" --tcp "$WPORT" \
+        > "$TMP/answerer.log" 2>&1 &
+    PIDS="$PIDS $!"
+    for i in $(seq 1 300); do
+        grep -q "listening TCP" "$TMP/answerer.log" \
+            2>/dev/null && break
+        sleep 0.1
+    done
+    grep -q "shell agent: real guest source running" \
+        "$TMP/answerer.log" && \
+        grep -Eq "shell agent poll start rc=0 originated=[2-9]" \
+            "$TMP/answerer.log"
+    leg "wine agent poll originates at start" $?
+    cat "$TMP/answerer.log"
+
+    out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+    printf '%s\n' "$out" > "$TMP/wine-snap.txt"
+    cat "$TMP/wine-snap.txt"
+    grep -Eq "tray tray:identity tip=sid=S-1-5-21-[0-9-]+ session=1" \
+        "$TMP/wine-snap.txt" && \
+        grep -Eq "tray tray:profile tip=C:\\\\users\\\\" \
+            "$TMP/wine-snap.txt"
+    leg "wine snapshot carries real sid/session/profile" $?
+
+    grep -Eq "win hwnd:[0-9]+ group=notepad title=.*[Nn]otepad focused=[01] surface=[0-9]+" \
+        "$TMP/wine-snap.txt"
+    leg "wine snapshot carries real notepad window" $?
+
+    out="$(SEAT_SESSION_BIN="$SESSION" \
+        RT_NK_SEAT_TCP="$WADDR" \
+        bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
+    [ $rc = 0 ] && printf '%s' "$out" | grep -q \
+      "status=shell-taskbar-listed" && \
+      printf '%s' "$out" | grep -q "established=false"
+    leg "presenter validates wine agent snapshot" $?
+
+    out="$("$SESSION" shell "$WADDR" --record \
+        "tray-click|tray:identity" 2>&1)"; rc=$?
+    [ $rc = 0 ] && printf '%s' "$out" | grep -q \
+      "accepted=1 established=0"
+    leg "wine identity marker click routes" $?
+
+    # Agent off: fresh answerer, no RT_SHELL_AGENT, the
+    # svc86 state must stay empty (nothing originates).
+    OPORT=$((31000 + ($$ % 900)))
+    env -u TMPDIR WINEARCH=win64 \
+        WINEPREFIX="$TMP/wineprefix" WINEDEBUG=-all \
+        timeout 60 xvfb-run -a wine \
+        "$TMP/vmci-answerer.exe" --tcp "$OPORT" \
+        > "$TMP/answerer-off.log" 2>&1 &
+    PIDS="$PIDS $!"
+    for i in $(seq 1 300); do
+        grep -q "listening TCP" "$TMP/answerer-off.log" \
+            2>/dev/null && break
+        sleep 0.1
+    done
+    out="$("$SESSION" shell "127.0.0.1:$OPORT" \
+        --record snapshot 2>&1)"
+    grep -q "shell agent: RT_SHELL_AGENT unset, stopped" \
+        "$TMP/answerer-off.log" && \
+        printf '%s' "$out" | grep -q \
+          "accepted=1 established=0 wins=0 tray=0"
+    leg "agent off originates nothing" $?
+else
+    SKIP=$((SKIP+1))
+    echo "SKIP wine leg: wine/mingw/xvfb not all present"
+fi
+
+echo "shell-agent PASS=$PASS FAIL=$FAIL SKIP=$SKIP established=false"
+[ "$FAIL" = 0 ]

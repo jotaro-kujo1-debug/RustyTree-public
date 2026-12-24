@@ -1,0 +1,160 @@
+/* shell_agent_win.c — real Win32 source for the guest
+ * shell agent. Glues the win_list.c EnumWindows pattern
+ * (visible + titled top-level windows, one truth per
+ * window) to the shell_agent core diff; adds focus,
+ * group (process image basename), identity (token SID,
+ * session, profile directory) and the Shell_TrayWnd
+ * Start marker. No donor code. Established=false
+ * always; nothing here has run in a real guest. */
+#include "shell_agent_win.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <userenv.h>
+#include <sddl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void shell_agent_win_init(struct shell_agent_win *w,
+                          uint32_t session_override)
+{
+    w->session_override = session_override;
+}
+
+static int read_identity(struct shell_agent_win *w,
+                         struct shell_agent_identity *ident)
+{
+    HANDLE token = NULL;
+    DWORD need = 0, plen;
+    void *buf = NULL;
+    LPSTR sid_text = NULL;
+    int ok = 0;
+
+    memset(ident, 0, sizeof(*ident));
+    if (w->session_override) {
+        ident->session = w->session_override;
+    } else {
+        DWORD session = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(),
+                                  &session))
+            return -1;
+        ident->session = session; /* 0 refuses in core */
+    }
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY,
+                          &token))
+        return -1;
+    GetTokenInformation(token, TokenUser, NULL, 0, &need);
+    if (need == 0)
+        goto out;
+    buf = malloc(need);
+    if (!buf)
+        goto out;
+    if (!GetTokenInformation(token, TokenUser, buf, need,
+                             &need))
+        goto out;
+    if (!ConvertSidToStringSidA(
+            ((TOKEN_USER *)buf)->User.Sid, &sid_text))
+        goto out;
+    if (strlen(sid_text) >= sizeof(ident->sid))
+        goto out;
+    strcpy(ident->sid, sid_text);
+    plen = sizeof(ident->profile);
+    if (!GetUserProfileDirectoryA(token, ident->profile,
+                                  &plen))
+        goto out;
+    ident->start_present =
+        FindWindowA("Shell_TrayWnd", NULL) != NULL;
+    ok = 1;
+out:
+    if (sid_text)
+        LocalFree(sid_text);
+    free(buf);
+    CloseHandle(token);
+    return ok ? 0 : -1;
+}
+
+struct enum_ctx {
+    struct shell_agent_window *wins;
+    uint32_t cap;
+    uint32_t count; /* may exceed cap: overflow signal */
+    HWND foreground;
+};
+
+static void group_of(DWORD pid, char *group, size_t cap)
+{
+    HANDLE proc;
+    char path[512];
+    DWORD n = sizeof(path);
+    const char *base;
+    group[0] = '\0'; /* core labels empty "unknown" */
+    if (!pid)
+        return;
+    proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                       FALSE, pid);
+    if (!proc)
+        return;
+    if (QueryFullProcessImageNameA(proc, 0, path, &n)) {
+        base = strrchr(path, '\\');
+        base = base ? base + 1 : path;
+        snprintf(group, cap, "%s", base);
+    }
+    CloseHandle(proc);
+}
+
+static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
+{
+    struct enum_ctx *c = (struct enum_ctx *)lparam;
+    char title[256];
+    LONG exstyle;
+    HWND owner;
+    struct shell_agent_window *win;
+    DWORD pid = 0;
+
+    if (!IsWindowVisible(hwnd))
+        return TRUE;
+    if (GetWindowTextA(hwnd, title, sizeof(title)) <= 0)
+        return TRUE;
+    /* Taskbar truth, ManagedShell-shaped: tool windows
+     * and owned popups are not taskbar buttons unless
+     * they ask to be (WS_EX_APPWINDOW). */
+    exstyle = GetWindowLongA(hwnd, GWL_EXSTYLE);
+    owner = GetWindow(hwnd, GW_OWNER);
+    if ((exstyle & WS_EX_TOOLWINDOW) &&
+        !(exstyle & WS_EX_APPWINDOW))
+        return TRUE;
+    if (owner && !(exstyle & WS_EX_APPWINDOW))
+        return TRUE;
+    c->count++;
+    if (c->count > c->cap)
+        return TRUE; /* keep counting, core refuses whole */
+    win = &c->wins[c->count - 1];
+    memset(win, 0, sizeof(*win));
+    win->hwnd = (uint64_t)(uintptr_t)hwnd;
+    GetWindowThreadProcessId(hwnd, &pid);
+    win->pid = pid;
+    group_of(pid, win->group, sizeof(win->group));
+    snprintf(win->title, sizeof(win->title), "%s", title);
+    win->focused = hwnd == c->foreground;
+    return TRUE;
+}
+
+int shell_agent_win_read(void *ctx,
+                         struct shell_agent_identity *identity,
+                         struct shell_agent_window *wins,
+                         uint32_t cap, uint32_t *nwins)
+{
+    struct shell_agent_win *w = ctx;
+    struct enum_ctx c;
+    *nwins = 0;
+    if (read_identity(w, identity) != 0)
+        return -1;
+    c.wins = wins;
+    c.cap = cap;
+    c.count = 0;
+    c.foreground = GetForegroundWindow();
+    if (!EnumWindows(enum_cb, (LPARAM)&c))
+        return -1;
+    *nwins = c.count;
+    return 0;
+}

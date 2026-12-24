@@ -2631,8 +2631,8 @@ static int shell_render(char *buf, size_t cap, size_t *len,
         text_append_u64(buf, cap, len, shell_gen) &&
         text_append_str(buf, cap, len,
             "\nshell established=false (membrane records only; "
-            "no real ManagedShell agent or guest window touched, "
-            "no guest agent, no PC/VM)\n");
+            "guest shell agent may originate records, "
+            "no established guest session, no PC/VM)\n");
     return ok;
 }
 
@@ -3030,6 +3030,34 @@ static int32_t handle_shell(const uint8_t *payload,
     memcpy(out + SEAT_SHELL_HDR_SIZE, buf, blen);
     *out_len = SEAT_SHELL_HDR_SIZE + blen;
     return STATUS_OK;
+}
+
+/* In-process svc86 origination for the guest shell agent
+ * (shell_agent.c): one record verbatim, same handle_shell
+ * state the host snapshot/click verbs read back over the
+ * wire, so agent truth and host truth are one state, not
+ * two copies. Returns 1 accepted, 0 refused by svc86
+ * state, -1 malformed (never reaches state). The render
+ * is discarded here; established stays 0 in the header
+ * handle_shell writes, membrane exact. */
+int seat_shell_apply(const char *record)
+{
+    static uint8_t payload[SEAT_SHELL_MAX];
+    static uint8_t out[SEAT_MAX_FRAME];
+    size_t rlen, out_len = 0;
+    int32_t st;
+    if (!record)
+        return -1;
+    rlen = strlen(record);
+    if (rlen == 0 || rlen + 4 > SEAT_SHELL_MAX)
+        return -1;
+    put_u32le(payload, SEAT_SHELL_VERSION);
+    memcpy(payload + 4, record, rlen);
+    st = handle_shell(payload, rlen + 4, out, sizeof(out),
+                      &out_len);
+    if (st != STATUS_OK || out_len < SEAT_SHELL_HDR_SIZE)
+        return -1;
+    return get_u32le(out + 4) == 1 ? 1 : 0;
 }
 
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
