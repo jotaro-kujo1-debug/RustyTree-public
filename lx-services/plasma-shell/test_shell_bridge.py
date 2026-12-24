@@ -50,5 +50,8 @@ ck('launch auto asleep instant host', 'auto-host-guest-asleep' in b.sink(tca,'la
 ck('launch guest-only asleep refused', b.sink(tca,'launch steam')[0].startswith('refused guest-asleep'))
 ck('launch session mismatch refused', b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused session-mismatch'))
 ck('launch session bound intent', '|1|auto-preferred established=false' in b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0])
+ck('profile-sync svc90 watch', b.sink(tc,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0]=='svc90 watch|steam|profile:mikal|save:steam|1 established=false')
+ck('profile-sync session mismatch refused', b.sink(tc,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused session-mismatch'))
+ck('profile-sync stale refused', b.sink(tc,'profile-sync nope')[0].startswith('refused stale-app'))
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

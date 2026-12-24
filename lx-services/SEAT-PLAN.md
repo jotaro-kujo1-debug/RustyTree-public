@@ -170,6 +170,19 @@ svc89 transport, no real launcher/guest executor, no launch
 executed. Next: overlay watcher/profile swap-back, session
 markers from svc86 state into sink.
 
+90 overlay watcher/profile swap-back: implemented membrane
+2026-12-23 (profile-overlay/): snapshot host profile dir +
+guest overlay dir (uev-bridge Roaming shape, svc88
+profile/save refs), diff vs agreed baseline manifest, one
+side changed swaps back, delete propagates only vs
+unchanged, both-changed/delete-vs-modify/hive conflicts
+refuse whole copy nothing (mtime never wins), atomic apply
++ baseline, session binding like svc89, sink profile-sync
+watch request. established=false, no svc90 transport, no
+real guest overlay/UE-V capture, one tick per call. Next:
+session markers from svc86 state into sink, watcher tick
+driven by seat/UE-V capture events.
+
 ## avgpu DX12 split
 
 Guest thinks Linux owns GTX 1060. Guest stub driver presents

@@ -20,6 +20,9 @@ import catalog
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'launch-split'))
 import launch_split
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                '..', 'profile-overlay'))
+import profile_overlay
 
 def build_state(guest_records, kwin_windows, guest_awake, catalog_records=()):
     """Merged state text. Fail closed whole: duplicate/stale/bad
@@ -94,6 +97,19 @@ def sink(state_text, click_record, session=None):
             return [d['refused']]
         return [launch_split.intent_line(d),
                 'argv ' + json.dumps(launch_split.argv_for(d))]
+    if rec.startswith('profile-sync '):
+        # svc90 overlay watcher: watch request only, validated
+        # against catalog + session; the watcher over real profile
+        # dirs produces the counts-bearing sync intent. Nothing
+        # here copies a file.
+        parts = rec.split()
+        line = profile_overlay.watch_line(
+            state['apps'], parts[1] if len(parts) > 1 else '',
+            session=session)
+        if line.startswith('refused'):
+            return [line]
+        return [line, 'argv ' + json.dumps(
+            ['rt-profile-overlay', '--watch', line])]
     return [f'refused unknown-click {rec}']
 
 if __name__ == '__main__':
