@@ -2633,7 +2633,20 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 0 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       if [ "$MODE" = shell-window-click ]; then
         SURF=$(printf '%s\n' "$OUT" | RT_SHELL_ID="$SHELL_ID" LC_ALL=C awk '
-          BEGIN { pre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-focus" }
+          BEGIN { pre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-focus"
+                  tpre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-minimize-toggle" }
+          substr($0, 1, length(tpre)) == tpre {
+            # Task-button toggle: focused top click
+            # queued minimize kind 5, minimize-pending.
+            rest = substr($0, length(tpre) + 1)
+            if (substr(rest, 1, 7) != " group=") next
+            if (match($0, / rail_surface=[0-9]+ minimize-pending=[0-9]+$/)) {
+              s = substr($0, RSTART + 14)
+              sub(/ minimize-pending=/, " ", s)
+              print "guest-minimize-toggle", "-", s, "-"
+            }
+            next
+          }
           substr($0, 1, length(pre)) == pre {
             route = "guest-focus"; modal = "-"
             rest = substr($0, length(pre) + 1)
@@ -2661,7 +2674,11 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
           }' | head -1)
         [ -n "$SURF" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
         set -- $SURF
-        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=$1 modal=$2 rail_surface=$3 focus_pending=$4 restore=$5 established=false spawned=0"
+        if [ "$1" = guest-minimize-toggle ]; then
+          echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=$1 modal=$2 rail_surface=$3 minimize_pending=$4 restore=$5 established=false spawned=0"
+        else
+          echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=$1 modal=$2 rail_surface=$3 focus_pending=$4 restore=$5 established=false spawned=0"
+        fi
       else
         PEND=$(printf '%s\n' "$OUT" | grep -xE "svc86: tray-click $SHELL_ID route=guest-tray pending=[0-9]+" | sed 's/.*pending=//' | head -1)
         [ -n "$PEND" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }

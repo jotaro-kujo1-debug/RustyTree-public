@@ -32,6 +32,18 @@ check('merged_both_sides', len(merged) == 4)
 check('click_linux_kwin_raise',
       click_route('linux:bbb', merged) ==
       'click linux:bbb route=kwin-raise')
+check('click_focused_linux_toggles_minimize',
+      click_route('linux:-aaa-1-', merged) ==
+      'task minimize linux:-aaa-1- route=kwin-minimize toggle=1')
+check('click_focused_guest_toggles_minimize',
+      click_route('hwnd:1001', merge_records(
+          ['win|hwnd:1001|notepad|Untitled|1|7'], [])) ==
+      'task minimize hwnd:1001 route=guest-minimize toggle=1')
+check('click_minimized_focused_restores',
+      click_route('hwnd:1001', merge_records(
+          ['win|hwnd:1001|notepad|Untitled|1|7|-|top|0|-|0|1'],
+          [])) ==
+      'click hwnd:1001 route=guest-focus restore=[hwnd:1001]')
 check('click_guest_focus',
       click_route('hwnd:1001', merged) ==
       'click hwnd:1001 route=guest-focus')

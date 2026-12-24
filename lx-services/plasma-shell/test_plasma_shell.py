@@ -27,8 +27,27 @@ check('buttons-pressed-focused', b[1]['pressed'] and not b[0]['pressed'])
 check('buttons-sides', b[0]['side'] == 'linux' and b[1]['side'] == 'guest')
 check('click-linux-kwin-raise',
       click_route(s, 'linux:abc') == 'click linux:abc route=kwin-raise')
-check('click-guest-focus',
-      click_route(s, 'hwnd:1234') == 'click hwnd:1234 route=guest-focus')
+check('click-focused-guest-toggles-minimize',
+      click_route(s, 'hwnd:1234') ==
+      'task minimize hwnd:1234 route=guest-minimize toggle=1')
+# Task-button toggle (2026-12-24): unfocused focuses,
+# focused linux toggles kwin-minimize, minimized focused
+# truth restores (not pressed), modal child takes click.
+stog = parse_state('win|linux:a|dolphin|Home|1|none\n'
+                   'win|hwnd:200|notepad|notes|0|200\n'
+                   'established=false\n')
+check('toggle-linux-focused',
+      click_route(stog, 'linux:a') ==
+      'task minimize linux:a route=kwin-minimize toggle=1'
+      and click_route(stog, 'hwnd:200') ==
+      'click hwnd:200 route=guest-focus')
+smin = parse_state(
+    'win|hwnd:300|notepad|notes|1|300|-|top|0|-|0|1\n'
+    'established=false\n')
+check('toggle-minimized-restores',
+      click_route(smin, 'hwnd:300') ==
+      'click hwnd:300 route=guest-focus restore=[hwnd:300]'
+      and not task_buttons(smin)[0]['pressed'])
 check('click-stale-refused',
       click_route(s, 'hwnd:9999') == 'refused stale-window hwnd:9999')
 check('start-awake', start_route(s) ==
@@ -80,6 +99,7 @@ for pid in ('org.rustytree.start', 'org.rustytree.tasks',
               and 'fullRepresentation' in qml)
     check(f'{pid}-js-routing-parity',
           'route=kwin-raise' in js and 'route=guest-focus' in js
+          and 'toggle=1' in js
           and 'tray-click|tray:start' in js
           and 'power-on-available' in js)
 
@@ -88,6 +108,8 @@ for pid in ('org.rustytree.start', 'org.rustytree.tasks',
 weston = open(os.path.join(base, '..', 'weston-nest',
                            'weston_nest.py')).read()
 for frag in ('route=kwin-raise', 'route=guest-focus',
+             'route=guest-minimize toggle=1',
+             'route=kwin-minimize toggle=1',
              'tray-click|tray:start', 'power-on-available',
              'refused stale-window'):
     check(f'weston-parity-{frag}', frag in weston)

@@ -4007,10 +4007,11 @@ int main(void)
                     "shell refusal: empty-group\n",
                     "shell 86 empty group refused");
         SHELL_CHECK("click|hwnd:1001", 1, 3, 2,
-                    "click hwnd:1001 route=guest-focus "
+                    "click hwnd:1001 "
+                    "route=guest-minimize-toggle "
                     "group=notepad rail_surface=7 "
-                    "focus-pending=1\n",
-                    "shell 86 click queues focus intent");
+                    "minimize-pending=1\n",
+                    "shell 86 focused click toggles minimize");
         SHELL_CHECK("tray-click|tray:volume", 1, 3, 2,
                     "tray-click tray:volume route=guest-tray "
                     "pending=2\n",
@@ -4039,7 +4040,7 @@ int main(void)
                     "title=notes.txt - Notepad focused=0 surface=8\n"
                     "tray tray:volume tip=Volume 40%\n"
                     "focus-pending count=2 "
-                    "ids=[focus:hwnd:1001,tray:tray:volume]\n"
+                    "ids=[minimize:hwnd:1001,tray:tray:volume]\n"
                     "shell binding state=unarmed "
                     "established=false\n"
                     "shell wins=2 tray=1 refused=12 gen=22\n",
@@ -4171,10 +4172,10 @@ int main(void)
                         "shell agent snapshot after diff exact");
             SHELL_CHECK("click|hwnd:7002", 1, 4, 3,
                         "click hwnd:7002 "
-                        "route=guest-focus "
+                        "route=guest-minimize-toggle "
                         "group=explorer rail_surface=7002 "
-                        "focus-pending=3\n",
-                        "shell agent window click queues");
+                        "minimize-pending=3\n",
+                        "shell focused click toggles minimize");
             SHELL_CHECK("tray-click|tray:start", 0, 4, 3,
                         "shell refusal: stale-tray "
                         "tray:start\n",
@@ -4325,7 +4326,8 @@ int main(void)
              * the unfocused window crosses back, guest
              * apply flips source focus, next poll
              * originates real new focus into svc86.
-             * Pending here: focus:1001, focus:7002. */
+             * Pending: minimize:1001, tray:volume,
+             * minimize:7002 (focused toggle kind 5). */
             {
                 struct fake_shell_apply fa;
                 char intent_id[65];
@@ -4334,9 +4336,9 @@ int main(void)
                 fa.fs = &fs;
                 kind = seat_shell_drain_intent(intent_id,
                                                sizeof(intent_id));
-                CHECK(kind == 1 &&
+                CHECK(kind == 5 &&
                       strcmp(intent_id, "hwnd:1001") == 0,
-                      "shell drain focus intent FIFO first");
+                      "shell drain toggle minimize FIFO first");
                 CHECK(seat_shell_drain_intent(intent_id, 2) == -1 &&
                       seat_shell_drain_intent(NULL, 0) == -1,
                       "shell drain bad args queue untouched");
@@ -4353,11 +4355,11 @@ int main(void)
                       "shell legacy tray no owner fails closed");
                 kind = seat_shell_drain_intent(intent_id,
                                                sizeof(intent_id));
-                CHECK(kind == 1 &&
+                CHECK(kind == 5 &&
                       strcmp(intent_id, "hwnd:7002") == 0 &&
                       seat_shell_drain_intent(intent_id,
                           sizeof(intent_id)) == 0,
-                      "shell drain empties exact");
+                      "shell drain toggle minimize kind 5 exact");
                 CHECK(shell_agent_apply_intent(1, "hwnd:0",
                           fake_shell_apply_fn, &fa) == -1 &&
                       shell_agent_apply_intent(2, "tray:volume",

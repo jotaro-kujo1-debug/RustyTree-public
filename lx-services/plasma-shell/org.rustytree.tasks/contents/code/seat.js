@@ -106,12 +106,24 @@ function dismissRoute(state, recordId) {
         + " route=guest-dismiss grab=1";
 }
 function clickRoute(state, recordId) {
+    // Task-button toggle (plasma_shell.py mirror):
+    // focused top, not minimized, no modal child ->
+    // task minimize toggle=1 (guest kind 5 / kwin
+    // minimize); minimized restores, modal takes click.
     for (var i = 0; i < state.windows.length; i++) {
         if (state.windows[i].id === recordId) {
+            var w = state.windows[i];
             if (recordId.indexOf("linux:") === 0)
-                return "click " + recordId + " route=kwin-raise";
+                return w.focused && w.kind === "top"
+                    ? "task minimize " + recordId
+                        + " route=kwin-minimize toggle=1"
+                    : "click " + recordId + " route=kwin-raise";
             var target = modalTarget(state, recordId);
             if (target === null) return "refused modal-cycle";
+            if (target === recordId && w.focused
+                    && w.kind === "top" && !w.minimized)
+                return "task minimize " + recordId
+                    + " route=guest-minimize toggle=1";
             var restore = restoreChain(state, target);
             var suffix = restore.length
                 ? " restore=[" + restore.join(",") + "]" : "";

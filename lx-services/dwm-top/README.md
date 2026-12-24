@@ -61,3 +61,13 @@ seat is not a guest, no PC/VM/guest proof, not
 driver-ready, not fully built. Next seam: in-process
 Wayland/KWin repaint + real pointer capture under same
 binding; guest agent originates frames live (exact yes).
+
+Task-button toggle (2026-12-24): menu-launch
+--shell-window-click parses seat route=guest-minimize-
+toggle minimize-pending=N and reports minimize_pending
+exact (focused group click minimizes via kind 5 instead
+of redundant focus; stale tray-pending expectations in
+the shell legs corrected to joined kind-7 arithmetic).
+test-menu-launch.sh legs PASS=685 FAIL=0. Membrane, established=false,
+scripted click only, stub seat is not a guest, no
+PC/VM/guest proof, not driver-ready, not fully built.

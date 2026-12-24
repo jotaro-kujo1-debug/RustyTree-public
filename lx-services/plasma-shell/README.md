@@ -659,3 +659,18 @@ bun matches Python exact. Membrane, established=false,
 QML unrendered, icon pixels still later seam (identity
 ref only), no PC/VM/guest run, not driver-ready, not
 fully built.
+
+Task-button toggle (2026-12-24): clicking the already
+focused top window's Olive task button minimizes it
+(classic Windows taskbar), clicking minimized restores.
+click_route/clickRoute emit 'task minimize <id>
+route=guest-minimize|kwin-minimize toggle=1'; sink
+recomputes from seat state (plain click claim included)
+and routes svc86 task-minimize (guest kind 5) or the
+KWin minimize script, never focus/raise. Modal child
+takes the click, owned/popup direct click focuses,
+pressed clears only from guest min/focused truth.
+Proof container: plasma PASS=134 FAIL=0, shell_bridge
+PASS=258 FAIL=0. Membrane, established=false, QML
+unrendered, no PC/VM/guest run, not driver-ready, not
+fully built.

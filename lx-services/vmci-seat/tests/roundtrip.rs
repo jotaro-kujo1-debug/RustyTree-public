@@ -1560,10 +1560,13 @@ fn svc86_shell_records_snapshot_click_refusals() {
             "{rec}: {}", r.text);
         assert_eq!((r.wins, r.tray), (3, 2), "{rec} changed state");
     }
+    // hwnd:1001 is the focused top window: task-button
+    // toggle queues minimize, not redundant focus.
     let r = call(&mut st, "click|hwnd:1001");
     assert!(r.accepted);
     assert!(r.text.contains(
-        "click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=1"));
+        "click hwnd:1001 route=guest-minimize-toggle group=notepad rail_surface=7 minimize-pending=1"),
+        "{}", r.text);
     let r = call(&mut st, "tray-click|tray:volume");
     assert!(r.accepted);
     assert!(r.text.contains(
@@ -1583,10 +1586,10 @@ fn svc86_shell_records_snapshot_click_refusals() {
     assert!(r.text.contains(
         "win hwnd:1001 group=notepad title=Untitled - Notepad focused=1 surface=7"));
     assert!(r.text.contains("tray tray:volume tip=Volume 40%"));
-    // Pending focus intent exact; guest focus truth
+    // Pending minimize intent exact; guest focus truth
     // unflipped by the queued host click.
     assert!(r.text.contains(
-        "focus-pending count=2 ids=[focus:hwnd:1001,tray:tray:volume]"), "{}", r.text);
+        "focus-pending count=2 ids=[minimize:hwnd:1001,tray:tray:volume]"), "{}", r.text);
     // 6 records + 13 refusals + 2 clicks + 2 removes +
     // 2 stale removes = gen 25, refused 15; snapshots free.
     assert!(r.text.contains("shell wins=2 tray=1 refused=15 gen=25"),
@@ -1721,6 +1724,60 @@ fn svc86_shell_tray_icon_ref() {
         "tray-updated tray:vol tip=Volume 40%\n"), "{}", r.text);
     let r = call(&mut st, "snapshot");
     assert!(!r.text.contains("icon=win-explorer"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_shell_task_button_toggle_minimize() {
+    // Classic taskbar toggle end to end at the seat:
+    // focused top click queues minimize (kind 5 drain
+    // shape), repeat dedups, focused/min truth stays
+    // guest-originated until minimize| truth lands,
+    // then click restores (focus + restore chain);
+    // modal child takes owner click, no toggle.
+    // established=false, membrane only.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:7001|notepad|agent notes - Notepad|1|7001",
+        "win|hwnd:7002|explorer|Documents|0|7002",
+    ] { assert!(call(&mut st, rec).accepted, "{rec}"); }
+    let r = call(&mut st, "click|hwnd:7001");
+    assert!(r.accepted && r.text.contains(
+        "click hwnd:7001 route=guest-minimize-toggle \
+         group=notepad rail_surface=7001 \
+         minimize-pending=1"), "{}", r.text);
+    let r = call(&mut st, "click|hwnd:7001");
+    assert!(r.accepted && r.text.contains(
+        "minimize-pending=1"), "toggle dedup: {}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "focus-pending count=1 ids=[minimize:hwnd:7001]")
+        && r.text.contains("win hwnd:7001 group=notepad \
+            title=agent notes - Notepad focused=1"),
+        "truth unflipped: {}", r.text);
+    // Guest applies kind 5, re-originates min truth;
+    // next click is restore/raise, never toggle.
+    assert!(call(&mut st, "minimize|hwnd:7001").accepted);
+    let r = call(&mut st, "click|hwnd:7001");
+    assert!(r.accepted && r.text.contains(
+        "click hwnd:7001 route=guest-focus group=notepad \
+         rail_surface=7001 focus-pending=3 \
+         restore=[hwnd:7001]"), "{}", r.text);
+    // Modal child focused: owner click focuses modal.
+    for rec in [
+        "restore|hwnd:7001",
+        "win|hwnd:7003|notepad|Save As|1|7003|hwnd:7001|owned|1|-|0|0",
+    ] { assert!(call(&mut st, rec).accepted, "{rec}"); }
+    let r = call(&mut st, "click|hwnd:7001");
+    assert!(r.accepted && r.text.contains(
+        "route=guest-focus-modal modal=hwnd:7003"),
+        "no toggle under modal: {}", r.text);
     assert!(!r.established);
 }
 

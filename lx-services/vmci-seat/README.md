@@ -647,3 +647,16 @@ mingw guest exe compiles, dwm-top presenter list against
 stub seat excludes hidden + click routes. Membrane,
 established=false, QML unrendered, no real guest run,
 not driver-ready, not fully built.
+
+Task-button toggle (2026-12-24): svc86 click|id on the
+already-focused top window (guest focused truth, not
+minimized, no modal child) queues the existing minimize
+intent (guest kind 5) with detail route=guest-minimize-
+toggle minimize-pending=N, deduped, queue-full refuses
+whole; focused/min truth never flips seat-side, guest
+applies and re-originates. Minimized click restores via
+restore chain + focus. Guest C seat_core mirrors exact.
+Proof container: vmci-seat 43+12+3 PASS, shell-merge
+PASS=29, guest C harness 446 PASS, cross_e2e PASS.
+Membrane, established=false, no real guest run, not
+driver-ready, not fully built.

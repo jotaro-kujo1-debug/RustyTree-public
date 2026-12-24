@@ -107,8 +107,8 @@ ck("records", recs[-1] == "established=false"
    and any(r == "piece|icons|icons|none|kde|0" for r in recs))
 st = ("guest|awake\nwin|linux:1|dolphin|Home|1|none\n"
       "win|hwnd:9|notepad|Untitled|0|none\nestablished=false\n")
-ck("glue-linux-click", es.shell_click(st, "linux:1")
-   == "click linux:1 route=kwin-raise")
+ck("glue-linux-focused-toggle", es.shell_click(st, "linux:1")
+   == "task minimize linux:1 route=kwin-minimize toggle=1")
 ck("glue-guest-click", es.shell_click(st, "hwnd:9")
    == "click hwnd:9 route=guest-focus")
 ck("glue-stale", es.shell_click(st, "linux:zzz").startswith(

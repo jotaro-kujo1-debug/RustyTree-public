@@ -261,12 +261,31 @@ def menu_click_route(state,app_id,side=None):
 def click_route(state,record_id):
     """Mirror weston_nest.click_route exactly. Modal owner
     cannot take focus: route redirects to the modal
-    (2026-12-24), cycle refuses whole."""
-    known={w['id'] for w in state['windows']}
-    if record_id not in known: return f"refused stale-window {record_id}"
-    if record_id.startswith('linux:'): return f"click {record_id} route=kwin-raise"
+    (2026-12-24), cycle refuses whole. Task-button toggle
+    (2026-12-24 classic Windows taskbar): clicking the
+    already-focused top window's button minimizes it --
+    guest rides the existing task-minimize intent (seat
+    kind 5, guest re-originates min truth, pressed clears
+    from that truth, never faked here), linux rides the
+    KWin minimize script. Minimized focused truth is not
+    pressed, so it restores/raises as before; a modal
+    child still takes the click (no toggle under modal);
+    owned/popup have no button, direct click focuses."""
+    by={w['id']:w for w in state['windows']}
+    w=by.get(record_id)
+    if not w: return f"refused stale-window {record_id}"
+    if record_id.startswith('linux:'):
+        if w['focused'] and w.get('kind','top')=='top':
+            return (f"task minimize {record_id} "
+                    f"route=kwin-minimize toggle=1")
+        return f"click {record_id} route=kwin-raise"
     target=modal_target(state,record_id)
     if target is None: return "refused modal-cycle"
+    if (target==record_id and w['focused']
+            and w.get('kind','top')=='top'
+            and not w.get('minimized')):
+        return (f"task minimize {record_id} "
+                f"route=guest-minimize toggle=1")
     restore=restore_chain(state,target)
     suffix=f" restore=[{','.join(restore)}]" if restore else ""
     if target!=record_id:

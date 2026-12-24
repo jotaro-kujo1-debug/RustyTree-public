@@ -158,8 +158,19 @@ function menuClickRoute(state, appId, side) {
     return "launch " + e.id + " side=" + side;
 }
 function clickRoute(state, recordId) {
+    // Task-button toggle basic mirror (focused top, not
+    // minimized -> task minimize toggle=1); modal truth
+    // is not parsed in this widget, sink recomputes the
+    // exact route from seat state, claim never trusted.
     for (var i = 0; i < state.windows.length; i++) {
-        if (state.windows[i].id === recordId) {
+        var w = state.windows[i];
+        if (w.id === recordId) {
+            if (w.focused && w.kind === "top"
+                    && !w.minimized)
+                return "task minimize " + recordId
+                    + (recordId.indexOf("linux:") === 0
+                        ? " route=kwin-minimize toggle=1"
+                        : " route=guest-minimize toggle=1");
             return recordId.indexOf("linux:") === 0
                 ? "click " + recordId + " route=kwin-raise"
                 : "click " + recordId + " route=guest-focus";

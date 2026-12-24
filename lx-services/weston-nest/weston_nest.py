@@ -64,12 +64,23 @@ def click_route(record_id, merged_records):
     cannot take focus (2026-12-24): 10-field modal=1 owned child
     redirects route=guest-focus-modal, cycle refused whole.
     Minimized chain (12-field min=1) appends restore=[...]
-    (2026-12-24 grab/dismiss + minimize coupling)."""
-    known = {r.split('|')[1] for r in merged_records
-             if r.startswith('win|')}
-    if record_id not in known:
+    (2026-12-24 grab/dismiss + minimize coupling).
+    Task-button toggle (2026-12-24): clicking the
+    already-focused top window minimizes it (guest
+    task-minimize kind 5 / linux KWin minimize), same
+    record plasma_shell.click_route emits; minimized
+    restores, modal child takes the click, no toggle."""
+    by0 = {}
+    for r in merged_records:
+        p = r.split('|')
+        if p[0] == 'win' and len(p) in (6, 8, 10, 12, 13):
+            by0[p[1]] = p
+    if record_id not in by0:
         return f"refused stale-window {record_id}"
     if record_id.startswith('linux:'):
+        if by0[record_id][4] == '1':
+            return (f"task minimize {record_id} "
+                    f"route=kwin-minimize toggle=1")
         return f"click {record_id} route=kwin-raise"
     modal_child = {}
     for r in merged_records:
@@ -83,24 +94,26 @@ def click_route(record_id, merged_records):
         if cur in seen:
             return "refused modal-cycle"
         seen.add(cur)
-    by = {}
-    for r in merged_records:
-        p = r.split('|')
-        if p[0] == 'win' and len(p) in (6, 8, 10, 12):
-            by[p[1]] = p
+    by = by0
     restore, seen2, walk = [], set(), cur
     while walk not in seen2:
         seen2.add(walk)
         p = by.get(walk)
         if not p:
             break
-        if len(p) == 12 and p[11] == '1':
+        if len(p) >= 12 and p[11] == '1':
             restore.append(walk)
         if len(p) < 8 or p[7] == 'top':
             break
         walk = p[6]
     suffix = (f" restore=[{','.join(reversed(restore))}]"
               if restore else "")
+    p0 = by0[record_id]
+    if (cur == record_id and p0[4] == '1'
+            and (len(p0) < 8 or p0[7] == 'top')
+            and not (len(p0) >= 12 and p0[11] == '1')):
+        return (f"task minimize {record_id} "
+                f"route=guest-minimize toggle=1")
     if cur != record_id:
         return (f"click {record_id} route=guest-focus-modal "
                 f"modal={cur}{suffix}")

@@ -1007,7 +1007,9 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// icon), or
 /// the seat verbs snapshot (read merged guest truth back),
 /// click|id and tray-click|id (click-route: guest-focus /
-/// guest-tray, stale refused exact). Focus/taskbar sync
+/// guest-minimize-toggle on the focused top window
+/// (2026-12-24 task-button toggle, queues minimize
+/// kind 5) / guest-tray, stale refused exact). Focus/taskbar sync
 /// both sides (2026-12-23): relevance plain -- the seat
 /// ring owns shared shell truth both sides paint into, so
 /// a host taskbar click must cross back through the seat
@@ -1847,6 +1849,42 @@ impl ShellState {
                     let w = &self.wins[focus_id];
                     (w.group.clone(), w.surface)
                 };
+                // Task-button toggle (2026-12-24 classic
+                // taskbar): click on the already-focused
+                // top window (guest focused truth, not
+                // minimized, no modal child taking the
+                // click) queues the existing minimize
+                // intent (guest kind 5) instead of a
+                // redundant focus intent. Focused/min
+                // truth stays guest-originated: nothing
+                // flips here, guest applies minimize and
+                // re-originates min=1 / focused truth,
+                // pressed clears from that. Minimized
+                // focused truth restores via chain below.
+                if target.is_none() {
+                    let w = &self.wins[*id];
+                    if w.focused && w.kind == "top"
+                        && !w.minimized
+                    {
+                        return match self
+                            .queue_intent("minimize", id)
+                        {
+                            Ok(n) => {
+                                let detail = format!(
+                                    "click {id} \
+                                     route=guest-minimize-toggle \
+                                     group={group} \
+                                     rail_surface={surface} \
+                                     minimize-pending={n}");
+                                (true, self.render(
+                                    "shell verb=click",
+                                    &detail))
+                            }
+                            Err(()) => self.refuse(
+                                "intent-queue-full".into()),
+                        };
+                    }
+                }
                 // Minimized coupling: restore intents for
                 // the minimized chain (target up through
                 // owners, topmost first) before focus;

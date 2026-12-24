@@ -85,3 +85,12 @@ established=false always, no PC/VM/guest run, not
 driver-ready, not fully built. Next seam: caller wires
 armed record from seat svc82 state + KWin raise/Start
 focus on his PC only with Mikal exact yes.
+
+Task-button toggle (2026-12-24): click_route mirrors
+plasma_shell exact -- focused top click emits 'task
+minimize <id> route=guest-minimize|kwin-minimize
+toggle=1', minimized focused restores with restore=[..],
+modal child takes the click. test_weston_nest.py
+PASS=24 FAIL=0. Membrane, established=false, no
+KWin/Weston run, no PC/VM/guest run, not driver-ready,
+not fully built.

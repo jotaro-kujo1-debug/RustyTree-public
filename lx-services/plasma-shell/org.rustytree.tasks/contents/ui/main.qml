@@ -1,6 +1,7 @@
 // RustyTree task list widget: replaces KDE task manager.
 // Merged Linux + guest buttons paged from seat state; click
-// routes linux:* kwin-raise, hwnd:* guest-focus; right-click
+// routes linux:* kwin-raise, hwnd:* guest-focus, focused
+// button toggles to task minimize (classic taskbar); right-click
 // paints the classic Restore/Minimize/Close menu
 // (Seat.taskMenu truth) and emits Seat.taskMenuRoute.
 // Membrane, established=false, no PC proof.

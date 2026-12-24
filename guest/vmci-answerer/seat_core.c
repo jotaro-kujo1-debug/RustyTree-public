@@ -3724,6 +3724,19 @@ static int32_t handle_shell(const uint8_t *payload,
         } else if (shell_win_find(f[1], fl[1], &pos)) {
             int target = shell_modal_target(pos);
             int npend;
+            /* Task-button toggle (2026-12-24 classic
+             * taskbar, vmci-seat mirror): click on the
+             * already-focused top window (guest focused
+             * truth, not minimized, no modal child)
+             * queues minimize kind 5 instead of focus
+             * kind 1. Truth stays guest-originated:
+             * nothing flips here; guest agent applies
+             * kind 5 and re-originates min/focused. */
+            int toggle = target >= 0 &&
+                (uint32_t)target == pos &&
+                shell_wins[pos].focused &&
+                shell_wins[pos].kind == 0 &&
+                !shell_wins[pos].minimized;
             /* Minimized chain of target, topmost first. */
             uint32_t restore_pos[SEAT_SHELL_MAX_WINS];
             uint32_t nrestore = 0, ri;
@@ -3776,7 +3789,8 @@ static int32_t handle_shell(const uint8_t *payload,
                         need++;
                 }
                 for (pi = 0; pi < shell_npending; pi++)
-                    if (shell_pending[pi].kind == 1 &&
+                    if (shell_pending[pi].kind ==
+                            (toggle ? 5 : 1) &&
                         strcmp(shell_pending[pi].id,
                                shell_wins[target].id) == 0)
                         focus_queued = 1;
@@ -3792,7 +3806,7 @@ static int32_t handle_shell(const uint8_t *payload,
                 shell_queue_intent(4,
                     shell_wins[restore_pos[ri]].id,
                     strlen(shell_wins[restore_pos[ri]].id));
-            npend = shell_queue_intent(1,
+            npend = shell_queue_intent(toggle ? 5 : 1,
                 shell_wins[target].id,
                 strlen(shell_wins[target].id));
             if (npend < 0) {
@@ -3805,7 +3819,9 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append(detail, sizeof(detail), &dlen,
                      f[1], fl[1]) &&
                  text_append_str(detail, sizeof(detail), &dlen,
-                     (uint32_t)target == pos
+                     toggle
+                         ? " route=guest-minimize-toggle group="
+                         : (uint32_t)target == pos
                          ? " route=guest-focus group="
                          : " route=guest-focus-modal modal=") &&
                  ((uint32_t)target == pos ||
@@ -3820,7 +3836,8 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_u32(detail, sizeof(detail), &dlen,
                      shell_wins[target].surface) &&
                  text_append_str(detail, sizeof(detail), &dlen,
-                     " focus-pending=") &&
+                     toggle ? " minimize-pending="
+                            : " focus-pending=") &&
                  text_append_u32(detail, sizeof(detail), &dlen,
                      (uint32_t)npend);
             if (nrestore) {

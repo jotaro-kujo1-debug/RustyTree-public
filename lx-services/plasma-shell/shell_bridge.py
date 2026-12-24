@@ -168,6 +168,18 @@ def sink(state_text, click_record, session=None, armed=None):
         rid = rec.split()[1] if len(rec.split()) > 1 else ''
         route = plasma_shell.click_route(state, rid)
         if route.startswith('refused'): return [route]
+        # Task-button toggle: recomputed route is the
+        # task-minimize record even when the widget sent
+        # a plain click claim -- route it as minimize
+        # (guest svc86 task-minimize kind 5 / linux KWin
+        # minimize script), never as focus/raise.
+        if route.startswith('task minimize '):
+            if rid.startswith('linux:'):
+                internal = rid[len('linux:'):]
+                return [route, mline, 'kwin-minimize-script',
+                        weston_nest.KWIN_MINIMIZE_SCRIPT
+                        % internal]
+            return [route, mline, f'svc86 task-minimize|{rid}']
         if rid.startswith('linux:'):
             internal = rid[len('linux:'):]
             return [route, mline, 'kwin-raise-script',

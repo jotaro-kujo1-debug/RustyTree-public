@@ -429,11 +429,11 @@ check_shell() {
         shell "$ADDR" --record "bogus|record"
     session_leg 2 "reason=rail-surface-zero" \
         shell "$ADDR" --record "win|hwnd:3001|bad|ZeroSurface|0|0"
-    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=1" \
+    session_leg 0 "svc86: click hwnd:1001 route=guest-minimize-toggle group=notepad rail_surface=7 minimize-pending=1" \
         shell "$ADDR" --record "click|hwnd:1001"
     session_leg 0 "svc86: click hwnd:1002 route=guest-focus group=notepad rail_surface=8 focus-pending=2" \
         shell "$ADDR" --record "click|hwnd:1002"
-    session_leg 0 "svc86: focus-pending count=2 ids=[focus:hwnd:1001,focus:hwnd:1002]" \
+    session_leg 0 "svc86: focus-pending count=2 ids=[minimize:hwnd:1001,focus:hwnd:1002]" \
         shell "$ADDR" --record "snapshot"
     session_leg 0 "svc86: shell binding state=unarmed established=false" \
         shell "$ADDR" --record "snapshot"
@@ -473,7 +473,7 @@ check_shell() {
         shell "$ADDR" --record "click|hwnd:1001"
     session_leg 0 "svc86: win hwnd:1009 group=notepad title=Confirm focused=1 surface=1009 owner=hwnd:1001 kind=owned modal=1 geom=300,200,400,300" \
         shell "$ADDR" --record "snapshot"
-    session_leg 0 "svc86: win-removed hwnd:1009 focus-return=hwnd:1001 focus-pending=3" \
+    session_leg 0 "svc86: win-removed hwnd:1009 focus-return=hwnd:1001 focus-pending=4" \
         shell "$ADDR" --record "win-remove|hwnd:1009"
     session_leg 0 "svc86: grab hwnd:1006 grab=1" \
         shell "$ADDR" --record "grab|hwnd:1006|1"
@@ -481,13 +481,13 @@ check_shell() {
         shell "$ADDR" --record "grab|hwnd:1001|1"
     session_leg 2 "reason=bad-minimized" \
         shell "$ADDR" --record "win|hwnd:1012|g|T|0|7|-|top|0|-|0|2"
-    session_leg 0 "svc86: dismiss hwnd:1006 route=guest-dismiss grab=1 dismiss-pending=4" \
+    session_leg 0 "svc86: dismiss hwnd:1006 route=guest-dismiss grab=1 dismiss-pending=5" \
         shell "$ADDR" --record "dismiss|hwnd:1006"
     session_leg 0 "svc86: minimize hwnd:1001 min=1 coupled=2" \
         shell "$ADDR" --record "minimize|hwnd:1001"
     session_leg 0 "svc86: win hwnd:1006 group=notepad title=File menu focused=0 surface=1006 owner=hwnd:1001 kind=popup grab=1 hidden=1" \
         shell "$ADDR" --record "snapshot"
-    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=5 restore=[hwnd:1001]" \
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=6 restore=[hwnd:1001]" \
         shell "$ADDR" --record "click|hwnd:1001"
     session_leg 0 "svc86: restore hwnd:1001 min=0 coupled=2" \
         shell "$ADDR" --record "restore|hwnd:1001"

@@ -338,12 +338,14 @@ fn svc86_shell_one_tcp_seat() {
     assert_eq!((r.wins, r.tray), (1, 1));
     assert!(r.text.contains(
         "taskbar groups=notepad:[hwnd:1001] tray=[tray:volume] wins=1"));
+    // Focused top window: toggle queues minimize kind 5.
     let r = client.shell("click|hwnd:1001").unwrap();
     assert!(r.accepted && r.text.contains(
-        "route=guest-focus group=notepad rail_surface=7 focus-pending=1"));
+        "route=guest-minimize-toggle group=notepad rail_surface=7 minimize-pending=1"),
+        "{}", r.text);
     let r = client.shell("snapshot").unwrap();
     assert!(r.accepted && r.text.contains(
-        "focus-pending count=1 ids=[focus:hwnd:1001]"));
+        "focus-pending count=1 ids=[minimize:hwnd:1001]"));
     let r = client.shell("click|hwnd:9999").unwrap();
     assert!(!r.accepted && r.text.contains("stale-window hwnd:9999"));
     // Bad record shape fails client-side, never sent.

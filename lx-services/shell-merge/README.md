@@ -195,3 +195,10 @@ taskbar tray list is visible icons only, hidden stays
 in state and tray_click still routes. PASS=26 FAIL=0
 (was 25). Membrane, established=false, no PC/VM/guest
 run, not driver-ready, not fully built.
+
+Task-button toggle (2026-12-24): click_route on the
+focused top window queues guest minimize intent
+(route=guest-minimize-toggle) or linux-minimize-toggle
+paint, pressed clears, modal/minimized paths unchanged.
+PASS=29 FAIL=0. Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully built.

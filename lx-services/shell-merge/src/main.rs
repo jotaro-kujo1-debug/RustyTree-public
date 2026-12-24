@@ -610,6 +610,18 @@ impl Host {
             let w = &self.wins[&target];
             (w.side, w.group.clone(), w.surface)
         };
+        // Task-button toggle (2026-12-24 classic
+        // taskbar, svc86 mirror): click on the
+        // already-focused top window (not minimized,
+        // no modal child) minimizes: guest queues the
+        // minimize intent (kind 5), linux is host
+        // paint only here. Pressed paint clears;
+        // guest min/focused truth re-originates from
+        // the guest arm, never faked as established.
+        let toggle = target == id && {
+            let w = &self.wins[id];
+            w.focused && w.kind == "top" && !w.minimized
+        };
         // Pressed/focused paint flips host-side at
         // click; guest intent queues to cross back
         // through svc86 (guest confirms by
@@ -619,7 +631,7 @@ impl Host {
         // minimized chain (topmost first) before focus;
         // capacity whole, paint unchanged on refusal.
         let mut restore_ids: Vec<String> = Vec::new();
-        if side == "guest" {
+        if side == "guest" && !toggle {
             let mut cur = target.clone();
             let mut seen2: Vec<String> = Vec::new();
             loop {
@@ -648,10 +660,12 @@ impl Host {
             }
         }
         let pending = if side == "guest" {
-            self.queue_intent("focus", &target)?
+            self.queue_intent(
+                if toggle { "minimize" } else { "focus" },
+                &target)?
         } else { self.pending.len() };
         for w in self.wins.values_mut() {
-            w.focused = w.id == target;
+            w.focused = !toggle && w.id == target;
         }
         let surf = surface.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
         let restore_suffix = if restore_ids.is_empty() {
@@ -661,6 +675,11 @@ impl Host {
         };
         if target != id {
             Ok(format!("click {id} route=guest-focus-modal modal={target} group={group} rail_surface={surf} focus-pending={pending}{restore_suffix}"))
+        } else if toggle {
+            let route = if side == "guest" {
+                "guest-minimize-toggle"
+            } else { "linux-minimize-toggle" };
+            Ok(format!("click {id} route={route} group={group} rail_surface={surf} minimize-pending={pending}"))
         } else {
             let route = if side == "guest" { "guest-focus" } else { "linux-focus" };
             Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}{restore_suffix}"))
@@ -922,7 +941,7 @@ fn main() {
     let c3b = host.tray_click("tray:probe").unwrap();
     let c4 = host.click_route("hwnd:2001").unwrap_err();
     let c5 = host.tray_click("tray:simplewall").unwrap_err();
-    check("click_routes", c1.contains("route=guest-focus") && c1.contains("rail_surface=7")
+    check("click_routes", c1.contains("route=guest-minimize-toggle") && c1.contains("rail_surface=7")
         && c2.contains("route=linux-focus") && c3.contains("route=guest-tray")
         && c3b.contains("owner=hwnd:9301")
         && c4.contains("stale") && c5.contains("stale"),
@@ -971,12 +990,12 @@ fn main() {
         "svc86 tray owner click exact established=false".into());
     let sc3 = seat.shell("click|hwnd:2001").unwrap();
     check("seat_click_routes",
-        sc1.accepted && sc1.text.contains("route=guest-focus")
+        sc1.accepted && sc1.text.contains("route=guest-minimize-toggle")
             && sc1.text.contains("rail_surface=7")
             && sc2.accepted && sc2.text.contains("route=guest-tray")
             && !sc3.accepted && sc3.text.contains("stale-window hwnd:2001")
             && !sc1.established && !sc2.established && !sc3.established,
-        "svc86 click guest-focus/tray + stale refused established=false".into());
+        "svc86 click guest-minimize-toggle/tray + stale refused established=false".into());
     // Focus/taskbar sync both sides + markers lifted:
     // fresh host, agent-shaped records incl. reserved
     // identity/profile/Start markers. Markers are
@@ -1011,15 +1030,16 @@ fn main() {
     check("focus_pending_sync",
         fc.contains("route=guest-focus")
             && fc.contains("focus-pending=1")
-            && fc2.contains("focus-pending=1")
-            && st.contains("pending=2")
-            && tc.contains("pending=3")
+            && fc2.contains("route=guest-minimize-toggle")
+            && fc2.contains("minimize-pending=2")
+            && st.contains("pending=3")
+            && tc.contains("pending=4")
             && marker.contains("marker-tray")
             && stale.contains("stale")
-            && h2.wins["hwnd:7002"].focused
+            && !h2.wins["hwnd:7002"].focused
             && !h2.wins["hwnd:7001"].focused
             && h2.taskbar().contains(
-                "focus-pending count=3 ids=[focus:hwnd:7002,start:tray:start,tray:tray:volume]"),
+                "focus-pending count=4 ids=[focus:hwnd:7002,minimize:hwnd:7002,start:tray:start,tray:tray:volume]"),
         format!("{fc} | {fc2} | {st} | {}", h2.taskbar()));
     h2.apply_guest("win-remove|hwnd:7002").unwrap();
     h2.apply_guest("tray-remove|tray:start").unwrap();

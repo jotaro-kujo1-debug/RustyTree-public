@@ -682,3 +682,13 @@ Harness 446 PASS (was 435), shell-agent PASS=38 incl
 Wine (zero tray icons there exact), mingw compiles.
 Membrane, established=false, no real guest run, not
 driver-ready, not fully built.
+
+Task-button toggle (2026-12-24): seat_core click|id on
+the focused top window queues minimize kind 5 (detail
+route=guest-minimize-toggle minimize-pending=N), exact
+Rust vmci-seat mirror; guest agent drain/apply kind 5
+already existed (ShowWindow SW_MINIMIZE verified), min/
+focused truth re-originates from the agent poll.
+Harness 446 PASS, cross_e2e PASS. Membrane,
+established=false, no real guest run, not driver-ready,
+not fully built.

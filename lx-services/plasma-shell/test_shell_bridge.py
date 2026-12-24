@@ -30,10 +30,27 @@ with tempfile.TemporaryDirectory() as d:
     try: b.write_state(p,G+G[:1],KW,True)
     except ValueError: pass
     ck('refusal keeps old', open(p).read()==old)
-ck('linux click kwin script', any('activeWindow' in l for l in b.sink(t,'click linux:-a1- route=kwin-raise')))
+ck('linux focused click toggles kwin minimize',
+   b.sink(t,'click linux:-a1- route=kwin-raise')[0]==
+   'task minimize linux:-a1- route=kwin-minimize toggle=1'
+   and any('w.minimized = true' in l
+           for l in b.sink(t,'click linux:-a1- route=kwin-raise')))
+ck('linux unfocused click kwin raise script',
+   any('activeWindow' in l for l in
+       b.sink(t,'click linux:-b2- route=kwin-raise')))
 ck('guest click svc86', b.sink(t,'click hwnd:100 route=guest-focus')[-1]=='svc86-click|hwnd:100')
+# Toggle: focused guest top click (plain click claim or
+# widget task-minimize record) -> svc86 task-minimize.
+ttog=b.build_state(['win|hwnd:100|explorer|Home|1|rail:1'],[],True)
+ck('guest focused click toggles svc86 task-minimize',
+   b.sink(ttog,'click hwnd:100 route=guest-focus')==
+   ['task minimize hwnd:100 route=guest-minimize toggle=1',
+    'session|unbound binding=unbound established=false',
+    'svc86 task-minimize|hwnd:100']
+   and b.sink(ttog,'task minimize hwnd:100 route=guest-minimize toggle=1')[-1]
+   =='svc86 task-minimize|hwnd:100')
 ck('stale refused', b.sink(t,'click hwnd:999 route=guest-focus')[0].startswith('refused stale'))
-ck('route not trusted', 'kwin-raise' in b.sink(t,'click linux:-a1- route=guest-focus')[0])
+ck('route not trusted', 'kwin-minimize toggle=1' in b.sink(t,'click linux:-a1- route=guest-focus')[0])
 ck('start awake', 'svc86 tray-click|tray:start' in b.sink(t,'start route=host-menu+guest-intent tray-click|tray:start'))
 ta=b.build_state(G,KW,False)
 ck('start asleep power-on', 'power-on-available' in b.sink(ta,'start route=host-menu guest-asleep power-on-available'))

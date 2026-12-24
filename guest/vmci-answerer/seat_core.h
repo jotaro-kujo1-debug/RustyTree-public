@@ -903,7 +903,9 @@ int seat_shell_apply(const char *record);
 /* Drain one pending host->guest shell intent queued by
  * svc86 click|id (kind 1 focus, id = window id;
  * kind 4 restore first when the click target chain
- * is minimized), dismiss|id (kind 3 dismiss, popup
+ * is minimized; kind 5 minimize when the click is
+ * the focused top window's task-button toggle,
+ * 2026-12-24), dismiss|id (kind 3 dismiss, popup
  * id), task-minimize|id (kind 5 minimize) /
  * task-close|id (kind 6 close),
  * tray-click|tray:start (kind 2 start, id =
