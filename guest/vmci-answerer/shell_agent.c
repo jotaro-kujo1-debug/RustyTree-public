@@ -336,3 +336,35 @@ int shell_agent_poll(struct shell_agent *a,
         *result = res;
     return 0;
 }
+
+/* Apply one drained host->guest intent (see header).
+ * Parse exact, fail closed: bad kind/id never reaches
+ * the apply fn. Returns apply fn result (0 applied). */
+int shell_agent_apply_intent(int kind, const char *id,
+                             shell_agent_apply_fn apply_fn,
+                             void *apply_ctx)
+{
+    uint64_t hwnd = 0;
+    const char *p;
+    if (!id || !apply_fn)
+        return -1;
+    if (kind == SHELL_AGENT_INTENT_START) {
+        if (strcmp(id, "tray:start") != 0)
+            return -1;
+        return apply_fn(apply_ctx, kind, 0);
+    }
+    if (kind != SHELL_AGENT_INTENT_FOCUS)
+        return -1;
+    if (strncmp(id, "hwnd:", 5) != 0 || !id[5])
+        return -1;
+    for (p = id + 5; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+        if (hwnd > (UINT64_MAX - 9) / 10)
+            return -1;
+        hwnd = hwnd * 10 + (uint64_t)(*p - '0');
+    }
+    if (hwnd == 0)
+        return -1;
+    return apply_fn(apply_ctx, kind, hwnd);
+}

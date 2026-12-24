@@ -376,6 +376,22 @@
  *                      guest truth back), click|id,
  *                      tray-click|id (guest-focus /
  *                      guest-tray route, stale refused).
+ *                      Focus sync both sides: click|id
+ *                      queues a pending focus intent and
+ *                      tray-click|tray:start a start
+ *                      intent (deduped, cap 16,
+ *                      intent-queue-full refused whole;
+ *                      snapshot focus-pending line exact;
+ *                      focused flags stay guest-originated,
+ *                      a queued intent never fakes focus;
+ *                      win/tray-remove purge pending for
+ *                      the gone id). Guest agent drains
+ *                      via seat_shell_drain_intent below,
+ *                      applies, next poll originates the
+ *                      real new focus. Seat ring owns the
+ *                      shared truth both taskbars paint;
+ *                      host click crosses back through it,
+ *                      no KDE flash/marker fallback.
  *                      Relevance plain: one Olive taskbar
  *                      both sides use -- guest window/tray
  *                      truth (ManagedShell-shaped
@@ -573,6 +589,7 @@
 #define SEAT_SHELL_MAX_ID 64u
 #define SEAT_SHELL_MAX_GROUP 32u
 #define SEAT_SHELL_MAX_TITLE 128u
+#define SEAT_SHELL_MAX_PENDING 16u
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u
@@ -811,6 +828,16 @@ int seat_clipboard_query(struct seat_clipboard_snapshot *out);
  * malformed. established=false always, membrane exact;
  * guest run only on Mikal exact yes. */
 int seat_shell_apply(const char *record);
+
+/* Drain one pending host->guest shell intent queued by
+ * svc86 click|id (kind 1 focus, id = window id) or
+ * tray-click|tray:start (kind 2 start, id =
+ * "tray:start"), FIFO. Returns kind >0 with id copied
+ * NUL-terminated into id_out, 0 when none pending, -1
+ * bad args (NULL/short cap; queue untouched). In-process
+ * only, never on the wire: the host cannot drain its own
+ * intent back. established=false always, membrane. */
+int seat_shell_drain_intent(char *id_out, size_t cap);
 
 /* In-process rendered-payload read for the host->guest
  * clipboard write (clip_listener.c): copies the recorded

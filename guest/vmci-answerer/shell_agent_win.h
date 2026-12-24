@@ -23,6 +23,16 @@ struct shell_agent_win {
 void shell_agent_win_init(struct shell_agent_win *w,
                           uint32_t session_override);
 
+/* shell_agent_apply_fn shape: focus/raise the guest
+ * window (restore if iconic, BringWindowToTop,
+ * SetForegroundWindow, verified against
+ * GetForegroundWindow -- foreground lock may refuse,
+ * reported exact -1, never faked) or open the guest
+ * Start menu (Shell_TrayWnd present + VK_LWIN tap).
+ * Unproven in a real guest, membrane exact. */
+int shell_agent_win_apply(void *ctx, int kind,
+                          uint64_t hwnd);
+
 /* shell_agent_read_fn shape. */
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,

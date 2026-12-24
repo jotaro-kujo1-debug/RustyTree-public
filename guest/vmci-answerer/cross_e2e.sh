@@ -421,9 +421,13 @@ check_shell() {
         shell "$ADDR" --record "bogus|record"
     session_leg 2 "reason=rail-surface-zero" \
         shell "$ADDR" --record "win|hwnd:3001|bad|ZeroSurface|0|0"
-    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7" \
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=1" \
         shell "$ADDR" --record "click|hwnd:1001"
-    session_leg 0 "svc86: tray-click tray:volume route=guest-tray" \
+    session_leg 0 "svc86: click hwnd:1002 route=guest-focus group=notepad rail_surface=8 focus-pending=2" \
+        shell "$ADDR" --record "click|hwnd:1002"
+    session_leg 0 "svc86: focus-pending count=2 ids=[focus:hwnd:1001,focus:hwnd:1002]" \
+        shell "$ADDR" --record "snapshot"
+    session_leg 0 "svc86: tray-click tray:volume route=guest-tray pending=2" \
         shell "$ADDR" --record "tray-click|tray:volume"
     session_leg 2 "reason=stale-window" \
         shell "$ADDR" --record "click|hwnd:9999"
@@ -437,7 +441,7 @@ check_shell() {
         shell "$ADDR" --record "win-remove|hwnd:2001"
     session_leg 0 "svc86: taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=2" \
         shell "$ADDR" --record "snapshot"
-    echo "PASS shell svc86 records->snapshot->click established=false ($tag)"
+    echo "PASS shell svc86 records->snapshot->click focus-pending established=false ($tag)"
 }
 
 start_server "$TMP/srv-rope.log"

@@ -1058,12 +1058,25 @@
 # records, counts, established=false membrane label) and
 # cross-checks the grouped/tray reconstruction against the
 # taskbar line exact -- any mismatch refuses whole, never a
-# partial or guessed taskbar. It prints one presenter
-# record per group/tray icon, in snapshot order:
+# partial or guessed taskbar. Focus/taskbar sync both
+# sides (2026-12-23): relevance plain -- the seat ring
+# owns shared shell truth both sides paint into, so the
+# reserved svc86 markers lift out of the tray into
+# first-class identity/session/profile/Start records
+# (never tray tiles), the snapshot focus-pending line
+# (host clicks queued back to the guest arm) validates
+# exact, and no KDE flash/marker fallback. It prints
+# presenter records, markers first, then groups, real
+# tray icons, pending:
+#   identity|<sid>|<session>  profile|<dir>  start|1
 #   group|<group>|<wins>|<focused wins>|<first id>|<focused id or ->
-#   tray|<id>|<tip>
+#   tray|<id>|<tip>  (real tray only, markers excluded)
+#   pending|<count>|<kind:id,... or ->
 # then status=shell-taskbar-listed groups=G wins=N tray=M
-# established=false spawned=0, exit 0. No seat-session
+# markers=K pending=P established=false spawned=0,
+# exit 0. Marker tips malformed (identity not
+# sid=S-1-... session=<n>=1, empty profile, start tip
+# not Start) refuse whole as malformed-snapshot. No seat-session
 # client or no $RT_NK_SEAT_TCP, a refused snapshot, or a
 # malformed/lying reply = status=shell-taskbar-refused
 # reason=no-seat|seat-refused|malformed-snapshot spawned=0
@@ -1071,8 +1084,10 @@
 # --shell-tray-click '<id>' route one grouped-button / tray
 # click back over svc86 (click|<id> / tray-click|<id>):
 # accepted = status=shell-window-clicked id='<id>'
-# route=guest-focus rail_surface=N established=false
-# spawned=0 (tray: shell-tray-clicked route=guest-tray),
+# route=guest-focus rail_surface=N focus_pending=P
+# established=false spawned=0 (tray: shell-tray-clicked
+# route=guest-tray pending=P; tray:start queues the
+# guest Start intent),
 # exit 0; semantic refusal (stale-window/stale-tray/...) =
 # status=shell-click-refused reason=<exact> id='<id>'
 # spawned=0 exit 2; bad id shape (empty, over 64 bytes,
@@ -2241,8 +2256,31 @@ if [ "$MODE" = list-shell-taskbar ]; then
         torder[nt] = id; ttip[id] = tip
         next
       }
+      if (substr(line, 1, 14) == "focus-pending ") {
+        if (stage != 2) bad(); stage = 25
+        if (!match(line, /^focus-pending count=[0-9]+ ids=\[.*\]$/)) bad()
+        rest = substr(line, 15)
+        sp = index(rest, " ids=[")
+        pcount = substr(rest, 7, sp - 7) + 0
+        pids = substr(rest, sp + 6, length(rest) - sp - 6)
+        if (pcount > 16) bad()
+        if (pcount == 0) { if (pids != "") bad() }
+        else {
+          np = split(pids, parr, ",")
+          if (np != pcount) bad()
+          for (k = 1; k <= np; k++) {
+            if (parr[k] in seenpend) bad()
+            seenpend[parr[k]] = 1
+            if (substr(parr[k], 1, 6) == "focus:") {
+              if (!(substr(parr[k], 7) in seenwin)) bad()
+            } else if (parr[k] != "start:tray:start") bad()
+            else if (!("tray:start" in seentray)) bad()
+          }
+        }
+        next
+      }
       if (substr(line, 1, 11) == "shell wins=") {
-        if (stage != 2) bad(); stage = 3
+        if (stage != 25) bad(); stage = 3
         if (!match(line, /^shell wins=[0-9]+ tray=[0-9]+ refused=[0-9]+ gen=[0-9]+$/)) bad()
         split(line, parts, " ")
         sub(/^wins=/, "", parts[2]); sub(/^tray=/, "", parts[3])
@@ -2271,12 +2309,43 @@ if [ "$MODE" = list-shell-taskbar ]; then
       trecon = ""
       for (i = 1; i <= nt; i++) trecon = trecon (i > 1 ? "," : "") torder[i]
       if (trecon != tray_seg) exit 1
+      # Markers lift out of the tray, validated exact;
+      # malformed marker tip refuses whole snapshot.
+      markers = 0; realtray = 0
+      if ("tray:identity" in ttip) {
+        tip = ttip["tray:identity"]
+        if (substr(tip, 1, 4) != "sid=") exit 1
+        rest = substr(tip, 5)
+        sp = index(rest, " session=")
+        if (sp == 0) exit 1
+        sid = substr(rest, 1, sp - 1)
+        sess = substr(rest, sp + 9)
+        if (sid !~ /^S-1-[0-9-]+$/) exit 1
+        if (sess !~ /^[0-9]+$/ || sess + 0 < 1) exit 1
+        printf "identity|%s|%s\n", sid, sess
+        markers++
+      }
+      if ("tray:profile" in ttip) {
+        if (ttip["tray:profile"] == "") exit 1
+        printf "profile|%s\n", ttip["tray:profile"]
+        markers++
+      }
+      if ("tray:start" in ttip) {
+        if (ttip["tray:start"] != "Start") exit 1
+        printf "start|1\n"
+        markers++
+      }
       for (i = 1; i <= ng; i++) {
         g = gorder[i]
         printf "group|%s|%d|%d|%s|%s\n", g, gcount[g], gfoc[g], gfirst[g], gfocus[g]
       }
-      for (i = 1; i <= nt; i++) printf "tray|%s|%s\n", torder[i], ttip[torder[i]]
-      printf "groups=%d wins=%d tray=%d\n", ng, nw, nt
+      for (i = 1; i <= nt; i++) {
+        if (torder[i] == "tray:start" || torder[i] == "tray:identity" || torder[i] == "tray:profile") continue
+        realtray++
+        printf "tray|%s|%s\n", torder[i], ttip[torder[i]]
+      }
+      printf "pending|%d|%s\n", pcount, (pcount ? pids : "-")
+      printf "groups=%d wins=%d tray=%d markers=%d pending=%d\n", ng, nw, realtray, markers, pcount
     }'); arc=$?
   if [ $arc -ne 0 ]; then
     echo "menu-launch status=shell-taskbar-refused reason=malformed-snapshot spawned=0"
@@ -2315,21 +2384,23 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
         SURF=$(printf '%s\n' "$OUT" | RT_SHELL_ID="$SHELL_ID" LC_ALL=C awk '
           BEGIN { pre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-focus group=" }
           substr($0, 1, length(pre)) == pre {
-            if (match($0, / rail_surface=[0-9]+$/)) print substr($0, RSTART + 14)
+            if (match($0, / rail_surface=[0-9]+ focus-pending=[0-9]+$/)) {
+              s = substr($0, RSTART + 14); sub(/ focus-pending=/, " ", s); print s
+            }
           }' | head -1)
         [ -n "$SURF" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
-        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=guest-focus rail_surface=$SURF established=false spawned=0"
+        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=guest-focus rail_surface=${SURF% *} focus_pending=${SURF#* } established=false spawned=0"
       else
-        printf '%s\n' "$OUT" | grep -qxF "svc86: tray-click $SHELL_ID route=guest-tray" \
-          || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
-        echo "menu-launch status=shell-tray-clicked id='$SHELL_ID' route=guest-tray established=false spawned=0"
+        PEND=$(printf '%s\n' "$OUT" | grep -xE "svc86: tray-click $SHELL_ID route=guest-tray pending=[0-9]+" | sed 's/.*pending=//' | head -1)
+        [ -n "$PEND" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
+        echo "menu-launch status=shell-tray-clicked id='$SHELL_ID' route=guest-tray pending=$PEND established=false spawned=0"
       fi
       exit 0 ;;
     "seat-session svc86 verb=$SHELL_VERB accepted=0 established=0 wins="*" tray="*" reason="*)
       [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
       case "$reason" in
-        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|seat-refused) ;;
+        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|seat-refused) ;;
         *) reason=seat-refused ;;
       esac
       echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"

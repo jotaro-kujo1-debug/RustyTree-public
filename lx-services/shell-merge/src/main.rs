@@ -1,4 +1,12 @@
 // shell-merge membrane: guest ManagedShell-shaped truth -> host merge.
+// Focus/taskbar sync both sides (2026-12-23): relevance
+// plain -- the seat ring owns shared shell truth both
+// sides paint into; guest identity/session/profile/Start
+// markers lift out of the tray into first-class host
+// state, a host taskbar click sets pressed/focused here
+// and queues the focus/start intent that crosses back
+// through svc86 to the guest arm, no KDE flash/marker
+// fallback, one root/session/shell. established=false.
 // Guest records cross two labelled paths side by side: the
 // original RTR1 recorded frames (PASS=8 proof, kept wired)
 // and svc86 over the real seat channel (rt-vmci-seat
@@ -46,11 +54,49 @@ struct Tray { id: String, tip: String, gen: u64 }
 struct Host {
     wins: BTreeMap<String, Win>,
     tray: BTreeMap<String, Tray>,
+    /// Pending host->guest intents FIFO, same shape/cap
+    /// as svc86: ("focus", win id) / ("start","tray:start").
+    pending: Vec<(&'static str, String)>,
     gen: u64,
     refused: u32,
 }
 impl Host {
-    fn new() -> Self { Host { wins: BTreeMap::new(), tray: BTreeMap::new(), gen: 0, refused: 0 } }
+    fn new() -> Self { Host { wins: BTreeMap::new(), tray: BTreeMap::new(),
+        pending: Vec::new(), gen: 0, refused: 0 } }
+    // Reserved svc86 markers lifted out of the tray:
+    // identity/session/profile/Start are first-class
+    // host state, never tray tiles.
+    fn identity(&self) -> Option<(String, String)> {
+        let tip = &self.tray.get("tray:identity")?.tip;
+        let rest = tip.strip_prefix("sid=")?;
+        let (sid, session) = rest.split_once(" session=")?;
+        if sid.starts_with("S-1-") && !session.is_empty()
+            && session.bytes().all(|b| b.is_ascii_digit())
+            && session != "0" {
+            Some((sid.to_string(), session.to_string()))
+        } else { None }
+    }
+    fn profile(&self) -> Option<&str> {
+        self.tray.get("tray:profile").map(|t| t.tip.as_str())
+            .filter(|s| !s.is_empty())
+    }
+    fn guest_start(&self) -> bool {
+        self.tray.get("tray:start").map(|t| t.tip.as_str())
+            == Some("Start")
+    }
+    fn queue_intent(&mut self, kind: &'static str, id: &str)
+        -> Result<usize, String>
+    {
+        if self.pending.iter().any(|(k, i)| *k == kind && i == id) {
+            return Ok(self.pending.len());
+        }
+        if self.pending.len() >= 16 {
+            self.refused += 1;
+            return Err("intent-queue-full".into());
+        }
+        self.pending.push((kind, id.to_string()));
+        Ok(self.pending.len())
+    }
     // guest record: win|id|group|title|focused|surface  tray-add|id|tip
     // tray-update|id|tip tray-remove|id win-remove|id focus|id
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
@@ -69,7 +115,11 @@ impl Host {
             }
             ["win-remove", id] => {
                 match self.wins.remove(*id) {
-                    Some(w) if w.side == "guest" => Ok(format!("win-removed {id}")),
+                    Some(w) if w.side == "guest" => {
+                        self.pending.retain(|(k, i)|
+                            !(*k == "focus" && i == id));
+                        Ok(format!("win-removed {id}"))
+                    }
                     Some(w) => { self.wins.insert(w.id.clone(), w); self.refused += 1; Err(format!("wrong-side {id}")) }
                     None => { self.refused += 1; Err(format!("stale-window {id}")) }
                 }
@@ -86,7 +136,11 @@ impl Host {
                 }
             }
             ["tray-remove", id] => {
-                if self.tray.remove(*id).is_some() { Ok(format!("tray-removed {id}")) }
+                if self.tray.remove(*id).is_some() {
+                    self.pending.retain(|(k, i)|
+                        !(*k == "start" && i == id));
+                    Ok(format!("tray-removed {id}"))
+                }
                 else { self.refused += 1; Err(format!("stale-tray {id}")) }
             }
             _ => { self.refused += 1; Err(format!("unknown-record {rec}")) }
@@ -100,17 +154,34 @@ impl Host {
         Ok(format!("linux-win-added {id}"))
     }
     fn click_route(&mut self, id: &str) -> Result<String, String> {
-        match self.wins.get(id) {
-            Some(w) => {
-                let route = if w.side == "guest" { "guest-focus" } else { "linux-focus" };
-                let surf = w.surface.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
-                Ok(format!("click {id} route={route} group={} rail_surface={surf}", w.group))
+        match self.wins.get(id).map(|w|
+            (w.side, w.group.clone(), w.surface)) {
+            Some((side, group, surface)) => {
+                // Pressed/focused paint flips host-side at
+                // click; guest intent queues to cross back
+                // through svc86 (guest confirms by
+                // originating real focus). Queue full
+                // refuses whole, paint unchanged.
+                let pending = if side == "guest" {
+                    self.queue_intent("focus", id)?
+                } else { self.pending.len() };
+                for w in self.wins.values_mut() {
+                    w.focused = w.id == id;
+                }
+                let route = if side == "guest" { "guest-focus" } else { "linux-focus" };
+                let surf = surface.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
+                Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}"))
             }
             None => { self.refused += 1; Err(format!("stale-window {id}")) }
         }
     }
     fn tray_click(&mut self, id: &str) -> Result<String, String> {
-        if self.tray.contains_key(id) { Ok(format!("tray-click {id} route=guest-tray")) }
+        if self.tray.contains_key(id) {
+            let pending = if id == "tray:start" {
+                self.queue_intent("start", id)?
+            } else { self.pending.len() };
+            Ok(format!("tray-click {id} route=guest-tray pending={pending}"))
+        }
         else { self.refused += 1; Err(format!("stale-tray {id}")) }
     }
     fn taskbar(&self) -> String {
@@ -118,8 +189,25 @@ impl Host {
         let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for w in self.wins.values() { groups.entry(&w.group).or_default().push(&w.id); }
         let g: Vec<String> = groups.iter().map(|(k, v)| format!("{k}:[{}]", v.join(","))).collect();
-        let t: Vec<&str> = self.tray.keys().map(|s| s.as_str()).collect();
-        format!("taskbar groups={} tray=[{}] wins={}", g.join(" "), t.join(","), self.wins.len())
+        // Markers are not tray tiles: identity/profile/
+        // Start render as first-class fields, tray list
+        // carries real tray icons only.
+        let t: Vec<&str> = self.tray.keys().map(|s| s.as_str())
+            .filter(|id| !matches!(*id,
+                "tray:start" | "tray:identity" | "tray:profile"))
+            .collect();
+        let ident = self.identity()
+            .map(|(sid, s)| format!("{sid} session={s}"))
+            .unwrap_or_else(|| "none".into());
+        let pend: Vec<String> = self.pending.iter()
+            .map(|(k, id)| format!("{k}:{id}")).collect();
+        format!("taskbar groups={} tray=[{}] wins={} \
+                 guest_start={} identity={} profile={} \
+                 focus-pending count={} ids=[{}]",
+            g.join(" "), t.join(","), self.wins.len(),
+            self.guest_start() as u32, ident,
+            self.profile().unwrap_or("none"),
+            self.pending.len(), pend.join(","))
     }
 }
 
@@ -192,7 +280,9 @@ fn main() {
         && c4.contains("stale") && c5.contains("stale"),
         format!("{c1} | {c2} | {c3} | {c4} | {c5}"));
     let focused: Vec<&str> = host.wins.values().filter(|w| w.focused).map(|w| w.id.as_str()).collect();
-    check("focus_truth", focused == vec!["hwnd:1001"], format!("focused={focused:?}"));
+    // Host clicks above flipped pressed paint: last
+    // click was the Linux window, so it holds focus.
+    check("focus_truth", focused == vec!["wayland:dolphin"], format!("focused={focused:?}"));
     check("counters", host.refused == 9, format!("refused_total={} gen={}", host.refused, host.gen));
     // svc86 seat leg: same recorded records (stub agent
     // payload, labelled exact) over the real seat channel
@@ -234,6 +324,68 @@ fn main() {
             && !sc3.accepted && sc3.text.contains("stale-window hwnd:2001")
             && !sc1.established && !sc2.established && !sc3.established,
         "svc86 click guest-focus/tray + stale refused established=false".into());
+    // Focus/taskbar sync both sides + markers lifted:
+    // fresh host, agent-shaped records incl. reserved
+    // identity/profile/Start markers. Markers are
+    // first-class state, not tray tiles; host click
+    // flips pressed paint + queues guest intent deduped;
+    // start click queues start intent; stale queues
+    // nothing; win-remove purges its pending intent.
+    let mut h2 = Host::new();
+    for rec in [
+        "win|hwnd:7001|notepad|agent notes - Notepad|1|7001",
+        "win|hwnd:7002|explorer|Documents|0|7002",
+        "tray-add|tray:volume|Volume",
+        "tray-add|tray:start|Start",
+        "tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1",
+        "tray-add|tray:profile|C:\\Users\\mikal",
+    ] { h2.apply_guest(rec).unwrap(); }
+    check("markers_lifted",
+        h2.guest_start()
+            && h2.identity() == Some((
+                "S-1-5-21-111-222-333-1001".into(), "1".into()))
+            && h2.profile() == Some("C:\\Users\\mikal")
+            && h2.taskbar().contains("tray=[tray:volume]")
+            && h2.taskbar().contains("guest_start=1")
+            && h2.taskbar().contains("profile=C:\\Users\\mikal"),
+        h2.taskbar());
+    let fc = h2.click_route("hwnd:7002").unwrap();
+    let fc2 = h2.click_route("hwnd:7002").unwrap();
+    let st = h2.tray_click("tray:start").unwrap();
+    let stale = h2.click_route("hwnd:9999").unwrap_err();
+    check("focus_pending_sync",
+        fc.contains("route=guest-focus")
+            && fc.contains("focus-pending=1")
+            && fc2.contains("focus-pending=1")
+            && st.contains("pending=2")
+            && stale.contains("stale")
+            && h2.wins["hwnd:7002"].focused
+            && !h2.wins["hwnd:7001"].focused
+            && h2.taskbar().contains(
+                "focus-pending count=2 ids=[focus:hwnd:7002,start:tray:start]"),
+        format!("{fc} | {fc2} | {st} | {}", h2.taskbar()));
+    h2.apply_guest("win-remove|hwnd:7002").unwrap();
+    h2.apply_guest("tray-remove|tray:start").unwrap();
+    check("pending_purged_on_remove",
+        h2.pending.is_empty() && !h2.guest_start()
+            && h2.taskbar().contains("focus-pending count=0 ids=[]"),
+        h2.taskbar());
+    // svc86 leg of the same sync: click queues intent in
+    // seat state, snapshot pending line exact, focused
+    // flags stay guest truth (7001-style flip is host
+    // paint only until guest applies + originates).
+    let sfc = seat.shell("click|hwnd:1002").unwrap();
+    let ssnap = seat.shell("snapshot").unwrap();
+    check("seat_focus_pending",
+        sfc.accepted && !sfc.established
+            && sfc.text.contains("focus-pending=")
+            && ssnap.text.contains("focus-pending count=")
+            && ssnap.text.contains("focus:hwnd:1002")
+            && ssnap.text.contains(
+                "win hwnd:1001 group=notepad title=Untitled - Notepad focused=1")
+            && ssnap.text.contains(
+                "win hwnd:1002 group=notepad title=notes.txt - Notepad focused=0"),
+        "svc86 click queues intent, guest focus truth unflipped established=false".into());
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);
     if fail > 0 { std::process::exit(1); }

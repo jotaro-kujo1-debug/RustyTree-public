@@ -145,6 +145,32 @@ static void fake_shell_win(struct fake_shell_source *f,
     w->focused = focused;
 }
 
+/* Fake host->guest intent apply: records kind/hwnd and
+ * flips the fake source focus, so the next agent poll
+ * originates the real new focus (closed loop). Real
+ * apply is shell_agent_win_apply, unproven in guest. */
+struct fake_shell_apply {
+    struct fake_shell_source *fs;
+    int calls;
+    int last_kind;
+    uint64_t last_hwnd;
+};
+static int fake_shell_apply_fn(void *ctx, int kind,
+                               uint64_t hwnd)
+{
+    struct fake_shell_apply *a = ctx;
+    uint32_t i;
+    a->calls++;
+    a->last_kind = kind;
+    a->last_hwnd = hwnd;
+    if (kind == SHELL_AGENT_INTENT_START)
+        return a->fs->ident.start_present ? 0 : -1;
+    for (i = 0; i < a->fs->nwins; i++)
+        a->fs->wins[i].focused =
+            a->fs->wins[i].hwnd == hwnd;
+    return 0;
+}
+
 /* ---- fake Windows clipboard ops for the real change
  * source core (clip_source.c): sequence number, dirty
  * flag, examine/read modes. No real clipboard. ---- */
@@ -3842,6 +3868,7 @@ int main(void)
         SHELL_CHECK("snapshot", 1, 0, 0,
                     "shell verb=snapshot\n"
                     "taskbar groups= tray=[] wins=0\n"
+                    "focus-pending count=0 ids=[]\n"
                     "shell wins=0 tray=0 refused=0 gen=0\n",
                     "shell 86 snapshot empty established=false");
         SHELL_CHECK("win|hwnd:1001|notepad|Untitled - Notepad|1|7",
@@ -3896,10 +3923,12 @@ int main(void)
                     "shell 86 empty group refused");
         SHELL_CHECK("click|hwnd:1001", 1, 3, 2,
                     "click hwnd:1001 route=guest-focus "
-                    "group=notepad rail_surface=7\n",
-                    "shell 86 click guest-focus route");
+                    "group=notepad rail_surface=7 "
+                    "focus-pending=1\n",
+                    "shell 86 click queues focus intent");
         SHELL_CHECK("tray-click|tray:volume", 1, 3, 2,
-                    "tray-click tray:volume route=guest-tray\n",
+                    "tray-click tray:volume route=guest-tray "
+                    "pending=1\n",
                     "shell 86 tray-click guest-tray route");
         SHELL_CHECK("click|hwnd:9999", 0, 3, 2,
                     "shell refusal: stale-window hwnd:9999\n",
@@ -3924,6 +3953,8 @@ int main(void)
                     "win hwnd:1002 group=notepad "
                     "title=notes.txt - Notepad focused=0 surface=8\n"
                     "tray tray:volume tip=Volume 40%\n"
+                    "focus-pending count=1 "
+                    "ids=[focus:hwnd:1001]\n"
                     "shell wins=2 tray=1 refused=12 gen=22\n",
                     "shell 86 snapshot merged truth exact");
         /* Malformed: bad version + non-printable record =
@@ -4054,15 +4085,16 @@ int main(void)
             SHELL_CHECK("click|hwnd:7002", 1, 4, 3,
                         "click hwnd:7002 "
                         "route=guest-focus "
-                        "group=explorer rail_surface=7002\n",
-                        "shell agent window click routes");
+                        "group=explorer rail_surface=7002 "
+                        "focus-pending=2\n",
+                        "shell agent window click queues");
             SHELL_CHECK("tray-click|tray:start", 0, 4, 3,
                         "shell refusal: stale-tray "
                         "tray:start\n",
                         "shell agent gone start stale refused");
             SHELL_CHECK("tray-click|tray:identity", 1, 4, 3,
                         "tray-click tray:identity "
-                        "route=guest-tray\n",
+                        "route=guest-tray pending=2\n",
                         "shell agent identity marker clickable");
             /* Fail-closed identity/source legs: counting
              * sink proves zero records sent. */
@@ -4201,6 +4233,132 @@ int main(void)
             CHECK(seat_shell_apply("") == -1 &&
                   seat_shell_apply(NULL) == -1,
                   "shell apply malformed refused");
+            /* Focus sync both sides, closed loop: drain
+             * queued intents FIFO, apply, host click on
+             * the unfocused window crosses back, guest
+             * apply flips source focus, next poll
+             * originates real new focus into svc86.
+             * Pending here: focus:1001, focus:7002. */
+            {
+                struct fake_shell_apply fa;
+                char intent_id[65];
+                int kind;
+                memset(&fa, 0, sizeof(fa));
+                fa.fs = &fs;
+                kind = seat_shell_drain_intent(intent_id,
+                                               sizeof(intent_id));
+                CHECK(kind == 1 &&
+                      strcmp(intent_id, "hwnd:1001") == 0,
+                      "shell drain focus intent FIFO first");
+                CHECK(seat_shell_drain_intent(intent_id, 2) == -1 &&
+                      seat_shell_drain_intent(NULL, 0) == -1,
+                      "shell drain bad args queue untouched");
+                kind = seat_shell_drain_intent(intent_id,
+                                               sizeof(intent_id));
+                CHECK(kind == 1 &&
+                      strcmp(intent_id, "hwnd:7002") == 0 &&
+                      seat_shell_drain_intent(intent_id,
+                          sizeof(intent_id)) == 0,
+                      "shell drain empties exact");
+                CHECK(shell_agent_apply_intent(1, "hwnd:0",
+                          fake_shell_apply_fn, &fa) == -1 &&
+                      shell_agent_apply_intent(2, "tray:volume",
+                          fake_shell_apply_fn, &fa) == -1 &&
+                      shell_agent_apply_intent(9, "hwnd:1",
+                          fake_shell_apply_fn, &fa) == -1 &&
+                      fa.calls == 0,
+                      "shell apply bad intent never calls");
+                /* fs back to ag prev identity; focus is
+                 * 7002, host clicks 7001. */
+                fs.ident.session = 1;
+                snprintf(fs.ident.profile,
+                         sizeof(fs.ident.profile),
+                         "C:\\Users\\mikal");
+                fs.ident.start_present = 0;
+                SHELL_CHECK("click|hwnd:7001", 1, 4, 3,
+                            "focus-pending=1\n",
+                            "shell host click queues intent");
+                SHELL_CHECK("snapshot", 1, 4, 3,
+                            "win hwnd:7001 group=notepad "
+                            "title=agent notes v2 - Notepad "
+                            "focused=0 surface=7001\n",
+                            "shell queued intent fakes no focus");
+                kind = seat_shell_drain_intent(intent_id,
+                                               sizeof(intent_id));
+                arc = shell_agent_apply_intent(kind, intent_id,
+                          fake_shell_apply_fn, &fa);
+                CHECK(kind == 1 && arc == 0 &&
+                      fa.last_hwnd == 7001 &&
+                      fs.wins[0].focused == 1 &&
+                      fs.wins[1].focused == 0,
+                      "shell guest apply flips source focus");
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 4 &&
+                      res.established == 0,
+                      "shell poll originates new focus diff");
+                SHELL_CHECK("snapshot", 1, 4, 3,
+                            "win hwnd:7001 group=notepad "
+                            "title=agent notes v2 - Notepad "
+                            "focused=1 surface=7001\n"
+                            "win hwnd:7002 group=explorer "
+                            "title=Documents focused=0 "
+                            "surface=7002\n",
+                            "shell snapshot focus synced exact");
+                /* Start intent: marker back, click queues,
+                 * drain+apply, remove purges nothing left. */
+                fs.ident.start_present = 1;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1,
+                      "shell start marker re-originates");
+                SHELL_CHECK("tray-click|tray:start", 1, 4, 4,
+                            "tray-click tray:start "
+                            "route=guest-tray pending=1\n",
+                            "shell start click queues intent");
+                kind = seat_shell_drain_intent(intent_id,
+                                               sizeof(intent_id));
+                arc = shell_agent_apply_intent(kind, intent_id,
+                          fake_shell_apply_fn, &fa);
+                CHECK(kind == 2 &&
+                      strcmp(intent_id, "tray:start") == 0 &&
+                      arc == 0 && fa.last_kind == 2,
+                      "shell start intent drained+applied");
+                /* Queue full refuses whole, drain exact. */
+                {
+                    int i, okc = 0;
+                    char rec[96];
+                    for (i = 0; i < 17; i++) {
+                        snprintf(rec, sizeof(rec),
+                            "win|hwnd:8%03d|g|t|0|%d",
+                            i, 8000 + i);
+                        okc += seat_shell_apply(rec) == 1;
+                    }
+                    for (i = 0; i < 16; i++) {
+                        snprintf(rec, sizeof(rec),
+                                 "click|hwnd:8%03d", i);
+                        okc += seat_shell_apply(rec) == 1;
+                    }
+                    CHECK(okc == 33,
+                          "shell intent queue fills to cap");
+                }
+                SHELL_CHECK("click|hwnd:8016", 0, 21, 4,
+                            "shell refusal: intent-queue-full\n",
+                            "shell intent queue full refused");
+                {
+                    int drained = 0;
+                    while (seat_shell_drain_intent(intent_id,
+                               sizeof(intent_id)) > 0)
+                        drained++;
+                    CHECK(drained == 16,
+                          "shell intent queue drains 16 exact");
+                }
+                SHELL_CHECK("snapshot", 1, 21, 4,
+                            "focus-pending count=0 ids=[]\n",
+                            "shell pending empty after drain");
+            }
         }
         #undef SHELL_CHECK
         #undef CLIP_CHECK

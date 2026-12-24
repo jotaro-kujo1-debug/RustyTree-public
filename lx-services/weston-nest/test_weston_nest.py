@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+import sys
+sys.path.insert(0, '.')
+from weston_nest import (kwin_to_records, merge_records, click_route,
+                         nested_weston_argv, KWIN_LIST_SCRIPT,
+                         KWIN_RAISE_SCRIPT)
+passed = failed = 0
+def check(name, cond):
+    global passed, failed
+    if cond: passed += 1; print('PASS', name)
+    else: failed += 1; print('FAIL', name)
+
+wins = [
+  {'internalId': '{aaa-1}', 'caption': 'Home - Dolphin',
+   'resourceClass': 'org.kde.dolphin', 'active': True},
+  {'internalId': 'bbb', 'caption': 'Konsole | shell',
+   'resourceClass': 'konsole', 'active': False, 'minimized': True},
+  {'internalId': 'panel', 'caption': 'Panel', 'resourceClass': 'plasmashell',
+   'dock': True},
+  {'internalId': 'desk', 'caption': 'Desktop', 'desktopWindow': True},
+]
+recs = kwin_to_records(wins)
+check('linux_records', recs == [
+  'win|linux:-aaa-1-|org.kde.dolphin|Home - Dolphin|1|none',
+  'win|linux:bbb|konsole|Konsole shell|0|none'])
+guest = ['win|hwnd:1001|notepad|Untitled - Notepad|0|7',
+         'tray-add|tray:volume|Volume']
+merged = merge_records(guest, recs)
+check('merged_both_sides', len(merged) == 4)
+check('click_linux_kwin_raise',
+      click_route('linux:bbb', merged) ==
+      'click linux:bbb route=kwin-raise')
+check('click_guest_focus',
+      click_route('hwnd:1001', merged) ==
+      'click hwnd:1001 route=guest-focus')
+check('click_stale_refused',
+      click_route('linux:ghost', merged) ==
+      'refused stale-window linux:ghost')
+try:
+    kwin_to_records(wins + [wins[0]]); check('dup_refused', False)
+except ValueError: check('dup_refused', True)
+try:
+    merge_records(guest, ['win|hwnd:1001|x|y|0|7'])
+    check('merge_dup_refused', False)
+except ValueError: check('merge_dup_refused', True)
+try:
+    kwin_to_records('nope'); check('bad_list_refused', False)
+except ValueError: check('bad_list_refused', True)
+argv = nested_weston_argv()
+check('weston_nested_argv', argv[:2] == ['weston', '--backend=wayland']
+      and '--fullscreen' not in argv)
+check('kwin_scripts_shape', 'workspace.windowList()' in KWIN_LIST_SCRIPT
+      and 'workspace.activeWindow = w' in KWIN_RAISE_SCRIPT)
+print(f'weston-nest PASS={passed} FAIL={failed} established=false')
+sys.exit(1 if failed else 0)

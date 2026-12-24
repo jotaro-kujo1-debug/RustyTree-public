@@ -449,12 +449,36 @@ static int shell_sink(void *ctx, const char *record)
     return seat_shell_apply(record);
 }
 
+/* Drain + apply pending host->guest focus/start
+ * intents queued by svc86 click/tray-click, then poll
+ * so the real new guest focus originates back into the
+ * same svc86 state both taskbars paint from. Agent off
+ * = intents stay pending exact (snapshot shows them),
+ * never applied by a stopped agent, never faked. */
+static void shell_agent_drain_intents(void)
+{
+    char id[65];
+    int kind;
+    if (!shell_ag_on)
+        return;
+    while ((kind = seat_shell_drain_intent(id,
+                        sizeof(id))) > 0) {
+        int arc = shell_agent_apply_intent(kind, id,
+                      shell_agent_win_apply, NULL);
+        printf("shell agent intent kind=%d id=%s "
+               "applied=%d established=false\n",
+               kind, id, arc == 0);
+        fflush(stdout);
+    }
+}
+
 static void shell_agent_poll_now(const char *when)
 {
     struct shell_agent_result res;
     int rc;
     if (!shell_ag_on)
         return;
+    shell_agent_drain_intents();
     rc = shell_agent_poll(&shell_ag, shell_agent_win_read,
                           &shell_ag_win, shell_sink, NULL,
                           &res);

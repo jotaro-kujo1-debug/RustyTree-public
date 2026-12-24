@@ -996,7 +996,25 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// tray-add|id|tip, tray-update|id|tip, tray-remove|id), or
 /// the seat verbs snapshot (read merged guest truth back),
 /// click|id and tray-click|id (click-route: guest-focus /
-/// guest-tray, stale refused exact). Free id in seat block
+/// guest-tray, stale refused exact). Focus/taskbar sync
+/// both sides (2026-12-23): relevance plain -- the seat
+/// ring owns shared shell truth both sides paint into, so
+/// a host taskbar click must cross back through the seat
+/// as a focus/activate intent the guest arm applies, and
+/// guest focus truth must show pressed on the host bar,
+/// no KDE flash/marker fallback; one root/session/shell
+/// in the ring-between-rings plan. click|id therefore
+/// queues a pending focus intent (tray-click|tray:start
+/// queues a start intent) in this state, deduped, capped
+/// SHELL_MAX_PENDING, intent-queue-full refused whole;
+/// snapshot carries the pending line exact. Focused flags
+/// here stay guest-originated truth only -- a queued
+/// intent never fakes focus; the guest agent drains the
+/// queue in-process (seat_shell_drain_intent, guest C),
+/// applies it, and its next poll originates the real new
+/// focus. win-remove/tray-remove purge pending intents
+/// for the gone id, so a stale intent is never applied.
+/// Free id in seat block
 /// 70-99 after 85. Relevance, plain: one Olive taskbar both
 /// sides use -- guest window/tray truth (ManagedShell-shaped
 /// GroupedWindows + NotificationArea, pattern credit only,
@@ -1039,6 +1057,7 @@ pub const SHELL_MAX_TRAY: usize = 64;
 pub const SHELL_MAX_ID: usize = 64;
 pub const SHELL_MAX_GROUP: usize = 32;
 pub const SHELL_MAX_TITLE: usize = 128;
+pub const SHELL_MAX_PENDING: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellResult {
@@ -1113,6 +1132,10 @@ struct ShellWin {
 pub struct ShellState {
     wins: std::collections::BTreeMap<String, ShellWin>,
     tray: std::collections::BTreeMap<String, String>,
+    /// Pending host->guest intents, FIFO: ("focus", win id)
+    /// from click|id, ("start", "tray:start") from
+    /// tray-click|tray:start. Guest drains in-process.
+    pending: std::collections::VecDeque<(&'static str, String)>,
     gen: u64,
     refused: u64,
 }
@@ -1153,7 +1176,27 @@ impl ShellState {
         for (id, tip) in &self.tray {
             out.push_str(&format!("\ntray {id} tip={tip}"));
         }
+        let ids: Vec<String> = self.pending.iter()
+            .map(|(k, id)| format!("{k}:{id}")).collect();
+        out.push_str(&format!(
+            "\nfocus-pending count={} ids=[{}]",
+            self.pending.len(), ids.join(",")));
         out
+    }
+    /// Queue one host->guest intent, deduped exact.
+    /// Err = queue full, caller refuses whole, no state
+    /// change beyond the refused/gen counters.
+    fn queue_intent(&mut self, kind: &'static str, id: &str)
+        -> Result<usize, ()>
+    {
+        if self.pending.iter().any(|(k, i)| *k == kind && i == id) {
+            return Ok(self.pending.len());
+        }
+        if self.pending.len() >= SHELL_MAX_PENDING {
+            return Err(());
+        }
+        self.pending.push_back((kind, id.to_string()));
+        Ok(self.pending.len())
     }
     /// Apply one record/verb; (accepted, render text).
     /// Caller validated printable ASCII + bounds of the
@@ -1216,6 +1259,8 @@ impl ShellState {
             ["win-remove", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if self.wins.remove(*id).is_some() {
+                    self.pending.retain(|(k, i)|
+                        !(*k == "focus" && i == id));
                     let detail = format!("win-removed {id}");
                     (true, self.render("shell verb=win-remove", &detail))
                 } else {
@@ -1254,6 +1299,8 @@ impl ShellState {
             ["tray-remove", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if self.tray.remove(*id).is_some() {
+                    self.pending.retain(|(k, i)|
+                        !(*k == "start" && i == id));
                     let detail = format!("tray-removed {id}");
                     (true, self.render("shell verb=tray-remove", &detail))
                 } else {
@@ -1262,12 +1309,22 @@ impl ShellState {
             }
             ["click", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
-                match self.wins.get(*id) {
-                    Some(w) => {
-                        let detail = format!(
-                            "click {id} route=guest-focus group={} \
-                             rail_surface={}", w.group, w.surface);
-                        (true, self.render("shell verb=click", &detail))
+                match self.wins.get(*id).map(|w|
+                    (w.group.clone(), w.surface)) {
+                    Some((group, surface)) => {
+                        match self.queue_intent("focus", id) {
+                            Ok(n) => {
+                                let detail = format!(
+                                    "click {id} route=guest-focus \
+                                     group={group} \
+                                     rail_surface={surface} \
+                                     focus-pending={n}");
+                                (true, self.render(
+                                    "shell verb=click", &detail))
+                            }
+                            Err(()) => self.refuse(
+                                "intent-queue-full".into()),
+                        }
                     }
                     None => self.refuse(format!("stale-window {id}")),
                 }
@@ -1275,8 +1332,22 @@ impl ShellState {
             ["tray-click", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if self.tray.contains_key(*id) {
-                    let detail = format!("tray-click {id} route=guest-tray");
-                    (true, self.render("shell verb=tray-click", &detail))
+                    let queued = if *id == "tray:start" {
+                        self.queue_intent("start", id)
+                    } else {
+                        Ok(self.pending.len())
+                    };
+                    match queued {
+                        Ok(n) => {
+                            let detail = format!(
+                                "tray-click {id} route=guest-tray \
+                                 pending={n}");
+                            (true, self.render(
+                                "shell verb=tray-click", &detail))
+                        }
+                        Err(()) => self.refuse(
+                            "intent-queue-full".into()),
+                    }
                 } else {
                     self.refuse(format!("stale-tray {id}"))
                 }

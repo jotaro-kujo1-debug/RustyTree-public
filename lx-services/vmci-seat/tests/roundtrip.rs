@@ -1563,10 +1563,11 @@ fn svc86_shell_records_snapshot_click_refusals() {
     let r = call(&mut st, "click|hwnd:1001");
     assert!(r.accepted);
     assert!(r.text.contains(
-        "click hwnd:1001 route=guest-focus group=notepad rail_surface=7"));
+        "click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=1"));
     let r = call(&mut st, "tray-click|tray:volume");
     assert!(r.accepted);
-    assert!(r.text.contains("tray-click tray:volume route=guest-tray"));
+    assert!(r.text.contains(
+        "tray-click tray:volume route=guest-tray pending=1"));
     assert!(call(&mut st, "tray-remove|tray:simplewall").accepted);
     let r = call(&mut st, "tray-remove|tray:simplewall");
     assert!(!r.accepted && r.text.contains("stale-tray tray:simplewall"));
@@ -1582,9 +1583,76 @@ fn svc86_shell_records_snapshot_click_refusals() {
     assert!(r.text.contains(
         "win hwnd:1001 group=notepad title=Untitled - Notepad focused=1 surface=7"));
     assert!(r.text.contains("tray tray:volume tip=Volume 40%"));
+    // Pending focus intent exact; guest focus truth
+    // unflipped by the queued host click.
+    assert!(r.text.contains(
+        "focus-pending count=1 ids=[focus:hwnd:1001]"), "{}", r.text);
     // 6 records + 13 refusals + 2 clicks + 2 removes +
     // 2 stale removes = gen 25, refused 15; snapshots free.
     assert!(r.text.contains("shell wins=2 tray=1 refused=15 gen=25"),
+        "{}", r.text);
+}
+
+#[test]
+fn svc86_shell_focus_intent_queue_sync() {
+    // Focus/taskbar sync both sides: host click queues a
+    // pending focus intent (deduped), tray:start click
+    // queues start, snapshot pending line exact, focused
+    // flags stay guest truth, remove purges pending,
+    // queue full refuses whole. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:7001|notepad|agent notes - Notepad|1|7001",
+        "win|hwnd:7002|explorer|Documents|0|7002",
+        "tray-add|tray:start|Start",
+        "tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1",
+        "tray-add|tray:profile|C:\\Users\\mikal",
+    ] { assert!(call(&mut st, rec).accepted, "{rec}"); }
+    let r = call(&mut st, "click|hwnd:7002");
+    assert!(r.accepted && r.text.contains("focus-pending=1"));
+    let r = call(&mut st, "click|hwnd:7002");
+    assert!(r.accepted && r.text.contains("focus-pending=1"),
+        "dedup exact: {}", r.text);
+    let r = call(&mut st, "tray-click|tray:start");
+    assert!(r.accepted && r.text.contains("pending=2"));
+    let r = call(&mut st, "click|hwnd:9999");
+    assert!(!r.accepted && r.text.contains("stale-window"));
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "focus-pending count=2 ids=[focus:hwnd:7002,start:tray:start]"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "win hwnd:7001 group=notepad title=agent notes - Notepad focused=1"));
+    assert!(r.text.contains(
+        "win hwnd:7002 group=explorer title=Documents focused=0"));
+    // Remove purges pending intents for the gone ids.
+    assert!(call(&mut st, "win-remove|hwnd:7002").accepted);
+    assert!(call(&mut st, "tray-remove|tray:start").accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("focus-pending count=0 ids=[]"),
+        "{}", r.text);
+    // Queue full: 16 distinct focus intents queue, the
+    // 17th refuses intent-queue-full, state exact.
+    for i in 0..17 {
+        let rec = format!("win|hwnd:8{i:03}|g|t|0|{}", 8000 + i);
+        assert!(call(&mut st, &rec).accepted, "{rec}");
+    }
+    for i in 0..16 {
+        let r = call(&mut st, &format!("click|hwnd:8{i:03}"));
+        assert!(r.accepted, "click {i}: {}", r.text);
+    }
+    let r = call(&mut st, "click|hwnd:8016");
+    assert!(!r.accepted && !r.established
+        && r.text.contains("shell refusal: intent-queue-full"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("focus-pending count=16 ids=[focus:hwnd:8000,"),
         "{}", r.text);
 }
 

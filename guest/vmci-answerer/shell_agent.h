@@ -35,9 +35,10 @@
  *                 goes away)
  *   tray:identity tip "sid=<SID> session=<n>"
  *   tray:profile  tip "<profile directory>"
- * The presenter renders these as tray tiles until it
- * learns to lift them out; that is the next seam, named
- * exact, not hidden. surface is the hwnd folded to a
+ * The presenter lifts these out of the tray into
+ * first-class identity/session/profile/Start state
+ * (2026-12-23 focus/taskbar sync seam). surface is the
+ * hwnd folded to a
  * nonzero u32 routing token until the RAIL arm assigns
  * real surface ids; click|id returns it as rail_surface.
  *
@@ -149,6 +150,25 @@ void shell_agent_init(struct shell_agent *a);
  * zeroed apart from established=0), 2 when a sink
  * refusal stopped the poll partway, -1 on sink
  * transport error. established is 0 in every outcome. */
+/* Host->guest intent apply (focus sync both sides):
+ * the seat ring owns shared truth both taskbars paint,
+ * so a host taskbar click crosses back through svc86 as
+ * a pending intent (seat_shell_drain_intent) and this
+ * agent applies it to the real guest window/Start; the
+ * next poll then originates the real new focus, never a
+ * faked focused flag. Kind 1 focus: id "hwnd:<n>"
+ * nonzero decimal. Kind 2 start: id "tray:start".
+ * Anything else refuses whole, apply fn never called.
+ * Win32 apply in shell_agent_win.c, unproven in a real
+ * guest; portable core here is harness-proven. */
+#define SHELL_AGENT_INTENT_FOCUS 1
+#define SHELL_AGENT_INTENT_START 2
+typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
+                                    uint64_t hwnd);
+int shell_agent_apply_intent(int kind, const char *id,
+                             shell_agent_apply_fn apply_fn,
+                             void *apply_ctx);
+
 int shell_agent_poll(struct shell_agent *a,
                      shell_agent_read_fn read_fn,
                      void *read_ctx,

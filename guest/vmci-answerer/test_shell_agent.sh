@@ -16,8 +16,11 @@
 #      reads merged truth back, and the dwm-top
 #      presenter path (menu-launch.sh
 #      --list-shell-taskbar) validates + reconstruction-
-#      checks it byte-exact; clicks route back, stale
-#      and duplicate refuse exact.
+#      checks it byte-exact with identity/session/
+#      profile/Start markers lifted out of the tray;
+#      host clicks queue focus/start intents back
+#      (focus-pending exact, guest focus unflipped),
+#      stale and duplicate refuse exact.
 #   3. Wine leg (when wine + mingw + xvfb present): the
 #      real Windows exe (main_win.c + shell_agent_win.c
 #      EnumWindows/token SID/session/profile) runs under
@@ -129,26 +132,45 @@ out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
 printf '%s\n' "$out" > "$TMP/list.txt"
 [ $rc = 0 ] && \
     has "$TMP/list.txt" "group|notepad|1|1|hwnd:7001|hwnd:7001" && \
-    has "$TMP/list.txt" "tray|tray:start|Start" && \
+    has "$TMP/list.txt" "start|1" && \
     has "$TMP/list.txt" \
-      "tray|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1" && \
+      "identity|S-1-5-21-111-222-333-1001|1" && \
+    has "$TMP/list.txt" 'profile|C:\Users\mikal' && \
+    has "$TMP/list.txt" "pending|0|-" && \
+    ! grep -q "^tray|tray:" "$TMP/list.txt" && \
     has "$TMP/list.txt" \
-      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=3 established=false spawned=0"
-leg "presenter validates agent snapshot exact" $?
+      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=0 markers=3 pending=0 established=false spawned=0"
+leg "presenter lifts markers out of tray exact" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
-    bash "$MENU" --shell-window-click hwnd:7001 2>&1)"
+    bash "$MENU" --shell-window-click hwnd:7002 2>&1)"
 rc=$?
 [ $rc = 0 ] && printf '%s' "$out" | grep -q \
-  "status=shell-window-clicked id='hwnd:7001' route=guest-focus rail_surface=7001"
-leg "presenter window click routes guest-focus" $?
+  "status=shell-window-clicked id='hwnd:7002' route=guest-focus rail_surface=7002 focus_pending=1"
+leg "presenter window click queues focus intent" $?
+
+out="$("$SESSION" shell "$ADDR" --record snapshot 2>&1)"
+printf '%s' "$out" | grep -qF \
+  "svc86: focus-pending count=1 ids=[focus:hwnd:7002]" && \
+printf '%s' "$out" | grep -qF \
+  "win hwnd:7001 group=notepad title=agent notes - Notepad focused=1" && \
+printf '%s' "$out" | grep -qF \
+  "win hwnd:7002 group=explorer title=Documents focused=0"
+leg "pending intent exact, guest focus unflipped" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
     bash "$MENU" --shell-tray-click tray:start 2>&1)"
 rc=$?
 [ $rc = 0 ] && printf '%s' "$out" | grep -q \
-  "status=shell-tray-clicked id='tray:start' route=guest-tray"
-leg "presenter start marker click routes guest-tray" $?
+  "status=shell-tray-clicked id='tray:start' route=guest-tray pending=2"
+leg "presenter start click queues start intent" $?
+
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -qF \
+  "pending|2|focus:hwnd:7002,start:tray:start" && \
+printf '%s' "$out" | grep -qF "markers=3 pending=2"
+leg "presenter list carries pending intents exact" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
     bash "$MENU" --shell-window-click hwnd:9999 2>&1)"

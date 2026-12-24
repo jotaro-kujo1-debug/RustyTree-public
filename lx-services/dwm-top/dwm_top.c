@@ -658,6 +658,20 @@ static atomic_int writer_done;
  * ManagedShell agent or guest window touched, scripted
  * input only, no Wayland input, not PC, not fully built.
  *
+ * Focus/taskbar sync both sides (2026-12-23): relevance
+ * plain -- the seat ring owns shared shell truth both
+ * sides paint into; guest identity/session/profile/Start
+ * markers lift out of the tray into first-class state
+ * (identity strip above the taskbar, guest Start shown
+ * as a pressed inset on the host Start button, never
+ * tray tiles), guest focus shows as the pressed group
+ * button, a host group click flips pressed paint here
+ * and queues the focus intent back through svc86 to the
+ * guest arm (snapshot focus-pending line), and opening
+ * the host menu with a guest Start present queues the
+ * guest Start intent once. No KDE flash/marker fallback,
+ * one root/session/shell. established=false always.
+ *
  * Taskbar tray clock (always drawn): relevance -- UE-V +
  * NK arms + Wine Mono + fences, one root/session/shell/
  * profile; a real Windows taskbar shows the clock in the
@@ -833,6 +847,20 @@ static int shell_tray_count = 0;
 static int script_shell_index = 0, script_shell_tray_index = 0;
 static int intent_shell = -1, intent_shell_tray = -1;
 static int shell_blocked = 0; /* menu-open group clicks blocked */
+/* Lifted svc86 markers + pending intents (first-class
+ * identity/session/profile/Start state, not tray). */
+static char shell_sid[65] = "";
+static int shell_session = 0;
+static char shell_profile[129] = "";
+static int shell_guest_start = 0;
+static int shell_pending_count = 0;
+static char shell_pending_ids[1089] = "-";
+static int intent_shell_start = 0; /* guest Start intent */
+/* Rendered-group focused mask per published seq: a host
+ * group click flips pressed paint mid-run, so the tear
+ * check must recompose each frame with the mask recorded
+ * for that seq, never current globals (torn=1 race). */
+static unsigned char gen_shell_focus[NFRAMES + 1];
 
 /* Start Menu pinned state: filled from helper
  * --list-start-pinned before the writer thread starts,
@@ -1468,6 +1496,17 @@ static const char *shell_click_id(int idx)
                ? shell_groups[idx].focus_id
                : shell_groups[idx].first_id;
 }
+/* Pressed group = group holding guest focus truth (or
+ * the host click flip before guest confirmation). */
+static const char *shell_pressed_group(void)
+{
+    if (shell_state != 0)
+        return "none";
+    for (int i = 0; i < shell_group_count; i++)
+        if (shell_groups[i].focused > 0)
+            return shell_groups[i].group;
+    return "none";
+}
 
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
 {
@@ -1564,7 +1603,16 @@ static int shell_pointer(int x, int y)
     if (in_rect(x, y, TRAY_X, H - 40, TRAY_W, 40))
         tray_clicks++;
     if (in_rect(x, y, 0, H - 40, 90, 40)) {
-        set_menu(!atomic_load(&menu_open));
+        int opening = !atomic_load(&menu_open);
+        set_menu(opening);
+        /* Guest Start present: opening the host menu
+         * queues the guest Start intent once, routed
+         * back through svc86 after the loop. */
+        if (opening && shell_mode && shell_state == 0 &&
+            shell_guest_start && !intent_shell_start) {
+            intent_shell_start = 1;
+            intent_count++;
+        }
         return 1;
     }
     if (atomic_load(&menu_open)) {
@@ -2032,6 +2080,19 @@ static int shell_pointer(int x, int y)
     int sh = shell_at(x, y);
     if (sh >= 0) {
         intent_shell = sh; intent_count++;
+        /* Pressed paint flips host-side at click; the
+         * svc86 focus intent queues to the guest arm,
+         * which confirms by originating real focus. */
+        for (int i = 0; i < shell_group_count; i++) {
+            if (i == sh) {
+                if (shell_groups[i].focused == 0) {
+                    shell_groups[i].focused = 1;
+                    strcpy(shell_groups[i].focus_id,
+                           shell_groups[i].first_id);
+                }
+            } else
+                shell_groups[i].focused = 0;
+        }
         return 2;
     }
     int st = shell_tray_at(x, y);
@@ -2166,7 +2227,8 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
                     int cfgsubmenu, int srchsubmenu, int hlpsubmenu,
                     int runsubmenu, int loffsubmenu, int shutsubmenu,
                     int suppress,
-                    const char *clock_label)
+                    const char *clock_label,
+                    unsigned shell_focus_mask)
 {
     int wx = 40 + (int)(s % 120);
     rect(fb, 0, 0, W, H, 0x000000);          /* black desktop */
@@ -2753,7 +2815,7 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
             for (int i = 0; i < shell_rendered(); i++) {
                 int bx = PIN_X0 +
                          (shell_slot_offset() + i) * PIN_STEP;
-                int foc = shell_groups[i].focused > 0;
+                int foc = (shell_focus_mask >> i) & 1;
                 rect(fb, bx, PIN_Y, PIN_W, PIN_H,
                      foc ? 0x7a8f4a : 0x4c5e33);
                 rect(fb, bx, PIN_Y, PIN_W, 2, 0xd8e6c0);
@@ -2787,6 +2849,33 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
                      SHELL_TRAY_TILE_W, 2, 0xd8e6c0);
                 draw_label(fb, tx + 4, TRAY_PANEL_Y + 4,
                            initial, 0xd8e6c0);
+            }
+            /* Lifted markers, first-class paint: guest
+             * Start = pressed inset border on the host
+             * Start button (center pixel untouched);
+             * identity/session/profile = strip above the
+             * taskbar, clipped counted by the label path.
+             * Never tray tiles. */
+            if (shell_guest_start) {
+                rect(fb, 2, H - 38, 86, 2, 0xd8e6c0);
+                rect(fb, 2, H - 4, 86, 2, 0x2e3a1e);
+                rect(fb, 2, H - 38, 2, 36, 0xd8e6c0);
+                rect(fb, 86, H - 38, 2, 36, 0x2e3a1e);
+            }
+            if (shell_sid[0] || shell_profile[0]) {
+                char strip[320];
+                snprintf(strip, sizeof strip,
+                         "SID %s SESSION %d PROFILE %s",
+                         shell_sid[0] ? shell_sid : "-",
+                         shell_session,
+                         shell_profile[0]
+                             ? shell_profile : "-");
+                rect(fb, PIN_X0, H - 56, PIN_MAX * PIN_STEP - 4,
+                     14, 0x2e3a1e);
+                rect(fb, PIN_X0, H - 56, PIN_MAX * PIN_STEP - 4,
+                     2, 0xd8e6c0);
+                draw_label_clip(fb, PIN_X0 + 6, H - 54, strip,
+                                54, 0xd8e6c0);
             }
         }
     }
@@ -3403,11 +3492,15 @@ static void *writer(void *arg)
          * presenter recomposes this recorded label */
         sample_clock(gen_clock[s], sizeof gen_clock[s],
                      &gen_clock_hour[s], &gen_clock_min[s]);
+        gen_shell_focus[s] = 0;
+        for (int i = 0; i < shell_rendered() && i < 8; i++)
+            if (shell_groups[i].focused > 0)
+                gen_shell_focus[s] |= (unsigned char)(1u << i);
         compose(back, s, gen_menu[s], gen_submenu[s], gen_doc[s],
                 gen_pic[s], gen_mus[s], gen_vid[s], gen_dwn[s],
                 gen_cfg[s], gen_srch[s], gen_hlp[s], gen_run[s], gen_loff[s],
                 gen_shut[s], 0,
-                gen_clock[s]);
+                gen_clock[s], gen_shell_focus[s]);
         atomic_fetch_add_explicit(&seq, 1, memory_order_acq_rel); /* odd */
         memcpy(shared_fb, back, sizeof shared_fb);
         atomic_fetch_add_explicit(&seq, 1, memory_order_release); /* even */
@@ -3973,13 +4066,17 @@ static void load_shutdown(const char *helper)
 /* Query svc86 shell-merge guest truth: fork/exec helper
  * --list-shell-taskbar (argv, no shell), parse presenter
  * records exact:
+ *   identity|<sid>|<session>  profile|<dir>  start|1
  *   group|<group>|<wins>|<focused>|<first id>|<focused id or ->
- *   tray|<id>|<tip>
+ *   tray|<id>|<tip>  pending|<count>|<kind:id,... or ->
  *   menu-launch status=shell-taskbar-listed groups=G
- *     wins=N tray=M established=false spawned=0
+ *     wins=N tray=M markers=K pending=P
+ *     established=false spawned=0
  * Counts cross-checked (group wins sum, focused <= wins,
  * focused id present iff focused > 0, no duplicate
- * group/tray id, bounds group<=32 id<=64 tip<=128,
+ * group/tray id, markers each at most once and before
+ * groups, SID S-1- shaped session>=1, pending count
+ * matches ids, bounds group<=32 id<=64 tip<=128,
  * printable, no '|' inside fields); refused shape is one
  * status=shell-taskbar-refused reason=<exact> line rc=2.
  * Any malformation = REFUSED malformed-list, never a
@@ -4014,7 +4111,7 @@ static int shell_num_ok(const char *f, int *out)
 static void load_shell(const char *helper)
 {
     static char buf[65536];
-    char *lines[SHELL_GROUP_MAX + SHELL_TRAY_MAX + 2];
+    char *lines[SHELL_GROUP_MAX + SHELL_TRAY_MAX + 6];
     int nlines = 0, overflow = 0, status = 0;
     size_t used = 0;
     int fds[2];
@@ -4054,7 +4151,7 @@ static void load_shell(const char *helper)
         return;
     for (char *q = buf; *q; ) {
         char *nl = strchr(q, '\n');
-        if (!nl || nlines > SHELL_GROUP_MAX + SHELL_TRAY_MAX)
+        if (!nl || nlines > SHELL_GROUP_MAX + SHELL_TRAY_MAX + 4)
             return;
         *nl = 0;
         lines[nlines++] = q;
@@ -4088,19 +4185,30 @@ static void load_shell(const char *helper)
         return;
     {
         int groups = -1, wins = -1, tray = -1, consumed = 0;
+        int markers = -1, pending = -1;
         const char *last = lines[nlines - 1];
         if (sscanf(last,
                    "menu-launch status=shell-taskbar-listed "
-                   "groups=%d wins=%d tray=%d "
-                   "established=false spawned=0%n",
-                   &groups, &wins, &tray, &consumed) != 3 ||
+                   "groups=%d wins=%d tray=%d markers=%d "
+                   "pending=%d established=false spawned=0%n",
+                   &groups, &wins, &tray, &markers, &pending,
+                   &consumed) != 5 ||
             consumed != (int)strlen(last) ||
             groups < 0 || groups > SHELL_GROUP_MAX ||
             wins < 0 || wins > SHELL_GROUP_MAX ||
             tray < 0 || tray > SHELL_TRAY_MAX ||
-            groups + tray != nlines - 1)
+            markers < 0 || markers > 3 ||
+            pending < 0 || pending > 16 ||
+            groups + tray + markers + 1 != nlines - 1)
             return;
         int gi = 0, ti = 0, win_sum = 0, seen_tray = 0;
+        int seen_group = 0, seen_pending = 0, mi = 0;
+        shell_sid[0] = 0;
+        shell_session = 0;
+        shell_profile[0] = 0;
+        shell_guest_start = 0;
+        shell_pending_count = 0;
+        strcpy(shell_pending_ids, "-");
         for (int i = 0; i < nlines - 1; i++) {
             char *f[7];
             int nf = 0;
@@ -4115,9 +4223,58 @@ static void load_shell(const char *helper)
                 *bar = 0;
                 q = bar + 1;
             }
-            if (strcmp(f[0], "group") == 0) {
+            if (strcmp(f[0], "identity") == 0) {
+                int sess;
+                if (seen_group || seen_tray || seen_pending ||
+                    nf != 3 || shell_sid[0] ||
+                    !shell_field_ok(f[1], 64, 1) ||
+                    strncmp(f[1], "S-1-", 4) != 0 ||
+                    !shell_num_ok(f[2], &sess) || sess < 1)
+                    return;
+                for (const char *q = f[1] + 4; *q; q++)
+                    if (!((*q >= '0' && *q <= '9') || *q == '-'))
+                        return;
+                strcpy(shell_sid, f[1]);
+                shell_session = sess;
+                mi++;
+            } else if (strcmp(f[0], "profile") == 0) {
+                if (seen_group || seen_tray || seen_pending ||
+                    nf != 2 || shell_profile[0] ||
+                    !shell_field_ok(f[1], 128, 1))
+                    return;
+                strcpy(shell_profile, f[1]);
+                mi++;
+            } else if (strcmp(f[0], "start") == 0) {
+                if (seen_group || seen_tray || seen_pending ||
+                    nf != 2 || shell_guest_start ||
+                    strcmp(f[1], "1") != 0)
+                    return;
+                shell_guest_start = 1;
+                mi++;
+            } else if (strcmp(f[0], "pending") == 0) {
+                int pc;
+                if (seen_pending || nf != 3 ||
+                    !shell_num_ok(f[1], &pc) || pc != pending ||
+                    !shell_field_ok(f[2], 1088, 1) ||
+                    (pc == 0 ? strcmp(f[2], "-") != 0
+                             : strcmp(f[2], "-") == 0))
+                    return;
+                if (pc > 0) {
+                    int commas = 0;
+                    for (const char *q = f[2]; *q; q++)
+                        if (*q == ',')
+                            commas++;
+                    if (commas != pc - 1)
+                        return;
+                }
+                shell_pending_count = pc;
+                strcpy(shell_pending_ids, f[2]);
+                seen_pending = 1;
+            } else if (strcmp(f[0], "group") == 0) {
                 int gw, gf;
-                if (seen_tray || nf != 6 || gi >= groups ||
+                seen_group = 1;
+                if (seen_tray || seen_pending || nf != 6 ||
+                    gi >= groups ||
                     !shell_field_ok(f[1], 32, 1) ||
                     !shell_num_ok(f[2], &gw) ||
                     !shell_num_ok(f[3], &gf) ||
@@ -4140,7 +4297,10 @@ static void load_shell(const char *helper)
                 gi++;
             } else if (strcmp(f[0], "tray") == 0) {
                 seen_tray = 1;
-                if (nf != 3 || ti >= tray ||
+                if (seen_pending || nf != 3 || ti >= tray ||
+                    strcmp(f[1], "tray:start") == 0 ||
+                    strcmp(f[1], "tray:identity") == 0 ||
+                    strcmp(f[1], "tray:profile") == 0 ||
                     !shell_field_ok(f[1], 64, 1) ||
                     !shell_field_ok(f[2], 128, 0))
                     return;
@@ -4153,7 +4313,8 @@ static void load_shell(const char *helper)
             } else
                 return;
         }
-        if (gi != groups || ti != tray || win_sum != wins)
+        if (gi != groups || ti != tray || mi != markers ||
+            !seen_pending || win_sum != wins)
             return;
         shell_group_count = groups;
         shell_win_count = wins;
@@ -4753,7 +4914,7 @@ int main(int argc, char **argv)
                 gen_doc[gen], gen_pic[gen], gen_mus[gen],
                 gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                 gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
         if (checksum(front) != checksum(expect))
             torn++;
         if (gen == NFRAMES && clock_px < 0) {
@@ -4765,7 +4926,7 @@ int main(int argc, char **argv)
                     gen_submenu[gen], gen_doc[gen], gen_pic[gen],
                     gen_mus[gen], gen_vid[gen], gen_dwn[gen],
                     gen_cfg[gen], gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, NULL);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, NULL, gen_shell_focus[gen]);
             clock_px = clock_diff_px = clock_text_px = 0;
             for (int j = H - 40; j < H; j++)
                 for (int i = TRAY_X; i < W; i++) {
@@ -4798,13 +4959,13 @@ int main(int argc, char **argv)
                     gen_mus[gen], gen_vid[gen], gen_dwn[gen],
                     gen_cfg[gen], gen_srch[gen], gen_hlp[gen],
                     gen_run[gen], gen_loff[gen], gen_shut[gen],
-                    SUPPRESS_SHELL, gen_clock[gen]);
+                    SUPPRESS_SHELL, gen_clock[gen], gen_shell_focus[gen]);
             shell_px = shell_diff_px = shell_text_px = 0;
             shell_restored_diff_px = 0;
             for (int j = 0; j < H; j++)
                 for (int i = 0; i < W; i++) {
                     int in_shell =
-                        (j >= H - 40 && i >= 90 && i < TRAY_X) ||
+                        (j >= H - 56 && i < TRAY_X) ||
                         (j >= TRAY_PANEL_Y &&
                          j < TRAY_PANEL_Y + TRAY_PANEL_H &&
                          i >= TRAY_X && i < TRAY_X + TRAY_PANEL_W);
@@ -4826,7 +4987,7 @@ int main(int argc, char **argv)
              * menu-only, entry/label text pixels in row area */
             static unsigned nosub[W * H];
             compose(nosub, gen, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             submenu_px = submenu_diff_px = entry_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -4847,7 +5008,7 @@ int main(int argc, char **argv)
             static unsigned noicon[W * H];
             compose(noicon, gen, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     SUPPRESS_DESK,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             icon_px = icon_diff_px = icon_text_px = 0;
             for (int j = 0; j < H - 40; j++)
                 for (int i = 0; i < W; i++) {
@@ -4868,7 +5029,7 @@ int main(int argc, char **argv)
             static unsigned nopin[W * H];
             compose(nopin, gen, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                     SUPPRESS_PIN,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             pinned_px = pinned_diff_px = pinned_text_px = 0;
             for (int j = H - 40; j < H; j++)
                 for (int i = 90; i < W; i++) {
@@ -4891,7 +5052,7 @@ int main(int argc, char **argv)
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
                     gen_run[gen], gen_loff[gen], gen_shut[gen], SUPPRESS_SP,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             sp_px = sp_diff_px = sp_text_px = 0;
             for (int j = SP_Y; j < SP_Y + SP_H; j++)
                 for (int i = SP_X0; i < SP_X0 + SP_W; i++) {
@@ -4915,7 +5076,7 @@ int main(int argc, char **argv)
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
                     gen_run[gen], gen_loff[gen], gen_shut[gen], SUPPRESS_REC,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             rec_px = rec_diff_px = rec_text_px = 0;
             for (int j = REC_Y; j < REC_Y + REC_H; j++)
                 for (int i = REC_X0; i < REC_X0 + REC_W; i++) {
@@ -4938,7 +5099,7 @@ int main(int argc, char **argv)
                     0, gen_pic[gen], gen_mus[gen],
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             doc_px = doc_diff_px = doc_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -4964,7 +5125,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], 0, gen_mus[gen],
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             pic_px = pic_diff_px = pic_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -4990,7 +5151,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen], 0,
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             mus_px = mus_diff_px = mus_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5016,7 +5177,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen],
                     gen_mus[gen], 0, gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             vid_px = vid_diff_px = vid_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5042,7 +5203,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen],
                     gen_mus[gen], gen_vid[gen], 0, gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             dwn_px = dwn_diff_px = dwn_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5068,7 +5229,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen],
                     gen_mus[gen], gen_vid[gen], gen_dwn[gen], 0,
                     gen_srch[gen], gen_hlp[gen],
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             cfg_px = cfg_diff_px = cfg_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5093,7 +5254,7 @@ int main(int argc, char **argv)
             compose(nosrch, gen, gen_menu[gen], gen_submenu[gen],
                     gen_doc[gen], gen_pic[gen], gen_mus[gen],
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen], 0,
-                    gen_hlp[gen], gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_hlp[gen], gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             srch_px = srch_diff_px = srch_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5117,7 +5278,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen],
                     gen_mus[gen], gen_vid[gen], gen_dwn[gen],
                     gen_cfg[gen], gen_srch[gen], 0,
-                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen]);
+                    gen_run[gen], gen_loff[gen], gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             hlp_px = hlp_diff_px = hlp_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5143,7 +5304,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen], gen_mus[gen],
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen], 0, gen_loff[gen],
-                    gen_shut[gen], 0, gen_clock[gen]);
+                    gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             run_px = run_diff_px = run_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5166,7 +5327,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen], gen_mus[gen],
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen], gen_run[gen], 0,
-                    gen_shut[gen], 0, gen_clock[gen]);
+                    gen_shut[gen], 0, gen_clock[gen], gen_shell_focus[gen]);
             loff_px = loff_diff_px = loff_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5189,7 +5350,7 @@ int main(int argc, char **argv)
                     gen_doc[gen], gen_pic[gen], gen_mus[gen],
                     gen_vid[gen], gen_dwn[gen], gen_cfg[gen],
                     gen_srch[gen], gen_hlp[gen], gen_run[gen],
-                    gen_loff[gen], 0, 0, gen_clock[gen]);
+                    gen_loff[gen], 0, 0, gen_clock[gen], gen_shell_focus[gen]);
             shut_px = shut_diff_px = shut_text_px = 0;
             for (int j = SUB_Y; j < SUB_Y + SUB_H; j++)
                 for (int i = SUB_X; i < SUB_X + SUB_W; i++) {
@@ -5207,7 +5368,7 @@ int main(int argc, char **argv)
             /* menu region non-black + distinct from same seq closed */
             static unsigned closed[W * H];
             compose(closed, gen, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             menu_px = menu_diff_px = 0;
             for (int j = MENU_Y; j < MENU_Y + MENU_H; j++)
                 for (int i = MENU_X; i < MENU_X + MENU_W; i++) {
@@ -5219,7 +5380,7 @@ int main(int argc, char **argv)
         if (!gen_menu[gen] && gen > 253 && restored_diff_px < 0) {
             static unsigned closed[W * H];
             compose(closed, gen, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    gen_clock[gen]);
+                    gen_clock[gen], gen_shell_focus[gen]);
             restored_diff_px = 0;
             for (int j = MENU_Y; j < H; j++)
                 for (int i = MENU_X;
@@ -5335,6 +5496,9 @@ int main(int argc, char **argv)
                "shell_diff_px=%ld shell_text_px=%ld "
                "shell_restored_diff_px=%ld selected_group='%s' "
                "selected_id='%s' tray_selected='%s' "
+               "pressed_group='%s' guest_start=%d "
+               "identity='%s' session=%d profile='%s' "
+               "pending=%d pending_ids='%s' "
                "established=false\n",
                shell_state ? "refused" : "listed",
                shell_group_count, shell_win_count,
@@ -5351,7 +5515,12 @@ int main(int argc, char **argv)
                intent_shell >= 0
                    ? shell_click_id(intent_shell) : "none",
                intent_shell_tray >= 0
-                   ? shell_tray[intent_shell_tray].id : "none");
+                   ? shell_tray[intent_shell_tray].id : "none",
+               shell_pressed_group(), shell_guest_start,
+               shell_sid[0] ? shell_sid : "none",
+               shell_session,
+               shell_profile[0] ? shell_profile : "none",
+               shell_pending_count, shell_pending_ids);
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "
@@ -5621,7 +5790,8 @@ int main(int argc, char **argv)
                                       (want_loff ? 1 : 0) +
                                       (want_shut ? 1 : 0) +
                                       (want_shell ? 1 : 0) +
-                                      (want_shell_tray ? 1 : 0) &&
+                                      (want_shell_tray ? 1 : 0) +
+                                      (intent_shell_start ? 1 : 0) &&
                   intent_prog == (want_prog ? script_prog_index : -1) &&
                   intent_desk == (want_desk ? script_desk_index : -1) &&
                   intent_pin == (want_pin ? script_pin_index : -1) &&
@@ -6343,6 +6513,35 @@ int main(int argc, char **argv)
                    "shell_tray='%s'\n",
                    helper_rc, expect,
                    shell_tray[intent_shell_tray].id);
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
+    if (shell_mode && !intent_shell_start) {
+        printf("menu-launch shell_start_launch_skipped "
+               "reason=%s spawned=0\n",
+               shell_state ? "shell-refused"
+                           : "no-guest-start");
+    } else if (shell_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--shell-tray-click",
+                      "tray:start", (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "shell_start='tray:start'\n",
+                   helper_rc, expect);
             launch_ok = launch_ok && helper_rc == expect;
         }
     }

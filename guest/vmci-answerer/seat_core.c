@@ -2570,7 +2570,58 @@ static struct shell_win_rec shell_wins[SEAT_SHELL_MAX_WINS];
 static uint32_t shell_nwins;
 static struct shell_tray_rec shell_tray[SEAT_SHELL_MAX_TRAY];
 static uint32_t shell_ntray;
+/* Pending host->guest intents FIFO (focus sync both
+ * sides): kind 1 focus window id from click|id, kind 2
+ * start from tray-click|tray:start. Deduped, capped,
+ * purged when the target record is removed; drained
+ * in-process by the guest agent (seat_shell_drain_intent)
+ * which applies it and originates the real new focus on
+ * its next poll. Focused flags are guest truth only. */
+struct shell_pending_rec {
+    uint32_t kind; /* 1 focus, 2 start */
+    char id[SEAT_SHELL_MAX_ID + 1];
+};
+static struct shell_pending_rec
+    shell_pending[SEAT_SHELL_MAX_PENDING];
+static uint32_t shell_npending;
 static uint64_t shell_gen, shell_refused;
+
+/* Queue one intent deduped. Returns queue length after,
+ * or -1 when full (caller refuses whole). */
+static int shell_queue_intent(uint32_t kind, const char *id,
+                              size_t idn)
+{
+    uint32_t i;
+    for (i = 0; i < shell_npending; i++)
+        if (shell_pending[i].kind == kind &&
+            strlen(shell_pending[i].id) == idn &&
+            memcmp(shell_pending[i].id, id, idn) == 0)
+            return (int)shell_npending;
+    if (shell_npending >= SEAT_SHELL_MAX_PENDING)
+        return -1;
+    shell_pending[shell_npending].kind = kind;
+    memcpy(shell_pending[shell_npending].id, id, idn);
+    shell_pending[shell_npending].id[idn] = '\0';
+    shell_npending++;
+    return (int)shell_npending;
+}
+
+static void shell_purge_pending(uint32_t kind, const char *id,
+                                size_t idn)
+{
+    uint32_t i = 0;
+    while (i < shell_npending) {
+        if (shell_pending[i].kind == kind &&
+            strlen(shell_pending[i].id) == idn &&
+            memcmp(shell_pending[i].id, id, idn) == 0) {
+            memmove(&shell_pending[i], &shell_pending[i + 1],
+                (shell_npending - i - 1) *
+                    sizeof(shell_pending[0]));
+            shell_npending--;
+        } else
+            i++;
+    }
+}
 
 static int shell_field_eq(const char *f, size_t n, const char *s)
 {
@@ -2802,6 +2853,22 @@ static int32_t handle_shell(const uint8_t *payload,
                      " tip=") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_tray[i].tip);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "\nfocus-pending count=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                 shell_npending) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " ids=[");
+        for (i = 0; i < shell_npending; i++)
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, i ? "," : "") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_pending[i].kind == 1
+                         ? "focus:" : "start:") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_pending[i].id);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "]");
     } else if (nf == 6 && shell_field_eq(f[0], fl[0], "win")) {
         const char *bad;
         shell_gen++;
@@ -2876,6 +2943,7 @@ static int32_t handle_shell(const uint8_t *payload,
                 (shell_nwins - pos - 1) *
                     sizeof(shell_wins[0]));
             shell_nwins--;
+            shell_purge_pending(1, f[1], fl[1]);
             SHELL_ACCEPT("win-remove");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -2947,6 +3015,7 @@ static int32_t handle_shell(const uint8_t *payload,
                 (shell_ntray - pos - 1) *
                     sizeof(shell_tray[0]));
             shell_ntray--;
+            shell_purge_pending(2, f[1], fl[1]);
             SHELL_ACCEPT("tray-remove");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -2963,6 +3032,10 @@ static int32_t handle_shell(const uint8_t *payload,
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (shell_win_find(f[1], fl[1], &pos)) {
+            int npend = shell_queue_intent(1, f[1], fl[1]);
+            if (npend < 0) {
+                SHELL_REFUSE("intent-queue-full");
+            } else {
             SHELL_ACCEPT("click");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -2976,7 +3049,12 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail), &dlen,
                      " rail_surface=") &&
                  text_append_u32(detail, sizeof(detail), &dlen,
-                     shell_wins[pos].surface);
+                     shell_wins[pos].surface) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " focus-pending=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     (uint32_t)npend);
+            }
         } else {
             SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
         }
@@ -2988,6 +3066,13 @@ static int32_t handle_shell(const uint8_t *payload,
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
+            int npend = shell_field_eq(f[1], fl[1],
+                            "tray:start")
+                ? shell_queue_intent(2, f[1], fl[1])
+                : (int)shell_npending;
+            if (npend < 0) {
+                SHELL_REFUSE("intent-queue-full");
+            } else {
             SHELL_ACCEPT("tray-click");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -2995,7 +3080,10 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append(detail, sizeof(detail), &dlen,
                      f[1], fl[1]) &&
                  text_append_str(detail, sizeof(detail), &dlen,
-                     " route=guest-tray");
+                     " route=guest-tray pending=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     (uint32_t)npend);
+            }
         } else {
             SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
         }
@@ -3058,6 +3146,28 @@ int seat_shell_apply(const char *record)
     if (st != STATUS_OK || out_len < SEAT_SHELL_HDR_SIZE)
         return -1;
     return get_u32le(out + 4) == 1 ? 1 : 0;
+}
+
+/* Drain one pending host->guest shell intent FIFO (see
+ * seat_core.h). Kind 1 focus window id, kind 2 start.
+ * Bad args leave the queue untouched, fail closed. */
+int seat_shell_drain_intent(char *id_out, size_t cap)
+{
+    uint32_t kind;
+    size_t idn;
+    if (!id_out || cap == 0)
+        return -1;
+    if (shell_npending == 0)
+        return 0;
+    idn = strlen(shell_pending[0].id);
+    if (cap <= idn)
+        return -1;
+    kind = shell_pending[0].kind;
+    memcpy(id_out, shell_pending[0].id, idn + 1);
+    memmove(&shell_pending[0], &shell_pending[1],
+        (shell_npending - 1) * sizeof(shell_pending[0]));
+    shell_npending--;
+    return (int)kind;
 }
 
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,

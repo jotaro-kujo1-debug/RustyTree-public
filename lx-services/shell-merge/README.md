@@ -71,3 +71,42 @@ no guest/PC run, not driver-ready, not fully built.
 Next seam: presenter lifts identity/start markers out
 of the tray + focus/taskbar sync both sides; guest
 run only Mikal exact yes.
+
+2026-12-23 Focus/taskbar sync both sides done 2026-12-23
+(membrane): relevance plain -- the seat ring owns
+shared shell truth both sides paint into; guest
+taskbar/focus truth shows as pressed/focused state on
+the host Olive taskbar and host click/focus crosses
+back through the seat to the guest, no KDE
+flash/marker fallback, one root/session/shell in the
+ring-between-rings plan. svc86 click|id queues a
+pending focus intent and tray-click|tray:start a start
+intent in seat state (deduped, cap 16,
+intent-queue-full refused whole, snapshot
+focus-pending line exact, win/tray-remove purge
+pending; focused flags stay guest-originated, a queued
+intent never fakes focus). Guest agent drains
+in-process (seat_shell_drain_intent), portable
+shell_agent_apply_intent parses exact, Win32 apply
+(shell_agent_win_apply: restore/raise/
+SetForegroundWindow verified vs GetForegroundWindow,
+VK_LWIN tap for Start) labelled unproven in a real
+guest; next poll originates the real new focus.
+Presenter lifts identity/session/profile/Start markers
+out of the tray (identity strip above taskbar, guest
+Start pressed inset on host Start button, never tray
+tiles), group click flips pressed paint + queues
+intent, menu open queues guest Start intent once.
+Proof: harness 333 legs (317 + 16 sync: drain FIFO,
+bad intent never calls, closed-loop click->apply->
+poll originates focus diff, start intent, queue-full),
+vmci-seat 47 tests (33 roundtrip + 11 tcp + 3 bin),
+shell-merge PASS=15 FAIL=0, test_shell_agent.sh
+PASS=23 FAIL=1 (Wine notepad-window leg fails in this
+container on clean HEAD too, pre-existing, labelled
+exact; markers/pending/click legs pass, mingw clean),
+test-menu-launch.sh 644 legs (640 + 4 sync). established=false always, no PC/VM/guest
+run, driver not ready, not fully built. Next seam:
+established one-user session binding these records to
+the svc82-armed session, then frame/input ring; guest
+run only Mikal exact yes.

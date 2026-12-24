@@ -158,3 +158,35 @@ int shell_agent_win_read(void *ctx,
     *nwins = c.count;
     return 0;
 }
+
+/* Host->guest intent apply, real Win32 (unproven in a
+ * real guest). Focus: restore + raise + foreground,
+ * verified exact -- Windows foreground lock can refuse
+ * SetForegroundWindow for a background process; that
+ * returns -1 honest, the next poll originates whatever
+ * focus truth actually is. Start: guest Shell_TrayWnd
+ * must exist, then a VK_LWIN tap opens its Start menu;
+ * no tray, no tap, -1. */
+int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
+{
+    (void)ctx;
+    if (kind == SHELL_AGENT_INTENT_START) {
+        if (!FindWindowA("Shell_TrayWnd", NULL))
+            return -1;
+        keybd_event(VK_LWIN, 0, 0, 0);
+        keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+        return 0;
+    }
+    if (kind != SHELL_AGENT_INTENT_FOCUS || hwnd == 0)
+        return -1;
+    {
+        HWND w = (HWND)(uintptr_t)hwnd;
+        if (!IsWindow(w))
+            return -1;
+        if (IsIconic(w))
+            ShowWindow(w, SW_RESTORE);
+        BringWindowToTop(w);
+        SetForegroundWindow(w);
+        return GetForegroundWindow() == w ? 0 : -1;
+    }
+}

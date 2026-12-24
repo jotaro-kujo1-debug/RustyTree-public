@@ -5210,13 +5210,14 @@ shellleg() { # $1 group index, $2 tray index
 start_nkseat
 out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
 echo "$out"
-[ $rc = 0 ] && [ "$out" = "menu-launch status=shell-taskbar-listed groups=0 wins=0 tray=0 established=false spawned=0" ]
+[ $rc = 0 ] && [ "$out" = "pending|0|-
+menu-launch status=shell-taskbar-listed groups=0 wins=0 tray=0 markers=0 pending=0 established=false spawned=0" ]
 ok $? "shell-taskbar empty snapshot listed groups=0 wins=0 tray=0 established=false"
 
 # 325 empty snapshot renders bare taskbar/tray diff=0,
 # selects/routes nothing
 shellleg 0 0
-[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=0 wins=0 tray=0 rendered=0 overflow=0 tray_rendered=0 tray_overflow=0 clipped=0 blocked=0 reason=none .*shell_diff_px=0 shell_text_px=0 shell_restored_diff_px=0 selected_group='none' selected_id='none' tray_selected='none' established=false" \
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=0 wins=0 tray=0 rendered=0 overflow=0 tray_rendered=0 tray_overflow=0 clipped=0 blocked=0 reason=none .*shell_diff_px=0 shell_text_px=0 shell_restored_diff_px=0 selected_group='none' selected_id='none' tray_selected='none' pressed_group='none' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' established=false" \
   && echo "$out" | grep -q 'shell_launch_skipped reason=shell-empty spawned=0' \
   && echo "$out" | grep -q 'shell_tray_launch_skipped reason=shell-tray-empty spawned=0' \
   && echo "$out" | grep -q 'intent_count=0' && echo "$out" | grep -q 'torn=0'
@@ -5238,7 +5239,8 @@ echo "$out"
 group|notepad|2|1|hwnd:1001|hwnd:1001
 tray|tray:net|Network
 tray|tray:volume|Volume 40%
-menu-launch status=shell-taskbar-listed groups=2 wins=3 tray=2 established=false spawned=0" ]
+pending|0|-
+menu-launch status=shell-taskbar-listed groups=2 wins=3 tray=2 markers=0 pending=0 established=false spawned=0" ]
 ok $? "shell-taskbar snapshot grouped notepad wins=2 focused hwnd:1001 tray exact established=false"
 
 # 327 presenter renders grouped buttons + tray tiles,
@@ -5252,9 +5254,9 @@ out=$(RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=1 \
       RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'shelltaskbar|shell-|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' established=false" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus rail_surface=7 established=false spawned=0" \
-  && echo "$out" | grep -q "status=shell-tray-clicked id='tray:volume' route=guest-tray established=false spawned=0" \
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' pressed_group='notepad' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' established=false" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus rail_surface=7 focus_pending=1 established=false spawned=0" \
+  && echo "$out" | grep -q "status=shell-tray-clicked id='tray:volume' route=guest-tray pending=1 established=false spawned=0" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=2 clock_px=2608 clock_diff_px=2608 clock_text_px=216" \
   && echo "$out" | grep -q 'intent_count=2' \
   && echo "$out" | grep -q 'opens=4 closes=4' \
@@ -5316,7 +5318,7 @@ for rec in 'win|hwnd:3001|g3|G3|0|11' 'win|hwnd:3002|g4|G4|0|12' \
 done
 shellleg 0 0
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=6 wins=7 tray=6 rendered=5 overflow=1 tray_rendered=5 tray_overflow=1 clipped=0 blocked=1 .*selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net'" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9 focus_pending=2" \
   && echo "$out" | grep -q 'torn=0'
 ok $? "shell overflow=1 tray_overflow=1 rendered=5/5 counted, first group/tray routed torn=0"
 
@@ -5326,7 +5328,7 @@ ok $? "shell overflow=1 tray_overflow=1 rendered=5/5 counted, first group/tray r
   --record 'win|hwnd:4001|averylonggroupname|Long|0|15' > /dev/null 2>&1
 shellleg 0 0
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 rendered=5 overflow=2 .*clipped=1 .*selected_group='averylonggroupname' selected_id='hwnd:4001'" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:4001' route=guest-focus rail_surface=15"
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:4001' route=guest-focus rail_surface=15 focus_pending=3"
 ok $? "shell long group clipped=1 rendered, exact id routed"
 
 # 334 combined pinned button + shell groups/tray: pinned
@@ -5357,6 +5359,42 @@ echo "$out" | grep -E 'pinned|shelltaskbar|shell-|menu-launch|PASS|FAIL'
 ok $? "combined pinned+shell rendered after pinned overflow=3 intent_count=3 torn=0"
 grep -q '^argv1=/shell-pin$' "$MARKER"
 ok $? "combined pinned ShellPin launched exact (marker)"
+
+# 334b markers lifted + focus/taskbar sync both sides:
+# identity/session/profile/Start are first-class state
+# (strip + Start inset, never tray tiles), host group
+# click flips pressed paint and queues focus intent,
+# menu open queues guest Start intent once, pending
+# line exact, guest focus truth unflipped in svc86.
+for rec in 'tray-add|tray:start|Start' \
+           'tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1' \
+           'tray-add|tray:profile|C:\Users\mikal'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -qxF 'identity|S-1-5-21-111-222-333-1001|1' \
+  && echo "$out" | grep -qxF 'profile|C:\Users\mikal' \
+  && echo "$out" | grep -qxF 'start|1' \
+  && echo "$out" | grep -qxF 'pending|3|focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001' \
+  && ! echo "$out" | grep -qE '^tray\|tray:(start|identity|profile)\|' \
+  && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=8 tray=6 markers=3 pending=3 established=false'
+ok $? "shell markers lifted identity/profile/start pending=3 no marker tray tiles"
+shellleg 1 0
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 .*shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net' pressed_group='explorer' guest_start=1 identity='S-1-5-21-111-222-333-1001' session=1 profile='C:\\\\Users\\\\mikal' pending=3 pending_ids='focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001' established=false" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9 focus_pending=3" \
+  && echo "$out" | grep -q "status=shell-tray-clicked id='tray:start' route=guest-tray pending=4" \
+  && echo "$out" | grep -q "shell_start='tray:start'" \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "shell presenter strip/start-inset pressed=explorer start intent queued torn=0 restored exact"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -qxF 'pending|4|focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001,start:tray:start'
+ok $? "shell pending=4 with start intent exact after presenter"
+out=$("$SEAT_SESSION" shell "$NKSEAT_ADDR" --record snapshot 2>&1)
+echo "$out" | grep -qF 'win hwnd:1001 group=notepad title=Untitled - Notepad focused=1' \
+  && echo "$out" | grep -qF 'win hwnd:2001 group=explorer title=Documents focused=0'
+ok $? "shell guest focus truth unflipped by queued intents"
+
 stop_seat
 rm -rf "$PIN"; mv "$PIN.shellbak" "$PIN"
 stop_nkseat

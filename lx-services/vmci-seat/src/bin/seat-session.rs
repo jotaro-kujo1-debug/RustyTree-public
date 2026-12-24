@@ -492,6 +492,8 @@ fn shell_reason(text: &str) -> &'static str {
         "too-many-windows"
     } else if text.contains("shell refusal: too-many-tray") {
         "too-many-tray"
+    } else if text.contains("shell refusal: intent-queue-full") {
+        "intent-queue-full"
     } else {
         "seat-refused"
     }
