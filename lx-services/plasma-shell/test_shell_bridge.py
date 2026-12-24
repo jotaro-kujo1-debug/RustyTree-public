@@ -57,13 +57,13 @@ GM=G+['tray-add|tray:identity|sid=%s session=1' % SID,
       'tray-add|tray:profile|C:\\Users\\mikal',
       'tray-add|tray:start|Start']
 tm=b.build_state(GM,KW,True,catalog_records=CAT)
-ML='session|sid=%s|session=1|profile=C:\\Users\\mikal|start=1 established=false' % SID
+ML='session|sid=%s|session=1|profile=C:\\Users\\mikal|start=1 binding=unbound established=false' % SID
 ck('markers parsed', b.session_markers(b.plasma_shell.parse_state(tm))[0]=={'sid':SID,'session':1,'profile':'C:\\Users\\mikal','start':True,'established':False})
 ck('guest click carries markers', b.sink(tm,'click hwnd:100 route=guest-focus')[1]==ML)
 ck('linux click carries markers', ML in b.sink(tm,'click linux:-a1- route=kwin-raise'))
 ck('start carries markers', ML in b.sink(tm,'start route=x'))
 ck('tray click carries markers', ML in b.sink(tm,'tray-click|tray:net'))
-ck('absent markers unbound not fake', b.sink(t,'click hwnd:100 route=guest-focus')[1]=='session|unbound established=false')
+ck('absent markers unbound not fake', b.sink(t,'click hwnd:100 route=guest-focus')[1]=='session|unbound binding=unbound established=false')
 ck('launch carries markers', b.sink(tm,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[1]==ML)
 ck('launch session bound intent', '|1|auto-preferred established=false' in b.sink(tm,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0])
 ck('profile-sync svc90 watch', b.sink(tm,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0]=='svc90 watch|steam|profile:mikal|save:steam|1 established=false')
@@ -315,7 +315,7 @@ with tempfile.TemporaryDirectory() as d:
     t1=b.watch_tick(p2,fs,KW,True)
     ck('watch absent markers honest unbound',
        t1['markers'] is None and t1['line'].endswith(
-           'session|unbound established=false')
+           'session|unbound binding=unbound established=false')
        and 'established=true' not in open(p2).read())
     # bound capture against unbound snapshot refuses, nothing written
     p3=os.path.join(d,'never.txt')
@@ -336,5 +336,104 @@ for name,kw in [('ticks zero',{'ticks':0}),
         ck('watch '+name+' refused',
            str(e).startswith('refused bad-'))
     else: ck('watch '+name+' refused',False)
+
+# one-user session binding gate: armed tuple (sid, session,
+# profile) vs svc86 markers, weston_nest.session_binding glued
+# as-is. Bound labels binding=bound, no armed record labels
+# binding=unbound, partial/missing/mismatch refuses whole --
+# sink routes nothing, writer/watcher keep old state exact.
+ARMED=(SID,1,'C:\\Users\\mikal')
+MLB=ML.replace('binding=unbound','binding=bound')
+out=b.sink(tm,'click hwnd:100 route=guest-focus',armed=ARMED)
+ck('binding bound sink label+intent', out[1]==MLB and out[-1]=='svc86-click|hwnd:100')
+ck('binding bound start label', MLB in b.sink(tm,'start route=x',armed=ARMED))
+for name,armed,state,want in [
+  ('sid mismatch',('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'),tm,'refused sid-mismatch'),
+  ('session mismatch',(SID,2,'C:\\Users\\mikal'),tm,'refused session-mismatch'),
+  ('profile mismatch',(SID,1,'C:\\Users\\other'),tm,'refused profile-mismatch'),
+  ('missing identity',ARMED,t,'refused missing-identity-marker'),
+  ('missing profile',ARMED,b.build_state(G+['tray-add|tray:identity|sid=%s session=1' % SID],KW,True),'refused missing-profile-marker'),
+  ('partial armed 2-tuple',(SID,1),tm,'refused armed-record-incomplete'),
+  ('partial armed 1-tuple',(SID,),tm,'refused armed-record-incomplete'),
+  ('partial armed empty sid',('',1,'C:\\Users\\mikal'),tm,'refused armed-record-incomplete'),
+  ('partial armed session zero',(SID,0,'C:\\Users\\mikal'),tm,'refused armed-record-incomplete'),
+  ('partial armed session bool',(SID,True,'C:\\Users\\mikal'),tm,'refused armed-record-incomplete'),
+  ('partial armed empty profile',(SID,1,''),tm,'refused armed-record-incomplete')]:
+    ck('binding '+name+' refused whole',
+       b.sink(state,'click hwnd:100 route=guest-focus',armed=armed)==[want])
+with tempfile.TemporaryDirectory() as d:
+    p=os.path.join(d,'shell-state.txt')
+    b.write_state(p,GM,KW,True,armed=ARMED)
+    old=open(p).read()
+    ck('binding bound writer publishes', 'tray:identity' in old
+       and 'established=false' in old)
+    for name,armed,want in [
+      ('sid mismatch',('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'),'refused sid-mismatch'),
+      ('profile mismatch',(SID,1,'C:\\Users\\other'),'refused profile-mismatch'),
+      ('partial armed',(SID,1),'refused armed-record-incomplete'),
+      ('missing identity',ARMED,'refused missing-identity-marker')]:
+        recs=G if name=='missing identity' else GM
+        try: b.write_state(p,recs,KW,True,armed=armed); ck('binding writer '+name,False)
+        except ValueError as e:
+            ck('binding writer '+name+' keeps old',
+               str(e)==want and open(p).read()==old)
+    # seat writer + watcher under armed tuple
+    fs=FakeSock([shell_reply(1,1,4,SNAP)])
+    b.write_state_from_seat(p,fs,KW,True,armed=ARMED)
+    old=open(p).read()
+    ck('binding bound seat writer publishes', 'tray:profile' in old)
+    for name,armed,want in [
+      ('sid mismatch',('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'),'refused sid-mismatch'),
+      ('session mismatch',(SID,2,'C:\\Users\\mikal'),'refused session-mismatch'),
+      ('partial armed',(SID,1),'refused armed-record-incomplete')]:
+        fs=FakeSock([shell_reply(1,1,4,SNAP)])
+        try: b.write_state_from_seat(p,fs,KW,True,armed=armed); ck('binding seat writer '+name,False)
+        except ValueError as e:
+            ck('binding seat writer '+name+' keeps old',
+               str(e)==want and open(p).read()==old)
+    fs=FakeSock([shell_reply(1,1,4,SNAP)])
+    t1=b.watch_tick(p,fs,KW,True,armed=ARMED)
+    ck('binding bound watch tick label', t1['binding']=='bound'
+       and t1['line'].endswith(MLB) and t1['established'] is False)
+    fs=FakeSock([shell_reply(1,1,4,SNAP)])
+    try: b.watch_tick(p,fs,KW,True,armed=(SID,1,'C:\\Users\\other')); ck('binding watch mismatch',False)
+    except ValueError as e:
+        ck('binding watch profile mismatch keeps old',
+           str(e)=='refused profile-mismatch' and open(p).read()==old)
+    # CLI env copy shape (RT_ARMED_* like dwm-top): bound rc0,
+    # mismatch/partial rc2 no intent lines
+    import subprocess
+    sp=os.path.join(d,'state.txt'); open(sp,'w').write(tm)
+    env=dict(os.environ,RT_ARMED_SID=SID,RT_ARMED_SESSION='1',
+             RT_ARMED_PROFILE='C:\\Users\\mikal')
+    r=subprocess.run([sys.executable,'shell_bridge.py','--state',sp,
+                      '--click','click hwnd:100 route=guest-focus'],
+                     capture_output=True,text=True,env=env,
+                     cwd=os.path.dirname(os.path.abspath(__file__)))
+    ck('binding cli env bound', r.returncode==0 and MLB in r.stdout
+       and 'svc86-click|hwnd:100' in r.stdout)
+    env['RT_ARMED_SID']='S-1-5-21-100-200-300-1002'
+    r=subprocess.run([sys.executable,'shell_bridge.py','--state',sp,
+                      '--click','click hwnd:100 route=guest-focus'],
+                     capture_output=True,text=True,env=env,
+                     cwd=os.path.dirname(os.path.abspath(__file__)))
+    ck('binding cli env sid mismatch rc2', r.returncode==2
+       and r.stdout.strip()=='refused sid-mismatch')
+    env=dict(os.environ,RT_ARMED_SID=SID)
+    r=subprocess.run([sys.executable,'shell_bridge.py','--state',sp,
+                      '--click','click hwnd:100 route=guest-focus'],
+                     capture_output=True,text=True,env=env,
+                     cwd=os.path.dirname(os.path.abspath(__file__)))
+    ck('binding cli env partial rc2', r.returncode==2
+       and r.stdout.strip()=='refused armed-record-incomplete')
+fs=FakeSock([])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,
+                   armed=(SID,1,'C:\\Users\\other'))
+ck('binding sink seat mismatch no traffic', fs.sent==[]
+   and out==['refused profile-mismatch'])
+fs=FakeSock([shell_reply(1,1,4,CLICK_OK)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,armed=ARMED)
+ck('binding sink seat bound sent', fs.sent_records()==['click|hwnd:100']
+   and MLB in out and out[-1].startswith('seat|svc86|accepted=1'))
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

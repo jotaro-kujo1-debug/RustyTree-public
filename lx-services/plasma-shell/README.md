@@ -186,3 +186,34 @@ PC/VM/guest run, not driver-ready, not fully built. Next seam:
 dwm-top/weston-nest presenters calling the one-user session
 binding gate; guest agent originates markers/captures live
 (Mikal exact yes).
+
+2026-12-23 plasma-shell bridge one-user session binding gate
+(membrane): relevance plain -- seat ring owns shared truth both
+sides paint into, one root/session/shell/profile; the bridge
+must not paint/route another user/session's svc86 truth. Prior
+gate checked session number only; now the full armed tuple
+(sid, session, profile) copied from the svc82-armed record
+(env RT_ARMED_SID/RT_ARMED_SESSION/RT_ARMED_PROFILE, same copy
+shape as dwm-top menu-launch) is checked against svc86
+tray:identity/tray:profile markers via weston_nest.
+session_binding glued as-is, in writer (build_state/write_state,
+seat writer, svc90 watcher tick) and sink/sink_to_seat paths.
+Match labels `binding=bound` on the session marker line, no
+armed record labels `binding=unbound`, established=false
+always. Partial armed record (armed-record-incomplete),
+missing-identity-marker, sid-mismatch, session-mismatch,
+missing-profile-marker, profile-mismatch refuse whole: sink
+routes nothing (zero seat traffic), writer/watcher keep old
+state file exact. CLI --click refusal now exits 2. Proof
+container: test_shell_bridge.py PASS=122 FAIL=0 (93+29 binding
+legs: bound/unbound/mismatch/missing/partial across sink,
+writer, seat writer, watcher, sink-to-seat, CLI env rc);
+neighbours FAIL=0: plasma-shell 43, weston-nest 17,
+launch-split 29, profile-overlay 33, app-catalog 29,
+openshell-wine 31. Limits exact: membrane, established=false
+always; armed record is an env copy that can drift, stub seat
+is not a guest, no KWin script/widget loaded, no PC/VM/guest
+run, not driver-ready, not fully built. Next seam: seat-side
+armed-record fetch (or snapshot binding line) so env copy
+cannot drift, then frame/input ring live presenter; guest
+agent originates markers live (Mikal exact yes).

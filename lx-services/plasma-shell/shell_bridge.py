@@ -24,9 +24,27 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'profile-overlay'))
 import profile_overlay
 
-def build_state(guest_records, kwin_windows, guest_awake, catalog_records=()):
-    """Merged state text. Fail closed whole: duplicate/stale/bad
-    refused by cores; two-focused refused by parse_state."""
+def _binding_refusal(records, armed):
+    """One-user session binding gate, glued as-is from
+    weston_nest.session_binding (armed tuple (sid, session,
+    profile) copied from svc82-armed record vs svc86
+    tray:identity/tray:profile markers). Returns
+    (binding|None, refusal|None): armed=None = 'unbound'
+    honest label; match = 'bound'; partial armed record or
+    missing/mismatched markers refuse whole with the
+    shell_session_binding tokens, nothing painted/routed."""
+    try:
+        return weston_nest.session_binding(records, armed), None
+    except ValueError as e:
+        return None, 'refused ' + str(e).rsplit(': ', 1)[-1]
+
+def build_state(guest_records, kwin_windows, guest_awake, catalog_records=(),
+                armed=None):
+    """Merged state text. Fail closed whole: binding gate
+    first (armed mismatch paints nothing), duplicate/stale/
+    bad refused by cores; two-focused refused by parse_state."""
+    _binding, refusal = _binding_refusal(guest_records, armed)
+    if refusal: raise ValueError(refusal)
     linux = weston_nest.kwin_to_records(kwin_windows)
     merged = weston_nest.merge_records(list(guest_records), linux)
     lines = [r for r in merged if not r.startswith('win-remove|')]
@@ -57,11 +75,13 @@ def _publish(path, text):
         raise
     return text
 
-def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=()):
+def write_state(path, guest_records, kwin_windows, guest_awake,
+                catalog_records=(), armed=None):
     """Build + atomic publish. On refusal the old state file is
-    untouched (fail closed, no partial bar)."""
+    untouched exact (fail closed, no partial bar)."""
     return _publish(path, build_state(guest_records, kwin_windows,
-                                      guest_awake, catalog_records))
+                                      guest_awake, catalog_records,
+                                      armed=armed))
 
 def _valid_sid(sid):
     # Mirror nk-logon valid_sid exactly.
@@ -105,14 +125,16 @@ def session_markers(state):
             'start': tray.get('tray:start') == 'Start',
             'established': False}, None
 
-def _marker_line(markers):
+def _marker_line(markers, binding='unbound'):
     if markers is None:
-        return 'session|unbound established=false'
+        return 'session|unbound binding=unbound established=false'
     return ('session|sid=%s|session=%d|profile=%s|start=%d '
-            'established=false' % (markers['sid'], markers['session'],
-            markers['profile'], 1 if markers['start'] else 0))
+            'binding=%s established=false'
+            % (markers['sid'], markers['session'],
+               markers['profile'], 1 if markers['start'] else 0,
+               binding))
 
-def sink(state_text, click_record, session=None):
+def sink(state_text, click_record, session=None, armed=None):
     """Widget click record -> action lines for owning side.
     Shapes widgets emit: 'click <id> route=...', 'start route=...',
     'tray-click|<id>'. Re-validated against current state: stale
@@ -123,8 +145,16 @@ def sink(state_text, click_record, session=None):
     originated markers -- never fake established. Broken markers
     refuse whole; a caller-supplied armed session (svc82 shape
     {'session_id','profile_ref'}) with absent markers or a
-    session-number mismatch also refuses whole."""
+    session-number mismatch also refuses whole. Armed tuple
+    (sid, session, profile) consults the binding gate first:
+    partial/missing/mismatch refuses whole, nothing routed;
+    match labels binding=bound, no armed record labels
+    binding=unbound, established=false always."""
     state = plasma_shell.parse_state(state_text)
+    records = ['tray-add|%s|%s' % (t['id'], t['title'])
+               for t in state['tray']]
+    binding, refusal = _binding_refusal(records, armed)
+    if refusal: return [refusal]
     markers, refusal = session_markers(state)
     if refusal: return [refusal]
     if session is not None:
@@ -133,7 +163,7 @@ def sink(state_text, click_record, session=None):
         if str(session.get('session_id')) != str(markers['session']):
             return ['refused session-mismatch armed=%s marker=%d'
                     % (session.get('session_id'), markers['session'])]
-    mline = _marker_line(markers)
+    mline = _marker_line(markers, binding)
     rec = click_record.strip()
     if rec.startswith('click '):
         rid = rec.split()[1] if len(rec.split()) > 1 else ''
@@ -375,7 +405,7 @@ def _seat_refusal_reason(text):
     return m.group(1) if m else 'unknown'
 
 def _seat_state_text(sock, kwin_windows, guest_awake,
-                     catalog_records=(), session=None):
+                     catalog_records=(), session=None, armed=None):
     """Snapshot -> validated merged state text + markers, no
     publish. Shared by the one-shot writer and the watcher tick
     so both refuse on exactly the same classes."""
@@ -384,8 +414,10 @@ def _seat_state_text(sock, kwin_windows, guest_awake,
         raise SeatRefused('refused seat-snapshot %s'
                           % _seat_refusal_reason(result['text']))
     records = snapshot_records(result['text'])
+    # binding gate inside build_state: armed mismatch refuses
+    # whole before merge/publish, old state kept exact.
     text = build_state(records, kwin_windows, guest_awake,
-                       catalog_records)
+                       catalog_records, armed=armed)
     markers, refusal = session_markers(
         plasma_shell.parse_state(text))
     if refusal:
@@ -397,18 +429,20 @@ def _seat_state_text(sock, kwin_windows, guest_awake,
             raise ValueError(
                 'refused session-mismatch armed=%s marker=%d'
                 % (session.get('session_id'), markers['session']))
-    return text, markers
+    return text, markers, 'bound' if armed is not None else 'unbound'
 
 def write_state_from_seat(path, sock, kwin_windows, guest_awake,
-                          catalog_records=(), session=None):
+                          catalog_records=(), session=None,
+                          armed=None):
     """Live writer: svc86 snapshot off the seat -> merged state
     publish. Refused snapshot, torn snapshot, broken identity
     markers, or armed-session mismatch/absent markers refuse
     whole and the old state file stays untouched. Absent
     markers with no armed session publish honest unbound.
     established=false always."""
-    text, _markers = _seat_state_text(
-        sock, kwin_windows, guest_awake, catalog_records, session)
+    text, _markers, _binding = _seat_state_text(
+        sock, kwin_windows, guest_awake, catalog_records, session,
+        armed=armed)
     return _publish(path, text)
 
 # --- svc90 watcher tick: bounded poll around the seat writer ---
@@ -458,15 +492,17 @@ def validate_capture_events(events, catalog_records=(), session=None):
     return parsed
 
 def watch_tick(path, sock, kwin_windows, guest_awake,
-               catalog_records=(), session=None, capture_events=()):
+               catalog_records=(), session=None, capture_events=(),
+               armed=None):
     """One watcher tick: validate capture events first (bad
     capture = zero seat traffic), snapshot the seat, refuse
     whole on any mismatch, publish atomically only on change.
     Returns {'changed','capture','markers','established','line'}."""
     captures = validate_capture_events(capture_events,
                                        catalog_records, session)
-    text, markers = _seat_state_text(
-        sock, kwin_windows, guest_awake, catalog_records, session)
+    text, markers, binding = _seat_state_text(
+        sock, kwin_windows, guest_awake, catalog_records, session,
+        armed=armed)
     for d in captures:
         if d['session_id'] == 'unbound':
             continue
@@ -485,9 +521,10 @@ def watch_tick(path, sock, kwin_windows, guest_awake,
         _publish(path, text)
     line = ('svc90 watch-tick|changed=%d|capture=%d|%s'
             % (1 if changed else 0, len(captures),
-               _marker_line(markers)))
+               _marker_line(markers, binding)))
     return {'changed': changed, 'capture': len(captures),
-            'markers': markers, 'established': False, 'line': line}
+            'markers': markers, 'binding': binding,
+            'established': False, 'line': line}
 
 def _validate_watch_bounds(ticks, interval):
     if (not isinstance(ticks, int) or isinstance(ticks, bool)
@@ -501,7 +538,7 @@ def _validate_watch_bounds(ticks, interval):
 def watch_loop(path, sock, kwin_windows, guest_awake,
                catalog_records=(), session=None, ticks=1,
                interval=0.0, capture_events=(), sleep=time.sleep,
-               on_tick=None):
+               on_tick=None, armed=None):
     """Bounded poll loop: ticks snapshots, interval seconds
     between (never after the last). kwin_windows/capture_events
     may be callables re-read per tick (live KWin list / capture
@@ -519,7 +556,8 @@ def watch_loop(path, sock, kwin_windows, guest_awake,
                  if e.strip() and e.strip() not in seen]
         seen.update(e.strip() for e in events if e.strip())
         tick = watch_tick(path, sock, kwin, guest_awake,
-                          catalog_records, session, fresh)
+                          catalog_records, session, fresh,
+                          armed=armed)
         tick['tick'] = n
         tick['line'] = tick['line'].replace(
             'svc90 watch-tick|', 'svc90 watch-tick|tick=%d|' % n, 1)
@@ -530,7 +568,8 @@ def watch_loop(path, sock, kwin_windows, guest_awake,
             sleep(interval)
     return out
 
-def sink_to_seat(state_text, click_record, sock, session=None):
+def sink_to_seat(state_text, click_record, sock, session=None,
+                 armed=None):
     """Sink + seat: route via sink() first (stale/broken/armed
     mismatch refuse before any seat traffic), then send the
     svc86 intent it emitted (click|<id> / tray-click|<id>) over
@@ -538,7 +577,8 @@ def sink_to_seat(state_text, click_record, sock, session=None):
     marker line only, never a partial success claim. No svc86
     intent (linux click, asleep start, launch, profile-sync)
     sends nothing and says seat|none exact."""
-    out = sink(state_text, click_record, session=session)
+    out = sink(state_text, click_record, session=session,
+               armed=armed)
     if out[0].startswith('refused'):
         return out
     mline = out[1]
@@ -571,22 +611,43 @@ if __name__ == '__main__':
     def _session():
         return ({'session_id': int(_arg('--session'))}
                 if '--session' in args else None)
+    def _armed():
+        # svc82-armed record copied into env by host
+        # orchestrator, same shape as dwm-top menu-launch:
+        # none set = unbound; any set = whole tuple gated,
+        # partial/malformed = armed-record-incomplete.
+        sid = os.environ.get('RT_ARMED_SID', '')
+        sess = os.environ.get('RT_ARMED_SESSION', '')
+        prof = os.environ.get('RT_ARMED_PROFILE', '')
+        if not (sid or sess or prof):
+            return None
+        if sess.isdigit() and not (len(sess) > 1
+                                   and sess[0] == '0'):
+            sess = int(sess)
+        return (sid, sess, prof)
     try:
         if '--write' in args:
             # guest svc86 records stdin, kwin JSON, awake flag
             guest = [l.strip() for l in sys.stdin if l.strip()]
             kwin = json.load(open(_arg('--kwin')))
+            armed = _armed()
             write_state(_arg('--write'), guest, kwin,
-                        '--awake' in args)
-            print('wrote %s' % _arg('--write'))
+                        '--awake' in args, armed=armed)
+            print('wrote %s binding=%s established=false'
+                  % (_arg('--write'),
+                     'bound' if armed else 'unbound'))
         elif '--write-seat' in args:
             # live writer: svc86 snapshot off seat -> state file
             kwin = json.load(open(_arg('--kwin')))
             with connect_seat(_arg('--seat')) as sock:
+                armed = _armed()
                 write_state_from_seat(
                     _arg('--write-seat'), sock, kwin,
-                    '--awake' in args, session=_session())
-            print('wrote %s' % _arg('--write-seat'))
+                    '--awake' in args, session=_session(),
+                    armed=armed)
+            print('wrote %s binding=%s established=false'
+                  % (_arg('--write-seat'),
+                     'bound' if armed else 'unbound'))
         elif '--watch-seat' in args:
             # svc90 watcher tick loop: bounded poll of the seat
             # writer; KWin JSON + capture-event file re-read per
@@ -620,20 +681,24 @@ if __name__ == '__main__':
                            '--awake' in args,
                            catalog_records=catalog_records,
                            session=_session(), ticks=ticks,
-                           interval=interval,
+                           interval=interval, armed=_armed(),
                            capture_events=_captures,
                            on_tick=lambda t: print(t['line'],
                                                    flush=True))
         elif '--click' in args:
             state = open(_arg('--state')).read()
-            for line in sink(state, _arg('--click'),
-                             session=_session()):
+            out = sink(state, _arg('--click'),
+                       session=_session(), armed=_armed())
+            for line in out:
                 print(line)
+            if out[0].startswith('refused'):
+                sys.exit(2)
         elif '--click-seat' in args:
             state = open(_arg('--state')).read()
             with connect_seat(_arg('--seat')) as sock:
                 out = sink_to_seat(state, _arg('--click-seat'),
-                                   sock, session=_session())
+                                   sock, session=_session(),
+                                   armed=_armed())
             for line in out:
                 print(line)
             if out[0].startswith('refused'):
