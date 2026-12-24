@@ -31,7 +31,10 @@ for s in cut:
     check("cut "+s, any(l.startswith(f"# CONFIG_{s} is not set") for l in lines)
           and not any(l.startswith(f"CONFIG_{s}=") for l in lines))
 check("ntsync keep-if-present", "CONFIG_NTSYNC=y" in frag and "keep-if-present" in frag)
-check("every symbol justified", all("# keep" in l or "# cut" in l for l in lines))
+flines = frag.splitlines()
+check("every symbol justified", all(
+    ("# keep" in flines[flines.index(l)-1] or "# cut" in flines[flines.index(l)-1])
+    for l in lines))
 check("never standalone", "Never standalone" in frag)
 check("established=false in frag", "established=false" in frag)
 
