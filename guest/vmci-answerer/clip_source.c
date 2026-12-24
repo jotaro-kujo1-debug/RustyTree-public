@@ -1321,3 +1321,34 @@ int32_t clip_source_write(void *ctx,
      * write is an honest failure, never partial success. */
     return STATUS_UNSUCCESSFUL;
 }
+
+int32_t clip_source_write_virtual(
+    void *ctx, const uint8_t *descriptor,
+    size_t descriptor_len, clip_pull_fn pull,
+    void *pull_ctx)
+{
+    struct clip_source *s = ctx;
+    uint32_t seq, new_seq = 0;
+    int rc;
+    if (!s || !descriptor || !pull)
+        return STATUS_INVALID_PARAMETER;
+    if (!s->started || !ops_valid(s->ops) ||
+        !s->ops->write_virtual)
+        return STATUS_UNSUCCESSFUL;
+    if (clip_descriptor_validate(descriptor,
+                                 descriptor_len) != STATUS_OK)
+        return STATUS_INVALID_PARAMETER;
+    seq = s->ops->sequence(s->ctx);
+    if (seq == 0 || !s->have_seq || seq != s->last_seq)
+        return STATUS_UNSUCCESSFUL;
+    rc = s->ops->write_virtual(s->ctx, descriptor,
+                               descriptor_len, pull,
+                               pull_ctx, &new_seq);
+    if (rc == CLIP_WRITE_OK) {
+        s->emitted = 4;
+        if (new_seq != 0)
+            clip_source_note_own_change(s, new_seq);
+        return STATUS_OK;
+    }
+    return STATUS_UNSUCCESSFUL;
+}

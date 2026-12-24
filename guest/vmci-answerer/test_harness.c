@@ -105,6 +105,10 @@ struct fake_clip_ops {
     size_t descriptor_len;
     size_t virtual_len; /* pattern bytes (i % 251) */
     int virtual_mode;   /* 0 ok, 1 early EOF, 2 error */
+    int write_virtual_calls;
+    size_t write_virtual_desc_len;
+    clip_pull_fn write_virtual_pull;
+    void *write_virtual_pull_ctx;
     size_t write_count;
     uint32_t write_formats[3];
     uint8_t write_drop[512];
@@ -323,12 +327,29 @@ static void fake_ops_set_virtual(struct fake_clip_ops *f,
     f->has_virtual = 1;
     f->virtual_mode = 0;
 }
+static int fake_ops_write_virtual(
+    void *ctx, const uint8_t *descriptor,
+    size_t descriptor_len, clip_pull_fn pull,
+    void *pull_ctx, uint32_t *seq_out)
+{
+    struct fake_clip_ops *f = ctx;
+    (void)descriptor;
+    f->write_virtual_calls++;
+    f->write_virtual_desc_len = descriptor_len;
+    f->write_virtual_pull = pull;
+    f->write_virtual_pull_ctx = pull_ctx;
+    f->seq++;
+    *seq_out = f->seq;
+    f->has_virtual = 1;
+    f->dirty = 1;
+    return CLIP_WRITE_OK;
+}
 static const struct clip_source_ops fake_clip_ops_vt = {
     fake_ops_start, fake_ops_stop, fake_ops_pump,
     fake_ops_sequence, fake_ops_examine, fake_ops_read,
     fake_ops_read_hdrop, fake_ops_write,
     fake_ops_examine_virtual, fake_ops_read_descriptor,
-    fake_ops_read_virtual
+    fake_ops_read_virtual, fake_ops_write_virtual
 };
 static void fake_ops_set_text(struct fake_clip_ops *f,
                               const uint16_t *units, size_t n)
@@ -3631,6 +3652,100 @@ int main(void)
             CHECK(clip_descriptor_validate(vops.descriptor,
                       vops.descriptor_len) != STATUS_OK,
                   "clip descriptor validate traversal refused");
+
+            /* Host->guest virtual writer gen=22: host
+             * descriptor, listener installs IDataObject
+             * (fake op), host chunks queue, fake paste
+             * pulls exact; would-block never fake EOF. */
+            fake_ops_set_virtual(&vops, "host.bin", 5);
+            for (i = 0; i < vops.descriptor_len; i++)
+                sprintf(hex + i * 2, "%02x",
+                        vops.descriptor[i]);
+            CLIP_CHECK("verb=advertise\nsession=1\n"
+                       "user=mikal\nformats="
+                       "filegroupdescriptorw,filecontents\n",
+                       1, 22, 2, "verb=advertise generation=22",
+                       "clipboard 85 host virtual advertise");
+            snprintf(frame_txt, sizeof(frame_txt),
+                "verb=host-supply\nsession=1\nuser=mikal\n"
+                "format=filegroupdescriptorw\n"
+                "generation=22\ndata-hex=%s\n", hex);
+            CLIP_CHECK(frame_txt, 1, 22, 2,
+                       "verb=host-supply",
+                       "clipboard 85 host virtual descriptor");
+            CHECK(clip_listener_set_virtual_writer(
+                      &vlst, clip_source_write_virtual,
+                      &vsrc) == 0 &&
+                  clip_listener_poll(&vlst, &o) ==
+                      CLIP_LISTENER_WRITTEN &&
+                  o.generation == 22 &&
+                  o.established == 0 &&
+                  vops.write_virtual_calls == 1 &&
+                  vops.write_virtual_desc_len == 596,
+                  "clip host virtual IDataObject written once");
+            CLIP_CHECK("verb=host-stream-begin\nsession=1\n"
+                       "user=mikal\ngeneration=22\n"
+                       "index=0\ntotal=5\n",
+                       1, 22, 2, "verb=host-stream-begin",
+                       "clipboard 85 host-stream-begin");
+            seat_clipboard_query(&snap);
+            CHECK(snap.descriptor_host_origin &&
+                  snap.host_stream_active &&
+                  snap.host_stream_total == 5,
+                  "clip host-stream snapshot active");
+            {
+                uint8_t buf[16];
+                size_t blen = 0;
+                int eof = 0;
+                CHECK(vops.write_virtual_pull(
+                          vops.write_virtual_pull_ctx, 0, 0,
+                          buf, sizeof(buf), &blen, &eof) ==
+                          (int32_t)0x00000102u && blen == 0 &&
+                      !eof,
+                      "clip host pull would-block not EOF");
+                snprintf(frame_txt, sizeof(frame_txt),
+                    "verb=host-stream-chunk\nsession=1\n"
+                    "user=mikal\nticket=%llu\nseq=0\n"
+                    "offset=0\ndata-hex=68656c6c6f\n",
+                    (unsigned long long)
+                        snap.host_stream_ticket);
+                CLIP_CHECK(frame_txt, 1, 22, 2,
+                           "verb=host-stream-chunk",
+                           "clipboard 85 host-stream-chunk");
+                CHECK(vops.write_virtual_pull(
+                          vops.write_virtual_pull_ctx, 0, 0,
+                          buf, 3, &blen, &eof) == STATUS_OK &&
+                      blen == 3 && memcmp(buf, "hel", 3) == 0,
+                      "clip host pull split read exact");
+                snprintf(frame_txt, sizeof(frame_txt),
+                    "verb=host-stream-finish\nsession=1\n"
+                    "user=mikal\nticket=%llu\ntotal=5\n",
+                    (unsigned long long)
+                        snap.host_stream_ticket);
+                CLIP_CHECK(frame_txt, 1, 22, 2,
+                           "verb=host-stream-finish",
+                           "clipboard 85 host-stream-finish");
+                CHECK(vops.write_virtual_pull(
+                          vops.write_virtual_pull_ctx, 0, 3,
+                          buf, sizeof(buf), &blen, &eof) ==
+                          STATUS_OK && blen == 2 &&
+                      memcmp(buf, "lo", 2) == 0 && !eof &&
+                      vops.write_virtual_pull(
+                          vops.write_virtual_pull_ctx, 0, 5,
+                          buf, sizeof(buf), &blen, &eof) ==
+                          STATUS_OK && blen == 0 && eof,
+                      "clip host pull drain then EOF exact");
+            }
+            seat_clipboard_query(&snap);
+            CHECK(!snap.host_stream_active,
+                  "clip host-stream inactive after EOF");
+            CLIP_CHECK("verb=host-stream-pull\nsession=1\n"
+                       "user=mikal\ngeneration=22\n"
+                       "index=0\noffset=5\ntotal=16384\n",
+                       0, 22, 2,
+                       "no host virtual-file stream active",
+                       "clipboard 85 host pull after complete "
+                       "refused");
             clip_listener_stop(&vlst);
             clip_source_stop(&vsrc);
         }

@@ -730,6 +730,18 @@ struct seat_clipboard_snapshot {
     uint64_t stream_total;
     uint64_t stream_received;
     uint64_t stream_next_seq;
+    /* Host->guest virtual-file writer: descriptor
+     * origin + active host stream pull queue state. */
+    int descriptor_host_origin;
+    int host_stream_active;
+    uint64_t host_stream_ticket;
+    uint64_t host_stream_generation;
+    uint32_t host_stream_index;
+    uint64_t host_stream_total;
+    uint64_t host_stream_received;
+    uint64_t host_stream_drained;
+    size_t host_stream_queued;
+    int host_stream_finished;
     size_t rendered_count;
     struct {
         char format[24]; /* token */
@@ -751,6 +763,12 @@ int seat_clipboard_query(struct seat_clipboard_snapshot *out);
  * Returns 0 with *out_len set, -1 refused whole (not
  * armed, wrong session, stale generation, format not
  * rendered, unknown token, short cap; out wiped). */
+/* Host-stream pull accessor: 0 ok, 1 would-block,
+ * -1 refused/aborted. See seat_core.c. */
+int seat_clipboard_host_stream_pull(
+    uint32_t session, uint64_t generation,
+    uint32_t index, uint64_t offset,
+    uint8_t *out, size_t cap, size_t *out_len, int *eof);
 int seat_clipboard_rendered_payload(uint32_t session,
                                     const char *format_token,
                                     uint64_t generation,

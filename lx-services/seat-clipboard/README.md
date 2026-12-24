@@ -294,3 +294,60 @@ No web search was needed for this lane: format ids and the
 delayed-render shape are standard Win32 clipboard semantics
 already named in `donors/sync-suites.md`, and the binding/
 wire conventions were read from nk-logon svc82-84 in-tree.
+
+Host->guest virtual-file writer + staging cleanup done
+2026-12-23 (membrane): relevance plain -- does this move
+RustyTree toward running Windows apps natively on Linux,
+one root/session/shell/profile, UE-V+NK arms+Wine
+Mono+fences, same desktop no VM window finished shape?
+Yes: host copy of virtual files must paste into Windows
+apps via a guest IDataObject writer pulling chunks from
+the seat, and staged files need bounded cleanup, else
+clipboard is one-way/leaky. Host supplies descriptor
+(host-supply, origin recorded; guest-supplied descriptor
+never host-streams) with declared sizes, then per-index
+host-stream-begin/chunk/finish/abort into a bounded pull
+queue (8x16KiB, full = exact backpressure refusal, stream
+stays); guest host-stream-pull is sequential exact-offset
+(split reads ok, empty-unfinished = would-block refusal
+never fake EOF, EOF only after finish+exact drain which
+records completion; wrong index/offset/mismatch aborts
+whole and discards queue, no partial success). Guest C
+seat_core mirrors verbs/reasons/replies byte-exact with
+in-process pull accessor; listener installs virtual
+writer once per generation (mixed text/hdrop+virtual
+refused whole); clip_source_write_virtual validates +
+sequence-guards; Win ops expose IDataObject
+(EnumFormatEtc descriptor+contents, QueryGetData exact,
+GetData descriptor HGLOBAL / FileContents
+TYMED_ISTREAM sequential IStream pulling seat chunks,
+TYMED_HGLOBAL whole-index exact or fail whole, Stat
+declared size, Seek tell/stay only) via OleSetClipboard,
+never flushed. Host bridge producer
+(host_virtual_begin/pump/abort) validates regular
+non-symlink host files, builds descriptor, pumps with
+backpressure; staging cleanup policy (TTL/count/bytes,
+default 3600s/256/256MiB) removes stale-generation/
+expired/excess recorded files + orphan temps/unrecorded
+generation files, symlink-safe component-wise, only the
+seat-owned staging dir, bounded scan/removals, runs on
+staging finish + advertise/clear. Research: tvly absent
+in container (`command -v tvly` empty); no web search --
+COM IDataObject/IStream + shell clipboard semantics are
+the standard shapes already researched in-tree
+(Microsoft Learn Shell Clipboard Formats / FORMATETC,
+URLs above), confidence high on layout, unresolved real
+Explorer/Outlook paste behavior. Proven: seat-clipboard
+30/30, wayland core 19/19 arm 20/20, vmci-seat 43
+(30 roundtrip + 10 tcp + 3 bin), guest harness 269 legs,
+cross_e2e portable PASS with host-virtual legs, mingw
+PE32+ build; Wine/Xvfb scratch IDataObject run: source
+start, OleSetClipboard, OleGetClipboard, EnumFormatEtc,
+GetData IStream Stat/Read/EOF, descriptor HGLOBAL PASS;
+QueryGetData through Wine's clipboard proxy refused
+(Wine proxy limit exact, GetData itself worked) -- not a
+guest/PC proof. NOT proven: real compositor, real
+guest/PC/Explorer/Outlook paste, established=false
+always. Next seam: real compositor + guest/PC clipboard
+proof (Mikal exact go-ahead). No driver ready to test;
+RustyTree not fully built.

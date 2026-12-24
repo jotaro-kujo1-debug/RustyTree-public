@@ -70,6 +70,26 @@
 //! delayed render, then per-index (lindex) chunked
 //! stream-begin/chunk/finish/abort, bytes transit in
 //! bounded chunks and are never retained whole here.
+//! Host->guest virtual-file writer done 2026-12-23
+//! (membrane): relevance plain -- does this move
+//! RustyTree toward running Windows apps natively on
+//! Linux, one root/session/shell/profile, UE-V+NK
+//! arms+Wine Mono+fences, same desktop no VM window
+//! finished shape? Yes: a host copy of virtual files
+//! must paste into Windows apps via a guest
+//! IDataObject writer pulling chunks from the seat,
+//! else clipboard virtual files are one-way. Host
+//! supplies the descriptor (host-supply, origin
+//! recorded) then per-index host-stream-begin/chunk/
+//! finish/abort; chunks sit in a bounded pull queue
+//! (MAX_HOST_STREAM_QUEUED_CHUNKS, backpressure is an
+//! exact refusal, never a drop) and the guest pulls
+//! sequentially with host-stream-pull (exact offset,
+//! split reads allowed, empty-but-unfinished is an
+//! exact would-block refusal, never fake EOF; EOF
+//! only after finish + exact drain, which records
+//! completion). Mismatch aborts whole and discards
+//! the queue; no partial success, established=false.
 
 use std::fmt;
 
@@ -105,6 +125,12 @@ pub const MAX_VIRTUAL_FILES: usize = 64;
 pub const MAX_VIRTUAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_VIRTUAL_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+/// Host->guest pull-queue bound: at most this many
+/// un-pulled 16 KiB chunks are retained in seat state.
+/// A host chunk past the bound is refused exact
+/// (backpressure, stream stays active, retry after the
+/// guest pulls); the whole file is never buffered.
+pub const MAX_HOST_STREAM_QUEUED_CHUNKS: usize = 8;
 /// FILEDESCRIPTORW fixed size: dwFlags+clsid+sizel+pointl+
 /// dwFileAttributes+3 FILETIME+nFileSizeHigh/Low+
 /// cFileName[MAX_PATH] UTF-16 = 592 bytes.
@@ -425,6 +451,33 @@ pub struct CompletedStream {
     pub hash: u64,
 }
 
+/// One guest pull from the host->guest queue: sequential
+/// bytes at the exact drained offset, or eof=true with
+/// empty bytes only after host-stream-finish and exact
+/// drain (that pull records completion and clears the
+/// active host stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStreamPull {
+    pub ticket: u64,
+    pub index: u32,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub eof: bool,
+    pub drained: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveHostStream {
+    ticket: StreamTicket,
+    received: u64,
+    next_seq: u64,
+    hash: u64,
+    queue: std::collections::VecDeque<Vec<u8>>,
+    drained: u64,
+    finished: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveStream {
     ticket: StreamTicket,
@@ -455,6 +508,12 @@ pub struct SeatClipboard {
     pending: Option<RenderTicket>,
     stream: Option<ActiveStream>,
     completed_streams: Vec<CompletedStream>,
+    /// True when the recorded descriptor arrived via
+    /// host-supply (host->guest writer may stream it);
+    /// a guest-supplied descriptor never host-streams.
+    descriptor_host_origin: bool,
+    host_stream: Option<ActiveHostStream>,
+    completed_host_streams: Vec<CompletedStream>,
     rendered: Vec<RenderedPayload>,
     next_ticket: u64,
     pub calls: usize,
@@ -531,6 +590,25 @@ impl SeatClipboard {
     /// Finished streams at the current generation.
     pub fn completed_streams(&self) -> &[CompletedStream] {
         &self.completed_streams
+    }
+
+    /// The one active host->guest virtual-file stream.
+    pub fn active_host_stream(&self) -> Option<StreamTicket> {
+        self.host_stream.as_ref().map(|s| s.ticket)
+    }
+    /// (received, drained, queued_chunks, finished) of
+    /// the active host stream, for producer backpressure.
+    pub fn host_stream_state(&self) -> Option<(u64, u64, usize, bool)> {
+        self.host_stream
+            .as_ref()
+            .map(|s| (s.received, s.drained, s.queue.len(), s.finished))
+    }
+    pub fn completed_host_streams(&self) -> &[CompletedStream] {
+        &self.completed_host_streams
+    }
+    pub fn descriptor_host_origin(&self) -> bool {
+        self.descriptor_host_origin
+            && self.rendered(Format::FileGroupDescriptorW).is_some()
     }
 
     /// Always false in the membrane: no real clipboard, guest
@@ -621,6 +699,9 @@ impl SeatClipboard {
         self.pending = None;
         self.stream = None;
         self.completed_streams.clear();
+        self.descriptor_host_origin = false;
+        self.host_stream = None;
+        self.completed_host_streams.clear();
         self.rendered.clear();
         Ok(self.generation)
     }
@@ -651,6 +732,9 @@ impl SeatClipboard {
         self.pending = None;
         self.stream = None;
         self.completed_streams.clear();
+        self.descriptor_host_origin = false;
+        self.host_stream = None;
+        self.completed_host_streams.clear();
         self.rendered.clear();
         Ok(self.generation)
     }
@@ -684,7 +768,7 @@ impl SeatClipboard {
                 "FileContents is per-index: record the descriptor, then stream-begin",
             ));
         }
-        if self.pending.is_some() || self.stream.is_some() {
+        if self.pending.is_some() || self.stream.is_some() || self.host_stream.is_some() {
             return Err(Error::RenderAlreadyPending);
         }
         self.next_ticket += 1;
@@ -733,6 +817,9 @@ impl SeatClipboard {
             && parse_file_group_descriptor(bytes).is_err()
         {
             return Err(Error::BadDescriptor);
+        }
+        if ticket.format == Format::FileGroupDescriptorW {
+            self.descriptor_host_origin = false;
         }
         let payload = RenderedPayload {
             generation: ticket.generation,
@@ -785,7 +872,7 @@ impl SeatClipboard {
                 "FileContents is per-index: record the descriptor, then stream-begin",
             ));
         }
-        if self.pending.is_some() || self.stream.is_some() {
+        if self.pending.is_some() || self.stream.is_some() || self.host_stream.is_some() {
             return Err(Error::RenderAlreadyPending);
         }
         if bytes.is_empty() {
@@ -804,6 +891,10 @@ impl SeatClipboard {
             && parse_file_group_descriptor(bytes).is_err()
         {
             return Err(Error::BadDescriptor);
+        }
+        if format == Format::FileGroupDescriptorW {
+            self.descriptor_host_origin = true;
+            self.completed_host_streams.clear();
         }
         let payload = RenderedPayload {
             generation: self.generation,
@@ -849,7 +940,7 @@ impl SeatClipboard {
                 return Err(Error::FormatNotAdvertised(fmt));
             }
         }
-        if self.pending.is_some() || self.stream.is_some() {
+        if self.pending.is_some() || self.stream.is_some() || self.host_stream.is_some() {
             return Err(Error::RenderAlreadyPending);
         }
         let files = self.virtual_files().ok_or(Error::StreamRefused(
@@ -1010,6 +1101,255 @@ impl SeatClipboard {
         }
     }
 
+    /// Begin host->guest streaming of one virtual file:
+    /// descriptor must be host-supplied at this
+    /// generation with a declared size (the guest
+    /// IDataObject/IStream Stat + HGLOBAL paths need
+    /// the exact total up front), total must equal it,
+    /// caps mirror stream_begin, one index completes
+    /// once per generation. Chunks queue bounded for
+    /// guest pulls; see host_stream_pull.
+    pub fn host_stream_begin(
+        &mut self, session: u32, user: &str,
+        generation: u64, index: u32, total: u64,
+    ) -> Result<StreamTicket> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        if self.formats.is_empty() {
+            return Err(Error::NothingAdvertised);
+        }
+        if generation != self.generation {
+            return Err(Error::StaleGeneration {
+                current: self.generation, named: generation,
+            });
+        }
+        for fmt in [Format::FileGroupDescriptorW, Format::FileContents] {
+            if !self.formats.contains(&fmt) {
+                return Err(Error::FormatNotAdvertised(fmt));
+            }
+        }
+        if self.pending.is_some() || self.stream.is_some()
+            || self.host_stream.is_some() {
+            return Err(Error::RenderAlreadyPending);
+        }
+        if !self.descriptor_host_origin() {
+            return Err(Error::StreamRefused(
+                "host stream needs a host-supplied FileGroupDescriptorW at this generation",
+            ));
+        }
+        let files = self.virtual_files().ok_or(Error::StreamRefused(
+            "no FileGroupDescriptorW recorded at this generation",
+        ))?;
+        let file = files.get(index as usize).ok_or(Error::StreamRefused(
+            "virtual-file index out of range for the recorded descriptor",
+        ))?;
+        if total > MAX_VIRTUAL_FILE_BYTES {
+            return Err(Error::StreamRefused(
+                "declared total over the per-file virtual-file cap",
+            ));
+        }
+        match file.size {
+            None => return Err(Error::StreamRefused(
+                "host stream needs a declared descriptor size",
+            )),
+            Some(size) if size != total => {
+                return Err(Error::StreamRefused(
+                    "declared total does not match the descriptor size",
+                ));
+            }
+            _ => {}
+        }
+        if self.completed_host_streams.iter().any(|c| c.index == index) {
+            return Err(Error::StreamRefused(
+                "host virtual-file index already completed at this generation",
+            ));
+        }
+        let done: u64 = self.completed_host_streams.iter()
+            .map(|c| c.total).sum();
+        if done + total > MAX_VIRTUAL_TOTAL_BYTES {
+            return Err(Error::StreamRefused(
+                "declared total over the per-generation virtual-file cap",
+            ));
+        }
+        self.next_ticket += 1;
+        let ticket = StreamTicket {
+            id: self.next_ticket,
+            generation: self.generation, index, total,
+        };
+        self.host_stream = Some(ActiveHostStream {
+            ticket, received: 0, next_seq: 0,
+            hash: STREAM_HASH_INIT,
+            queue: Default::default(), drained: 0,
+            finished: false,
+        });
+        Ok(ticket)
+    }
+
+    /// One host chunk into the bounded pull queue.
+    /// Seq/offset/empty/oversize/over-total mismatch
+    /// naming the active ticket aborts whole and
+    /// discards the queue; a full queue is exact
+    /// backpressure (refused, stream stays active).
+    pub fn host_stream_chunk(
+        &mut self, session: u32, user: &str,
+        ticket_id: u64, seq: u64, offset: u64, bytes: &[u8],
+    ) -> Result<StreamChunk> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        let active = match &self.host_stream {
+            Some(a) if a.ticket.id == ticket_id => a,
+            _ => return Err(Error::NoSuchTicket),
+        };
+        if active.finished {
+            self.host_stream = None;
+            return Err(Error::StreamRefused(
+                "chunk after host-stream-finish, stream aborted",
+            ));
+        }
+        let bad = if seq != active.next_seq {
+            Some("chunk sequence mismatch, stream aborted")
+        } else if offset != active.received {
+            Some("chunk offset mismatch, stream aborted")
+        } else if bytes.is_empty() {
+            Some("empty chunk, stream aborted")
+        } else if bytes.len() > MAX_STREAM_CHUNK_BYTES {
+            Some("chunk over the stream chunk cap, stream aborted")
+        } else if active.received + bytes.len() as u64 > active.ticket.total {
+            Some("chunk over the declared total, stream aborted")
+        } else { None };
+        if let Some(reason) = bad {
+            self.host_stream = None;
+            return Err(Error::StreamRefused(reason));
+        }
+        if active.queue.len() >= MAX_HOST_STREAM_QUEUED_CHUNKS {
+            return Err(Error::StreamRefused(
+                "host stream queue full, guest must pull before more chunks",
+            ));
+        }
+        let a = self.host_stream.as_mut().unwrap();
+        a.hash = stream_hash(a.hash, bytes);
+        a.received += bytes.len() as u64;
+        a.next_seq += 1;
+        a.queue.push_back(bytes.to_vec());
+        Ok(StreamChunk {
+            ticket: ticket_id, index: a.ticket.index,
+            seq, offset, bytes: bytes.to_vec(),
+            received: a.received, hash: a.hash,
+        })
+    }
+
+    /// Host declares the stream complete: received must
+    /// equal the declared total exact, else abort whole
+    /// and discard the queue. Completion is recorded
+    /// only when the guest drains exact and pulls EOF.
+    pub fn host_stream_finish(
+        &mut self, session: u32, user: &str,
+        ticket_id: u64, total: u64,
+    ) -> Result<StreamTicket> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        let active = match &self.host_stream {
+            Some(a) if a.ticket.id == ticket_id => a,
+            _ => return Err(Error::NoSuchTicket),
+        };
+        if active.finished || total != active.ticket.total
+            || active.received != total {
+            self.host_stream = None;
+            return Err(Error::StreamRefused(
+                "finish total mismatch or truncated stream, stream aborted",
+            ));
+        }
+        let a = self.host_stream.as_mut().unwrap();
+        a.finished = true;
+        Ok(a.ticket)
+    }
+
+    /// Abort the host stream whole; queued chunks are
+    /// discarded, nothing completes.
+    pub fn host_stream_abort(
+        &mut self, session: u32, user: &str, ticket_id: u64,
+    ) -> Result<StreamTicket> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        match &self.host_stream {
+            Some(a) if a.ticket.id == ticket_id => {
+                let t = a.ticket;
+                self.host_stream = None;
+                Ok(t)
+            }
+            _ => Err(Error::NoSuchTicket),
+        }
+    }
+
+    /// Guest pull: sequential bytes at the exact drained
+    /// offset, at most `max` (1..=chunk cap, split reads
+    /// keep the remainder queued). Wrong index/offset
+    /// aborts whole and discards the queue. Empty queue
+    /// before finish is an exact would-block refusal
+    /// (never fake EOF, stream stays active); EOF only
+    /// after finish + exact drain, recording completion.
+    pub fn host_stream_pull(
+        &mut self, session: u32, user: &str,
+        generation: u64, index: u32, offset: u64, max: u64,
+    ) -> Result<HostStreamPull> {
+        self.calls += 1;
+        self.check_binding(session, user)?;
+        if generation != self.generation {
+            return Err(Error::StaleGeneration {
+                current: self.generation, named: generation,
+            });
+        }
+        if max == 0 || max > MAX_STREAM_CHUNK_BYTES as u64 {
+            return Err(Error::StreamRefused(
+                "pull size outside 1..=stream chunk cap",
+            ));
+        }
+        let active = match &self.host_stream {
+            Some(a) => a,
+            None => return Err(Error::StreamRefused(
+                "no host virtual-file stream active to pull",
+            )),
+        };
+        if index != active.ticket.index || offset != active.drained {
+            self.host_stream = None;
+            return Err(Error::StreamRefused(
+                "pull index or offset mismatch, stream aborted",
+            ));
+        }
+        let a = self.host_stream.as_mut().unwrap();
+        if let Some(front) = a.queue.front_mut() {
+            let n = (max as usize).min(front.len());
+            let bytes: Vec<u8> = front.drain(..n).collect();
+            if front.is_empty() {
+                a.queue.pop_front();
+            }
+            a.drained += n as u64;
+            return Ok(HostStreamPull {
+                ticket: a.ticket.id, index, offset,
+                bytes, eof: false,
+                drained: a.drained, total: a.ticket.total,
+            });
+        }
+        if a.finished && a.drained == a.ticket.total {
+            let done = CompletedStream {
+                generation: a.ticket.generation,
+                index: a.ticket.index,
+                total: a.ticket.total, hash: a.hash,
+            };
+            let pull = HostStreamPull {
+                ticket: a.ticket.id, index, offset,
+                bytes: Vec::new(), eof: true,
+                drained: a.drained, total: a.ticket.total,
+            };
+            self.host_stream = None;
+            self.completed_host_streams.push(done);
+            return Ok(pull);
+        }
+        Err(Error::StreamRefused(
+            "host stream chunk not yet supplied, pull would block",
+        ))
+    }
+
     /// State summary text. Payload bytes are never rendered,
     /// only lengths; established is always false.
     pub fn render_state(&self) -> String {
@@ -1051,6 +1391,20 @@ impl SeatClipboard {
                 c.index, c.generation, c.total, c.hash
             ));
         }
+        if let Some(a) = &self.host_stream {
+            s.push_str(&format!(
+                "clipboard host-stream ticket={} index={} generation={} received={} drained={} queued={} total={} finished={}\n",
+                a.ticket.id, a.ticket.index, a.ticket.generation,
+                a.received, a.drained, a.queue.len(),
+                a.ticket.total, a.finished as u32
+            ));
+        }
+        for c in &self.completed_host_streams {
+            s.push_str(&format!(
+                "clipboard host-streamed index={} generation={} bytes={} hash={:016x}\n",
+                c.index, c.generation, c.total, c.hash
+            ));
+        }
         s.push_str(
             "clipboard established=false (membrane records only; no real Wayland/X11/Windows clipboard touched, no guest agent, no PC/VM)\n",
         );
@@ -1074,6 +1428,12 @@ impl SeatClipboard {
     //                offset, data-hex (bounded chunk)
     //   stream-finish: verb, session, user, ticket, total
     //   stream-abort: verb, session, user, ticket
+    //   host-stream-begin/chunk/finish/abort: same key
+    //                sets as stream-* (host->guest queue)
+    //   host-stream-pull: verb, session, user,
+    //                generation, index, offset, total
+    //                (total = max bytes 1..=chunk cap;
+    //                reply carries data-hex + eof)
     // Unknown/duplicate/missing key, bad number, bad hex,
     // unknown verb/format, oversize, or non-UTF8 garbage is
     // refused un-echoed with no state change. Semantic
@@ -1203,7 +1563,55 @@ impl SeatClipboard {
                     self.render_state()
                 ))
             }
+            "host-stream-begin" => {
+                let ticket = self.host_stream_begin(
+                    req.session, &req.user, req.generation,
+                    req.index, req.total)?;
+                Ok(format!(
+                    "clipboard verb=host-stream-begin ticket={} index={} generation={} total={}\n{}",
+                    ticket.id, ticket.index, ticket.generation,
+                    ticket.total, self.render_state()))
+            }
+            "host-stream-chunk" => {
+                let bytes = decode_hex(&req.data_hex)?;
+                let chunk = self.host_stream_chunk(
+                    req.session, &req.user, req.ticket,
+                    req.seq, req.offset, &bytes)?;
+                Ok(format!(
+                    "clipboard verb=host-stream-chunk ticket={} index={} seq={} offset={} bytes={} received={}\n{}",
+                    chunk.ticket, chunk.index, chunk.seq,
+                    chunk.offset, chunk.bytes.len(),
+                    chunk.received, self.render_state()))
+            }
+            "host-stream-finish" => {
+                let ticket = self.host_stream_finish(
+                    req.session, &req.user, req.ticket, req.total)?;
+                Ok(format!(
+                    "clipboard verb=host-stream-finish ticket={} index={} generation={} total={}\n{}",
+                    ticket.id, ticket.index, ticket.generation,
+                    ticket.total, self.render_state()))
+            }
+            "host-stream-abort" => {
+                let ticket = self.host_stream_abort(
+                    req.session, &req.user, req.ticket)?;
+                Ok(format!(
+                    "clipboard verb=host-stream-abort ticket={} index={} generation={}\n{}",
+                    ticket.id, ticket.index, ticket.generation,
+                    self.render_state()))
+            }
+            "host-stream-pull" => {
+                let pull = self.host_stream_pull(
+                    req.session, &req.user, req.generation,
+                    req.index, req.offset, req.total)?;
+                Ok(format!(
+                    "clipboard verb=host-stream-pull ticket={} index={} offset={} bytes={} drained={} total={} eof={} data-hex={}\n{}",
+                    pull.ticket, pull.index, pull.offset,
+                    pull.bytes.len(), pull.drained, pull.total,
+                    pull.eof as u32, encode_hex(&pull.bytes),
+                    self.render_state()))
+            }
             _ => Err(Error::Wire("unknown verb")),
+
         }
     }
 }
@@ -1838,7 +2246,23 @@ fn decode_wire_request(payload: &[u8]) -> Result<WireRequest> {
             "data-hex",
         ],
         "stream-finish" => &["verb", "session", "user", "ticket", "total"],
-        "stream-abort" => &["verb", "session", "user", "ticket"],
+        "stream-abort" | "host-stream-abort" => {
+            &["verb", "session", "user", "ticket"]
+        }
+        "host-stream-begin" => &[
+            "verb", "session", "user", "generation", "index", "total",
+        ],
+        "host-stream-chunk" => &[
+            "verb", "session", "user", "ticket", "seq", "offset",
+            "data-hex",
+        ],
+        "host-stream-finish" => &[
+            "verb", "session", "user", "ticket", "total",
+        ],
+        "host-stream-pull" => &[
+            "verb", "session", "user", "generation", "index",
+            "offset", "total",
+        ],
         _ => return Err(Error::Wire("unknown verb")),
     };
     if get.len() != want.len() || !want.iter().all(|k| get.contains_key(k)) {
@@ -3023,6 +3447,146 @@ mod tests {
         assert!(!reply.contains(&hex));
         assert!(c.rendered(Format::Hdrop).is_some());
         assert!(!c.established());
+    }
+
+    #[test]
+    fn host_virtual_stream_pull_exact_and_eof() {
+        let (mut c, g, desc) = virtual_clip();
+        // Guest-origin descriptor never host-streams.
+        let t = c.request_render(1, "mikal",
+            Format::FileGroupDescriptorW, g).unwrap();
+        c.supply_render(1, "mikal", t.id, &desc).unwrap();
+        assert!(matches!(
+            c.host_stream_begin(1, "mikal", g, 0, 40000),
+            Err(Error::StreamRefused(_))));
+        // Host-supplied descriptor: begin/chunk/pull.
+        c.host_supply(1, "mikal",
+            Format::FileGroupDescriptorW, g, &desc).unwrap();
+        assert!(c.descriptor_host_origin());
+        let data: Vec<u8> = (0..40000u32).map(|i| (i % 251) as u8).collect();
+        let ticket = c.host_stream_begin(1, "mikal", g, 0, 40000).unwrap();
+        // Pull before any chunk: would-block, not EOF.
+        assert!(matches!(
+            c.host_stream_pull(1, "mikal", g, 0, 0, 16384),
+            Err(Error::StreamRefused(_))));
+        assert!(c.active_host_stream().is_some());
+        let mut seq = 0u64;
+        for chunk in data.chunks(MAX_STREAM_CHUNK_BYTES) {
+            let off = seq * MAX_STREAM_CHUNK_BYTES as u64;
+            c.host_stream_chunk(1, "mikal", ticket.id, seq, off, chunk)
+                .unwrap();
+            seq += 1;
+        }
+        c.host_stream_finish(1, "mikal", ticket.id, 40000).unwrap();
+        // Split pulls reassemble exact.
+        let mut got = Vec::new();
+        loop {
+            let pull = c.host_stream_pull(
+                1, "mikal", g, 0, got.len() as u64, 1000).unwrap();
+            if pull.eof {
+                assert!(pull.bytes.is_empty());
+                break;
+            }
+            got.extend_from_slice(&pull.bytes);
+        }
+        assert_eq!(got, data);
+        assert_eq!(c.completed_host_streams().len(), 1);
+        assert_eq!(c.completed_host_streams()[0].total, 40000);
+        assert!(c.active_host_stream().is_none());
+        // Completed index refuses a second host stream.
+        assert!(matches!(
+            c.host_stream_begin(1, "mikal", g, 0, 40000),
+            Err(Error::StreamRefused(_))));
+        // Zero-byte index: finish then EOF pull completes.
+        let t2 = c.host_stream_begin(1, "mikal", g, 1, 0).unwrap();
+        c.host_stream_finish(1, "mikal", t2.id, 0).unwrap();
+        let pull = c.host_stream_pull(1, "mikal", g, 1, 0, 16384).unwrap();
+        assert!(pull.eof);
+        assert_eq!(c.completed_host_streams().len(), 2);
+        assert!(!c.established());
+    }
+
+    #[test]
+    fn host_virtual_stream_backpressure_and_abort_discards() {
+        let mut c = armed();
+        let g = c.advertise(1, "mikal",
+            &[Format::FileGroupDescriptorW, Format::FileContents])
+            .unwrap();
+        let big = (MAX_HOST_STREAM_QUEUED_CHUNKS as u64 + 2)
+            * MAX_STREAM_CHUNK_BYTES as u64;
+        let desc = build_file_group_descriptor(&[VirtualFile {
+            name: "big.bin".into(), size: Some(big), attributes: 0,
+        }]).unwrap();
+        c.host_supply(1, "mikal",
+            Format::FileGroupDescriptorW, g, &desc).unwrap();
+        let ticket = c.host_stream_begin(1, "mikal", g, 0, big).unwrap();
+        let chunk = vec![7u8; MAX_STREAM_CHUNK_BYTES];
+        for seq in 0..MAX_HOST_STREAM_QUEUED_CHUNKS as u64 {
+            c.host_stream_chunk(1, "mikal", ticket.id, seq,
+                seq * MAX_STREAM_CHUNK_BYTES as u64, &chunk).unwrap();
+        }
+        // Queue full: exact backpressure, stream stays.
+        let seq = MAX_HOST_STREAM_QUEUED_CHUNKS as u64;
+        assert!(matches!(
+            c.host_stream_chunk(1, "mikal", ticket.id, seq,
+                seq * MAX_STREAM_CHUNK_BYTES as u64, &chunk),
+            Err(Error::StreamRefused(_))));
+        assert!(c.active_host_stream().is_some());
+        // One pull frees one slot; same chunk then lands.
+        let pull = c.host_stream_pull(1, "mikal", g, 0, 0, 16384).unwrap();
+        assert_eq!(pull.bytes.len(), MAX_STREAM_CHUNK_BYTES);
+        c.host_stream_chunk(1, "mikal", ticket.id, seq,
+            seq * MAX_STREAM_CHUNK_BYTES as u64, &chunk).unwrap();
+        // Wrong pull offset aborts whole, queue discarded.
+        assert!(matches!(
+            c.host_stream_pull(1, "mikal", g, 0, 999, 16384),
+            Err(Error::StreamRefused(_))));
+        assert!(c.active_host_stream().is_none());
+        assert!(c.completed_host_streams().is_empty());
+        assert!(matches!(
+            c.host_stream_pull(1, "mikal", g, 0, 16384, 16384),
+            Err(Error::StreamRefused(_))));
+        // Truncated finish aborts; abort verb discards.
+        let t2 = c.host_stream_begin(1, "mikal", g, 0, big).unwrap();
+        c.host_stream_chunk(1, "mikal", t2.id, 0, 0, &chunk).unwrap();
+        assert!(matches!(
+            c.host_stream_finish(1, "mikal", t2.id, big),
+            Err(Error::StreamRefused(_))));
+        assert!(c.active_host_stream().is_none());
+        let t3 = c.host_stream_begin(1, "mikal", g, 0, big).unwrap();
+        c.host_stream_abort(1, "mikal", t3.id).unwrap();
+        assert!(c.active_host_stream().is_none());
+        // Wire pull carries data-hex + eof exact.
+        let desc2 = build_file_group_descriptor(&[VirtualFile {
+            name: "w.bin".into(), size: Some(3), attributes: 0,
+        }]).unwrap();
+        let g2 = c.advertise(1, "mikal",
+            &[Format::FileGroupDescriptorW, Format::FileContents])
+            .unwrap();
+        c.host_supply(1, "mikal",
+            Format::FileGroupDescriptorW, g2, &desc2).unwrap();
+        let wire = |verb: &str, extra: &[(&str, &str)]| {
+            encode_wire_request(verb, 1, "mikal", extra).unwrap()
+        };
+        let r = c.apply_wire(&wire("host-stream-begin", &[
+            ("generation", &g2.to_string()), ("index", "0"),
+            ("total", "3")])).unwrap();
+        let tid = c.active_host_stream().unwrap().id;
+        assert!(r.contains("verb=host-stream-begin"));
+        c.apply_wire(&wire("host-stream-chunk", &[
+            ("ticket", &tid.to_string()), ("seq", "0"),
+            ("offset", "0"), ("data-hex", "616263")])).unwrap();
+        c.apply_wire(&wire("host-stream-finish", &[
+            ("ticket", &tid.to_string()), ("total", "3")])).unwrap();
+        let r = c.apply_wire(&wire("host-stream-pull", &[
+            ("generation", &g2.to_string()), ("index", "0"),
+            ("offset", "0"), ("total", "16384")])).unwrap();
+        assert!(r.contains("eof=0 data-hex=616263"), "{r}");
+        let r = c.apply_wire(&wire("host-stream-pull", &[
+            ("generation", &g2.to_string()), ("index", "0"),
+            ("offset", "3"), ("total", "16384")])).unwrap();
+        assert!(r.contains("eof=1 data-hex=\n"), "{r}");
+        assert!(r.contains("clipboard host-streamed index=0"));
     }
 
     #[test]

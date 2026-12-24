@@ -392,6 +392,15 @@ static int start_clipboard(struct clip_listener *lst)
         clip_source_stop(&clip_src);
         return 0;
     }
+    if (clip_listener_set_virtual_writer(
+            lst, clip_source_write_virtual, &clip_src) != 0) {
+        fprintf(stderr, "clipboard virtual writer install "
+                        "refused, listener stopped, "
+                        "established=false\n");
+        clip_listener_stop(lst);
+        clip_source_stop(&clip_src);
+        return 0;
+    }
     if (clip_listener_set_writer(lst, clip_source_write,
                                  &clip_src) != 0) {
         fprintf(stderr, "clipboard writer install refused, "

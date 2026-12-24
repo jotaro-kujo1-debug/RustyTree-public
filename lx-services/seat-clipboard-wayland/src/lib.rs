@@ -49,6 +49,20 @@
 //! never whole-file buffered); text/uri-list paste then
 //! points at the real staged files. No staging dir
 //! configured = no materialization claimed.
+//! Host->guest virtual-file writer + staging cleanup
+//! done 2026-12-23 (membrane): relevance plain --
+//! does this move RustyTree toward running Windows
+//! apps natively on Linux, one root/session/shell/
+//! profile, UE-V+NK arms+Wine Mono+fences, same
+//! desktop no VM window finished shape? Yes: host
+//! copy of virtual files must paste into Windows
+//! apps via the guest IDataObject writer pulling
+//! chunks from the seat (host_virtual_begin/pump
+//! here), and staged files need bounded cleanup
+//! (staging_cleanup: TTL/count/byte bounds, stale
+//! generations, orphan temps, symlink-safe, only
+//! the seat-owned staging dir), else clipboard is
+//! one-way and leaky.
 //!
 //! Membrane label, exact: `established` is always false
 //! until a real compositor round-trip is proven on a real
@@ -214,6 +228,86 @@ pub struct StagedFile {
     pub index: u32,
     pub path: PathBuf,
     pub bytes: u64,
+    pub staged_at: std::time::SystemTime,
+}
+
+/// Staging cleanup outcome: exact counts, never a
+/// claim about files outside the seat-owned dir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StagingCleanup {
+    pub removed_files: usize,
+    pub removed_orphans: usize,
+    pub removed_bytes: u64,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveOutcome { Removed, Skipped }
+
+/// Delete one path only when it is a regular
+/// non-symlink file strictly under root with every
+/// parent component a real directory (no symlink
+/// hop), and not protected. Anything else: Skipped,
+/// nothing deleted, never followed.
+fn safe_remove_staged(
+    root: &Path, path: &Path, protected: &[PathBuf],
+) -> RemoveOutcome {
+    if protected.contains(&path.to_path_buf()) {
+        return RemoveOutcome::Skipped;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return RemoveOutcome::Skipped;
+    };
+    if rel.as_os_str().is_empty() {
+        return RemoveOutcome::Skipped;
+    }
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            _ => return RemoveOutcome::Skipped,
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+        _ => return RemoveOutcome::Skipped,
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => RemoveOutcome::Removed,
+        Err(_) => RemoveOutcome::Skipped,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HostVirtualFile {
+    name: String,
+    path: PathBuf,
+    size: u64,
+}
+
+#[derive(Debug)]
+struct HostVirtualProducer {
+    generation: u64,
+    files: Vec<HostVirtualFile>,
+    index: usize,
+    ticket: Option<u64>,
+    seq: u64,
+    offset: u64,
+    file: Option<std::fs::File>,
+    pending: Option<Vec<u8>>,
+    finished: bool,
+}
+
+/// Host virtual pump outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostVirtualPump {
+    /// Seat queue full or index awaiting guest drain:
+    /// guest pulls, then pump again.
+    WaitingPull { index: u32 },
+    /// Every index finished and drained exact in seat.
+    Complete,
 }
 
 #[derive(Debug)]
@@ -232,7 +326,7 @@ struct StagingActive {
 /// takes the shared `SeatClipboard` (the same instance
 /// vmci-seat answers svc85 with) plus the armed
 /// session+user, so host and guest meet in one state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HostWaylandBridge {
     last_sequence: Option<u64>,
     origin: Origin,
@@ -247,7 +341,30 @@ pub struct HostWaylandBridge {
     staging_dir: Option<PathBuf>,
     staging_active: Option<StagingActive>,
     staged: Vec<StagedFile>,
+    staging_ttl: std::time::Duration,
+    staging_max_files: usize,
+    staging_max_bytes: u64,
+    host_virtual: Option<HostVirtualProducer>,
     pub calls: usize,
+}
+
+impl Default for HostWaylandBridge {
+    fn default() -> Self {
+        Self {
+            last_sequence: None,
+            origin: Origin::None,
+            host_mimes: Vec::new(),
+            shared_root: None,
+            staging_dir: None,
+            staging_active: None,
+            staged: Vec::new(),
+            staging_ttl: std::time::Duration::from_secs(3600),
+            staging_max_files: 256,
+            staging_max_bytes: 256 * 1024 * 1024,
+            host_virtual: None,
+            calls: 0,
+        }
+    }
 }
 
 impl Default for Origin {
@@ -1019,8 +1136,456 @@ impl HostWaylandBridge {
             index: done.index,
             path: path.clone(),
             bytes: done.total,
+            staged_at: std::time::SystemTime::now(),
         });
+        // Bounded cleanup after each finish: stale
+        // generations/TTL/excess die here, current
+        // generation's fresh files stay.
+        let _ = self.staging_cleanup(
+            Some(done.generation),
+            std::time::SystemTime::now());
         Ok(Some(path))
+    }
+
+    /// Configure staging cleanup bounds: TTL, max staged
+    /// file count, max staged bytes. Defaults 3600s /
+    /// 256 files / 256 MiB. Out-of-bound policy refuses
+    /// whole, previous policy kept.
+    pub fn set_staging_policy(
+        &mut self, ttl: std::time::Duration,
+        max_files: usize, max_bytes: u64,
+    ) -> Result<()> {
+        if ttl.is_zero()
+            || ttl > std::time::Duration::from_secs(7 * 24 * 3600)
+            || max_files == 0 || max_files > 4096
+            || max_bytes == 0 || max_bytes > 1024 * 1024 * 1024
+        {
+            return Err(Error::Staging(
+                "staging policy outside bounded limits",
+            ));
+        }
+        self.staging_ttl = ttl;
+        self.staging_max_files = max_files;
+        self.staging_max_bytes = max_bytes;
+        Ok(())
+    }
+
+    /// Bounded staging cleanup, seat-owned dir only.
+    /// Relevance plain: staged virtual files must not
+    /// leak across generations or grow without bound,
+    /// else the one-profile clipboard fills the disk.
+    /// Removes, oldest first: recorded staged files from
+    /// a stale generation, past TTL, or over the
+    /// count/byte bounds; orphan temp files (`.part-`)
+    /// and unrecorded generation-dir files past TTL.
+    /// Symlink-safe exact: every path is checked
+    /// component-wise under the canonical staging root
+    /// with symlink_metadata; symlinks, non-regular
+    /// files, outside-root records, and the active
+    /// staging temp/final are never deleted (counted
+    /// skipped). Scan and removals are bounded; empty
+    /// generation dirs are removed. No staging dir =
+    /// zero report, nothing owned, nothing deleted.
+    pub fn staging_cleanup(
+        &mut self, current_generation: Option<u64>,
+        now: std::time::SystemTime,
+    ) -> Result<StagingCleanup> {
+        let Some(root) = self.staging_dir.clone() else {
+            return Ok(StagingCleanup::default());
+        };
+        Ok(self.staging_cleanup_in(&root, current_generation, now))
+    }
+
+    fn staging_cleanup_in(
+        &mut self, root: &Path,
+        current_generation: Option<u64>,
+        now: std::time::SystemTime,
+    ) -> StagingCleanup {
+        let mut report = StagingCleanup::default();
+        let active_paths: Vec<PathBuf> = self.staging_active
+            .as_ref()
+            .map(|a| vec![a.temp_path.clone(), a.final_path.clone()])
+            .unwrap_or_default();
+        // Recorded files: stale generation / TTL first.
+        let mut keep: Vec<StagedFile> = Vec::new();
+        let mut recorded = std::mem::take(&mut self.staged);
+        recorded.sort_by_key(|f| f.staged_at);
+        for f in recorded {
+            let stale_gen = current_generation
+                .map_or(false, |g| f.generation != g);
+            let expired = now.duration_since(f.staged_at)
+                .map_or(false, |age| age > self.staging_ttl);
+            if stale_gen || expired {
+                match safe_remove_staged(root, &f.path, &active_paths) {
+                    RemoveOutcome::Removed => {
+                        report.removed_files += 1;
+                        report.removed_bytes += f.bytes;
+                    }
+                    RemoveOutcome::Skipped => {
+                        report.skipped += 1;
+                    }
+                }
+            } else {
+                keep.push(f);
+            }
+        }
+        // Count/byte bounds: oldest first.
+        while keep.len() > self.staging_max_files
+            || keep.iter().map(|f| f.bytes).sum::<u64>()
+                > self.staging_max_bytes
+        {
+            let f = keep.remove(0);
+            match safe_remove_staged(root, &f.path, &active_paths) {
+                RemoveOutcome::Removed => {
+                    report.removed_files += 1;
+                    report.removed_bytes += f.bytes;
+                }
+                RemoveOutcome::Skipped => report.skipped += 1,
+            }
+        }
+        self.staged = keep;
+        // Orphan scan, bounded entries/depth/removals.
+        let recorded_paths: Vec<PathBuf> =
+            self.staged.iter().map(|f| f.path.clone()).collect();
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+        let mut scanned = 0usize;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        while let Some((dir, depth)) = stack.pop() {
+            if scanned >= 4096 || report.removed_orphans >= 1024 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                scanned += 1;
+                if scanned >= 4096 {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path)
+                else { continue };
+                if meta.file_type().is_symlink() {
+                    report.skipped += 1;
+                    continue;
+                }
+                if meta.is_dir() {
+                    if depth < 8 {
+                        dirs.push(path.clone());
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                if !meta.is_file()
+                    || recorded_paths.contains(&path)
+                    || active_paths.contains(&path)
+                {
+                    continue;
+                }
+                let name = path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let is_temp = name.starts_with('.')
+                    && name.contains(".part-");
+                let in_generation = path.strip_prefix(root)
+                    .map(|rel| rel.components().next()
+                        .map(|c| c.as_os_str()
+                            .to_string_lossy()
+                            .starts_with("generation-"))
+                        .unwrap_or(false))
+                    .unwrap_or(false);
+                if !is_temp && !in_generation {
+                    continue;
+                }
+                let stale_generation = current_generation
+                    .map_or(false, |g| {
+                        path.strip_prefix(root).ok()
+                            .and_then(|rel| rel.components().next())
+                            .map(|c| c.as_os_str()
+                                .to_string_lossy().into_owned())
+                            .and_then(|name| name
+                                .strip_prefix("generation-")
+                                .and_then(|n| n.parse::<u64>().ok()))
+                            .map_or(false, |gen| gen != g)
+                    });
+                let expired = stale_generation
+                    || meta.modified().ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map_or(false, |age| age > self.staging_ttl);
+                if !expired && !is_temp {
+                    continue;
+                }
+                if expired {
+                    match safe_remove_staged(root, &path, &active_paths) {
+                        RemoveOutcome::Removed => {
+                            report.removed_orphans += 1;
+                            report.removed_bytes += meta.len();
+                        }
+                        RemoveOutcome::Skipped => report.skipped += 1,
+                    }
+                }
+            }
+        }
+        // Empty dirs under root, deepest first, bounded.
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs.into_iter().take(1024) {
+            if d != root {
+                let _ = std::fs::remove_dir(&d);
+            }
+        }
+        report
+    }
+
+    /// Begin a host->guest virtual-file copy: validate
+    /// every host file first (absolute, regular,
+    /// non-symlink, size caps, sanitized relative
+    /// descriptor name), advertise
+    /// FileGroupDescriptorW+FileContents, host-supply
+    /// the descriptor with declared sizes. Chunks move
+    /// only via host_virtual_pump into the bounded seat
+    /// pull queue; the guest IDataObject pulls them.
+    /// Refusal whole before advertise on any bad file.
+    pub fn host_virtual_begin(
+        &mut self, clip: &mut SeatClipboard,
+        session: u32, user: &str,
+        files: &[(String, PathBuf)],
+    ) -> Result<u64> {
+        self.calls += 1;
+        if self.host_virtual.is_some() {
+            return Err(Error::Staging(
+                "host virtual copy already in progress",
+            ));
+        }
+        if files.is_empty()
+            || files.len() > seat_clipboard::MAX_VIRTUAL_FILES
+        {
+            return Err(Error::Staging(
+                "host virtual file count outside 1..=64",
+            ));
+        }
+        let mut validated = Vec::with_capacity(files.len());
+        let mut total: u64 = 0;
+        for (name, path) in files {
+            if !seat_clipboard::valid_virtual_name(name)
+                || !path.is_absolute()
+            {
+                return Err(Error::Staging(
+                    "host virtual name or path refused",
+                ));
+            }
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|_| Error::Staging(
+                    "host virtual file does not exist"))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(Error::Staging(
+                    "host virtual file is not a regular file",
+                ));
+            }
+            if meta.len() > seat_clipboard::MAX_VIRTUAL_FILE_BYTES {
+                return Err(Error::Staging(
+                    "host virtual file over the per-file cap",
+                ));
+            }
+            total += meta.len();
+            if total > seat_clipboard::MAX_VIRTUAL_TOTAL_BYTES {
+                return Err(Error::Staging(
+                    "host virtual files over the total cap",
+                ));
+            }
+            validated.push(HostVirtualFile {
+                name: name.clone(), path: path.clone(),
+                size: meta.len(),
+            });
+        }
+        let descriptor = seat_clipboard::build_file_group_descriptor(
+            &validated.iter().map(|f| seat_clipboard::VirtualFile {
+                name: f.name.clone(), size: Some(f.size),
+                attributes: 0x80,
+            }).collect::<Vec<_>>(),
+        ).map_err(|_| Error::Staging(
+            "host virtual descriptor refused"))?;
+        let generation = clip.advertise(session, user, &[
+            Format::FileGroupDescriptorW, Format::FileContents,
+        ])?;
+        if let Err(e) = clip.host_supply(session, user,
+            Format::FileGroupDescriptorW, generation, &descriptor)
+        {
+            return Err(Error::Seat(e));
+        }
+        self.origin = Origin::Host;
+        self.host_mimes.clear();
+        self.host_virtual = Some(HostVirtualProducer {
+            generation, files: validated, index: 0,
+            ticket: None, seq: 0, offset: 0,
+            file: None, pending: None, finished: false,
+        });
+        Ok(generation)
+    }
+
+    /// Pump host virtual chunks into the seat pull queue
+    /// until the queue is full (WaitingPull: guest must
+    /// pull, call again after), an index finishes and
+    /// awaits drain, or every index completed in the
+    /// seat (Complete). File shrink/grow, generation
+    /// move, or seat refusal aborts whole: active host
+    /// stream aborted, producer discarded, exact error,
+    /// no partial success claimed.
+    pub fn host_virtual_pump(
+        &mut self, clip: &mut SeatClipboard,
+        session: u32, user: &str,
+    ) -> Result<HostVirtualPump> {
+        use std::io::Read as _;
+        self.calls += 1;
+        let Some(prod) = &self.host_virtual else {
+            return Err(Error::Staging(
+                "no host virtual copy in progress"));
+        };
+        if clip.generation() != prod.generation {
+            self.host_virtual = None;
+            return Err(Error::Staging(
+                "host virtual generation superseded, producer discarded"));
+        }
+        loop {
+            let prod = self.host_virtual.as_mut().unwrap();
+            if prod.index >= prod.files.len() {
+                self.host_virtual = None;
+                return Ok(HostVirtualPump::Complete);
+            }
+            if prod.ticket.is_none() {
+                let f = &prod.files[prod.index];
+                let ticket = match clip.host_stream_begin(
+                    session, user, prod.generation,
+                    prod.index as u32, f.size)
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.host_virtual = None;
+                        return Err(Error::Seat(e));
+                    }
+                };
+                let file = match std::fs::File::open(&f.path) {
+                    Ok(file) => file,
+                    Err(_) => {
+                        let _ = clip.host_stream_abort(
+                            session, user, ticket.id);
+                        self.host_virtual = None;
+                        return Err(Error::Staging(
+                            "host virtual file cannot be opened"));
+                    }
+                };
+                prod.ticket = Some(ticket.id);
+                prod.seq = 0;
+                prod.offset = 0;
+                prod.file = Some(file);
+                prod.finished = false;
+            }
+            let prod = self.host_virtual.as_mut().unwrap();
+            if prod.finished {
+                let done = clip.completed_host_streams().iter()
+                    .any(|c| c.index == prod.index as u32
+                        && c.generation == prod.generation);
+                if done {
+                    prod.index += 1;
+                    prod.ticket = None;
+                    prod.file = None;
+                    continue;
+                }
+                if clip.active_host_stream().is_none() {
+                    self.host_virtual = None;
+                    return Err(Error::Staging(
+                        "host virtual stream aborted by guest pull"));
+                }
+                return Ok(HostVirtualPump::WaitingPull {
+                    index: prod.index as u32,
+                });
+            }
+            if let Some((_, _, queued, _)) = clip.host_stream_state() {
+                if queued
+                    >= seat_clipboard::MAX_HOST_STREAM_QUEUED_CHUNKS
+                {
+                    return Ok(HostVirtualPump::WaitingPull {
+                        index: prod.index as u32,
+                    });
+                }
+            }
+            let prod = self.host_virtual.as_mut().unwrap();
+            let size = prod.files[prod.index].size;
+            if prod.offset == size {
+                let ticket = prod.ticket.unwrap();
+                if let Err(e) = clip.host_stream_finish(
+                    session, user, ticket, size)
+                {
+                    self.host_virtual = None;
+                    return Err(Error::Seat(e));
+                }
+                prod.finished = true;
+                continue;
+            }
+            if prod.pending.is_none() {
+                let want = ((size - prod.offset) as usize)
+                    .min(seat_clipboard::MAX_STREAM_CHUNK_BYTES);
+                let mut buf = vec![0u8; want];
+                let read = prod.file.as_mut().unwrap()
+                    .read_exact(&mut buf);
+                if read.is_err() {
+                    let ticket = prod.ticket.unwrap();
+                    let _ = clip.host_stream_abort(
+                        session, user, ticket);
+                    self.host_virtual = None;
+                    return Err(Error::Staging(
+                        "host virtual file shrank or read failed, stream aborted"));
+                }
+                prod.pending = Some(buf);
+            }
+            let prod = self.host_virtual.as_mut().unwrap();
+            let buf = prod.pending.take().unwrap();
+            let (ticket, seq, offset) =
+                (prod.ticket.unwrap(), prod.seq, prod.offset);
+            match clip.host_stream_chunk(
+                session, user, ticket, seq, offset, &buf)
+            {
+                Ok(_) => {
+                    let prod = self.host_virtual.as_mut().unwrap();
+                    prod.seq += 1;
+                    prod.offset += buf.len() as u64;
+                }
+                Err(e) => {
+                    // Queue-full is backpressure, keep the
+                    // chunk pending; anything else aborted
+                    // in the seat already.
+                    if clip.active_host_stream().is_some() {
+                        let prod = self.host_virtual.as_mut().unwrap();
+                        prod.pending = Some(buf);
+                        return Ok(HostVirtualPump::WaitingPull {
+                            index: prod.index as u32,
+                        });
+                    }
+                    self.host_virtual = None;
+                    return Err(Error::Seat(e));
+                }
+            }
+        }
+    }
+
+    /// Abort a host virtual copy whole: seat queue
+    /// discarded, producer dropped. No producer = exact
+    /// refusal, nothing changes.
+    pub fn host_virtual_abort(
+        &mut self, clip: &mut SeatClipboard,
+        session: u32, user: &str,
+    ) -> Result<()> {
+        let Some(prod) = self.host_virtual.take() else {
+            return Err(Error::Staging(
+                "no host virtual copy in progress"));
+        };
+        if let Some(ticket) = prod.ticket {
+            if clip.active_host_stream()
+                .map_or(false, |t| t.id == ticket)
+            {
+                clip.host_stream_abort(session, user, ticket)?;
+            }
+        }
+        Ok(())
     }
 
     /// Discard any partial staging temp file whole.
@@ -1740,6 +2305,130 @@ mod tests {
             file_list_to_uri_list_with_root(&seat, Some(&root)).unwrap(),
             b"file:///mnt/team/a%25b.txt\r\n"
         );
+    }
+
+    #[test]
+    fn host_virtual_producer_pumps_and_guest_pulls_exact() {
+        let dir = staging_temp("hostvirt");
+        let big: Vec<u8> = (0..200_000u32)
+            .map(|i| (i % 241) as u8).collect();
+        std::fs::write(dir.join("big.bin"), &big).unwrap();
+        std::fs::write(dir.join("note.txt"), b"hello guest").unwrap();
+        let mut clip = armed();
+        let mut host = HostWaylandBridge::new();
+        // Bad inputs refuse whole before advertise.
+        assert!(host.host_virtual_begin(&mut clip, 1, "mikal",
+            &[("../evil".into(), dir.join("big.bin"))]).is_err());
+        assert!(host.host_virtual_begin(&mut clip, 1, "mikal",
+            &[("x.bin".into(), dir.join("missing"))]).is_err());
+        assert_eq!(clip.generation(), 0);
+        let g = host.host_virtual_begin(&mut clip, 1, "mikal", &[
+            ("big.bin".into(), dir.join("big.bin")),
+            (r"sub\note.txt".into(), dir.join("note.txt")),
+        ]).unwrap();
+        assert!(clip.descriptor_host_origin());
+        // Pump/pull interleave until complete, bytes exact.
+        let mut got: Vec<Vec<u8>> = vec![Vec::new(), Vec::new()];
+        let mut index = 0u32;
+        loop {
+            match host.host_virtual_pump(&mut clip, 1, "mikal").unwrap() {
+                HostVirtualPump::Complete => break,
+                HostVirtualPump::WaitingPull { index: i } => {
+                    index = i;
+                    loop {
+                        let pull = clip.host_stream_pull(
+                            1, "mikal", g, index,
+                            got[index as usize].len() as u64,
+                            16384);
+                        match pull {
+                            Ok(p) if p.eof => break,
+                            Ok(p) => got[index as usize]
+                                .extend_from_slice(&p.bytes),
+                            Err(_) => break, // would-block: pump more
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(got[0], big);
+        assert_eq!(got[1], b"hello guest");
+        assert_eq!(clip.completed_host_streams().len(), 2);
+        assert!(!host.established());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_cleanup_ttl_stale_excess_symlink_orphan() {
+        let dir = staging_temp("cleanup");
+        let outside = staging_temp("cleanup-outside");
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let mut host = HostWaylandBridge::new();
+        host.set_staging_dir(Some(dir.clone())).unwrap();
+        host.set_staging_policy(
+            std::time::Duration::from_secs(60), 2, 1024).unwrap();
+        assert!(host.set_staging_policy(
+            std::time::Duration::ZERO, 2, 1024).is_err());
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(3600);
+        let mk = |rel: &str, bytes: &[u8]| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        // Recorded: stale-gen, expired, fresh x3 (excess).
+        let stale = mk("generation-1/a.bin", b"stale");
+        let expired = mk("generation-2/b.bin", b"expired");
+        let fresh1 = mk("generation-2/c.bin", b"1111");
+        let fresh2 = mk("generation-2/d.bin", b"2222");
+        let fresh3 = mk("generation-2/e.bin", b"3333");
+        // Symlink recorded + outside record: never deleted.
+        let link = dir.join("generation-2/link.bin");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("keep.txt"), &link)
+            .unwrap();
+        host.staged = vec![
+            StagedFile { generation: 1, index: 0, path: stale.clone(),
+                bytes: 5, staged_at: now },
+            StagedFile { generation: 2, index: 1, path: expired.clone(),
+                bytes: 7, staged_at: old },
+            StagedFile { generation: 2, index: 2, path: fresh1.clone(),
+                bytes: 4, staged_at: now },
+            StagedFile { generation: 2, index: 3, path: fresh2.clone(),
+                bytes: 4, staged_at: now },
+            StagedFile { generation: 2, index: 4, path: fresh3.clone(),
+                bytes: 4, staged_at: now },
+            StagedFile { generation: 1, index: 5, path: link.clone(),
+                bytes: 4, staged_at: now },
+            StagedFile { generation: 1, index: 6,
+                path: outside.join("keep.txt"),
+                bytes: 4, staged_at: now },
+        ];
+        // Orphan temp (expired by mtime trick: policy TTL
+        // vs now+2h) + unrecorded generation file.
+        let orphan = mk("generation-2/.x.bin.part-9", b"orphan");
+        let unrec = mk("generation-2/unrecorded.bin", b"unrec");
+        let future = now + std::time::Duration::from_secs(7200);
+        let report = host.staging_cleanup(Some(2), future).unwrap();
+        assert!(!stale.exists() && !expired.exists());
+        assert!(!orphan.exists() && !unrec.exists());
+        // Excess bound 2: at most 2 recorded remain, and
+        // TTL at future time expired the fresh ones too.
+        assert!(host.staged.len() <= 2);
+        assert!(report.removed_files >= 2);
+        assert!(report.removed_orphans >= 2);
+        assert!(report.skipped >= 1);
+        // Outside + symlink target untouched.
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(),
+            b"keep");
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        // No staging dir: zero report.
+        host.set_staging_dir(None).unwrap();
+        assert_eq!(host.staging_cleanup(Some(2), now).unwrap(),
+            StagingCleanup::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

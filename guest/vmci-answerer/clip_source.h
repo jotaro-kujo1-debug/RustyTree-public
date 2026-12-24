@@ -230,6 +230,15 @@ struct clip_source_ops {
                               uint64_t offset, uint8_t *bytes,
                               size_t cap, size_t *bytes_out,
                               int *eof_out, uint32_t *seq_out);
+    /* write_virtual: OleSetClipboard IDataObject for
+     * the host descriptor, FileContents pulled via
+     * pull at paste time. clip_write_result shape.
+     * NULL = virtual write refused exact. */
+    int (*write_virtual)(void *ctx,
+                         const uint8_t *descriptor,
+                         size_t descriptor_len,
+                         clip_pull_fn pull, void *pull_ctx,
+                         uint32_t *seq_out);
 };
 
 /* Shared-root config (mirror seat-clipboard SharedRoot):
@@ -323,6 +332,16 @@ int clip_source_set_shared_root(struct clip_source *s,
 int32_t clip_source_write(void *ctx,
                           const struct clip_write_entry *entries,
                           size_t count);
+
+/* Host->guest virtual-file write (clip_virtual_write_fn
+ * shape, ctx = struct clip_source): descriptor
+ * validated exact, sequence guard as clip_source_write,
+ * then ops write_virtual (IDataObject). Success notes
+ * own-change sequence; failure never partial success. */
+int32_t clip_source_write_virtual(
+    void *ctx, const uint8_t *descriptor,
+    size_t descriptor_len, clip_pull_fn pull,
+    void *pull_ctx);
 
 /* clip_poll_fn / clip_render_fn pair for
  * clip_listener_start, ctx = struct clip_source. */

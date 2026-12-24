@@ -1434,3 +1434,75 @@ fn svc85_virtual_file_stream_stages_same_state() {
     assert!(!st.clipboard.established());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn svc85_host_virtual_writer_and_staging_cleanup() {
+    // Host->guest: host files pumped into bounded seat
+    // queue, guest pulls exact via wire; staged guest
+    // files from a stale generation are cleaned bounded
+    // on advertise, never outside the staging dir.
+    let dir = std::env::temp_dir().join(format!(
+        "rt-vmci-hostvirt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("host.bin");
+    let data: Vec<u8> = (0..50000u32).map(|i| (i % 239) as u8).collect();
+    std::fs::write(&src, &data).unwrap();
+    let staging = dir.join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let mut st = ClipboardState::default();
+    st.set_staging_dir(Some(staging.clone())).unwrap();
+    let call = |st: &mut ClipboardState, verb: &str, extra: &str| {
+        let (status, data) = answer_clipboard_with_state(
+            st, &clipboard_payload(verb, 1, "mikal", extra));
+        assert_eq!(status, STATUS_OK, "{verb}");
+        parse_clipboard_result(&data).unwrap()
+    };
+    assert!(call(&mut st, "arm", "").accepted);
+    let g = st.host_virtual_begin(1, "mikal",
+        &[("host.bin".into(), src.clone())]).unwrap();
+    let mut got = Vec::new();
+    loop {
+        match st.host_virtual_pump(1, "mikal").unwrap() {
+            seat_clipboard_wayland::HostVirtualPump::Complete => break,
+            seat_clipboard_wayland::HostVirtualPump::WaitingPull { .. } => {
+                loop {
+                    let r = call(&mut st, "host-stream-pull", &format!(
+                        "generation={g}\nindex=0\noffset={}\ntotal=16384\n",
+                        got.len()));
+                    if !r.accepted {
+                        assert!(r.text.contains("pull would block"),
+                            "{}", r.text);
+                        break;
+                    }
+                    let hex = r.text.lines().next().unwrap()
+                        .split("data-hex=").nth(1).unwrap().to_string();
+                    let eof = r.text.contains("eof=1");
+                    for i in (0..hex.len()).step_by(2) {
+                        got.push(u8::from_str_radix(
+                            &hex[i..i + 2], 16).unwrap());
+                    }
+                    if eof { break; }
+                }
+            }
+        }
+    }
+    assert_eq!(got, data);
+    assert_eq!(st.clipboard.completed_host_streams().len(), 1);
+    // Stale staged file under staging generation dir is
+    // removed on next advertise; outside file kept.
+    let stale_dir = staging.join(format!("generation-{g}"));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("old.bin"), b"old").unwrap();
+    let outside = dir.join("keep.bin");
+    std::fs::write(&outside, b"keep").unwrap();
+    // Age it past TTL via policy + cleanup clock is now;
+    // stale generation alone must remove it on advertise.
+    let r = call(&mut st, "advertise",
+        "formats=cf-unicodetext\n");
+    assert!(r.accepted);
+    assert!(!stale_dir.join("old.bin").exists());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert!(!st.clipboard.established());
+    let _ = std::fs::remove_dir_all(&dir);
+}

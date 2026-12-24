@@ -130,6 +130,23 @@ typedef int32_t (*clip_stream_fn)(void *ctx, uint32_t index,
 typedef int32_t (*clip_write_fn)(void *ctx,
                                  const struct clip_write_entry *entries,
                                  size_t count);
+/* Host->guest virtual-file pull, injected into the
+ * virtual writer: sequential bytes of index at exact
+ * offset from the seat host-stream queue. STATUS_OK
+ * with *out_len>0, or eof with empty out only after
+ * finish+exact drain; STATUS_TIMEOUT (0x102) =
+ * would-block, never fake EOF; other = aborted. */
+typedef int32_t (*clip_pull_fn)(void *ctx, uint32_t index,
+                                uint64_t offset,
+                                uint8_t *out, size_t cap,
+                                size_t *out_len, int *eof);
+/* Virtual writer: install a guest IDataObject for the
+ * host-supplied descriptor; FileContents GetData
+ * pulls chunks via pull/pull_ctx at paste time. */
+typedef int32_t (*clip_virtual_write_fn)(
+    void *ctx, const uint8_t *descriptor,
+    size_t descriptor_len, clip_pull_fn pull,
+    void *pull_ctx);
 
 enum clip_listener_outcome_kind {
     CLIP_LISTENER_STOPPED = 0,  /* not running, source untouched */
@@ -177,6 +194,9 @@ struct clip_listener {
      * refusal is not retried until a new host copy). */
     clip_write_fn write;
     void *write_ctx;
+    clip_virtual_write_fn virtual_write;
+    void *virtual_write_ctx;
+    uint64_t pull_generation;
     clip_stream_fn stream;
     void *stream_ctx;
     int have_supplied;
@@ -227,6 +247,9 @@ int clip_listener_set_writer(struct clip_listener *l,
  * main_win.c). Without it an active svc85 stream is
  * aborted whole on poll, never faked. Returns 0
  * installed, -1 refused (NULL listener/fn). */
+int clip_listener_set_virtual_writer(
+    struct clip_listener *l,
+    clip_virtual_write_fn write, void *ctx);
 int clip_listener_set_stream(struct clip_listener *l,
                              clip_stream_fn stream, void *ctx);
 

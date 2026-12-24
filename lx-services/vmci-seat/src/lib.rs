@@ -791,6 +791,50 @@ impl ClipboardState {
         self.host.set_staging_dir(dir)
     }
 
+    /// Staging cleanup bounds (TTL/count/bytes).
+    pub fn set_staging_policy(
+        &mut self, ttl: std::time::Duration,
+        max_files: usize, max_bytes: u64,
+    ) -> seat_clipboard_wayland::Result<()> {
+        self.host.set_staging_policy(ttl, max_files, max_bytes)
+    }
+
+    /// Bounded staging cleanup in the seat-owned dir
+    /// only (stale generation/TTL/excess/orphans,
+    /// symlink-safe). Also runs on advertise/clear.
+    pub fn staging_cleanup(
+        &mut self,
+    ) -> seat_clipboard_wayland::Result<
+        seat_clipboard_wayland::StagingCleanup> {
+        self.host.staging_cleanup(
+            Some(self.clipboard.generation()),
+            std::time::SystemTime::now())
+    }
+
+    /// Host->guest virtual-file copy: validate host
+    /// files, advertise descriptor+contents, host-supply
+    /// descriptor. Pump chunks; guest IDataObject pulls.
+    pub fn host_virtual_begin(
+        &mut self, session: u32, user: &str,
+        files: &[(String, std::path::PathBuf)],
+    ) -> seat_clipboard_wayland::Result<u64> {
+        self.host.host_virtual_begin(
+            &mut self.clipboard, session, user, files)
+    }
+    pub fn host_virtual_pump(
+        &mut self, session: u32, user: &str,
+    ) -> seat_clipboard_wayland::Result<
+        seat_clipboard_wayland::HostVirtualPump> {
+        self.host.host_virtual_pump(
+            &mut self.clipboard, session, user)
+    }
+    pub fn host_virtual_abort(
+        &mut self, session: u32, user: &str,
+    ) -> seat_clipboard_wayland::Result<()> {
+        self.host.host_virtual_abort(
+            &mut self.clipboard, session, user)
+    }
+
     /// Host selection changed: advertise through the same
     /// svc85 state a guest advertise would move.
     pub fn host_selection_changed(
@@ -867,9 +911,17 @@ pub fn answer_clipboard_with_state(
                         None => Ok(()),
                     }
                 }
-                Some("stream-abort") | Some("advertise")
-                | Some("clear") => {
+                Some("stream-abort") => {
                     st.host.staging_discard();
+                    Ok(())
+                }
+                Some("advertise") | Some("clear") => {
+                    st.host.staging_discard();
+                    // Stale-generation staged files die
+                    // bounded here, never leak.
+                    let _ = st.host.staging_cleanup(
+                        Some(st.clipboard.generation()),
+                        std::time::SystemTime::now());
                     Ok(())
                 }
                 _ => Ok(()),

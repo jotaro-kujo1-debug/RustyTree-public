@@ -488,3 +488,19 @@ the header. vsock/VMCI port **27351**.
 Isolation note: keep `vmci0.unrestricted = "false"` in the .vmx
 so the guest talks to the host only, not other VMs (see
 lx-services/vmci-seat README).
+
+Host->guest virtual-file writer done 2026-12-23
+(membrane): seat_core host-stream-begin/chunk/finish/
+abort/pull mirror Rust byte-exact (bounded 8x16KiB pull
+queue, backpressure/would-block exact, abort discards),
+snapshot + seat_clipboard_host_stream_pull accessor;
+listener virtual writer installs once per generation
+(mixed formats refused whole); clip_source_write_virtual
+validates descriptor + sequence guard; Win ops
+IDataObject (EnumFormatEtc, QueryGetData, GetData
+descriptor HGLOBAL / FileContents TYMED_ISTREAM
+sequential pull IStream + TYMED_HGLOBAL exact) via
+OleSetClipboard. Harness 269 legs, mingw PE32+ builds,
+Wine scratch IDataObject run PASS except QueryGetData
+through Wine's clipboard proxy (exact limit). No guest/
+PC/Explorer proof; established=false.

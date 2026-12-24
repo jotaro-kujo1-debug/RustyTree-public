@@ -356,7 +356,35 @@ print((struct.pack("<I", 1) + bytes(d)).hex())')
     session_leg 0 "svc85: clipboard verb=stream-finish index=0 generation=3 bytes=5 hash=" \
         clipboard "$ADDR" --verb stream-finish --session 1 \
         --user mikal --ticket 5 --total 5
-    echo "PASS clipboard svc85 arm->advertise->request->supply->clear+virtual-stream established=false ($tag)"
+    # Host->guest virtual writer gen=4: host descriptor +
+    # host-stream queue, guest pull exact + EOF.
+    session_leg 0 "verb=advertise accepted=1 established=0 generation=4 formats=2" \
+        clipboard "$ADDR" --verb advertise --session 1 --user mikal \
+        --formats filegroupdescriptorw,filecontents
+    session_leg 0 "svc85: clipboard verb=host-supply format=filegroupdescriptorw generation=4 bytes=596" \
+        clipboard "$ADDR" --verb host-supply --session 1 \
+        --user mikal --format filegroupdescriptorw \
+        --generation 4 --data-hex "$desc_hex"
+    session_leg 0 "svc85: clipboard verb=host-stream-begin ticket=6 index=0 generation=4 total=5" \
+        clipboard "$ADDR" --verb host-stream-begin --session 1 \
+        --user mikal --generation 4 --index 0 --total 5
+    session_leg 2 "verb=host-stream-pull accepted=0 established=0 generation=4 formats=2 session=1 user=mikal reason=stream-refused" \
+        clipboard "$ADDR" --verb host-stream-pull --session 1 \
+        --user mikal --generation 4 --index 0 --offset 0 --total 16384
+    session_leg 0 "svc85: clipboard verb=host-stream-chunk ticket=6 index=0 seq=0 offset=0 bytes=5 received=5" \
+        clipboard "$ADDR" --verb host-stream-chunk --session 1 \
+        --user mikal --ticket 6 --seq 0 --offset 0 \
+        --data-hex 68656c6c6f
+    session_leg 0 "svc85: clipboard verb=host-stream-finish ticket=6 index=0 generation=4 total=5" \
+        clipboard "$ADDR" --verb host-stream-finish --session 1 \
+        --user mikal --ticket 6 --total 5
+    session_leg 0 "eof=0 data-hex=68656c6c6f" \
+        clipboard "$ADDR" --verb host-stream-pull --session 1 \
+        --user mikal --generation 4 --index 0 --offset 0 --total 16384
+    session_leg 0 "eof=1 data-hex=" \
+        clipboard "$ADDR" --verb host-stream-pull --session 1 \
+        --user mikal --generation 4 --index 0 --offset 5 --total 16384
+    echo "PASS clipboard svc85 arm->advertise->request->supply->clear+virtual-stream+host-virtual established=false ($tag)"
 }
 
 start_server "$TMP/srv-rope.log"

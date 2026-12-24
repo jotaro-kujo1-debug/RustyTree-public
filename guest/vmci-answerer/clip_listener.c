@@ -309,6 +309,36 @@ int clip_listener_set_writer(struct clip_listener *l,
     return 0;
 }
 
+int clip_listener_set_virtual_writer(
+    struct clip_listener *l,
+    clip_virtual_write_fn write, void *ctx)
+{
+    if (!l || !write)
+        return -1;
+    l->virtual_write = write;
+    l->virtual_write_ctx = ctx;
+    return 0;
+}
+
+/* Seat pull for the IDataObject writer: session +
+ * generation bound in the seat accessor, exact
+ * offset, would-block mapped to STATUS_TIMEOUT. */
+static int32_t listener_pull(void *ctx, uint32_t index,
+                             uint64_t offset, uint8_t *out,
+                             size_t cap, size_t *out_len,
+                             int *eof)
+{
+    struct clip_listener *l = ctx;
+    int rc = seat_clipboard_host_stream_pull(
+        l->session, l->pull_generation, index, offset,
+        out, cap, out_len, eof);
+    if (rc == 0)
+        return STATUS_OK;
+    if (rc == 1)
+        return (int32_t)0x00000102u; /* STATUS_TIMEOUT */
+    return STATUS_UNSUCCESSFUL;
+}
+
 int clip_listener_set_stream(struct clip_listener *l,
                              clip_stream_fn stream, void *ctx)
 {
@@ -469,6 +499,7 @@ static int poll_stream(struct clip_listener *l,
  * write attempt (outcome set), 0 when there is nothing
  * to write and the caller should poll the source. */
 static uint8_t clip_write_data[3][SEAT_MAX_FRAME / 2];
+static uint8_t clip_descriptor_data[4 + 64 * 592];
 
 static int poll_write(struct clip_listener *l,
                       const struct seat_clipboard_snapshot *snap,
@@ -480,7 +511,8 @@ static int poll_write(struct clip_listener *l,
     int mask = 0;
     int32_t st;
 
-    if (!l->write || snap->rendered_count == 0 ||
+    if ((!l->write && !l->virtual_write) ||
+        snap->rendered_count == 0 ||
         !snap->armed || snap->session != l->session)
         return 0;
     if (l->have_supplied &&
@@ -494,13 +526,17 @@ static int poll_write(struct clip_listener *l,
             continue;
         bit = strcmp(token, "cf-unicodetext") == 0 ? 1
             : strcmp(token, "cf-text") == 0 ? 2
-            : strcmp(token, "cf-hdrop") == 0 ? 4 : 0;
+            : strcmp(token, "cf-hdrop") == 0 ? 4
+            : strcmp(token, "filegroupdescriptorw") == 0 &&
+              snap->descriptor_host_origin ? 8 : 0;
         if (!bit || (mask & bit))
             continue; /* not writable yet (dib/png/...) */
+        mask |= bit;
+        if (bit == 8)
+            continue; /* virtual: descriptor path below */
         if (count >= 3)
             break;
         tokens[count++] = token;
-        mask |= bit;
     }
     if (l->have_attempted &&
         l->attempted_generation == snap->generation &&
@@ -509,7 +545,38 @@ static int poll_write(struct clip_listener *l,
     l->have_attempted = 1;
     l->attempted_generation = snap->generation;
     l->attempted_mask = mask;
-    if (count == 0) {
+    if (mask & 8) {
+        /* Host virtual files: IDataObject writer only.
+         * Mixed with text/hdrop refuses whole (never a
+         * partial clipboard), attempted once. */
+        size_t dlen = 0;
+        int32_t vst;
+        if ((mask & 7) || !l->virtual_write ||
+            seat_clipboard_rendered_payload(
+                l->session, "filegroupdescriptorw",
+                snap->generation, clip_descriptor_data,
+                sizeof(clip_descriptor_data), &dlen) != 0) {
+            memset(clip_descriptor_data, 0,
+                   sizeof(clip_descriptor_data));
+            o->kind = CLIP_LISTENER_REFUSED;
+            return 1;
+        }
+        l->pull_generation = snap->generation;
+        vst = l->virtual_write(l->virtual_write_ctx,
+                               clip_descriptor_data, dlen,
+                               listener_pull, l);
+        memset(clip_descriptor_data, 0,
+               sizeof(clip_descriptor_data));
+        if (vst == STATUS_OK) {
+            o->kind = CLIP_LISTENER_WRITTEN;
+            o->bytes = dlen;
+        } else {
+            o->kind = CLIP_LISTENER_REFUSED;
+        }
+        refresh_generation(l, o);
+        return 1;
+    }
+    if (count == 0 || !l->write) {
         /* Rendered, but nothing writable: exact refusal,
          * attempted once, no retry loop. */
         o->kind = CLIP_LISTENER_REFUSED;

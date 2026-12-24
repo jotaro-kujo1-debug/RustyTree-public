@@ -270,6 +270,17 @@ unproven, Mikal is bare-metal tester.
 vsock port:
 **27351**.
 
+
+Host->guest virtual-file writer + staging cleanup done
+2026-12-23 (membrane): ClipboardState
+host_virtual_begin/pump/abort + set_staging_policy/
+staging_cleanup beside the one svc85 state; host-stream-*
+verbs ride svc85 (bounded pull queue, guest pull exact),
+advertise/clear run bounded staging cleanup of
+stale-generation files in the seat-owned dir only.
+43 tests (30 roundtrip + 10 tcp + 3 bin), cross_e2e
+portable PASS with host-virtual legs, established=0.
+
 ## Addressing (researched)
 
 - Linux host: `socket(AF_VSOCK=40, SOCK_STREAM, 0)`, connect to

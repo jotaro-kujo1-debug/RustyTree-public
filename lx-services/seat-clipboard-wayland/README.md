@@ -132,3 +132,20 @@ session, nothing on a PC/VM, `established=false` even after
 a successful bind. Next seam: real compositor + guest/PC
 clipboard proof. No driver is ready to test from this
 lane; RustyTree is not fully built.
+
+Host->guest virtual producer + staging cleanup done
+2026-12-23 (membrane): host_virtual_begin validates host
+files whole (absolute regular non-symlink, caps,
+sanitized descriptor names), advertises
+descriptor+contents and host-supplies descriptor;
+host_virtual_pump fills the bounded seat pull queue
+(WaitingPull on backpressure/drain, Complete only after
+every index finished+drained exact; shrink/generation
+move aborts whole). staging_cleanup policy
+(set_staging_policy TTL/count/bytes, default
+3600s/256/256MiB): stale-generation/expired/excess
+recorded + orphan temp/unrecorded generation files
+removed oldest-first, symlink-safe, only seat-owned
+staging dir, bounded; runs on staging finish and
+svc85 advertise/clear. Core 19/19, arm 20/20.
+established=false; no compositor/PC proof.
