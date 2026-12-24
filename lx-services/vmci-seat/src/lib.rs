@@ -19,9 +19,9 @@
 //! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
 //! 4 event wait-check, 5 create-process, window 10-15, files
 //! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
-//! 60-63, reverse 101-103, seat block 70-86 (80 reg-enum, 81 fence-establish,
+//! 60-63, reverse 101-103, seat block 70-87 (80 reg-enum, 81 fence-establish,
 //! 82 logon-arm, 83 logoff, 84 shutdown, 85 clipboard,
-//! 86 shell-merge guest records).
+//! 86 shell-merge guest records, 87 frame/input ring).
 //! This crate adds SVC_SEAT_PING=70
 //! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
 //! for host composition) in the free 70-99 block.
@@ -1444,6 +1444,593 @@ pub fn shell_session_binding(
         established: false,
     })
 }
+/// Frame/input ring (2026-12-23): relevance plain -- the
+/// seat ring owns shared truth both sides paint into;
+/// identity/session/focus/taskbar sync + clipboard are
+/// wired, so guest native windows next need frames copied
+/// to the host presenter and host input routed back to
+/// the focused guest window, both bound to the one
+/// svc82-armed session, or guest windows cannot paint or
+/// take input in the host Olive shell. svc87 is the next
+/// free seat id after svc86. It glues the existing pieces
+/// as-is: svc72 surface identity (hwnd + rail surface),
+/// svc73 seq/doorbell shape (monotonic seq, stale refused),
+/// svc74 InputEvent validation, svc78 BGRA8 frame shape,
+/// svc86 window/focus truth, shell_session_binding gate.
+/// No donor code lifted, nothing rewritten/snipped.
+///
+/// Wire: common header version u32=1, verb u32, session
+/// u32, sid_len u32, sid bytes; then verb body.
+/// Verb 1 frame (guest->host): hwnd u64, seq u64, x/y i32,
+/// w/h u32, format u32 (1 BGRA8, 2 RGBA8), stride u32
+/// (= w*4 exact), dirty_count u32, payload_kind u32
+/// (1 inline pixels, 2 IVSHMEM-shaped descriptor:
+/// buffer_id/offset/len u64 each, pixel bytes still ride
+/// the container payload as the shared-buffer contents --
+/// labelled exact, no real IVSHMEM, no GPU), checksum
+/// u32 FNV-1a32 of pixel bytes, reserved u32=0, dirty
+/// rects (x/y/w/h, 16B each), pixel bytes w*h*4 exact.
+/// Verb 2 input (host->guest): hwnd u64, seq u64, kind/
+/// x/y/code/flags (svc74 shape), reserved u32=0; queued
+/// only for the focused bound window. Verb 3 poll-input:
+/// guest drains queued input records. Verb 4 snapshot:
+/// presenter surfaces + queue counts. Every verb binds
+/// first: shell_session_binding(logon, shell) must pass
+/// and the record sid/session must equal the armed
+/// record, else refused whole exact, no session-0
+/// fallback, no partial paint/queue. Torn frame (pixel
+/// length or checksum mismatch) refused, surface
+/// unchanged. Stale seq refused; duplicate seq with
+/// identical checksum/geometry (frame) or identical event
+/// (input) is idempotent accepted, never repainted/
+/// requeued; duplicate seq with different content refused.
+/// Response: 24-byte header (version, accepted, verb,
+/// established 0, count, text_len) + render text, same
+/// shape as svc83-86. Malformed structure = STATUS_
+/// INVALID_PARAMETER + empty, no state touched.
+/// Membrane: container pattern frames only, NOT a real
+/// Windows window, no Wayland/KWin surface, no guest C
+/// answerer speaks svc87 yet; established=false always.
+pub const SVC_FRAME_INPUT: u32 = 87;
+pub const FRAME_INPUT_VERSION: u32 = 1;
+pub const FRAME_INPUT_MAX: usize = MAX_FRAME;
+pub const FRAME_INPUT_HDR_SIZE: usize = 24;
+pub const FRAME_VERB_FRAME: u32 = 1;
+pub const FRAME_VERB_INPUT: u32 = 2;
+pub const FRAME_VERB_POLL_INPUT: u32 = 3;
+pub const FRAME_VERB_SNAPSHOT: u32 = 4;
+pub const FRAME_FORMAT_BGRA8: u32 = 1;
+pub const FRAME_FORMAT_RGBA8: u32 = 2;
+pub const FRAME_PAYLOAD_INLINE: u32 = 1;
+pub const FRAME_PAYLOAD_IVSHMEM_SHAPED: u32 = 2;
+pub const FRAME_MAX_DIM: u32 = 1024;
+pub const FRAME_MAX_PIXEL_BYTES: usize = 61_440;
+pub const FRAME_MAX_DIRTY: usize = 16;
+pub const FRAME_MAX_SURFACES: usize = 128;
+pub const FRAME_MAX_QUEUED_INPUT: usize = 64;
+
+pub fn frame_checksum(pixels: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in pixels {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Deterministic container test-frame producer (membrane
+/// pattern, NOT a real Windows window): BGRA8 gradient +
+/// olive border + seq bar, so the presenter pixel-read
+/// has exact known RGB values to verify.
+pub fn render_test_frame(w: u32, h: u32, seq: u64) -> Vec<u8> {
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let border = x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+            let (b, g, r) = if border {
+                (32u8, 128u8, 64u8)
+            } else if y == 1 + (seq % (h.saturating_sub(2).max(1) as u64)) as u32 {
+                (255u8, 255u8, 255u8)
+            } else {
+                ((x * 255 / w.max(1)) as u8,
+                 (y * 255 / h.max(1)) as u8, 200u8)
+            };
+            px[i] = b; px[i + 1] = g; px[i + 2] = r; px[i + 3] = 255;
+        }
+    }
+    px
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameRecord {
+    pub hwnd: u64, pub seq: u64, pub x: i32, pub y: i32,
+    pub w: u32, pub h: u32, pub format: u32,
+    pub payload_kind: u32, pub buffer_id: u64,
+    pub buffer_offset: u64,
+    pub dirty: Vec<(i32, i32, u32, u32)>,
+    pub pixels: Vec<u8>,
+}
+
+fn frame_common(verb: u32, sid: &str, session: u32) -> Vec<u8> {
+    let mut v = Vec::new();
+    for n in [FRAME_INPUT_VERSION, verb, session,
+              sid.len() as u32] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    v.extend_from_slice(sid.as_bytes());
+    v
+}
+
+/// Encode one svc87 frame record. None = cannot ride the
+/// wire (bad sid/geometry/format/dirty/pixel length),
+/// fail closed before sending.
+pub fn encode_frame_request(
+    sid: &str, session: u32, f: &FrameRecord,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || f.hwnd == 0 || f.seq == 0
+        || f.w == 0 || f.h == 0
+        || f.w > FRAME_MAX_DIM || f.h > FRAME_MAX_DIM
+        || f.pixels.len() != (f.w as usize) * (f.h as usize) * 4
+        || f.pixels.len() > FRAME_MAX_PIXEL_BYTES
+        || !matches!(f.format,
+            FRAME_FORMAT_BGRA8 | FRAME_FORMAT_RGBA8)
+        || !matches!(f.payload_kind,
+            FRAME_PAYLOAD_INLINE | FRAME_PAYLOAD_IVSHMEM_SHAPED)
+        || f.dirty.is_empty() || f.dirty.len() > FRAME_MAX_DIRTY
+        || f.dirty.iter().any(|&(dx, dy, dw, dh)|
+            dx < 0 || dy < 0 || dw == 0 || dh == 0
+            || dx as u32 + dw > f.w || dy as u32 + dh > f.h)
+    { return None; }
+    let mut v = frame_common(FRAME_VERB_FRAME, sid, session);
+    v.extend_from_slice(&f.hwnd.to_le_bytes());
+    v.extend_from_slice(&f.seq.to_le_bytes());
+    for n in [f.x as u32, f.y as u32, f.w, f.h, f.format,
+              f.w * 4, f.dirty.len() as u32, f.payload_kind] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    v.extend_from_slice(&f.buffer_id.to_le_bytes());
+    v.extend_from_slice(&f.buffer_offset.to_le_bytes());
+    v.extend_from_slice(&(f.pixels.len() as u64).to_le_bytes());
+    v.extend_from_slice(&frame_checksum(&f.pixels).to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    for &(dx, dy, dw, dh) in &f.dirty {
+        for n in [dx as u32, dy as u32, dw, dh] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+    v.extend_from_slice(&f.pixels);
+    if v.len() > FRAME_INPUT_MAX { return None; }
+    Some(v)
+}
+
+/// Encode one svc87 input record (svc74 event shape).
+pub fn encode_frame_input_request(
+    sid: &str, session: u32, seq: u64, ev: &InputEvent,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || seq == 0 || ev.hwnd == 0 || ev.encode().is_none()
+    { return None; }
+    let mut v = frame_common(FRAME_VERB_INPUT, sid, session);
+    v.extend_from_slice(&ev.hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    for n in [ev.kind, ev.x as u32, ev.y as u32,
+              ev.code, ev.flags, 0] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    Some(v)
+}
+
+pub fn encode_frame_poll_request(
+    sid: &str, session: u32, verb: u32,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || !matches!(verb,
+            FRAME_VERB_POLL_INPUT | FRAME_VERB_SNAPSHOT)
+    { return None; }
+    Some(frame_common(verb, sid, session))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameInputResult {
+    pub accepted: bool,
+    pub verb: u32,
+    pub count: u32,
+    /// Always false in the membrane.
+    pub established: bool,
+    pub text: String,
+}
+
+pub fn parse_frame_input_result(
+    d: &[u8],
+) -> Option<FrameInputResult> {
+    if d.len() < FRAME_INPUT_HDR_SIZE { return None; }
+    let f = |i: usize|
+        u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != FRAME_INPUT_VERSION || f(1) > 1
+        || !(FRAME_VERB_FRAME..=FRAME_VERB_SNAPSHOT).contains(&f(2))
+        || f(3) != 0
+        || d.len() != FRAME_INPUT_HDR_SIZE + f(5) as usize
+    { return None; }
+    let (accepted, verb, count) = (f(1) == 1, f(2), f(4));
+    let text = std::str::from_utf8(&d[FRAME_INPUT_HDR_SIZE..])
+        .ok()?.to_string();
+    if !text.contains("frame-input established=false")
+        || !text.contains("membrane pattern/container payload only")
+        || !text.contains("no real Windows window")
+    { return None; }
+    if accepted && (!text.contains("frame-input verb=")
+        || text.contains("frame-input refusal"))
+    { return None; }
+    if !accepted && (!text.contains("frame-input refusal: ")
+        || text.contains("frame-input verb="))
+    { return None; }
+    Some(FrameInputResult {
+        accepted, verb, count, established: false, text,
+    })
+}
+
+#[derive(Clone)]
+struct PresentedSurface {
+    seq: u64, x: i32, y: i32, w: u32, h: u32,
+    format: u32, rail_surface: u32, checksum: u32,
+    pixels: Vec<u8>, frames: u64, duplicates: u64,
+}
+
+/// Host presenter side of the ring: retains one surface
+/// per bound hwnd, pixel-read stats exact. Membrane
+/// pattern frames only; not a Wayland/KWin surface.
+#[derive(Default)]
+pub struct FramePresenter {
+    surfaces: std::collections::BTreeMap<u64, PresentedSurface>,
+}
+
+impl FramePresenter {
+    pub fn surface_count(&self) -> usize { self.surfaces.len() }
+    /// (nonzero_pixels, checksum, pixel at (0,0) BGRA,
+    /// center pixel BGRA) for one presented hwnd.
+    pub fn pixel_read(
+        &self, hwnd: u64,
+    ) -> Option<(u64, u32, [u8; 4], [u8; 4])> {
+        let s = self.surfaces.get(&hwnd)?;
+        let nonzero = s.pixels.chunks_exact(4)
+            .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+            .count() as u64;
+        let at = |x: u32, y: u32| {
+            let i = ((y * s.w + x) * 4) as usize;
+            [s.pixels[i], s.pixels[i+1], s.pixels[i+2],
+             s.pixels[i+3]]
+        };
+        Some((nonzero, s.checksum, at(0, 0),
+              at(s.w / 2, s.h / 2)))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QueuedInput {
+    hwnd: u64, seq: u64, kind: u32, x: i32, y: i32,
+    code: u32, flags: u32,
+}
+
+/// Answerer state for svc87: presenter surfaces + queued
+/// host->guest input + per-hwnd seq truth, persistent
+/// across calls on the one seat.
+#[derive(Default)]
+pub struct FrameInputState {
+    pub presenter: FramePresenter,
+    queue: std::collections::VecDeque<QueuedInput>,
+    last_input: std::collections::BTreeMap<u64, QueuedInput>,
+    refused: u64,
+    gen: u64,
+}
+
+impl FrameInputState {
+    fn render(&self, head: &str, detail: &str) -> String {
+        format!(
+            "{head}\n{detail}\nframe-input surfaces={} \
+             queued-input={} refused={} gen={}\n\
+             frame-input established=false (membrane \
+             pattern/container payload only; no real \
+             Windows window, no real IVSHMEM/GPU, no \
+             Wayland/KWin surface, no PC/VM)\n",
+            self.presenter.surfaces.len(), self.queue.len(),
+            self.refused, self.gen)
+    }
+    fn refuse(
+        &mut self, verb: u32, reason: &str,
+    ) -> (i32, Vec<u8>) {
+        self.refused += 1;
+        let text = self.render(
+            &format!("frame-input refusal: {reason}"),
+            "frame-input unchanged");
+        frame_input_reply(false, verb, 0, &text)
+    }
+    fn accept(
+        &self, verb: u32, count: u32, detail: &str,
+    ) -> (i32, Vec<u8>) {
+        let name = match verb {
+            FRAME_VERB_FRAME => "frame",
+            FRAME_VERB_INPUT => "input",
+            FRAME_VERB_POLL_INPUT => "poll-input",
+            _ => "snapshot",
+        };
+        let text = self.render(
+            &format!("frame-input verb={name}"), detail);
+        frame_input_reply(true, verb, count, &text)
+    }
+}
+
+fn frame_input_reply(
+    accepted: bool, verb: u32, count: u32, text: &str,
+) -> (i32, Vec<u8>) {
+    let mut o = Vec::with_capacity(
+        FRAME_INPUT_HDR_SIZE + text.len());
+    for v in [FRAME_INPUT_VERSION, accepted as u32, verb,
+              0, count, text.len() as u32] {
+        o.extend_from_slice(&v.to_le_bytes());
+    }
+    o.extend_from_slice(text.as_bytes());
+    (STATUS_OK, o)
+}
+
+pub fn answer_frame_input_with_state(
+    st: &mut FrameInputState,
+    logon: &LogonArmState,
+    shell: &ShellState,
+    payload: &[u8],
+) -> (i32, Vec<u8>) {
+    let bad = (STATUS_INVALID_PARAMETER, Vec::new());
+    if payload.len() < 17 || payload.len() > FRAME_INPUT_MAX {
+        return bad;
+    }
+    let u32le = |o: usize| -> Option<u32> {
+        payload.get(o..o+4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    let (Some(version), Some(verb), Some(session),
+         Some(sid_len)) =
+        (u32le(0), u32le(4), u32le(8), u32le(12))
+    else { return bad };
+    if version != FRAME_INPUT_VERSION
+        || !(FRAME_VERB_FRAME..=FRAME_VERB_SNAPSHOT)
+            .contains(&verb)
+        || sid_len == 0 || sid_len > 128
+        || payload.len() < 16 + sid_len as usize
+    { return bad; }
+    let sid = match std::str::from_utf8(
+        &payload[16..16 + sid_len as usize]) {
+        Ok(s) if nk_logon::valid_sid(s) => s.to_string(),
+        _ => return bad,
+    };
+    let body = &payload[16 + sid_len as usize..];
+    // Structural body size per verb, before any binding
+    // or state touch. Frame pixel length is checked
+    // semantically below (torn), not here.
+    let body_ok = match verb {
+        FRAME_VERB_FRAME => body.len() >= 80,
+        FRAME_VERB_INPUT => body.len() == 40,
+        _ => body.is_empty(),
+    };
+    if !body_ok { return bad; }
+    st.gen += 1;
+    // Binding gate first, whole-record refusal exact.
+    let bound = match shell_session_binding(logon, shell) {
+        Ok(b) => b,
+        Err(e) => {
+            let reason = e.strip_prefix(
+                "session-binding refused: ")
+                .unwrap_or("unarmed-session").to_string();
+            return st.refuse(verb, &reason);
+        }
+    };
+    if sid != bound.sid {
+        return st.refuse(verb, "sid-mismatch");
+    }
+    if session != bound.session {
+        return st.refuse(verb, "session-mismatch");
+    }
+    let bu64 = |o: usize|
+        u64::from_le_bytes(body[o..o+8].try_into().unwrap());
+    let bu32 = |o: usize|
+        u32::from_le_bytes(body[o..o+4].try_into().unwrap());
+    let bi32 = |o: usize| bu32(o) as i32;
+    match verb {
+        FRAME_VERB_FRAME => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            let (x, y, w, h) =
+                (bi32(16), bi32(20), bu32(24), bu32(28));
+            let (format, stride, dirty_count, kind) =
+                (bu32(32), bu32(36), bu32(40), bu32(44));
+            let (buffer_id, buffer_offset, buffer_len) =
+                (bu64(48), bu64(56), bu64(64));
+            let (checksum, reserved) = (bu32(72), bu32(76));
+            if hwnd == 0 || seq == 0 || reserved != 0 {
+                return bad;
+            }
+            let Some(win) = shell.wins.get(
+                &format!("hwnd:{hwnd}")) else {
+                return st.refuse(verb, "unknown-window");
+            };
+            let rail_surface = win.surface;
+            if w == 0 || h == 0 || w > FRAME_MAX_DIM
+                || h > FRAME_MAX_DIM
+                || (w as usize) * (h as usize) * 4
+                    > FRAME_MAX_PIXEL_BYTES
+                || stride != w * 4
+            { return st.refuse(verb, "bad-geometry"); }
+            if !matches!(format,
+                FRAME_FORMAT_BGRA8 | FRAME_FORMAT_RGBA8)
+                || !matches!(kind, FRAME_PAYLOAD_INLINE
+                    | FRAME_PAYLOAD_IVSHMEM_SHAPED)
+            { return st.refuse(verb, "bad-format"); }
+            if dirty_count == 0
+                || dirty_count as usize > FRAME_MAX_DIRTY
+                || body.len() < 80 + dirty_count as usize * 16
+            { return st.refuse(verb, "bad-dirty-rect"); }
+            for i in 0..dirty_count as usize {
+                let o = 80 + i * 16;
+                let (dx, dy, dw, dh) = (bi32(o), bi32(o+4),
+                    bu32(o+8), bu32(o+12));
+                if dx < 0 || dy < 0 || dw == 0 || dh == 0
+                    || dx as u32 + dw > w
+                    || dy as u32 + dh > h
+                { return st.refuse(verb, "bad-dirty-rect"); }
+            }
+            let pixels = &body[80 + dirty_count as usize * 16..];
+            let want = (w as usize) * (h as usize) * 4;
+            if pixels.len() != want
+                || buffer_len != want as u64
+                || frame_checksum(pixels) != checksum
+            { return st.refuse(verb, "torn-frame"); }
+            if let Some(s) = st.presenter.surfaces.get(&hwnd) {
+                if seq < s.seq {
+                    return st.refuse(verb, "stale-seq");
+                }
+                if seq == s.seq {
+                    if checksum == s.checksum && w == s.w
+                        && h == s.h && x == s.x && y == s.y
+                        && format == s.format
+                    {
+                        let s = st.presenter.surfaces
+                            .get_mut(&hwnd).unwrap();
+                        s.duplicates += 1;
+                        let detail = format!(
+                            "frame-duplicate hwnd={hwnd} \
+                             seq={seq} duplicates={} \
+                             repainted=0 checksum={checksum:08x}",
+                            s.duplicates);
+                        return st.accept(verb, 1, &detail);
+                    }
+                    return st.refuse(
+                        verb, "duplicate-seq-conflict");
+                }
+            } else if st.presenter.surfaces.len()
+                >= FRAME_MAX_SURFACES {
+                return st.refuse(verb, "too-many-surfaces");
+            }
+            let frames = st.presenter.surfaces.get(&hwnd)
+                .map(|s| s.frames + 1).unwrap_or(1);
+            let duplicates = st.presenter.surfaces.get(&hwnd)
+                .map(|s| s.duplicates).unwrap_or(0);
+            st.presenter.surfaces.insert(hwnd, PresentedSurface {
+                seq, x, y, w, h, format, rail_surface,
+                checksum, pixels: pixels.to_vec(),
+                frames, duplicates,
+            });
+            let (nonzero, _, corner, center) =
+                st.presenter.pixel_read(hwnd).unwrap();
+            let transport = if kind == FRAME_PAYLOAD_INLINE {
+                "inline".to_string()
+            } else {
+                format!("ivshmem-shaped-descriptor \
+                         buffer={buffer_id} \
+                         offset={buffer_offset} \
+                         (container payload, no real IVSHMEM)")
+            };
+            let detail = format!(
+                "frame hwnd={hwnd} rail_surface={rail_surface} \
+                 seq={seq} geometry={x},{y} {w}x{h} \
+                 format={format} dirty={dirty_count} \
+                 transport={transport} \
+                 nonzero-pixels={nonzero} \
+                 checksum={checksum:08x} \
+                 corner-bgra={corner:?} center-bgra={center:?} \
+                 frames={frames}");
+            st.accept(verb, 1, &detail)
+        }
+        FRAME_VERB_INPUT => {
+            let ev = InputEvent {
+                hwnd: bu64(0), kind: bu32(16),
+                x: bi32(20), y: bi32(24),
+                code: bu32(28), flags: bu32(32),
+            };
+            let seq = bu64(8);
+            if ev.hwnd == 0 || seq == 0 || bu32(36) != 0 {
+                return bad;
+            }
+            if ev.encode().is_none() {
+                return st.refuse(verb, "bad-input-event");
+            }
+            let Some(win) = shell.wins.get(
+                &format!("hwnd:{}", ev.hwnd)) else {
+                return st.refuse(verb, "unknown-window");
+            };
+            if !win.focused {
+                return st.refuse(
+                    verb, "unfocused-input-target");
+            }
+            let q = QueuedInput {
+                hwnd: ev.hwnd, seq, kind: ev.kind,
+                x: ev.x, y: ev.y, code: ev.code,
+                flags: ev.flags,
+            };
+            if let Some(last) = st.last_input.get(&ev.hwnd) {
+                if seq < last.seq {
+                    return st.refuse(verb, "stale-input-seq");
+                }
+                if seq == last.seq {
+                    if *last == q {
+                        let detail = format!(
+                            "input-duplicate hwnd={} seq={seq} \
+                             requeued=0 queued={}",
+                            ev.hwnd, st.queue.len());
+                        return st.accept(
+                            verb, st.queue.len() as u32, &detail);
+                    }
+                    return st.refuse(
+                        verb, "duplicate-input-seq-conflict");
+                }
+            }
+            if st.queue.len() >= FRAME_MAX_QUEUED_INPUT {
+                return st.refuse(verb, "input-queue-full");
+            }
+            st.last_input.insert(ev.hwnd, q.clone());
+            st.queue.push_back(q);
+            let detail = format!(
+                "input hwnd={} seq={seq} kind={} x={} y={} \
+                 code={} flags={} queued={}",
+                ev.hwnd, ev.kind, ev.x, ev.y, ev.code,
+                ev.flags, st.queue.len());
+            st.accept(verb, st.queue.len() as u32, &detail)
+        }
+        FRAME_VERB_POLL_INPUT => {
+            let drained: Vec<QueuedInput> =
+                st.queue.drain(..).collect();
+            let lines: Vec<String> = drained.iter().map(|q|
+                format!("input-record hwnd={} seq={} kind={} \
+                         x={} y={} code={} flags={}",
+                    q.hwnd, q.seq, q.kind, q.x, q.y,
+                    q.code, q.flags)).collect();
+            let detail = format!("drained={}{}",
+                drained.len(),
+                if lines.is_empty() { String::new() }
+                else { format!("\n{}", lines.join("\n")) });
+            st.accept(verb, drained.len() as u32, &detail)
+        }
+        _ => {
+            let mut lines = vec![format!(
+                "snapshot bound sid={} session={} \
+                 profile={} established=false",
+                bound.sid, bound.session, bound.profile)];
+            for (hwnd, s) in &st.presenter.surfaces {
+                let (nonzero, _, _, _) =
+                    st.presenter.pixel_read(*hwnd).unwrap();
+                lines.push(format!(
+                    "surface hwnd={hwnd} \
+                     rail_surface={} seq={} geometry={},{} \
+                     {}x{} format={} nonzero-pixels={nonzero} \
+                     checksum={:08x} frames={} duplicates={}",
+                    s.rail_surface, s.seq, s.x, s.y, s.w,
+                    s.h, s.format, s.checksum, s.frames,
+                    s.duplicates));
+            }
+            let count = st.presenter.surfaces.len() as u32;
+            st.accept(verb, count, &lines.join("\n"))
+        }
+    }
+}
+
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
 pub const REG_ENUM_SUBKEYS: u32 = 1;
@@ -3294,6 +3881,19 @@ impl SeatClient {
         let data = self.call(SVC_SHELL, &payload)?;
         parse_shell_result(&data).ok_or(SeatError::Truncated)
     }
+    /// svc87 frame/input ring record (frame deposit,
+    /// input queue, poll-input drain, snapshot), bound
+    /// answerer-side to the svc82-armed session.
+    pub fn frame_input(&mut self, payload: &[u8])
+        -> Result<FrameInputResult, SeatError>
+    {
+        if payload.len() < 17 || payload.len() > FRAME_INPUT_MAX
+            || u32::from_le_bytes(payload[..4].try_into().unwrap())
+                != FRAME_INPUT_VERSION
+        { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
+        let data = self.call(SVC_FRAME_INPUT, payload)?;
+        parse_frame_input_result(&data).ok_or(SeatError::Truncated)
+    }
 
     pub fn ping(&mut self) -> Result<(), SeatError> {
         let data = self.call(SVC_SEAT_PING, b"rt-seat")?;
@@ -3334,6 +3934,8 @@ pub fn serve_connection(
 /// bound to the one session+user that armed it), and
 /// svc81 fence-establish, svc86 shell-merge guest records
 /// (stub/recorded agent state, established always false),
+/// svc87 frame/input ring (presenter surfaces + queued
+/// input, bound to the svc82-armed session + svc86 focus),
 /// plus svc70 ping echo, everything
 /// else STATUS_NOT_IMPLEMENTED. State persists across calls and
 /// across connections, so a second logon arm hits the
@@ -3350,6 +3952,7 @@ pub struct StubNkSeat {
     pub fence: FenceEstablishState,
     pub clipboard: ClipboardState,
     pub shell: ShellState,
+    pub frame_input: FrameInputState,
 }
 
 impl StubNkSeat {
@@ -3371,6 +3974,9 @@ impl StubNkSeat {
             SVC_SHELL => {
                 answer_shell_with_state(&mut self.shell, payload)
             }
+            SVC_FRAME_INPUT => answer_frame_input_with_state(
+                &mut self.frame_input, &self.logon,
+                &self.shell, payload),
             SVC_FENCE_ESTABLISH => {
                 answer_fence_establish_with_state(&mut self.fence, payload)
             }

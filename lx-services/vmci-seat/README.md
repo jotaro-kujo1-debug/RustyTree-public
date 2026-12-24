@@ -424,13 +424,37 @@ TcpStream, connect/read/write bounded by the timeout, refusal
 timeouts fail closed. `spawn_stub_nk_tcp()` / `serve_stub_nk_tcp()`
 run the stub NK arm seat (svc82 logon-arm + svc83 logoff +
 svc84 shutdown + svc85 clipboard + svc86 shell-merge
-guest records + svc81 fence-establish + svc70 ping, state
+guest records + svc87 frame/input ring + svc81
+fence-establish + svc70 ping, state
 persistent across connections) on 127.0.0.1 for container
 tests. Membrane exact:
 loopback socket + stub answerer is not PC, not vsock, not an
 NK guest; it proves the wire round-trip on the same framing
 shape as the proven PC TCP seat path. Tests:
 `tests/tcp_transport.rs` (11).
+
+## svc87 frame/input ring (2026-12-23, membrane)
+
+Seat ring owns shared truth both sides paint into: guest
+frames copy to the host presenter, host input routes
+back to the focused guest window, both bound to the one
+svc82-armed session + svc86 identity/focus truth
+(shell_session_binding gate, sid/session on every
+record, refused whole exact, no session-0 fallback).
+Verbs: 1 frame (hwnd/seq/geometry/format/dirty rects/
+checksum, inline pixels or IVSHMEM-shaped descriptor
+with container payload -- no real IVSHMEM/GPU), 2 input
+(svc74 event shape, focused bound window only), 3
+poll-input drain, 4 snapshot. Torn frame, stale seq,
+duplicate-seq conflict, unfocused/unknown input target
+refused exact; duplicate seq identical idempotent.
+FramePresenter pixel-read exact on container pattern
+frame (64x48 nonzero=3072 checksum=aec6b1a1), membrane
+pattern not a real Windows window. svc72/73/74 stay
+wired beside it, nothing snipped. Tests: 35 roundtrip
++ 12 tcp + 3 bin. established=false always, no PC/VM/
+guest run, guest C answerer does not speak svc87 yet,
+not driver-ready, not fully built.
 
 ## Sources
 

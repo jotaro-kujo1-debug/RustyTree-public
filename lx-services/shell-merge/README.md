@@ -142,3 +142,48 @@ Limit: dwm-top/weston-nest presenter scripts do not yet
 call the binding gate (they consume snapshot text);
 wiring the armed record into them is owed. Next seam:
 frame/input ring; guest run only Mikal exact yes.
+
+2026-12-23 frame/input ring done (membrane): relevance
+plain -- the seat ring owns shared truth both sides
+paint into; guest native window frames now copy to the
+host presenter and host input routes back to the focused
+guest window over svc87 (next free seat id), bound to
+the one svc82-armed session + svc86 identity/focus
+truth, or guest windows cannot paint/input in the host
+Olive shell. Glue as-is, nothing snipped/rewritten:
+svc72 hwnd/rail-surface identity, svc73 monotonic-seq
+shape, svc74 InputEvent validation, svc78 BGRA8 frame
+shape, shell_session_binding gate reused whole. Frame
+record: hwnd, seq, geometry, format BGRA8/RGBA8, stride,
+dirty rects, FNV-1a32 checksum, inline pixels or
+IVSHMEM-shaped descriptor (buffer id/offset/len, pixel
+bytes ride the container payload -- no real IVSHMEM, no
+GPU, labelled exact). Input record: svc74 event + seq,
+queued only for the focused bound window, guest poll
+drains exact. Refusals whole exact: unarmed-session,
+armed-record-incomplete, sid/session-mismatch,
+unknown-window, unfocused-input-target, torn-frame
+(pixel length/checksum, surface unchanged), stale-seq,
+duplicate-seq-conflict, stale/duplicate-input-seq;
+duplicate seq identical is idempotent (repainted=0 /
+requeued=0), never double-applied. Host presenter
+(FramePresenter in vmci-seat) retains per-hwnd surface,
+pixel-read exact: container pattern frame 64x48
+nonzero-pixels=3072 checksum=aec6b1a1 corner BGRA
+[32,128,64,255] center [127,127,200,255] -- membrane
+pattern, NOT a real Windows window. Proof: vmci-seat
+50 tests (35 roundtrip incl. svc87 binding/torn/stale/
+duplicate/input/poll/snapshot, 12 tcp incl. svc87 over
+TCP one seat, 3 bin), shell-merge PASS=19 FAIL=0
+(17+2 frame/input legs). established=false always, no
+PC/VM/guest run, not driver-ready, not fully built.
+Limits: guest C answerer does not speak svc87 yet;
+dwm-top/weston-nest presenters do not yet consume
+svc87 surfaces or call the binding gate; frame cap
+61440 pixel bytes (seat frame cap), no real IVSHMEM/
+Wayland/KWin surface. Next seam: guest shell agent
+originates real window frames + applies drained input
+in guest, host presenter paints svc87 surface in the
+Olive shell; guest run only Mikal exact yes. Then
+unified icons/catalog, launch split, overlay watcher/
+profile swap-back per approved plan.

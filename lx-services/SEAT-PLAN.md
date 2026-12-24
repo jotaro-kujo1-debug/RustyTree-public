@@ -131,6 +131,22 @@ gpu-present (14 proofs). PC guest pending; wiring the
 avgpu/Wayland presenter so presented frames land on a real
 KWin surface (svc 72 shm) is the next step.
 
+87 frame/input ring: implemented membrane 2026-12-23,
+bound ring beside 72/73/74 (kept wired): guest frame
+records (hwnd/seq/geometry/format/dirty/checksum,
+inline or IVSHMEM-shaped descriptor, container payload
+only) paint into host FramePresenter, host input
+(svc74 shape) queues only for the focused svc86 window
+and guest poll drains it; every verb bound to the one
+svc82-armed session via shell_session_binding, torn/
+stale/duplicate-conflict/unfocused refused whole exact,
+duplicate identical idempotent. Container pattern
+pixel-read exact, not a real Windows window, no real
+IVSHMEM/GPU/Wayland surface, guest C answerer does not
+speak svc87 yet, established=false. Next: guest agent
+originates real frames + applies drained input (Mikal
+exact yes), presenter paints svc87 in Olive shell.
+
 ## avgpu DX12 split
 
 Guest thinks Linux owns GTX 1060. Guest stub driver presents

@@ -8,6 +8,13 @@
 // fallback, no second user in the bar. Binding proven in
 // container is not an established guest session:
 // established=false always.
+// Frame/input ring (2026-12-23): relevance plain -- the
+// seat ring owns shared truth both sides paint into;
+// guest frames paint into the host presenter and host
+// input routes back to the focused guest window over
+// svc87, bound to the same armed session, or guest
+// windows cannot paint/input in the host Olive shell.
+// Membrane pattern frame, not a real Windows window.
 // Focus/taskbar sync both sides (2026-12-23): relevance
 // plain -- the seat ring owns shared shell truth both
 // sides paint into; guest identity/session/profile/Start
@@ -491,6 +498,84 @@ fn main() {
             "session-binding refused: missing-identity-marker",
         ],
         format!("refusals={refusals:?}"));
+    // Frame/input ring leg (svc87): bound guest frame
+    // paints into the host presenter with exact pixel-
+    // read; torn/stale refused; host input queues only
+    // for the focused bound window and poll drains it.
+    // Membrane pattern frame, established=false always.
+    {
+        let p = rt_vmci_seat::encode_shell_request(
+            "win|hwnd:7002|explorer|Documents|0|7002").unwrap();
+        let (status, _) = bseat.handle(
+            rt_vmci_seat::SVC_SHELL, &p);
+        assert_eq!(status, rt_vmci_seat::STATUS_OK);
+    }
+    let frame_rec = rt_vmci_seat::FrameRecord {
+        hwnd: 7001, seq: 1, x: 10, y: 20, w: 64, h: 48,
+        format: rt_vmci_seat::FRAME_FORMAT_BGRA8,
+        payload_kind: rt_vmci_seat::FRAME_PAYLOAD_INLINE,
+        buffer_id: 0, buffer_offset: 0,
+        dirty: vec![(0, 0, 64, 48)],
+        pixels: rt_vmci_seat::render_test_frame(64, 48, 1),
+    };
+    let send87 = |seat: &mut rt_vmci_seat::StubNkSeat,
+                  payload: &[u8]| {
+        let (status, data) = seat.handle(
+            rt_vmci_seat::SVC_FRAME_INPUT, payload);
+        assert_eq!(status, rt_vmci_seat::STATUS_OK);
+        rt_vmci_seat::parse_frame_input_result(&data).unwrap()
+    };
+    let fp = rt_vmci_seat::encode_frame_request(
+        sid, 1, &frame_rec).unwrap();
+    let fr = send87(&mut bseat, &fp);
+    let (nonzero, checksum, corner, center) = bseat
+        .frame_input.presenter.pixel_read(7001).unwrap();
+    let mut torn = fp.clone();
+    let last = torn.len() - 1;
+    torn[last] ^= 0xff;
+    let tr = send87(&mut bseat, &torn);
+    let dup = send87(&mut bseat, &fp);
+    check("frame_presenter_pixel_read",
+        fr.accepted && !fr.established
+            && fr.text.contains("nonzero-pixels=3072")
+            && nonzero == 3072
+            && checksum == rt_vmci_seat::frame_checksum(
+                &rt_vmci_seat::render_test_frame(64, 48, 1))
+            && corner == [32, 128, 64, 255]
+            && center == [127, 127, 200, 255]
+            && !tr.accepted
+            && tr.text.contains("refusal: torn-frame")
+            && dup.accepted
+            && dup.text.contains("repainted=0"),
+        format!("svc87 frame hwnd=7001 64x48 nonzero={nonzero} \
+                 checksum={checksum:08x} corner={corner:?} \
+                 center={center:?} torn refused, duplicate \
+                 idempotent, established=false"));
+    let key = rt_vmci_seat::InputEvent::key(7001, 0x41, true);
+    let ir = send87(&mut bseat,
+        &rt_vmci_seat::encode_frame_input_request(
+            sid, 1, 1, &key).unwrap());
+    let unfocused = rt_vmci_seat::InputEvent::key(7002, 0x41, true);
+    let ur = send87(&mut bseat,
+        &rt_vmci_seat::encode_frame_input_request(
+            sid, 1, 1, &unfocused).unwrap());
+    let wrong_sid = send87(&mut bseat,
+        &rt_vmci_seat::encode_frame_input_request(
+            "S-1-5-21-111-222-333-1002", 1, 2, &key).unwrap());
+    let poll = send87(&mut bseat,
+        &rt_vmci_seat::encode_frame_poll_request(
+            sid, 1, rt_vmci_seat::FRAME_VERB_POLL_INPUT).unwrap());
+    check("input_routing_refusals",
+        ir.accepted && ir.count == 1 && !ir.established
+            && !ur.accepted
+            && ur.text.contains("refusal: unfocused-input-target")
+            && !wrong_sid.accepted
+            && wrong_sid.text.contains("refusal: sid-mismatch")
+            && poll.accepted && poll.count == 1
+            && poll.text.contains(
+                "input-record hwnd=7001 seq=1 kind=4"),
+        "svc87 input focused queued+drained, unfocused/sid \
+         refused whole, established=false".into());
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);
     if fail > 0 { std::process::exit(1); }

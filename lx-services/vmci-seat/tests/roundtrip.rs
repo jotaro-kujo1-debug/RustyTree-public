@@ -1811,3 +1811,196 @@ fn svc86_records_bound_to_svc82_armed_session() {
     assert_eq!(seat.shell_binding().unwrap_err(),
         "session-binding refused: unarmed-session");
 }
+
+#[test]
+fn svc87_frame_input_ring_bound_to_armed_session() {
+    // Frame/input ring: guest frames paint into the host
+    // presenter and host input queues only for the focused
+    // window, both bound to the one svc82-armed session +
+    // svc86 identity/focus truth. Membrane pattern frames,
+    // not a real Windows window; established=false always.
+    const SID: &str = "S-1-5-21-111-222-333-1001";
+    const PROFILE: &str = r"C:\Users\mikal";
+    fn arm(seat: &mut StubNkSeat, sid: &str, profile: &str) {
+        let cfg = nk_logon::LogonConfig {
+            user: "mikal".into(), domain: "RUSTYTREE".into(),
+            secret_ref: "lsa:DefaultPassword".into(),
+            target_session: 1, sid: sid.into(),
+            profile: profile.into(), ..Default::default()
+        };
+        let payload = nk_logon::encode_arm_request(&cfg).unwrap();
+        let (status, data) = seat.handle(SVC_LOGON_ARM, &payload);
+        assert_eq!(status, STATUS_OK);
+        assert!(parse_logon_arm_result(&data).unwrap().established);
+    }
+    fn shell(seat: &mut StubNkSeat, rec: &str) {
+        let (status, data) = seat.handle(
+            SVC_SHELL, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        assert!(parse_shell_result(&data).unwrap().accepted);
+    }
+    fn markers(seat: &mut StubNkSeat) {
+        shell(seat, &format!(
+            "tray-add|tray:identity|sid={SID} session=1"));
+        shell(seat, &format!("tray-add|tray:profile|{PROFILE}"));
+        shell(seat, "win|hwnd:7001|notepad|notes - Notepad|1|7001");
+        shell(seat, "win|hwnd:7002|explorer|Documents|0|7002");
+    }
+    fn frame(seq: u64, kind: u32) -> FrameRecord {
+        FrameRecord {
+            hwnd: 7001, seq, x: 10, y: 20, w: 64, h: 48,
+            format: FRAME_FORMAT_BGRA8, payload_kind: kind,
+            buffer_id: 42, buffer_offset: 4096,
+            dirty: vec![(0, 0, 64, 48)],
+            pixels: render_test_frame(64, 48, seq),
+        }
+    }
+    fn send(seat: &mut StubNkSeat, payload: &[u8])
+        -> FrameInputResult
+    {
+        let (status, data) = seat.handle(SVC_FRAME_INPUT, payload);
+        assert_eq!(status, STATUS_OK);
+        let r = parse_frame_input_result(&data).unwrap();
+        assert!(!r.established);
+        r
+    }
+    // Unarmed / incomplete / sid / session refusals whole.
+    let p = encode_frame_request(SID, 1, &frame(1, 1)).unwrap();
+    let mut seat = StubNkSeat::default();
+    markers(&mut seat);
+    let r = send(&mut seat, &p);
+    assert!(!r.accepted
+        && r.text.contains("refusal: unarmed-session"), "{}", r.text);
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, "", "");
+    markers(&mut seat);
+    let r = send(&mut seat, &p);
+    assert!(!r.accepted && r.text.contains(
+        "refusal: armed-record-incomplete"), "{}", r.text);
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, SID, PROFILE);
+    markers(&mut seat);
+    let r = send(&mut seat, &encode_frame_request(
+        "S-1-5-21-111-222-333-1002", 1, &frame(1, 1)).unwrap());
+    assert!(!r.accepted
+        && r.text.contains("refusal: sid-mismatch"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_request(
+        SID, 2, &frame(1, 1)).unwrap());
+    assert!(!r.accepted
+        && r.text.contains("refusal: session-mismatch"), "{}", r.text);
+    assert_eq!(seat.frame_input.presenter.surface_count(), 0);
+    // Frame seq1 paints; presenter pixel-read exact.
+    let r = send(&mut seat, &p);
+    assert!(r.accepted && r.verb == FRAME_VERB_FRAME
+        && r.text.contains("nonzero-pixels=3072")
+        && r.text.contains("transport=inline"), "{}", r.text);
+    let (nonzero, checksum, corner, center) =
+        seat.frame_input.presenter.pixel_read(7001).unwrap();
+    assert_eq!(nonzero, 3072);
+    assert_eq!(checksum,
+        frame_checksum(&render_test_frame(64, 48, 1)));
+    assert_eq!(corner, [32, 128, 64, 255]);
+    assert_eq!(center, [127, 127, 200, 255]);
+    // Duplicate seq identical: idempotent, no repaint.
+    let r = send(&mut seat, &p);
+    assert!(r.accepted && r.text.contains("frame-duplicate")
+        && r.text.contains("repainted=0"), "{}", r.text);
+    // Duplicate seq different pixels: conflict refused.
+    let mut conflict = frame(1, 1);
+    conflict.pixels = render_test_frame(64, 48, 9);
+    let r = send(&mut seat,
+        &encode_frame_request(SID, 1, &conflict).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: duplicate-seq-conflict"), "{}", r.text);
+    // Torn frame (flipped pixel, stale checksum) refused,
+    // surface unchanged; truncated payload also torn.
+    let mut torn = encode_frame_request(
+        SID, 1, &frame(2, 1)).unwrap();
+    let last = torn.len() - 1;
+    torn[last] ^= 0xff;
+    let r = send(&mut seat, &torn);
+    assert!(!r.accepted
+        && r.text.contains("refusal: torn-frame"), "{}", r.text);
+    let mut short = encode_frame_request(
+        SID, 1, &frame(2, 1)).unwrap();
+    short.truncate(short.len() - 100);
+    let r = send(&mut seat, &short);
+    assert!(!r.accepted
+        && r.text.contains("refusal: torn-frame"), "{}", r.text);
+    let (_, checksum, _, _) =
+        seat.frame_input.presenter.pixel_read(7001).unwrap();
+    assert_eq!(checksum,
+        frame_checksum(&render_test_frame(64, 48, 1)));
+    // Unknown window refused; seq2 IVSHMEM-shaped accepted;
+    // then seq1 is stale.
+    let mut unknown = frame(2, 1);
+    unknown.hwnd = 9999;
+    let r = send(&mut seat,
+        &encode_frame_request(SID, 1, &unknown).unwrap());
+    assert!(!r.accepted
+        && r.text.contains("refusal: unknown-window"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_request(
+        SID, 1, &frame(2, FRAME_PAYLOAD_IVSHMEM_SHAPED)).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "transport=ivshmem-shaped-descriptor buffer=42 offset=4096")
+        && r.text.contains("no real IVSHMEM"), "{}", r.text);
+    let r = send(&mut seat, &p);
+    assert!(!r.accepted
+        && r.text.contains("refusal: stale-seq"), "{}", r.text);
+    // Input: focused only, seq truth, poll drains exact.
+    let key = InputEvent::key(7001, 0x41, true);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 1, &key).unwrap());
+    assert!(r.accepted && r.count == 1
+        && r.text.contains("input hwnd=7001 seq=1 kind=4"),
+        "{}", r.text);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 1, &key).unwrap());
+    assert!(r.accepted && r.text.contains("input-duplicate")
+        && r.text.contains("requeued=0"), "{}", r.text);
+    let other = InputEvent::key(7001, 0x42, true);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 1, &other).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: duplicate-input-seq-conflict"), "{}", r.text);
+    let click = InputEvent::mouse_button(7001, 5, 6, 0, true);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 2, &click).unwrap());
+    assert!(r.accepted && r.count == 2, "{}", r.text);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 1, &key).unwrap());
+    assert!(!r.accepted
+        && r.text.contains("refusal: stale-input-seq"), "{}", r.text);
+    let unfocused = InputEvent::key(7002, 0x41, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 1, &unfocused).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    let ghost = InputEvent::key(9999, 0x41, true);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 1, &ghost).unwrap());
+    assert!(!r.accepted
+        && r.text.contains("refusal: unknown-window"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.count == 2
+        && r.text.contains("drained=2")
+        && r.text.contains("input-record hwnd=7001 seq=1 kind=4")
+        && r.text.contains("input-record hwnd=7001 seq=2 kind=2"),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.count == 0
+        && r.text.contains("drained=0"), "{}", r.text);
+    // Snapshot: bound surface exact, established=false.
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.count == 1
+        && r.text.contains("surface hwnd=7001 rail_surface=7001 seq=2")
+        && r.text.contains("nonzero-pixels=3072")
+        && r.text.contains("frames=2 duplicates=1"), "{}", r.text);
+    // Malformed structure: invalid parameter, empty reply.
+    let (status, data) = seat.handle(SVC_FRAME_INPUT, &[9, 9, 9]);
+    assert_eq!(status, STATUS_INVALID_PARAMETER);
+    assert!(data.is_empty());
+}

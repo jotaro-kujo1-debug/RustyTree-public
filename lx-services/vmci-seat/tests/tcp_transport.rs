@@ -349,3 +349,61 @@ fn svc86_shell_one_tcp_seat() {
     // Bad record shape fails client-side, never sent.
     assert!(client.shell("win|hwnd:1|g|t\n|1|7").is_err());
 }
+
+#[test]
+fn svc87_frame_input_one_tcp_seat() {
+    // Frame/input ring over real TCP on one seat: arm
+    // svc82, svc86 markers/focus, svc87 frame paints,
+    // input queues + poll drains; unarmed second seat
+    // refuses. Membrane pattern, established=false.
+    const SID: &str = "S-1-5-21-111-222-333-1001";
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let mut client = SeatClient::connect_tcp(
+        &addr, Duration::from_secs(2)).unwrap();
+    let cfg = nk_logon::LogonConfig {
+        user: "mikal".into(), domain: "RUSTYTREE".into(),
+        secret_ref: "lsa:DefaultPassword".into(),
+        target_session: 1, sid: SID.into(),
+        profile: r"C:\Users\mikal".into(), ..Default::default()
+    };
+    let payload = nk_logon::encode_arm_request(&cfg).unwrap();
+    let r = client.logon_arm(&payload).unwrap();
+    assert!(r.established);
+    for rec in [
+        format!("tray-add|tray:identity|sid={SID} session=1"),
+        r"tray-add|tray:profile|C:\Users\mikal".to_string(),
+        "win|hwnd:7001|notepad|notes - Notepad|1|7001".to_string(),
+    ] {
+        assert!(client.shell(&rec).unwrap().accepted);
+    }
+    let frame_rec = FrameRecord {
+        hwnd: 7001, seq: 1, x: 0, y: 0, w: 64, h: 48,
+        format: FRAME_FORMAT_BGRA8,
+        payload_kind: FRAME_PAYLOAD_INLINE,
+        buffer_id: 0, buffer_offset: 0,
+        dirty: vec![(0, 0, 64, 48)],
+        pixels: render_test_frame(64, 48, 1),
+    };
+    let r = client.frame_input(
+        &encode_frame_request(SID, 1, &frame_rec).unwrap())
+        .unwrap();
+    assert!(r.accepted && !r.established
+        && r.text.contains("nonzero-pixels=3072"), "{}", r.text);
+    let key = InputEvent::key(7001, 0x41, true);
+    let r = client.frame_input(&encode_frame_input_request(
+        SID, 1, 1, &key).unwrap()).unwrap();
+    assert!(r.accepted && r.count == 1, "{}", r.text);
+    drop(client);
+    // State persists across connections on the same seat.
+    let mut client = SeatClient::connect_tcp(
+        &addr, Duration::from_secs(2)).unwrap();
+    let r = client.frame_input(&encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap()).unwrap();
+    assert!(r.accepted && r.count == 1
+        && r.text.contains("input-record hwnd=7001 seq=1"),
+        "{}", r.text);
+    let r = client.frame_input(&encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap()).unwrap();
+    assert!(r.accepted && r.count == 1
+        && r.text.contains("surface hwnd=7001"), "{}", r.text);
+}
