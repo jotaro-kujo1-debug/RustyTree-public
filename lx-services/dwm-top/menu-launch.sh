@@ -1070,10 +1070,12 @@
 # tray icons, pending:
 #   identity|<sid>|<session>  profile|<dir>  start|1
 #   group|<group>|<wins>|<focused wins>|<first id>|<focused id or ->
-#   tray|<id>|<tip>  (visible real tray only, markers +
-#   hidden/overflow excluded: snapshot tip suffix
-#   ' hidden=1' is guest hidden truth 2026-12-24, the
-#   icon stays in seat state and its click still routes)
+#   tray|<id>|<tip>|<icon-ref|->  (visible real tray
+#   only, markers + hidden/overflow excluded: snapshot
+#   tip suffixes ' hidden=1' / ' icon=<ref>' are guest
+#   hidden/icon truth 2026-12-24, hidden icon stays in
+#   seat state and its click still routes; marker icon
+#   or bad ref refuses whole)
 #   pending|<count>|<kind:id,... or ->
 # then status=shell-taskbar-listed groups=G wins=N tray=M
 # markers=K pending=P established=false spawned=0,
@@ -2326,17 +2328,24 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (sp == 0) bad()
         id = substr(rest, 1, sp - 1)
         tip = substr(rest, sp + 5)
-        thid = 0
+        thid = 0; ticon = "-"
+        if (match(tip, / icon=[^ ]+$/)) {
+          ticon = substr(tip, RSTART + 6)
+          tip = substr(tip, 1, RSTART - 1)
+          if (length(ticon) > 256 || ticon == "-") bad()
+          if (id == "tray:start" || id == "tray:identity" || id == "tray:profile") bad()
+        }
         if (match(tip, / hidden=1$/)) {
           thid = 1
           tip = substr(tip, 1, RSTART - 1)
         }
         if (id == "" || length(id) > 64 || length(tip) > 128) bad()
-        if (id ~ /[|]/ || tip ~ /[|]/) bad()
+        if (id ~ /[|]/ || tip ~ /[|]/ || ticon ~ /[|]/) bad()
         if (id in seentray) bad()
         seentray[id] = 1
         nt++
         torder[nt] = id; ttip[id] = tip; thidden[id] = thid
+        ticonof[id] = ticon
         next
       }
       if (substr(line, 1, 14) == "focus-pending ") {
@@ -2506,7 +2515,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (torder[i] == "tray:start" || torder[i] == "tray:identity" || torder[i] == "tray:profile") continue
         if (thidden[torder[i]]) continue
         realtray++
-        printf "tray|%s|%s\n", torder[i], ttip[torder[i]]
+        printf "tray|%s|%s|%s\n", torder[i], ttip[torder[i]], ticonof[torder[i]]
       }
       printf "pending|%d|%s\n", pcount, (pcount ? pids : "-")
       if (seatbind != "") printf "%s\n", seatbind

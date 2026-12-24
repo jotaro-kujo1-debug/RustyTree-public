@@ -499,6 +499,12 @@ fn shell_reason(text: &str) -> &'static str {
         "duplicate-tray"
     } else if text.contains("shell refusal: marker-tray") {
         "marker-tray"
+    } else if text.contains("shell refusal: bad-tray-icon") {
+        "bad-tray-icon"
+    } else if text.contains("shell refusal: bad-tray-owner") {
+        "bad-tray-owner"
+    } else if text.contains("shell refusal: bad-tray-hidden") {
+        "bad-tray-hidden"
     } else if text.contains("shell refusal: stale-tray") {
         "stale-tray"
     } else if text.contains("shell refusal: unknown-record") {

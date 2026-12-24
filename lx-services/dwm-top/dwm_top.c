@@ -842,7 +842,8 @@ static struct {
     char first_id[65], focus_id[65];
 } shell_groups[SHELL_GROUP_MAX];
 static int shell_group_count = 0, shell_win_count = 0;
-static struct { char id[65], tip[129]; } shell_tray[SHELL_TRAY_MAX];
+static struct { char id[65], tip[129], icon[257]; }
+    shell_tray[SHELL_TRAY_MAX];
 static int shell_tray_count = 0;
 static int script_shell_index = 0, script_shell_tray_index = 0;
 static int intent_shell = -1, intent_shell_tray = -1;
@@ -2939,8 +2940,18 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
             for (int i = 0; i < shell_tray_rendered(); i++) {
                 int tx = TRAY_X + 4 +
                          i * SHELL_TRAY_TILE_STEP;
-                char initial[2] = { shell_tray[i].tip[0]
-                                        ? shell_tray[i].tip[0]
+                /* Tile glyph from icon-ref truth
+                 * (win-<group> initial), tip initial
+                 * only when no icon-ref originated. */
+                const char *glyph = shell_tray[i].tip;
+                if (shell_tray[i].icon[0] &&
+                    strcmp(shell_tray[i].icon, "-") != 0)
+                    glyph = strncmp(shell_tray[i].icon,
+                                    "win-", 4) == 0 &&
+                            shell_tray[i].icon[4]
+                        ? shell_tray[i].icon + 4
+                        : shell_tray[i].icon;
+                char initial[2] = { glyph[0] ? glyph[0]
                                         : '?', 0 };
                 rect(fb, tx, TRAY_PANEL_Y + 3,
                      SHELL_TRAY_TILE_W, SHELL_TRAY_TILE_H,
@@ -4169,7 +4180,7 @@ static void load_shutdown(const char *helper)
  * records exact:
  *   identity|<sid>|<session>  profile|<dir>  start|1
  *   group|<group>|<wins>|<focused>|<first id>|<focused id or ->
- *   tray|<id>|<tip>  pending|<count>|<kind:id,... or ->
+ *   tray|<id>|<tip>|<icon-ref|->  pending|...
  *   menu-launch status=shell-taskbar-listed groups=G
  *     wins=N tray=M markers=K pending=P
  *     binding=bound|unbound established=false spawned=0
@@ -4408,18 +4419,22 @@ static void load_shell(const char *helper)
                 gi++;
             } else if (strcmp(f[0], "tray") == 0) {
                 seen_tray = 1;
-                if (seen_pending || nf != 3 || ti >= tray ||
+                if (seen_pending || nf != 4 || ti >= tray ||
                     strcmp(f[1], "tray:start") == 0 ||
                     strcmp(f[1], "tray:identity") == 0 ||
                     strcmp(f[1], "tray:profile") == 0 ||
                     !shell_field_ok(f[1], 64, 1) ||
-                    !shell_field_ok(f[2], 128, 0))
+                    !shell_field_ok(f[2], 128, 0) ||
+                    !shell_field_ok(f[3], 256, 1) ||
+                    f[3][0] == ' ' ||
+                    f[3][strlen(f[3]) - 1] == ' ')
                     return;
                 for (int j = 0; j < ti; j++)
                     if (strcmp(shell_tray[j].id, f[1]) == 0)
                         return;
                 strcpy(shell_tray[ti].id, f[1]);
                 strcpy(shell_tray[ti].tip, f[2]);
+                strcpy(shell_tray[ti].icon, f[3]);
                 ti++;
             } else
                 return;

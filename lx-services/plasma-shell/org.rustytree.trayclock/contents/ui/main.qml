@@ -7,6 +7,7 @@ import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.plasma5support as Plasma5Support
+import org.kde.kirigami as Kirigami
 import "../code/seat.js" as Seat
 
 PlasmoidItem {
@@ -69,6 +70,11 @@ PlasmoidItem {
             model: Seat.trayButtons(root.seatState)
             delegate: PlasmaComponents.ToolButton {
                 required property var modelData
+                // Icon-ref truth paints beside the title
+                // (tasks widget shape); "-" = window.
+                icon.name: modelData.icon
+                    && modelData.icon !== "-"
+                    ? modelData.icon : "window"
                 text: modelData.title
                 onClicked: {
                     root.overflowOpen = false;
@@ -121,9 +127,19 @@ PlasmoidItem {
                     Layout.fillWidth: true
                     implicitHeight: 32
                     color: root.oliveLight
+                    Kirigami.Icon {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 6
+                        anchors.verticalCenter:
+                            parent.verticalCenter
+                        width: 20; height: 20
+                        source: modelData.icon
+                            && modelData.icon !== "-"
+                            ? modelData.icon : "window"
+                    }
                     PlasmaComponents.Label {
                         anchors.fill: parent
-                        anchors.leftMargin: 12
+                        anchors.leftMargin: 32
                         verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
                         text: modelData.title

@@ -75,7 +75,7 @@ int main(void)
     struct shell_agent_result res;
     int rc;
     while (fgets(line, sizeof(line), stdin)) {
-        char *f[8];
+        char *f[9];
         int n;
         size_t len = strlen(line);
         while (len && (line[len - 1] == '\n' ||
@@ -83,7 +83,7 @@ int main(void)
             line[--len] = '\0';
         if (!len)
             continue;
-        n = split(line, f, 8);
+        n = split(line, f, 9);
         if (n == 5 && strcmp(f[0], "identity") == 0) {
             memset(&ident, 0, sizeof(ident));
             snprintf(ident.sid, sizeof(ident.sid), "%s",
@@ -106,10 +106,11 @@ int main(void)
             snprintf(w->group, sizeof(w->group), "%s", f[3]);
             snprintf(w->title, sizeof(w->title), "%s", f[4]);
             w->focused = strcmp(f[5], "1") == 0;
-        } else if ((n == 7 || n == 8) &&
+        } else if ((n == 7 || n == 8 || n == 9) &&
                    strcmp(f[0], "tray") == 0) {
             /* tray|<icon>|<tip>|<hwnd>|<uid>|<cb>|<ver>
-             * [|<hidden 0|1>] fixture, default visible */
+             * [|<hidden 0|1>[|<icon-ref|->]] fixture,
+             * default visible, no icon-ref */
             struct shell_agent_tray *t;
             if (ntray >= SHELL_AGENT_MAX_TRAY)
                 return 2;
@@ -121,7 +122,10 @@ int main(void)
             t->uid = (uint32_t)strtoul(f[4], NULL, 10);
             t->callback = (uint32_t)strtoul(f[5], NULL, 10);
             t->version = (uint32_t)strtoul(f[6], NULL, 10);
-            t->hidden = n == 8 && strcmp(f[7], "1") == 0;
+            t->hidden = n >= 8 && strcmp(f[7], "1") == 0;
+            if (n == 9 && strcmp(f[8], "-") != 0)
+                snprintf(t->icon_ref, sizeof(t->icon_ref),
+                         "%s", f[8]);
         } else {
             fprintf(stderr, "probe: bad fixture line\n");
             return 2;

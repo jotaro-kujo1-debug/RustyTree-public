@@ -606,3 +606,34 @@ RESULT PASS all, mingw guest exe compiles, seat.js
 trayContext under bun matches Python exact. Membrane,
 established=false, QML unrendered, no PC/VM/guest run,
 not driver-ready, not fully built.
+
+Tray icon-ref (2026-12-24 weave): relevance plain --
+seat ring owns shared tray truth both sides paint, but
+tray records carried titles only, so the host Olive
+tray painted text where the guest paints icons. Now
+trailing |icon:<ref|-> on tray-add/update after
+owner/hidden, ref format/validation exact win
+field-13 icon-ref ('-' none, 1..256, no lead/trail
+space, no control), bad/misplaced/marker icon refuses
+bad-tray-icon whole, absent update keeps, icon:-
+clears, hidden/overflow + click/context unchanged.
+Guest agent originates icon:win-<exe group> when the
+Explorer TrayItem hIcon is present (hIcon itself is
+Explorer-process-local and never crosses; identity
+ref, not pixels -- pixel extraction later seam,
+Microsoft GetIconInfo/About Icons:
+learn.microsoft.com/windows/win32/api/winuser/nf-winuser-geticoninfo).
+Wired guest agent -> guest C seat_core -> vmci-seat ->
+shell-merge -> shell_bridge snapshot icon= -> plasma
+tray_buttons/tray_overflow -> trayclock seat.js/QML
+Kirigami icon, plus dwm-top presenter tray|id|tip|icon
++ tile glyph. Proof container: plasma PASS=126 (was
+121), shell_bridge PASS=256 (was 253), vmci-seat cargo
+42+12+3, shell-merge PASS=29 (was 28), guest C harness
+446 PASS (was 435), cross_e2e Rust<->C PASS (4 stale
+pending counts in its script fixed: tray intent was
+uncounted), shell-agent PASS=38 incl Wine, mingw guest
+exe compiles, seat.js tray icon under bun matches
+Python exact. Membrane, established=false, QML
+unrendered, no PC/VM/guest run, not driver-ready,
+not fully built.

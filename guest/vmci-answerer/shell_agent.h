@@ -50,8 +50,16 @@
  * or TBSTATE_HIDDEN icon originates hidden:1, main
  * TrayNotifyWnd toolbar hidden:0; seat ring carries
  * it so the host Olive tray main row excludes it and
- * both taskbars agree; old 3/7-field records parse
- * visible seat-side, malformed refuses whole).
+ * both taskbars agree; old records parse visible
+ * seat-side, malformed refuses whole), plus trailing
+ * |icon:<ref|-> (2026-12-24 tray icon-ref: ref format
+ * exact win field-13, '-' = none; agent always
+ * carries it so an icon change/clear updates exact.
+ * Explorer TrayItem hIcon is an Explorer-process
+ * handle and cannot cross processes/the seat, so the
+ * ref is win-<exe group> from szExeName when hIcon is
+ * present -- icon identity truth, not pixels; pixel
+ * extraction is a later seam, labelled exact).
  * Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -148,6 +156,9 @@ struct shell_agent_tray {
     uint32_t callback;
     uint32_t version; /* 0, 3, or 4 */
     int hidden; /* 1 = overflow/hidden, 0 = main row */
+    /* Icon-ref (win field-13 format), empty = none
+     * (originates icon:-). Bad shape refuses poll. */
+    char icon_ref[257];
 };
 
 /* Explorer tray enumeration (2026-12-24): the guest

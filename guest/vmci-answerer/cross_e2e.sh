@@ -415,6 +415,14 @@ check_shell() {
         shell "$ADDR" --record "tray-update|tray:volume|Volume 40%"
     session_leg 2 "seat-session svc86 verb=win accepted=0 established=0 wins=3 tray=2 reason=duplicate-window" \
         shell "$ADDR" --record "win|hwnd:1001|notepad|duplicate|0|10"
+    session_leg 0 "svc86: tray-updated tray:volume tip=Volume 40% icon=win-explorer" \
+        shell "$ADDR" --record "tray-update|tray:volume|Volume 40%|icon:win-explorer"
+    session_leg 0 "svc86: tray tray:volume tip=Volume 40% icon=win-explorer" \
+        shell "$ADDR" --record "snapshot"
+    session_leg 2 "reason=bad-tray-icon" \
+        shell "$ADDR" --record "tray-add|tray:bad|Bad|icon:"
+    session_leg 2 "reason=bad-tray-icon" \
+        shell "$ADDR" --record "tray-add|tray:start|Start|icon:win-explorer"
     session_leg 2 "reason=stale-tray" \
         shell "$ADDR" --record "tray-update|tray:ghost|nope"
     session_leg 2 "reason=unknown-record" \
@@ -461,11 +469,11 @@ check_shell() {
         shell "$ADDR" --record "win|hwnd:1010|notepad|T|0|7|hwnd:1001|popup|1|-"
     session_leg 2 "reason=bad-geometry" \
         shell "$ADDR" --record "win|hwnd:1011|notepad|T|0|7|hwnd:1001|popup|0|1,2,0,4"
-    session_leg 0 "svc86: click hwnd:1001 route=guest-focus-modal modal=hwnd:1009 group=notepad rail_surface=1009 focus-pending=3" \
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus-modal modal=hwnd:1009 group=notepad rail_surface=1009 focus-pending=4" \
         shell "$ADDR" --record "click|hwnd:1001"
     session_leg 0 "svc86: win hwnd:1009 group=notepad title=Confirm focused=1 surface=1009 owner=hwnd:1001 kind=owned modal=1 geom=300,200,400,300" \
         shell "$ADDR" --record "snapshot"
-    session_leg 0 "svc86: win-removed hwnd:1009 focus-return=hwnd:1001 focus-pending=2" \
+    session_leg 0 "svc86: win-removed hwnd:1009 focus-return=hwnd:1001 focus-pending=3" \
         shell "$ADDR" --record "win-remove|hwnd:1009"
     session_leg 0 "svc86: grab hwnd:1006 grab=1" \
         shell "$ADDR" --record "grab|hwnd:1006|1"
@@ -473,13 +481,13 @@ check_shell() {
         shell "$ADDR" --record "grab|hwnd:1001|1"
     session_leg 2 "reason=bad-minimized" \
         shell "$ADDR" --record "win|hwnd:1012|g|T|0|7|-|top|0|-|0|2"
-    session_leg 0 "svc86: dismiss hwnd:1006 route=guest-dismiss grab=1 dismiss-pending=3" \
+    session_leg 0 "svc86: dismiss hwnd:1006 route=guest-dismiss grab=1 dismiss-pending=4" \
         shell "$ADDR" --record "dismiss|hwnd:1006"
     session_leg 0 "svc86: minimize hwnd:1001 min=1 coupled=2" \
         shell "$ADDR" --record "minimize|hwnd:1001"
     session_leg 0 "svc86: win hwnd:1006 group=notepad title=File menu focused=0 surface=1006 owner=hwnd:1001 kind=popup grab=1 hidden=1" \
         shell "$ADDR" --record "snapshot"
-    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=4 restore=[hwnd:1001]" \
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=5 restore=[hwnd:1001]" \
         shell "$ADDR" --record "click|hwnd:1001"
     session_leg 0 "svc86: restore hwnd:1001 min=0 coupled=2" \
         shell "$ADDR" --record "restore|hwnd:1001"

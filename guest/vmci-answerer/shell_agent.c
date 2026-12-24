@@ -42,6 +42,7 @@ static void tray_wide_ascii(char *dst, size_t cap,
     }
     dst[n] = '\0';
 }
+static int sanitize_group(char *dst, const char *src);
 int shell_agent_tray_from_explorer(const unsigned char *raw,
                                    size_t len,
                                    struct shell_agent_tray *out)
@@ -66,11 +67,26 @@ int shell_agent_tray_from_explorer(const unsigned char *raw,
         return -1;
     }
     tray_wide_ascii(out->tip, sizeof(out->tip), raw + 568);
-    if (!out->tip[0]) {
-        tray_wide_ascii(exe, sizeof(exe), raw + 48);
-        base = strrchr(exe, '\\');
-        snprintf(out->tip, sizeof(out->tip), "%s",
-                 base ? base + 1 : exe);
+    tray_wide_ascii(exe, sizeof(exe), raw + 48);
+    base = strrchr(exe, '\\');
+    base = base ? base + 1 : exe;
+    if (!out->tip[0])
+        snprintf(out->tip, sizeof(out->tip), "%s", base);
+    /* Icon-ref: hIcon (raw+24) is Explorer-local and
+     * never crosses; present + real exe basename ->
+     * win-<group> identity ref, else none (icon:-). */
+    if (tray_rd64(raw + 24) != 0 && base[0]) {
+        char group[SHELL_AGENT_MAX_GROUP + 1];
+        size_t gi;
+        int alnum = 0;
+        sanitize_group(group, base);
+        for (gi = 0; group[gi]; gi++)
+            if ((group[gi] >= 'a' && group[gi] <= 'z') ||
+                (group[gi] >= '0' && group[gi] <= '9'))
+                alnum = 1;
+        if (alnum)
+            snprintf(out->icon_ref, sizeof(out->icon_ref),
+                     "win-%s", group);
     }
     snprintf(out->id, sizeof(out->id), "tray:%llu-%u",
              (unsigned long long)out->owner_hwnd,
@@ -239,7 +255,8 @@ int shell_agent_poll(struct shell_agent *a,
     uint32_t nraw = 0, ncur = 0, i, j;
     int focused_seen = 0;
     char rec[SHELL_AGENT_MAX_ID + SHELL_AGENT_MAX_GROUP +
-             SHELL_AGENT_MAX_TITLE + SHELL_AGENT_MAX_ID + 80];
+             SHELL_AGENT_MAX_TITLE + SHELL_AGENT_MAX_ID +
+             80 + 262];
     char identity_tip[SHELL_AGENT_MAX_TITLE + 1];
     char profile_tip[SHELL_AGENT_MAX_TITLE + 1];
 
@@ -368,6 +385,22 @@ int shell_agent_poll(struct shell_agent *a,
         for (j = 0; j < i; j++)
             if (strcmp(raw_tray[j].id, raw_tray[i].id) == 0)
                 return 1;
+        /* Icon-ref exact win field-13 or whole poll
+         * refuses: empty = none, else 1..256, no
+         * lead/trail space, no control, no '|'. */
+        {
+            const char *ir = raw_tray[i].icon_ref;
+            size_t il = strlen(ir), k;
+            if (il > 256 ||
+                (il && (ir[0] == ' ' ||
+                        ir[il - 1] == ' ' ||
+                        strcmp(ir, "-") == 0)))
+                return 1;
+            for (k = 0; k < il; k++)
+                if ((unsigned char)ir[k] < 32 ||
+                    ir[k] == '|')
+                    return 1;
+        }
         if ((raw_tray[i].hidden != 0 &&
              raw_tray[i].hidden != 1) ||
             raw_tray[i].owner_hwnd == 0 ||
@@ -563,18 +596,22 @@ int shell_agent_poll(struct shell_agent *a,
             a->prev_tray[at].version ==
                 cur_tray[j].version &&
             a->prev_tray[at].hidden ==
-                cur_tray[j].hidden)
+                cur_tray[j].hidden &&
+            strcmp(a->prev_tray[at].icon_ref,
+                   cur_tray[j].icon_ref) == 0)
             continue;
         snprintf(rec, sizeof(rec),
                  "%s|%.64s|%.128s|hwnd:%llu|uid:%u|cb:%u"
-                 "|ver:%u|hidden:%u",
+                 "|ver:%u|hidden:%u|icon:%.256s",
                  at >= 0 ? "tray-update" : "tray-add",
                  cur_tray[j].id, cur_tray[j].tip,
                  (unsigned long long)
                      cur_tray[j].owner_hwnd,
                  cur_tray[j].uid, cur_tray[j].callback,
                  cur_tray[j].version,
-                 cur_tray[j].hidden ? 1u : 0u);
+                 cur_tray[j].hidden ? 1u : 0u,
+                 cur_tray[j].icon_ref[0]
+                     ? cur_tray[j].icon_ref : "-");
         rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
         if (rc != 1) {
             if (result) *result = res;

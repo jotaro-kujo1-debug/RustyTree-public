@@ -4941,6 +4941,50 @@ int main(void)
         SHELL_CHECK("tray-remove|tray:hid", 1, 25, 4,
                     "tray-removed tray:hid",
                     "shell 86 tray hidden icon removed");
+        /* Tray icon-ref (2026-12-24): trailing
+         * icon:<ref|-> exact Rust, bad/marker refuse
+         * whole, absent update keeps, icon:- clears,
+         * snapshot hidden+icon order, click routes. */
+        SHELL_CHECK("tray-add|tray:ico|Ico|hwnd:9301"
+                    "|uid:9|cb:32769|ver:0|hidden:1"
+                    "|icon:win-explorer",
+                    1, 24, 5,
+                    "tray-added tray:ico owner=hwnd:9301 "
+                    "uid=9 cb=32769 ver=0 hidden=1 "
+                    "icon=win-explorer\n",
+                    "shell 86 tray icon originated");
+        SHELL_CHECK("snapshot", 1, 24, 5,
+                    "tray tray:ico tip=Ico hidden=1 "
+                    "icon=win-explorer\n",
+                    "shell 86 snapshot tray icon exact");
+        SHELL_CHECK("tray-add|tray:bad|Bad|icon:",
+                    0, 24, 5, "bad-tray-icon",
+                    "shell 86 tray icon empty refused");
+        SHELL_CHECK("tray-add|tray:start|Start"
+                    "|icon:win-explorer",
+                    0, 24, 5, "bad-tray-icon",
+                    "shell 86 tray icon marker refused");
+        SHELL_CHECK("tray-add|tray:bad|Bad"
+                    "|icon:win-x|hidden:1",
+                    0, 24, 5, "bad-tray-icon",
+                    "shell 86 tray icon misplaced refused");
+        SHELL_CHECK("tray-update|tray:ico|Ico2",
+                    1, 24, 5,
+                    "tray-updated tray:ico tip=Ico2 "
+                    "hidden=1 icon=win-explorer\n",
+                    "shell 86 old update keeps icon");
+        SHELL_CHECK("tray-click|tray:ico", 1, 24, 5,
+                    "tray-click tray:ico route=guest-tray "
+                    "pending=1 owner=hwnd:9301\n",
+                    "shell 86 icon tray click routes");
+        SHELL_CHECK("tray-update|tray:ico|Ico2|icon:-",
+                    1, 24, 5,
+                    "tray-updated tray:ico tip=Ico2 "
+                    "hidden=1\n",
+                    "shell 86 tray icon clears exact");
+        SHELL_CHECK("tray-remove|tray:ico", 1, 24, 4,
+                    "tray-removed tray:ico",
+                    "shell 86 tray icon icon removed");
         /* Tray right-click (2026-12-24): tray-context
          * queues kind 8 distinct from kind 7 (both
          * queue, dedup per kind), owner snapshot exact,
@@ -5036,7 +5080,7 @@ int main(void)
                       &res8) == 0 &&
                   strstr(cap8.text,
                       "tray-add|tray:probe|Probe|hwnd:9301"
-                      "|uid:7|cb:32769|ver:4|hidden:0\n")
+                      "|uid:7|cb:32769|ver:4|hidden:0|icon:-\n")
                       != NULL,
                   "shell agent originates tray owner exact");
             cap8.text[0] = '\0'; cap8.calls = 0;
@@ -5085,7 +5129,7 @@ int main(void)
                       strstr(cap8.text,
                           "tray-add|tray:probe|Probe|"
                           "hwnd:9301|uid:7|cb:32769|"
-                          "ver:4|hidden:1\n") != NULL,
+                          "ver:4|hidden:1|icon:-\n") != NULL,
                       "shell agent originates hidden exact");
                 fs8.tray[0].hidden = 0;
                 cap8.text[0] = '\0'; cap8.calls = 0;
@@ -5096,7 +5140,7 @@ int main(void)
                       strstr(cap8.text,
                           "tray-update|tray:probe|Probe|"
                           "hwnd:9301|uid:7|cb:32769|"
-                          "ver:4|hidden:0\n") != NULL,
+                          "ver:4|hidden:0|icon:-\n") != NULL,
                       "shell agent hidden flip update exact");
                 fs8.tray[0].hidden = 2;
                 cap8.text[0] = '\0'; cap8.calls = 0;
@@ -5105,6 +5149,33 @@ int main(void)
                           capture_sink_fn, &cap8,
                           &res8) == 1 && cap8.calls == 0,
                       "shell agent bad hidden refuses whole");
+                /* Icon-ref originates trailing exact,
+                 * change updates, bad shape refuses. */
+                fs8.tray[0].hidden = 0;
+                snprintf(fs8.tray[0].icon_ref,
+                         sizeof(fs8.tray[0].icon_ref),
+                         "win-probe");
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 && cap8.calls == 1 &&
+                      strstr(cap8.text,
+                          "tray-update|tray:probe|Probe|"
+                          "hwnd:9301|uid:7|cb:32769|"
+                          "ver:4|hidden:0|icon:win-probe\n")
+                          != NULL,
+                      "shell agent originates icon exact");
+                snprintf(fs8.tray[0].icon_ref,
+                         sizeof(fs8.tray[0].icon_ref),
+                         "bad|icon");
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 1 && cap8.calls == 0,
+                      "shell agent bad icon refuses whole");
+                fs8.tray[0].icon_ref[0] = '\0';
             }
         }
         {
@@ -5200,6 +5271,8 @@ int main(void)
                     raw[48 + k * 2] = (unsigned char)exe[k];
                 for (k = 0; tip[k]; k++)
                     raw[568 + k * 2] = (unsigned char)tip[k];
+                owner = 4242; memcpy(raw + 24, &owner, 8);
+                owner = 9301;
                 CHECK(shell_agent_tray_from_explorer(
                           raw, sizeof(raw), &icon) == 0 &&
                       strcmp(icon.id, "tray:9301-7") == 0 &&
@@ -5207,7 +5280,9 @@ int main(void)
                       icon.owner_hwnd == 9301 &&
                       icon.uid == 7 &&
                       icon.callback == 32769 &&
-                      icon.version == 0,
+                      icon.version == 0 &&
+                      strcmp(icon.icon_ref,
+                             "win-explorer") == 0,
                       "shell explorer tray parse classic exact");
                 /* VERSION_4 + empty icon text: tip falls
                  * back to the stored exe basename. */
@@ -5286,7 +5361,7 @@ int main(void)
                           strstr(cap8.text,
                               "tray-add|tray:9301-7|"
                               "Volume/40%|hwnd:9301|uid:7|"
-                              "cb:32769|ver:0|hidden:0\n")
+                              "cb:32769|ver:0|hidden:0|icon:win-explorer\n")
                               != NULL &&
                           res8.established == 0,
                           "shell explorer tray originates exact");

@@ -670,3 +670,15 @@ Harness 425 PASS (was 414), mingw guest exe compiles.
 Membrane, established=false, no real guest run (Wine
 Explorer has no tray toolbar, zero icons there exact),
 not driver-ready, not fully built.
+
+Tray icon-ref (2026-12-24): shell_agent_tray icon_ref;
+Explorer TrayItem parse derives win-<exe group> when
+hIcon (raw+24) present + szExeName basename real,
+else none; core originates trailing |icon:<ref|->
+always on real-icon tray-add/update, bad shape
+refuses whole poll. Guest C seat_core mirrors svc86
+icon parse/snapshot/detail exact Rust vmci-seat.
+Harness 446 PASS (was 435), shell-agent PASS=38 incl
+Wine (zero tray icons there exact), mingw compiles.
+Membrane, established=false, no real guest run, not
+driver-ready, not fully built.

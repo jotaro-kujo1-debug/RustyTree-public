@@ -90,7 +90,7 @@ cat > "$TMP/expected-records.txt" <<'EOF'
 win|hwnd:7001|notepad|agent notes - Notepad|1|7001
 win|hwnd:7002|explorer|Documents|0|7002
 win|hwnd:7003|brave|RustyTree - Brave|0|7003
-tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0
+tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:-
 tray-add|tray:start|Start
 tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1
 tray-add|tray:profile|C:\Users\mikal
@@ -107,9 +107,18 @@ sed 's/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|1/' \
     "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
     > "$TMP/rec-hidden.txt" 2>/dev/null; rc=$?
 [ $rc = 0 ] && grep -qxF \
-  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:1' \
+  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:1|icon:-' \
   "$TMP/rec-hidden.txt"
 leg "probe hidden tray originates hidden:1 exact" $?
+
+# Icon-ref fixture originates icon:<ref> trailing exact.
+sed 's/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|0|win-probe/' \
+    "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
+    > "$TMP/rec-icon.txt" 2>/dev/null; rc=$?
+[ $rc = 0 ] && grep -qxF \
+  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:win-probe' \
+  "$TMP/rec-icon.txt"
+leg "probe icon tray originates icon-ref exact" $?
 
 sed 's/|1|C:/|0|C:/' "$TMP/fixture.txt" | \
     "$TMP/shell_agent_probe" > "$TMP/rec0.txt" 2>/dev/null

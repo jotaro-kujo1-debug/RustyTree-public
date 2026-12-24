@@ -21,11 +21,14 @@ State file shape (one record per line, svc86 grammar):
       entries with this icon-ref + running/pressed truth
       from win groups, click emits sink 'launch <id>
       [side=host|guest]' for svc89 launch split)
-  tray-add|<id>|<title>[|hidden:0|1]   tray-remove|<id>
-      (hidden/overflow guest truth 2026-12-24: absent =
-      visible old record, malformed refuses whole;
+  tray-add|<id>|<title>[|hidden:0|1][|icon:<ref|->]
+      tray-remove|<id>
+      (hidden/overflow + icon-ref guest truth 2026-12-24:
+      absent hidden = visible old record, absent icon =
+      keep/'-', icon ref format exact win field-13,
+      malformed/marker icon refuses whole bad-tray-icon;
       tray_buttons main row excludes hidden, tray_overflow
-      is the ^ popup list, click on a hidden icon routes)
+      is the ^ popup list, both paint icon, click routes)
   guest|awake|asleep      established=false
 """
 import os, re, sys
@@ -89,6 +92,7 @@ def restore_chain(state,target):
 def parse_state(text):
     wins,tray,apps,guest_awake,established=[],{},[],False,False
     tray_hidden={}
+    tray_icon={}
     seen=set()
     for line in text.splitlines():
         line=line.strip()
@@ -141,18 +145,38 @@ def parse_state(text):
                 raise ValueError('duplicate-app '+a['id'])
             apps.append(a)
         elif p[0]=='tray-add':
-            if len(p) not in (3,4): raise ValueError('bad-tray '+line)
+            if len(p) not in (3,4,5): raise ValueError('bad-tray '+line)
+            # Trailing icon:<ref|-> exact svc86/win
+            # field-13; misplaced/marker/bad refuses.
+            icon=None
+            if p[-1].startswith('icon:'):
+                if len(p)-1 not in (3,4) or p[1] in (
+                        'tray:start','tray:identity',
+                        'tray:profile'):
+                    raise ValueError('bad-tray-icon '+line)
+                r=p[-1][5:]
+                if r!='-' and (not r or len(r)>256
+                        or r!=r.strip()
+                        or any(ord(c)<32 for c in r)):
+                    raise ValueError('bad-tray-icon '+line)
+                icon='-' if r=='-' else r
+                p=p[:-1]
+            elif any(x.startswith('icon:') for x in p[3:]):
+                raise ValueError('bad-tray-icon '+line)
             if len(p)==4 and p[3] not in ('hidden:0','hidden:1'):
                 raise ValueError('bad-tray-hidden '+line)
             tray[p[1]]=p[2]
-            # Absent field on re-add keeps prior hidden
-            # truth (svc86 tray-update mirror); a first
-            # old 3-field record parses visible.
+            # Absent field on re-add keeps prior hidden/
+            # icon truth (svc86 tray-update mirror); a
+            # first old 3-field record visible/iconless.
             if len(p)==4: tray_hidden[p[1]]=(p[3]=='hidden:1')
             elif p[1] not in tray_hidden: tray_hidden[p[1]]=False
+            if icon is not None: tray_icon[p[1]]=icon
+            elif p[1] not in tray_icon: tray_icon[p[1]]='-'
         elif p[0]=='tray-remove':
             tray.pop(p[1] if len(p)>1 else '',None)
             tray_hidden.pop(p[1] if len(p)>1 else '',None)
+            tray_icon.pop(p[1] if len(p)>1 else '',None)
         elif p[0]=='guest':
             guest_awake=(len(p)>1 and p[1]=='awake')
         else:
@@ -161,7 +185,8 @@ def parse_state(text):
     if sum(w['focused'] for w in wins)>1: raise ValueError('two-focused')
     return {'windows':wins,'apps':apps,
             'tray':[{'id':k,'title':v,
-                     'hidden':tray_hidden.get(k,False)}
+                     'hidden':tray_hidden.get(k,False),
+                     'icon':tray_icon.get(k,'-')}
                     for k,v in tray.items()],
             'guest_awake':guest_awake,'established':established}
 
@@ -376,7 +401,8 @@ def tray_buttons(state):
     (guest hidden truth, 2026-12-24; they stay in state
     and tray_click still routes them). No pressed/focus
     field exists on tray records, so none is invented."""
-    return [{'id':t['id'],'title':t['title']}
+    return [{'id':t['id'],'title':t['title'],
+             'icon':t.get('icon','-')}
             for t in state['tray']
             if t['id'] not in TRAY_MARKERS
             and not t.get('hidden')]
@@ -385,9 +411,10 @@ def tray_overflow(state):
     """Overflow (^) popup paint model (2026-12-24): the
     hidden icons tray_buttons excludes, seat tray order,
     markers excluded even if a marker record carries
-    hidden:1. Same {id,title} shape as the main row;
+    hidden:1. Same {id,title,icon} shape as main row;
     empty list = no ^ button paints."""
-    return [{'id':t['id'],'title':t['title']}
+    return [{'id':t['id'],'title':t['title'],
+             'icon':t.get('icon','-')}
             for t in state['tray']
             if t['id'] not in TRAY_MARKERS
             and t.get('hidden')]
@@ -432,10 +459,10 @@ if __name__=='__main__':
                   f"{1 if e['running'] else 0}|{1 if e['pressed'] else 0}")
     elif '--tray' in args:
         for t in tray_buttons(state):
-            print(f"tray|{t['id']}|{t['title']}")
+            print(f"tray|{t['id']}|{t['title']}|{t['icon']}")
     elif '--tray-overflow' in args:
         for t in tray_overflow(state):
-            print(f"tray-overflow|{t['id']}|{t['title']}")
+            print(f"tray-overflow|{t['id']}|{t['title']}|{t['icon']}")
     elif '--tray-context' in args:
         print(tray_context(
             state,args[args.index('--tray-context')+1]))

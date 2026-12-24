@@ -111,6 +111,29 @@ ck('snapshot tray hidden record exact',
 ck('snapshot icon records exact',
    b.snapshot_records(SNAP.replace('surface=1','surface=1 icon=win-explorer'))[0]
    .endswith('|-|top|0|-|0|0|win-explorer'))
+ck('snapshot tray icon record exact',
+   'tray-add|tray:net|Network|icon:win-explorer'
+   in b.snapshot_records(SNAP.replace(
+       'tray tray:net tip=Network',
+       'tray tray:net tip=Network icon=win-explorer'))
+   and 'tray-add|tray:net|Network|hidden:1|icon:win-explorer'
+   in b.snapshot_records(SNAP.replace(
+       'tray tray:net tip=Network',
+       'tray tray:net tip=Network hidden=1 icon=win-explorer')))
+try:
+    b.snapshot_records(SNAP.replace(
+        'tray tray:start tip=Start',
+        'tray tray:start tip=Start icon=win-explorer'))
+    ck('snapshot tray marker icon refused', False)
+except ValueError:
+    ck('snapshot tray marker icon refused', True)
+ck('tray record icon roundtrip',
+   b._tray_record({'id': 'tray:net', 'title': 'Network',
+                   'hidden': True, 'icon': 'win-explorer'})
+   == 'tray-add|tray:net|Network|hidden:1|icon:win-explorer'
+   and b._tray_record({'id': 'tray:start', 'title': 'Start',
+                       'hidden': False, 'icon': '-'})
+   == 'tray-add|tray:start|Start')
 class FakeSock:
     def __init__(self,replies): self.replies=list(replies); self.sent=[]; self.buf=b''
     def sendall(self,data): self.sent.append(data)

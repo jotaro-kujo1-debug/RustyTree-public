@@ -312,7 +312,7 @@ check('tray-markers-kept-in-state-not-painted',
       and not ({t['id'] for t in tray_buttons(s7)}
                & {'tray:identity', 'tray:profile', 'tray:start'}))
 check('tray-buttons-no-invented-pressed',
-      all(set(t) == {'id', 'title'} for t in tray_buttons(s7)))
+      all(set(t) == {'id', 'title', 'icon'} for t in tray_buttons(s7)))
 s7b = parse_state('tray-add|tray:net|Network\n'
                   'tray-remove|tray:net\nestablished=false\n')
 check('tray-marker-click-refused',
@@ -392,8 +392,10 @@ s7f = parse_state('tray-add|tray:net|Network\n'
                   'tray-add|tray:start|Start|hidden:1\n'
                   'established=false\n')
 check('tray-overflow-list-order-markers',
-      tray_overflow(s7f) == [{'id': 'tray:hid', 'title': 'Hid'},
-                             {'id': 'tray:hid2', 'title': 'Hid2'}]
+      tray_overflow(s7f) == [{'id': 'tray:hid', 'title': 'Hid',
+                              'icon': '-'},
+                             {'id': 'tray:hid2', 'title': 'Hid2',
+                              'icon': '-'}]
       and tray_hidden_count(s7f) == len(tray_overflow(s7f)) == 2
       and tray_overflow(s) == [])
 check('tray-overflow-click-routes',
@@ -419,6 +421,52 @@ check('tray-qml-overflow-popup',
       and 'Seat.trayOverflowClick(' in tray_qml
       and 'root.overflowOpen = false' in tray_qml
       and 'root.seatState.tray' not in tray_qml)
+
+# Tray icon-ref (2026-12-24): trailing icon:<ref|-> exact
+# svc86/win field-13, main+overflow paint icon, absent
+# re-add keeps, icon:- clears, bad/marker/misplaced
+# refuse whole, click/context unchanged.
+s7g = parse_state('tray-add|tray:net|Network|icon:win-explorer\n'
+                  'tray-add|tray:hid|Hid|hidden:1|icon:win-simplewall\n'
+                  'tray-add|tray:start|Start\n'
+                  'established=false\n')
+check('tray-icon-main-overflow-paint',
+      tray_buttons(s7g) == [{'id': 'tray:net',
+                             'title': 'Network',
+                             'icon': 'win-explorer'}]
+      and tray_overflow(s7g) == [{'id': 'tray:hid',
+                                  'title': 'Hid',
+                                  'icon': 'win-simplewall'}]
+      and tray_click(s7g, 'tray:net')
+          == 'tray-click|tray:net route=guest-focus'
+      and tray_context(s7g, 'tray:net')
+          == 'tray-context|tray:net route=guest-tray')
+s7h = parse_state('tray-add|tray:net|Network|icon:win-explorer\n'
+                  'tray-add|tray:net|Network 2\n'
+                  'established=false\n')
+s7i = parse_state('tray-add|tray:net|Network|icon:win-explorer\n'
+                  'tray-add|tray:net|Network|icon:-\n'
+                  'established=false\n')
+check('tray-icon-keep-and-clear',
+      tray_buttons(s7h)[0]['icon'] == 'win-explorer'
+      and tray_buttons(s7i)[0]['icon'] == '-')
+_bad_icon = 0
+for _bad in ('tray-add|tray:bad|Bad|icon:\n',
+             'tray-add|tray:bad|Bad|icon: x\n',
+             'tray-add|tray:start|Start|icon:win-explorer\n',
+             'tray-add|tray:bad|Bad|icon:win-x|hidden:1\n',
+             'tray-add|tray:bad|Bad|icon:' + 'x' * 257 + '\n'):
+    try:
+        parse_state(_bad)
+    except ValueError as e:
+        _bad_icon += 'bad-tray-icon' in str(e)
+check('tray-icon-malformed-refused', _bad_icon == 5)
+check('tray-js-icon-mirror',
+      'icon:' in tray_js and 'found.icon' in tray_js
+      and 'icon: t.icon' in tray_js)
+check('tray-qml-paints-icon',
+      'Kirigami.Icon' in tray_qml
+      and 'modelData.icon' in tray_qml)
 
 # Classic task-button right-click menu (2026-12-24):
 # Restore/Minimize/Close model + route, guest minimized

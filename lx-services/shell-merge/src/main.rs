@@ -86,7 +86,11 @@ struct Tray { id: String, tip: String, gen: u64,
     // NotifyIconOverflowWindow / TBSTATE_HIDDEN icon;
     // host main tray row excludes it, click still
     // routes. Old records parse visible.
-    hidden: bool }
+    hidden: bool,
+    // Icon-ref truth (2026-12-24): trailing
+    // icon:<ref|->, win field-13 format exact; host
+    // Olive tray paints the icon, not just the title.
+    icon: Option<String> }
 
 // Optional trailing hidden:0|hidden:1 (4/8-field),
 // mirror exact vmci-seat parse_tray_hidden: Ok(None)
@@ -101,6 +105,33 @@ fn parse_tray_hidden(f: &[&str]) -> Result<Option<bool>, ()> {
         },
         _ => Err(()),
     }
+}
+// Optional trailing icon:<ref|-> after owner/hidden,
+// mirror exact vmci-seat parse_tray_icon: win field-13
+// validation, markers refuse, absent keep / icon:- clear.
+fn parse_tray_icon(f: &[&str], id: &str)
+    -> Result<Option<Option<String>>, ()> {
+    let last = f[f.len() - 1];
+    let Some(r) = last.strip_prefix("icon:") else {
+        if f[3..].iter().any(|x| x.starts_with("icon:")) {
+            return Err(());
+        }
+        return Ok(None);
+    };
+    if !matches!(f.len() - 1, 3 | 4 | 7 | 8) { return Err(()); }
+    if matches!(id, "tray:start" | "tray:identity"
+                | "tray:profile") { return Err(()); }
+    if r == "-" { return Ok(Some(None)); }
+    if r.is_empty() || r.chars().count() > 256
+        || r.trim() != r
+        || r.chars().any(|c| (c as u32) < 32) {
+        return Err(());
+    }
+    Ok(Some(Some(r.to_string())))
+}
+fn tray_base_len(f: &[&str]) -> usize {
+    if f[f.len() - 1].starts_with("icon:") { f.len() - 1 }
+    else { f.len() }
 }
 // Tray owner suffix, mirror exact guest C / vmci-seat.
 fn parse_tray_owner(f: &[&str]) -> Option<(u64, u32, u32, u32)> {
@@ -210,8 +241,9 @@ impl Host {
     //   popup, min 0|1 (svc86 grammar exact); verbs
     //   grab|id|0|1 dismiss|id minimize|id restore|id
     //   task-minimize|id task-close|id (host menu intents)
-    // tray-add|id|tip[|owner][|hidden:0|1] tray-update same
-    // tray-remove|id win-remove|id (old records visible)
+    // tray-add|id|tip[|owner][|hidden:0|1][|icon:<ref|->]
+    // tray-update same, tray-remove|id win-remove|id
+    // (old records visible/iconless)
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
         let f: Vec<&str> = rec.split('|').collect();
         self.gen += 1;
@@ -341,42 +373,61 @@ impl Host {
                 }
             }
             ["tray-add", id, tip] | ["tray-add", id, tip, _]
+            | ["tray-add", id, tip, _, _]
             | ["tray-add", id, tip, _, _, _, _]
-            | ["tray-add", id, tip, _, _, _, _, _] => {
-                let owner = if f.len() >= 7 {
+            | ["tray-add", id, tip, _, _, _, _, _]
+            | ["tray-add", id, tip, _, _, _, _, _, _] => {
+                let icon = match parse_tray_icon(&f, id) {
+                    Ok(i) => i.flatten(),
+                    Err(()) => { self.refused += 1;
+                        return Err("bad-tray-icon".into()); }
+                };
+                let base = tray_base_len(&f);
+                let owner = if base >= 7 {
                     match parse_tray_owner(&f) {
                         Some(o) => Some(o),
                         None => { self.refused += 1;
                             return Err("bad-tray-owner".into()); }
                     }
                 } else { None };
-                let hidden = match parse_tray_hidden(&f) {
+                let hidden = match parse_tray_hidden(&f[..base]) {
                     Ok(h) => h.unwrap_or(false),
                     Err(()) => { self.refused += 1;
                         return Err("bad-tray-hidden".into()); }
                 };
                 if self.tray.contains_key(*id) { self.refused += 1; return Err(format!("duplicate-tray {id}")); }
-                self.tray.insert(id.to_string(), Tray { id: id.to_string(), tip: tip.to_string(), gen: g, owner, hidden });
+                self.tray.insert(id.to_string(), Tray { id: id.to_string(), tip: tip.to_string(), gen: g, owner, hidden, icon: icon.clone() });
                 let mut d = format!("tray-added {id}");
                 if let Some((h, u, c, v)) = owner {
                     d.push_str(&format!(
                         " owner=hwnd:{h} uid={u} cb={c} ver={v}"));
                 }
                 if hidden { d.push_str(" hidden=1"); }
+                if let Some(icon) = &icon {
+                    d.push_str(&format!(" icon={icon}"));
+                }
                 Ok(d)
             }
             ["tray-update", id, tip]
             | ["tray-update", id, tip, _]
+            | ["tray-update", id, tip, _, _]
             | ["tray-update", id, tip, _, _, _, _]
-            | ["tray-update", id, tip, _, _, _, _, _] => {
-                let owner = if f.len() >= 7 {
+            | ["tray-update", id, tip, _, _, _, _, _]
+            | ["tray-update", id, tip, _, _, _, _, _, _] => {
+                let icon = match parse_tray_icon(&f, id) {
+                    Ok(i) => i,
+                    Err(()) => { self.refused += 1;
+                        return Err("bad-tray-icon".into()); }
+                };
+                let base = tray_base_len(&f);
+                let owner = if base >= 7 {
                     match parse_tray_owner(&f) {
                         Some(o) => Some(o),
                         None => { self.refused += 1;
                             return Err("bad-tray-owner".into()); }
                     }
                 } else { None };
-                let hidden = match parse_tray_hidden(&f) {
+                let hidden = match parse_tray_hidden(&f[..base]) {
                     Ok(h) => h,
                     Err(()) => { self.refused += 1;
                         return Err("bad-tray-hidden".into()); }
@@ -385,9 +436,13 @@ impl Host {
                     Some(t) => { t.tip = tip.to_string(); t.gen = g;
                         if owner.is_some() { t.owner = owner; }
                         if let Some(h) = hidden { t.hidden = h; }
+                        if let Some(i) = icon { t.icon = i; }
                         let mut d = format!(
                             "tray-updated {id} tip={tip}");
                         if t.hidden { d.push_str(" hidden=1"); }
+                        if let Some(icon) = &t.icon {
+                            d.push_str(&format!(" icon={icon}"));
+                        }
                         Ok(d) }
                     None => { self.refused += 1; Err(format!("stale-tray {id}")) }
                 }
@@ -803,6 +858,32 @@ fn main() {
             && kept && !hh.tray["tray:hid"].hidden
             && hh.taskbar().contains("tray=[tray:hid,tray:vol]"),
             format!("bar={bar1} click={click}"));
+    }
+    // Tray icon-ref (2026-12-24): trailing icon:<ref|->
+    // exact vmci-seat, bad/marker refuse whole, absent
+    // update keeps, icon:- clears, hidden preserved.
+    {
+        let mut hi = Host::new();
+        let a = hi.apply_guest(
+            "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:0|hidden:1|icon:win-explorer").unwrap();
+        let bad = hi.apply_guest(
+            "tray-add|tray:bad|Bad|icon:").unwrap_err();
+        let marker = hi.apply_guest(
+            "tray-add|tray:start|Start|icon:win-explorer").unwrap_err();
+        hi.apply_guest("tray-update|tray:vol|Volume 40%").unwrap();
+        let kept = hi.tray["tray:vol"].icon.as_deref()
+            == Some("win-explorer") && hi.tray["tray:vol"].hidden;
+        let click = hi.tray_click("tray:vol").unwrap();
+        hi.apply_guest(
+            "tray-update|tray:vol|Volume 40%|icon:-").unwrap();
+        check("tray_icon_ref",
+            a == "tray-added tray:vol owner=hwnd:9301 uid=7 cb=32769 ver=0 hidden=1 icon=win-explorer"
+            && bad == "bad-tray-icon"
+            && marker == "bad-tray-icon"
+            && kept && click.contains("route=guest-tray")
+            && hi.tray["tray:vol"].icon.is_none()
+            && hi.tray.len() == 1,
+            format!("a={a} click={click}"));
     }
     // Tray right-click (2026-12-24): distinct pending
     // kind, markers incl. start/stale refuse, owner exact.

@@ -374,7 +374,11 @@
  *                      (optional owner suffix
  *                      |hwnd:<n>|uid:<n>|cb:<n>|ver:<0|3|4>,
  *                      bad-tray-owner refused),
- *                      tray-update|id|tip (same suffix),
+ *                      tray-update|id|tip (same suffix,
+ *                      plus trailing |hidden:0|1 and
+ *                      |icon:<ref|-> win field-13 exact,
+ *                      bad-tray-icon whole, markers
+ *                      refuse icon),
  *                      tray-remove|id,
  *                      or seat verbs snapshot (read merged
  *                      guest truth back), click|id,

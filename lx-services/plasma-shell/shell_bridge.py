@@ -392,18 +392,23 @@ _WIN_SNAP = re.compile(
     r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?'
     r'( grab=1)?( min=1)?( hidden=1)?'
     r'(?: icon=(\S+))?$')
-# Snapshot tray line: tip may carry spaces; hidden=1 is
-# the seat suffix only as the exact trailing token
-# (2026-12-24 tray hidden/overflow). A tip literally
-# ending ' hidden=1' reads hidden -- same suffix shape
-# as win hidden=1, labelled exact.
-_TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*?)( hidden=1)?$')
+# Snapshot tray line: tip may carry spaces; hidden=1 /
+# icon=<ref> are seat suffixes only as exact trailing
+# tokens in that order (2026-12-24 tray hidden/overflow
+# + icon-ref). A tip literally ending ' hidden=1' or
+# ' icon=x' reads as suffix -- same shape as win
+# hidden=1/icon=, labelled exact.
+_TRAY_SNAP = re.compile(
+    r'^tray (\S+) tip=(.*?)( hidden=1)?(?: icon=(\S+))?$')
 
 def _tray_record(t):
     """State tray entry -> svc86-shaped record, hidden
-    truth carried trailing when set (markers never)."""
+    + icon truth carried trailing when set (markers
+    never: parse_state refuses marker icon whole)."""
     rec = 'tray-add|%s|%s' % (t['id'], t['title'])
     if t.get('hidden'): rec += '|hidden:1'
+    if t.get('icon') and t['icon'] != '-':
+        rec += '|icon:%s' % t['icon']
     return rec
 
 def _parse_binding_line(line):
@@ -541,13 +546,22 @@ def snapshot_records(text):
             continue
         m = _TRAY_SNAP.match(line)
         if m:
-            tid, tip, hiddenf = m.groups()
-            if '|' in tip or tid in tray_ids:
+            tid, tip, hiddenf, icon = m.groups()
+            if ('|' in tip or tid in tray_ids
+                    or (icon is not None and (
+                        tid in ('tray:start',
+                                'tray:identity',
+                                'tray:profile')
+                        or len(icon) > 256
+                        or icon == '-'
+                        or '|' in icon))):
                 raise ValueError('refused seat-bad-snapshot')
             tray_ids.add(tid)
-            records.append('tray-add|%s|%s%s'
+            records.append('tray-add|%s|%s%s%s'
                            % (tid, tip,
-                              '|hidden:1' if hiddenf else ''))
+                              '|hidden:1' if hiddenf else '',
+                              '|icon:%s' % icon if icon
+                              else ''))
             continue
         raise ValueError('refused seat-bad-snapshot')
     if counts != (len(win_ids), len(tray_ids)):

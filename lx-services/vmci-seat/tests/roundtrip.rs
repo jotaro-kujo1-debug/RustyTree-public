@@ -1652,6 +1652,79 @@ fn svc86_shell_tray_hidden_overflow() {
 }
 
 #[test]
+fn svc86_shell_tray_icon_ref() {
+    // Tray icon-ref (2026-12-24): trailing icon:<ref|->
+    // after owner/hidden, win field-13 validation exact,
+    // bad-tray-icon whole, markers excluded, absent
+    // update keeps, icon:- clears, snapshot icon= exact,
+    // click/context unchanged. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:0|hidden:0|icon:win-explorer");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:vol owner=hwnd:9301 uid=7 cb=32769 ver=0 icon=win-explorer\n"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-add|tray:hid|Hid|hidden:1|icon:win-simplewall");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:hid hidden=1 icon=win-simplewall\n"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-add|tray:plain|Plain|icon:-");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:plain\n"), "{}", r.text);
+    for rec in ["tray-add|tray:bad|Bad|icon:",
+                "tray-add|tray:bad|Bad|icon: x",
+                "tray-add|tray:bad|Bad|icon:x ",
+                "tray-add|tray:start|Start|icon:win-explorer",
+                "tray-add|tray:identity|sid=S-1-5-21-1 session=1|icon:-",
+                "tray-add|tray:bad|Bad|icon:win-x|hidden:1",
+                "tray-update|tray:vol|Volume|icon:"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(
+            "shell refusal: bad-tray-icon"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.tray, 3, "{rec} changed state");
+    }
+    let long = format!("tray-add|tray:bad|Bad|icon:{}", "x".repeat(257));
+    let r = call(&mut st, &long);
+    assert!(!r.accepted && r.text.contains(
+        "shell refusal: bad-tray-icon"), "{}", r.text);
+    // Absent icon on update keeps; snapshot exact order.
+    let r = call(&mut st, "tray-update|tray:vol|Volume 40%");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:vol tip=Volume 40% icon=win-explorer\n"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "tray tray:vol tip=Volume 40% icon=win-explorer\n"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "tray tray:hid tip=Hid hidden=1 icon=win-simplewall\n"),
+        "{}", r.text);
+    assert!(r.text.contains("tray tray:plain tip=Plain\n"),
+        "{}", r.text);
+    // Click + context unchanged with icon present.
+    let r = call(&mut st, "tray-click|tray:vol");
+    assert!(r.accepted && r.text.contains("route=guest-tray"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-context|tray:vol");
+    assert!(r.accepted && r.text.contains("route=guest-tray"),
+        "{}", r.text);
+    // icon:- clears exact.
+    let r = call(&mut st, "tray-update|tray:vol|Volume 40%|icon:-");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:vol tip=Volume 40%\n"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("icon=win-explorer"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
 fn svc86_shell_focus_intent_queue_sync() {
     // Focus/taskbar sync both sides: host click queues a
     // pending focus intent (deduped), tray:start click

@@ -5229,7 +5229,7 @@ for rec in 'win|hwnd:1001|notepad|Untitled - Notepad|1|7' \
            'win|hwnd:1002|notepad|notes.txt - Notepad|0|8' \
            'win|hwnd:2001|explorer|Documents|0|9' \
            'tray-add|tray:volume|Volume' \
-           'tray-update|tray:volume|Volume 40%' \
+           'tray-update|tray:volume|Volume 40%|icon:win-explorer' \
            'tray-add|tray:net|Network'; do
   "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
 done
@@ -5237,8 +5237,8 @@ out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1);
 echo "$out"
 [ $rc = 0 ] && [ "$out" = "group|explorer|1|0|hwnd:2001|-
 group|notepad|2|1|hwnd:1001|hwnd:1001
-tray|tray:net|Network
-tray|tray:volume|Volume 40%
+tray|tray:net|Network|-
+tray|tray:volume|Volume 40%|win-explorer
 pending|0|-
 menu-launch status=shell-taskbar-listed groups=2 wins=3 tray=2 markers=0 pending=0 binding=unbound established=false spawned=0" ]
 ok $? "shell-taskbar snapshot grouped notepad wins=2 focused hwnd:1001 tray exact established=false"

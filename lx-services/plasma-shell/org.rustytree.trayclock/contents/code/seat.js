@@ -12,6 +12,11 @@
 // record skipped); trayButtons main row excludes hidden,
 // trayOverflow is the ^ popup list, trayOverflowClick
 // routes a hidden icon, visible/marker/stale refuse.
+// Icon-ref (2026-12-24): trailing icon:<ref|-> after
+// hidden, win field-13 validation exact (plasma_shell
+// mirror; bad/marker/misplaced record skipped whole,
+// absent re-add keeps, icon:- clears to "-"); main +
+// overflow paint icon, click/context unchanged.
 function parseState(text) {
     var wins = [], tray = [], guestAwake = false, seen = {};
     var lines = text.split("\n");
@@ -37,20 +42,43 @@ function parseState(text) {
                            ? p[12] : "-",
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
         } else if (p[0] === "tray-add"
-                && (p.length === 3
-                    || (p.length === 4
+                && (p.length === 3 || p.length === 4
+                    || p.length === 5)) {
+            var icon = null, base = p.length, badIcon = false;
+            if (p[p.length - 1].indexOf("icon:") === 0) {
+                var r = p[p.length - 1].substring(5);
+                base = p.length - 1;
+                if ((base !== 3 && base !== 4)
+                        || p[1] === "tray:start"
+                        || p[1] === "tray:identity"
+                        || p[1] === "tray:profile"
+                        || (r !== "-" && (!r || r.length > 256
+                            || r.trim() !== r
+                            || /[\x00-\x1f]/.test(r))))
+                    badIcon = true;
+                else icon = r;
+            } else {
+                for (var k = 3; k < p.length; k++)
+                    if (p[k].indexOf("icon:") === 0)
+                        badIcon = true;
+            }
+            if (!badIcon && (base === 3
+                    || (base === 4
                         && (p[3] === "hidden:0"
                             || p[3] === "hidden:1")))) {
-            var found = null;
-            for (var j = 0; j < tray.length; j++)
-                if (tray[j].id === p[1]) found = tray[j];
-            if (found) {
-                found.title = p[2];
-                if (p.length === 4)
-                    found.hidden = p[3] === "hidden:1";
-            } else tray.push({id: p[1], title: p[2],
-                hidden: p.length === 4
-                    && p[3] === "hidden:1"});
+                var found = null;
+                for (var j = 0; j < tray.length; j++)
+                    if (tray[j].id === p[1]) found = tray[j];
+                if (found) {
+                    found.title = p[2];
+                    if (base === 4)
+                        found.hidden = p[3] === "hidden:1";
+                    if (icon !== null) found.icon = icon;
+                } else tray.push({id: p[1], title: p[2],
+                    hidden: base === 4
+                        && p[3] === "hidden:1",
+                    icon: icon !== null ? icon : "-"});
+            }
         } else if (p[0] === "tray-remove" && p.length >= 2) {
             tray = tray.filter(function (t) {
                 return t.id !== p[1];
@@ -71,7 +99,8 @@ function trayButtons(state) {
             && t.id !== "tray:start"
             && !t.hidden;
     }).map(function (t) {
-        return {id: t.id, title: t.title};
+        return {id: t.id, title: t.title,
+                icon: t.icon || "-"};
     });
 }
 function trayOverflow(state) {
@@ -82,7 +111,8 @@ function trayOverflow(state) {
             && t.id !== "tray:profile"
             && t.id !== "tray:start";
     }).map(function (t) {
-        return {id: t.id, title: t.title};
+        return {id: t.id, title: t.title,
+                icon: t.icon || "-"};
     });
 }
 function trayHiddenCount(state) {
