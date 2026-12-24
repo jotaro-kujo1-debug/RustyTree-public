@@ -148,17 +148,58 @@ zero-copy GPU path, shm copy is the GDI path.
   unknown-window records nothing. shell_bridge PASS=183
   FAIL=0 (grammar unchanged). Limits exact: membrane,
   established=false always; snapshot/pixel files are
-  recorded handoffs not a live seat socket or guest
-  frames, Weston headless is not KWin/PC and has no
+  recorded handoffs not guest frames (live seat fetch
+  below), Weston headless is not KWin/PC and has no
   wl_seat (real pointer/keyboard/focus compile-checked +
   hook-proven only), placeholder is not guest pixels,
   popup/child/owned/modal shapes from window_host.py not
   yet on wl_client surfaces, not driver-ready, not fully
-  built. Next seam: live seat-socket snapshot fetch in
-  wl_client (or bridge writer feeding the snapshot file)
-  + popup/owned parenting on registry surfaces; real
-  pointer/focus + guest live origination on KWin/PC
-  (Mikal exact yes).
+  built.
+- Live seat fetch in `wl_client.c` (2026-12-24, opt-in):
+  `RT_WINDOW_HOST_SEAT_ADDR=host:port` instead of the
+  snapshot file. Relevance plain: seat ring owns shared
+  truth both sides paint into; per-HWND host surfaces
+  must track the live seat registry, not a stale
+  snapshot file, under the bound one-user session.
+  Polls the svc86 `snapshot` verb over the existing
+  vmci-seat wire as-is (frame service+len LE, payload
+  version u32=1 + record verbatim, reply status i32 +
+  24-byte result header + render, established pinned
+  0; mirror of shell_bridge seat_shell/
+  parse_shell_result/connect_seat, no new service, no
+  donor code touched). Reload only on seat seq change
+  (svc86 gen counter); armed binding SID/session/
+  profile revalidated every distinct fetch through the
+  same parse_snapshot/apply path as the file; drift/
+  unarmed/torn/malformed/lying-established reply
+  refuses whole, last good surfaces kept, counted exact
+  once per distinct consecutive state; transport
+  failure closes, next bounded poll (dispatch interval
+  + 1s socket timeouts) reconnects. Snapshot file +
+  seat addr together refuse (one truth source); bad
+  addr refuses rc=1 before display. Proof container
+  2026-12-24: test-window-host.sh PASS=85 FAIL=0 (was
+  67; registry PASS=44 inside) incl. loopback stub-seat
+  Weston headless e2e: gen3 fetch creates hwnd=7001/
+  7002 + per-HWND frames checksums 92ee0a58/79bde5b8,
+  same-gen refetch unchanged (fetches=222 unchanged=215
+  in run), gen5 destroys 7002/retitles 7001/creates+
+  paints 7003 checksum=60d59408, gen6 binding-drift /
+  gen7 unarmed / lying established=1 header
+  (seat-malformed-reply) each refused whole windows=2
+  kept, recovery re-accepts gen5, summary checks=6
+  created=3 destroyed=1 retitled=1 focus-changes=1
+  snapshot-refused=3 frame-commits=3; stub saw only
+  svc86 snapshot records. shell_bridge PASS=183 FAIL=0
+  (wire grammar unchanged). Limits exact: membrane,
+  established=false always; stub seat is not a guest
+  session, Weston headless is not KWin/PC, pixel files
+  still recorded handoffs, popup/owned parenting not
+  yet on registry surfaces, not driver-ready, not
+  fully built. Next seam: popup/owned parenting on
+  registry surfaces (svc86 owner/parent -> xdg_popup /
+  set_parent); real guest seat + pointer/focus on
+  KWin/PC (Mikal exact yes).
 
 ## Pixel proof shape
 `present(hwnd, bgra, w, h)` returns a proof dict, never exit-0
@@ -173,8 +214,8 @@ commit -> screenshot of the real compositor window + histogram.
 - Client loop runs against Weston headless; frame mode
   repaints one bridge pixel file and registry mode drives
   per-HWND toplevels from an svc86 snapshot file (above).
-  Not yet: live seat-socket fetch (snapshot file is a
-  recorded handoff), popup/child/owned/modal parenting
+  Live seat-socket fetch landed (above; stub seat only).
+  Not yet: popup/child/owned/modal parenting
   from window_host.py on wl_client surfaces, input records
   go to the pointer file for the bridge (not rev-102 frames
   into the seat directly), demo mode frame is generated

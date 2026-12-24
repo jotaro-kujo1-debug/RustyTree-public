@@ -45,8 +45,32 @@
  * pixels. RT_FRAME_POINTER_FILE + real wl_pointer route
  * frame-pointer records to the entered window's hwnd;
  * RT_WINDOW_HOST_POINTER_TEST=hwnd,x,y is the labelled
- * scripted hook. Snapshot file is a recorded handoff, not
- * a live seat socket; guest origination/KWin proof is PC.
+ * scripted hook. Snapshot file is a recorded handoff;
+ * guest origination/KWin proof is PC.
+ *
+ * Live seat fetch (opt-in, 2026-12-24):
+ * RT_WINDOW_HOST_SEAT_ADDR=host:port instead of the
+ * snapshot file: registry mode polls the seat svc86
+ * snapshot verb over the existing vmci-seat wire as-is
+ * (frame service u32 LE + payload_len u32 LE + payload;
+ * payload version u32=1 + record verbatim; reply status
+ * i32 LE + 24-byte result header + render text,
+ * established field pinned 0 -- mirror of shell_bridge
+ * seat_shell/parse_shell_result/connect_seat, no new
+ * service). Relevance plain: seat ring owns shared
+ * truth both sides paint into; per-HWND host surfaces
+ * must track the live seat registry, not a stale
+ * snapshot file, under the bound one-user session.
+ * Reload only on seat seq change (svc86 gen counter);
+ * armed binding (SID/session/profile) revalidated on
+ * every distinct fetch by the same parse_snapshot path;
+ * drift/unarmed/torn/malformed/lying reply refuses
+ * whole, last good surfaces kept, counted exact once
+ * per distinct state, transport failure closes and the
+ * next bounded poll reconnects. Snapshot file and seat
+ * addr together refuse (one truth source). Loopback
+ * stub seat proves the wire in container only; real
+ * guest seat/KWin proof is PC (Mikal exact yes).
  * Membrane, established=false always.
  *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
@@ -58,7 +82,10 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <netdb.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,7 +155,10 @@ struct client {
     int hook_have, hook_done, hook_x, hook_y;
     /* registry mode state */
     int registry_mode;
-    const char *snapshot_path, *pixel_dir;
+    const char *snapshot_path, *pixel_dir, *seat_addr;
+    int seat_fd, seat_gen_have, seat_fetches, seat_unchanged;
+    long seat_gen;
+    char seat_last_reason[48];
     struct regwin wins[WL_MAX];
     int nwins;
     struct regwin *ptr_win;
@@ -756,8 +786,10 @@ static int digits_only(const char *s, size_t n) {
 static const char *parse_snapshot(char *text,
                                   struct snapwin *wins,
                                   int *nwins, char *sid,
-                                  long *session, char *profile) {
+                                  long *session, char *profile,
+                                  long *gen) {
     *nwins = 0;
+    *gen = -1;
     char ident[256] = "", prof[256] = "";
     char bs[128] = "", bp[160] = "";
     long bsession = 0;
@@ -843,8 +875,9 @@ static const char *parse_snapshot(char *text,
                        "refused=%ld gen=%ld%n", &want_wins,
                        &want_tray, &r, &g, &consumed) != 4 ||
                 consumed != (int)ln || want_wins < 0 ||
-                want_tray < 0)
+                want_tray < 0 || g < 0)
                 return "seat-bad-snapshot";
+            *gen = g;
             seen_counts = 1;
             continue;
         }
@@ -982,59 +1015,19 @@ static void reg_create(struct client *c, struct snapwin *sw) {
            w->surface_id, w->title, w->focused, c->nwins);
 }
 
-/* Poll snapshot file once per distinct file state; refused
- * snapshot changes nothing (last good surfaces kept). */
-static void check_snapshot_file(struct client *c) {
-    struct stat st;
-    if (stat(c->snapshot_path, &st) != 0) {
-        if (c->rsig_have && c->rsig_missing) return;
-        c->rsig_have = 1; c->rsig_missing = 1;
-        c->r_checks++; c->r_snapshot_refused++;
-        printf("window-host: registry-snapshot refused "
-               "reason=missing-snapshot-file windows=%d "
-               "snapshot-refused=%d established=false\n",
-               c->nwins, c->r_snapshot_refused);
-        return;
-    }
-    if (c->rsig_have && !c->rsig_missing &&
-        c->rsig_ino == st.st_ino && c->rsig_size == st.st_size &&
-        c->rsig_msec == (long)st.st_mtim.tv_sec &&
-        c->rsig_mnsec == st.st_mtim.tv_nsec)
-        return;
-    c->rsig_have = 1; c->rsig_missing = 0;
-    c->rsig_ino = st.st_ino; c->rsig_size = st.st_size;
-    c->rsig_msec = (long)st.st_mtim.tv_sec;
-    c->rsig_mnsec = st.st_mtim.tv_nsec;
-    c->r_checks++;
-    static char text[65536];
-    FILE *f = fopen(c->snapshot_path, "rb");
-    if (!f) {
-        c->r_snapshot_refused++;
-        printf("window-host: registry-snapshot refused "
-               "reason=missing-snapshot-file windows=%d "
-               "snapshot-refused=%d established=false\n",
-               c->nwins, c->r_snapshot_refused);
-        return;
-    }
-    size_t used = fread(text, 1, sizeof text - 1, f);
-    int extra = fgetc(f);
-    fclose(f);
-    if (extra != EOF) {
-        c->r_snapshot_refused++;
-        printf("window-host: registry-snapshot refused "
-               "reason=seat-bad-snapshot windows=%d "
-               "snapshot-refused=%d established=false\n",
-               c->nwins, c->r_snapshot_refused);
-        return;
-    }
-    text[used] = 0;
+/* Apply one svc86 snapshot render (file handoff or live
+ * seat fetch, same path): parse + armed-binding drift
+ * check + reconcile. Refused snapshot changes nothing
+ * (last good surfaces kept), counted exact. */
+static void apply_snapshot_text(struct client *c, char *text) {
     struct snapwin wins[WL_MAX];
     int nwins = 0;
     char sid[128], profile[160];
     long session = 0;
+    long gen = -1;
     const char *reason = parse_snapshot(text, wins, &nwins,
                                         sid, &session,
-                                        profile);
+                                        profile, &gen);
     if (reason) {
         c->r_snapshot_refused++;
         printf("window-host: registry-snapshot refused "
@@ -1094,10 +1087,239 @@ static void check_snapshot_file(struct client *c) {
     }
     printf("window-host: registry-snapshot accepted wins=%d "
            "windows=%d created=%d destroyed=%d retitled=%d "
-           "focus-changes=%d sid=%s session=%ld "
+           "focus-changes=%d sid=%s session=%ld gen=%ld "
            "binding=bound established=false\n", nwins,
            c->nwins, c->r_created, c->r_destroyed,
-           c->r_retitled, c->r_focus_changes, sid, session);
+           c->r_retitled, c->r_focus_changes, sid, session,
+           gen);
+}
+
+/* Poll snapshot file once per distinct file state; refused
+ * snapshot changes nothing (last good surfaces kept). */
+static void check_snapshot_file(struct client *c) {
+    struct stat st;
+    if (stat(c->snapshot_path, &st) != 0) {
+        if (c->rsig_have && c->rsig_missing) return;
+        c->rsig_have = 1; c->rsig_missing = 1;
+        c->r_checks++; c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=missing-snapshot-file windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    if (c->rsig_have && !c->rsig_missing &&
+        c->rsig_ino == st.st_ino && c->rsig_size == st.st_size &&
+        c->rsig_msec == (long)st.st_mtim.tv_sec &&
+        c->rsig_mnsec == st.st_mtim.tv_nsec)
+        return;
+    c->rsig_have = 1; c->rsig_missing = 0;
+    c->rsig_ino = st.st_ino; c->rsig_size = st.st_size;
+    c->rsig_msec = (long)st.st_mtim.tv_sec;
+    c->rsig_mnsec = st.st_mtim.tv_nsec;
+    c->r_checks++;
+    static char text[65536];
+    FILE *f = fopen(c->snapshot_path, "rb");
+    if (!f) {
+        c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=missing-snapshot-file windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    size_t used = fread(text, 1, sizeof text - 1, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if (extra != EOF) {
+        c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=seat-bad-snapshot windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    text[used] = 0;
+    apply_snapshot_text(c, text);
+}
+
+/* ---- live seat fetch: svc86 snapshot verb over the seat
+ * socket, wire mirrored exact from shell_bridge seat_shell/
+ * parse_shell_result/connect_seat (vmci-seat encode_shell_
+ * request/parse_shell_result): frame service u32 LE +
+ * payload_len u32 LE + payload (version u32=1 + record
+ * verbatim); reply body status i32 LE + 24-byte result
+ * header (version, accepted, wins, tray, established
+ * pinned 0, text_len) + render text. Lying/malformed
+ * reply refuses whole; established=true is a lie. ---- */
+#define SVC_SHELL 86
+#define SHELL_MAX_FRAME (65536 + 1024)
+static uint32_t rd32le(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void wr32le(unsigned char *p, uint32_t v) {
+    p[0] = v & 0xff; p[1] = (v >> 8) & 0xff;
+    p[2] = (v >> 16) & 0xff; p[3] = (v >> 24) & 0xff;
+}
+static int seat_send_all(int fd, const unsigned char *buf,
+                         size_t n) {
+    while (n) {
+        ssize_t w = send(fd, buf, n, MSG_NOSIGNAL);
+        if (w <= 0) return -1;
+        buf += w; n -= (size_t)w;
+    }
+    return 0;
+}
+static int seat_recv_exact(int fd, unsigned char *buf, size_t n) {
+    while (n) {
+        ssize_t r = recv(fd, buf, n, 0);
+        if (r <= 0) return -1;
+        buf += r; n -= (size_t)r;
+    }
+    return 0;
+}
+/* host:port -> seat stream (loopback stub in container;
+ * real guest seat only behind Mikal exact yes). -1 fail. */
+static int connect_seat(const char *addr) {
+    const char *colon = strrchr(addr, ':');
+    if (!colon || colon == addr || !colon[1]) return -1;
+    char host[256], port[16];
+    size_t hl = (size_t)(colon - addr);
+    if (hl >= sizeof host || strlen(colon + 1) >= sizeof port)
+        return -1;
+    memcpy(host, addr, hl); host[hl] = 0;
+    strcpy(port, colon + 1);
+    struct addrinfo hints = { .ai_socktype = SOCK_STREAM,
+                              .ai_family = AF_UNSPEC };
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res)
+        return -1;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype,
+                    ai->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+            break;
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+/* One snapshot fetch. NULL + text filled on a bound-shaped
+ * accepted reply (binding itself revalidated by
+ * apply_snapshot_text), else refusal reason; transport
+ * failure closes the stream so next poll reconnects. */
+static const char *seat_fetch_snapshot(struct client *c,
+                                       char *text, size_t cap) {
+    static unsigned char body[SHELL_MAX_FRAME];
+    if (c->seat_fd < 0) {
+        c->seat_fd = connect_seat(c->seat_addr);
+        if (c->seat_fd < 0) return "seat-unreachable";
+    }
+    const char *reason = NULL;
+    unsigned char req[8 + 4 + 8];
+    wr32le(req, SVC_SHELL);
+    wr32le(req + 4, 4 + 8);
+    wr32le(req + 8, 1); /* SHELL_VERSION */
+    memcpy(req + 12, "snapshot", 8);
+    unsigned char hdr[8];
+    if (seat_send_all(c->seat_fd, req, sizeof req) != 0 ||
+        seat_recv_exact(c->seat_fd, hdr, sizeof hdr) != 0)
+        reason = "seat-eof";
+    uint32_t service = 0, length = 0;
+    if (!reason) {
+        service = rd32le(hdr);
+        length = rd32le(hdr + 4);
+        if (service != SVC_SHELL)
+            reason = "seat-service-mismatch";
+        else if (length > SHELL_MAX_FRAME)
+            reason = "seat-oversize-frame";
+        else if (length &&
+                 seat_recv_exact(c->seat_fd, body, length) != 0)
+            reason = "seat-eof";
+    }
+    if (reason) {
+        close(c->seat_fd); c->seat_fd = -1;
+        return reason;
+    }
+    if (length < 4 + 24) return "seat-malformed-reply";
+    int32_t status = (int32_t)rd32le(body);
+    if (status != 0) return "seat-status";
+    const unsigned char *h = body + 4;
+    uint32_t ver = rd32le(h), accepted = rd32le(h + 4);
+    uint32_t hwins = rd32le(h + 8), htray = rd32le(h + 12);
+    uint32_t est = rd32le(h + 16), tlen = rd32le(h + 20);
+    if (ver != 1 || accepted > 1 || est != 0 || hwins > 128 ||
+        htray > 64 || length != 4 + 24 + tlen ||
+        tlen + 1 > cap)
+        return "seat-malformed-reply";
+    memcpy(text, h + 24, tlen);
+    text[tlen] = 0;
+    if (!strstr(text, "shell established=false") ||
+        !strstr(text, "membrane records only") ||
+        !strstr(text, "guest shell agent may originate records"))
+        return "seat-malformed-reply";
+    if (accepted && (!strstr(text, "shell verb=") ||
+                     strstr(text, "shell refusal")))
+        return "seat-malformed-reply";
+    if (!accepted && (!strstr(text, "shell refusal: ") ||
+                      strstr(text, "shell verb=")))
+        return "seat-malformed-reply";
+    const char *counts = strstr(text, "\nshell wins=");
+    long cw = -1, ct = -1;
+    if (!counts ||
+        sscanf(counts + 1, "shell wins=%ld tray=%ld",
+               &cw, &ct) != 2 ||
+        cw != (long)hwins || ct != (long)htray)
+        return "seat-malformed-reply";
+    if (!accepted) return "seat-snapshot-refused";
+    return NULL;
+}
+/* Poll the seat once (bounded by the dispatch loop poll
+ * interval + 1s socket timeouts); reload only on seat
+ * seq (gen) change, refusal counted once per distinct
+ * consecutive state, last good surfaces kept. */
+static void check_seat_snapshot(struct client *c) {
+    static char text[65536];
+    c->seat_fetches++;
+    const char *reason = seat_fetch_snapshot(c, text,
+                                             sizeof text);
+    if (reason) {
+        if (strcmp(c->seat_last_reason, reason) != 0) {
+            snprintf(c->seat_last_reason,
+                     sizeof c->seat_last_reason, "%s", reason);
+            c->r_checks++; c->r_snapshot_refused++;
+            printf("window-host: registry-snapshot refused "
+                   "reason=%s source=seat-socket windows=%d "
+                   "snapshot-refused=%d established=false\n",
+                   reason, c->nwins, c->r_snapshot_refused);
+        }
+        return;
+    }
+    c->seat_last_reason[0] = 0;
+    long gen = -1;
+    const char *counts = strstr(text, "\nshell wins=");
+    const char *gp = counts ? strstr(counts, " gen=") : NULL;
+    if (gp) gen = strtol(gp + 5, NULL, 10);
+    if (c->seat_gen_have && gen >= 0 && gen == c->seat_gen) {
+        c->seat_unchanged++;
+        return;
+    }
+    if (gen >= 0) {
+        c->seat_gen = gen;
+        c->seat_gen_have = 1;
+    }
+    c->r_checks++;
+    apply_snapshot_text(c, text);
+}
+static void check_registry(struct client *c) {
+    if (c->seat_addr) check_seat_snapshot(c);
+    else check_snapshot_file(c);
 }
 
 static void present(struct client *c) {
@@ -1387,26 +1609,50 @@ int main(int argc, char **argv) {
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct client c = { .width = 640, .height = 480,
-                        .poll_ms = 100 };
+                        .poll_ms = 100, .seat_fd = -1 };
     c.pixel_path = getenv("RT_FRAME_PIXEL_FILE");
     c.pointer_path = getenv("RT_FRAME_POINTER_FILE");
     const char *einterval = getenv("RT_FRAME_RELOAD_INTERVAL_MS");
     const char *ehook = getenv("RT_FRAME_POINTER_TEST");
     c.snapshot_path = getenv("RT_WINDOW_HOST_SNAPSHOT_FILE");
+    c.seat_addr = getenv("RT_WINDOW_HOST_SEAT_ADDR");
     c.pixel_dir = getenv("RT_WINDOW_HOST_PIXEL_DIR");
     const char *erhook = getenv("RT_WINDOW_HOST_POINTER_TEST");
     if (c.pixel_path && *c.pixel_path) c.frame_mode = 1;
     if (c.snapshot_path && *c.snapshot_path) c.registry_mode = 1;
-    if (c.frame_mode && c.registry_mode) {
-        die_plain("RT_FRAME_PIXEL_FILE and "
-                  "RT_WINDOW_HOST_SNAPSHOT_FILE both set; "
+    if (c.seat_addr && *c.seat_addr) c.registry_mode = 1;
+    if (c.snapshot_path && *c.snapshot_path &&
+        c.seat_addr && *c.seat_addr) {
+        die_plain("RT_WINDOW_HOST_SNAPSHOT_FILE and "
+                  "RT_WINDOW_HOST_SEAT_ADDR both set; "
                   "refusing");
+        return 1;
+    }
+    if (c.seat_addr && *c.seat_addr) {
+        const char *colon = strrchr(c.seat_addr, ':');
+        long port = colon ? strtol(colon + 1, NULL, 10) : 0;
+        int bad = !colon || colon == c.seat_addr ||
+                  port < 1 || port > 65535;
+        if (colon)
+            for (const char *p = colon + 1; *p; p++)
+                if (*p < '0' || *p > '9') bad = 1;
+        if (bad || strchr(c.seat_addr, ' ')) {
+            die_plain("RT_WINDOW_HOST_SEAT_ADDR bad (want "
+                      "host:port); refusing");
+            return 1;
+        }
+    } else c.seat_addr = NULL;
+    if (c.frame_mode && c.registry_mode) {
+        die_plain("RT_FRAME_PIXEL_FILE and registry mode "
+                  "(RT_WINDOW_HOST_SNAPSHOT_FILE/SEAT_ADDR) "
+                  "both set; refusing");
         return 1;
     }
     if ((c.pixel_dir && !c.registry_mode) ||
         (erhook && !c.registry_mode)) {
         die_plain("RT_WINDOW_HOST_PIXEL_DIR/POINTER_TEST "
-                  "without RT_WINDOW_HOST_SNAPSHOT_FILE; "
+                  "without RT_WINDOW_HOST_SNAPSHOT_FILE/"
+                  "SEAT_ADDR; "
                   "refusing");
         return 1;
     }
@@ -1455,9 +1701,11 @@ int main(int argc, char **argv) {
         c.hook_have = 1;
     }
     if (c.registry_mode)
-        printf("window-host: registry mode snapshot-file=%s "
+        printf("window-host: registry mode %s=%s "
                "pixel-dir=%s pointer-file=%s poll-ms=%d "
-               "established=false\n", c.snapshot_path,
+               "established=false\n",
+               c.seat_addr ? "seat-addr" : "snapshot-file",
+               c.seat_addr ? c.seat_addr : c.snapshot_path,
                c.pixel_dir ? c.pixel_dir : "none",
                c.pointer_path ? c.pointer_path : "none",
                c.poll_ms);
@@ -1485,7 +1733,7 @@ int main(int argc, char **argv) {
     if (!c.seat) /* headless compositor: draw-only, named plainly */
         printf("window-host: no wl_seat (headless): input pending PC\n");
     if (c.registry_mode) {
-        check_snapshot_file(&c);
+        check_registry(&c);
         wl_display_roundtrip(c.display);
         for (int i = 0; i < WL_MAX; i++)
             if (c.wins[i].in_use) reg_check_pixel(&c.wins[i]);
@@ -1516,7 +1764,7 @@ int main(int argc, char **argv) {
             wl_display_roundtrip(c.display);
         }
         if (c.registry_mode) {
-            check_snapshot_file(&c);
+            check_registry(&c);
             for (int i = 0; i < WL_MAX; i++)
                 if (c.wins[i].in_use)
                     reg_check_pixel(&c.wins[i]);
@@ -1540,7 +1788,7 @@ int main(int argc, char **argv) {
             wl_display_dispatch_pending(c.display);
             if (c.frame_mode) check_pixel_file(&c);
             if (c.registry_mode) {
-                check_snapshot_file(&c);
+                check_registry(&c);
                 for (int i = 0; i < WL_MAX; i++)
                     if (c.wins[i].in_use)
                         reg_check_pixel(&c.wins[i]);
@@ -1582,6 +1830,14 @@ int main(int argc, char **argv) {
             record_reg_pointer(&c, reg_find(&c, c.rhook_hwnd),
                                "test-hook", 2, c.rhook_x,
                                c.rhook_y, 0, 1);
+        }
+        if (c.seat_addr) {
+            printf("window-host: registry-seat done "
+                   "fetches=%d unchanged=%d last-gen=%ld "
+                   "established=false\n", c.seat_fetches,
+                   c.seat_unchanged,
+                   c.seat_gen_have ? c.seat_gen : -1);
+            if (c.seat_fd >= 0) close(c.seat_fd);
         }
         printf("window-host: registry-mode done checks=%d "
                "windows=%d created=%d destroyed=%d "

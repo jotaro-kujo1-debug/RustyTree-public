@@ -36,7 +36,9 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          RT_WINDOW_HOST_SNAPSHOT_FILE RT_WINDOW_HOST_PIXEL_DIR \
          registry-window parse_snapshot check_snapshot_file \
          unarmed-session sid-mismatch binding-drift \
-         too-many-windows; do
+         too-many-windows RT_WINDOW_HOST_SEAT_ADDR \
+         check_seat_snapshot seat-malformed-reply \
+         seat-unreachable; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -53,6 +55,10 @@ out=$(RT_FRAME_PIXEL_FILE=/tmp/x RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y ./build/wl_
 [ $rc = 1 ] && echo "$out" | grep -q "both set"; ok $? "frame+registry modes together refuse"
 out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_POINTER_TEST=7001,1,1 ./build/wl_client --once 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "POINTER_TEST bad"; ok $? "registry pointer hook without pointer file refuses"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "SEAT_ADDR both set"; ok $? "snapshot file + seat addr together refuse one truth source"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=badaddr ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "SEAT_ADDR bad"; ok $? "bad seat addr refuses before display"
 
 # real compositor leg when weston exists: headless backend, no seat
 if command -v weston >/dev/null; then
@@ -262,6 +268,120 @@ PYEOF
     echo "$out" | grep -q "registry-pointer refused source=test-hook hwnd=0 reason=unknown-window" && \
     echo "$out" | grep -q "registry-mode done checks=1 windows=0 created=0 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=1"
   ok $? "sid-mismatch creates nothing hook records nothing"
+
+  # live seat fetch leg: loopback stub seat speaks svc86
+  # wire exact (frame 86+len, payload ver1+record, reply
+  # status+24B header+render, established pinned 0);
+  # registry reloads on gen change only, drift/unarmed/
+  # lying-header refused whole last good kept, recovery
+  # re-accepts. Stub seat container only, not guest.
+  ST=/tmp/wh-seat-$$
+  mkdir -p "$ST"
+  echo v1 > "$ST/mode"
+  python3 - "$ST" <<'STUBEOF' &
+import os,socket,struct,sys,threading
+d=sys.argv[1]
+SID='S-1-5-21-100-200-300-1001'; SID2='S-1-5-21-100-200-300-1002'
+MODES={
+ 'v1':(3,[(7001,'Notepad',1),(7002,'Explorer',0)],SID,0),
+ 'v2':(5,[(7001,'Notepad - notes',0),(7003,'Calc',1)],SID,0),
+ 'drift':(6,[(7001,'Notepad - notes',0),(7003,'Calc',1)],SID2,0),
+ 'unarmed':(7,[(7001,'Notepad',1)],None,0),
+ 'malformed':(8,[(7001,'Notepad',1)],SID,1)}
+def render(mode):
+  gen,wins,sid,lie=MODES[mode]
+  lines=['shell verb=snapshot',
+         'taskbar groups=app:[%s] tray=[tray:identity tray:profile tray:start] wins=%d'
+         %(' '.join('hwnd:%d'%w[0] for w in wins),len(wins))]
+  for hwnd,title,foc in wins:
+    lines.append('win hwnd:%d group=app title=%s focused=%d surface=%d'
+                 %(hwnd,title,foc,hwnd))
+  ident=sid or SID
+  lines+=['tray tray:identity tip=sid=%s session=1'%ident,
+          'tray tray:profile tip=C:\\Users\\mikal',
+          'tray tray:start tip=Start','focus-pending count=0 ids=[]']
+  if sid is None:
+    lines.append('shell binding state=unarmed established=false')
+  else:
+    lines.append('shell binding state=armed sid=%s session=1 profile=C:\\Users\\mikal established=false'%sid)
+  lines+=['shell wins=%d tray=3 refused=0 gen=%d'%(len(wins),gen),
+    'shell established=false (membrane records only; guest shell agent may originate records, no established guest session, no PC/VM)']
+  text=('\n'.join(lines)+'\n').encode()
+  hdr=struct.pack('<6I',1,1,len(wins),3,lie,len(text))
+  body=struct.pack('<i',0)+hdr+text
+  return struct.pack('<II',86,len(body))+body
+def conn(c):
+  try:
+    while True:
+      hdr=b''
+      while len(hdr)<8:
+        chunk=c.recv(8-len(hdr))
+        if not chunk: return
+        hdr+=chunk
+      svc,length=struct.unpack('<II',hdr)
+      payload=b''
+      while len(payload)<length:
+        chunk=c.recv(length-len(payload))
+        if not chunk: return
+        payload+=chunk
+      rec=payload[4:].decode('ascii','replace')
+      with open(d+'/requests.txt','a') as f:
+        f.write('%d %s\n'%(svc,rec))
+      mode=open(d+'/mode').read().strip()
+      c.sendall(render(mode))
+  except OSError:
+    pass
+  finally:
+    c.close()
+srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+srv.bind(('127.0.0.1',0)); srv.listen(4)
+open(d+'/port','w').write(str(srv.getsockname()[1]))
+while True:
+  c,_=srv.accept()
+  threading.Thread(target=conn,args=(c,),daemon=True).start()
+STUBEOF
+  STUBPID=$!
+  wait_grep "." "$ST/port"
+  SPORT=$(cat "$ST/port")
+  WAYLAND_DISPLAY=wh-test-$$ RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:$SPORT \
+    RT_WINDOW_HOST_PIXEL_DIR="$RT2/pixels" \
+    RT_FRAME_RELOAD_INTERVAL_MS=50 \
+    timeout 20 ./build/wl_client 11000 > "$ST/client.log" 2>&1 &
+  CPID=$!
+  wait_grep "registry mode seat-addr=127.0.0.1:$SPORT" "$ST/client.log"
+  ok $? "registry live seat mode announced exact addr"
+  wait_grep "registry-snapshot accepted wins=2 windows=2 .*gen=3 binding=bound" "$ST/client.log"
+  ok $? "seat fetch gen3 accepted creates surfaces"
+  wait_grep "registry-window created hwnd=7002 .*title=Explorer" "$ST/client.log"
+  ok $? "seat fetch creates hwnd=7002 toplevel"
+  sleep 0.6
+  [ "$(grep -c 'registry-snapshot accepted' "$ST/client.log")" = 1 ]
+  ok $? "same gen refetch unchanged no re-accept"
+  echo v2 > "$ST/mode"
+  wait_grep "registry-window destroyed hwnd=7002 why=seat-removed" "$ST/client.log"
+  ok $? "seat gen5 removes hwnd=7002 surface"
+  wait_grep "registry-snapshot accepted wins=2 windows=2 .*gen=5" "$ST/client.log"
+  ok $? "seat gen5 accepted adds hwnd=7003"
+  echo drift > "$ST/mode"
+  wait_grep "registry-snapshot refused reason=binding-drift windows=2 snapshot-refused=1" "$ST/client.log"
+  ok $? "seat gen6 binding drift refused whole last good kept"
+  echo unarmed > "$ST/mode"
+  wait_grep "registry-snapshot refused reason=unarmed-session windows=2 snapshot-refused=2" "$ST/client.log"
+  ok $? "seat gen7 unarmed refused whole last good kept"
+  echo malformed > "$ST/mode"
+  wait_grep "registry-snapshot refused reason=seat-malformed-reply source=seat-socket windows=2 snapshot-refused=3" "$ST/client.log"
+  ok $? "lying established header refused seat-malformed-reply"
+  echo v2 > "$ST/mode"
+  wait_grep "registry-snapshot accepted wins=2 windows=2 created=3 destroyed=1 .*gen=5" "$ST/client.log"
+  ok $? "seat recovery re-accepts bound snapshot"
+  wait $CPID; rc=$?
+  grep -E 'registry-' "$ST/client.log"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=6 windows=2 created=3 destroyed=1 retitled=1 focus-changes=1 snapshot-refused=3 frame-commits=3 frame-refused=0 pointer-records=0 pointer-refused=0 established=false" "$ST/client.log" && \
+    grep -Eq "registry-seat done fetches=[0-9]+ unchanged=[1-9][0-9]* last-gen=5 established=false" "$ST/client.log"
+  ok $? "seat-mode summary exact checks/refused/unchanged"
+  [ "$(sort -u "$ST/requests.txt")" = "86 snapshot" ] && [ "$(wc -l < "$ST/requests.txt")" -ge 6 ]
+  ok $? "stub seat saw only svc86 snapshot records"
+  kill $STUBPID 2>/dev/null
   kill $WPID 2>/dev/null
 else
   echo "SKIP weston leg (not installed)"
