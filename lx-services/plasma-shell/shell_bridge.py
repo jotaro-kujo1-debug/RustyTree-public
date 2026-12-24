@@ -257,16 +257,34 @@ def sink(state_text, click_record, session=None, armed=None):
     if rec.startswith('launch '):
         # svc89 launch split: decision + would-run argv, never an
         # actual launch from the sink. Explicit side= is the
-        # right-click choice; absent side is auto/preferred.
+        # right-click choice (Open here / Open in guest);
+        # absent side is auto/preferred. Record shape exact:
+        # 'launch <id>' or 'launch <id> side=<side>' -- extra
+        # tokens / duplicate side refuse whole, widget claim
+        # never trusted. Markers are session truth, not apps.
+        # Guest decision also emits the svc86 intent line
+        # sink_to_seat forwards ('launch|<id>|guest', guest
+        # kind 11; host decision stays host, no seat line).
+        # App id over the svc86 id cap refuses guest whole
+        # here, never a truncated intent.
         parts = rec.split()
-        side = next((x[5:] for x in parts[2:] if x.startswith('side=')), 'auto')
-        d = launch_split.decide(state['apps'],
-                                parts[1] if len(parts) > 1 else '',
+        if len(parts) not in (2, 3) or (len(parts) == 3
+                and not parts[2].startswith('side=')):
+            return [f'refused bad-launch-record {rec}']
+        if parts[1] in plasma_shell.MENU_MARKERS:
+            return [f'refused marker-app {parts[1]}']
+        side = parts[2][5:] if len(parts) == 3 else 'auto'
+        d = launch_split.decide(state['apps'], parts[1],
                                 side, state['guest_awake'], session)
         if not d['ok']:
             return [d['refused']]
-        return [launch_split.intent_line(d), mline,
-                'argv ' + json.dumps(launch_split.argv_for(d))]
+        if d['side'] == 'guest' and len(d['id']) > 64:
+            return [f"refused field-too-long {d['id']}"]
+        out = [launch_split.intent_line(d), mline,
+               'argv ' + json.dumps(launch_split.argv_for(d))]
+        if d['side'] == 'guest':
+            out.append(f"svc86 launch|{d['id']}|guest")
+        return out
     if rec.startswith('profile-sync '):
         # svc90 overlay watcher: watch request only, validated
         # against catalog + session; the watcher over real profile
@@ -840,14 +858,16 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     broken/state-marker mismatch refuse, no click sent),
     then send the svc86 intent it emitted (click|<id> /
     tray-click|<id> / task-minimize|<id> / task-close|<id> /
-    dismiss|<id>)
+    dismiss|<id> / launch|<app-id>|guest for a guest-side
+    Start choice, right-click or preferred)
     over the seat. Accepted output carries
     a binding-source line (seat|seat-unarmed|env-fallback|
     legacy-unbound) before the seat line. Seat refusal/
     transport failure on the click returns refusal + marker
     line only, never a partial success claim; snapshot
     fetch failure returns the single refusal line. No svc86
-    intent (linux click, asleep start, launch, profile-sync)
+    intent (linux click, asleep start, host launch,
+    profile-sync)
     sends no click and says seat|none exact. No-seat sink()
     path unchanged (env copy gate, same rc/shape)."""
     try:
@@ -887,6 +907,10 @@ def sink_to_seat(state_text, click_record, sock, session=None,
             records.append(
                 'dismiss|'
                 + line[len('svc86 dismiss|'):])
+        elif line.startswith('svc86 launch|'):
+            records.append(
+                'launch|'
+                + line[len('svc86 launch|'):])
     sline = 'binding-source|%s established=false' % source
     if not records:
         return out + [sline, 'seat|none established=false']

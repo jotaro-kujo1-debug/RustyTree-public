@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, tray_context, tray_overflow_context, tray_dblclick, tray_overflow_dblclick, tray_middleclick, tray_overflow_middleclick, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, tray_context, tray_overflow_context, tray_dblclick, tray_overflow_dblclick, tray_middleclick, tray_overflow_middleclick, hidden, dismiss_route, start_menu, menu_click_route, start_menu_context, menu_context_route, task_menu, task_menu_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -687,5 +687,60 @@ check('paint-js-mirrors',
           for d in ('org.rustytree.trayclock',
                     'org.rustytree.tasks',
                     'org.rustytree.start')))
+# Start right-click choose-side (2026-12-24): plain
+# Open here / Open in guest menu, enabled = catalog
+# sides + guest awake, explicit side route, marker/
+# stale/bad-action/unavailable/asleep refuse exact;
+# JS+QML mirror, no silent side flip in QML.
+check('menu-context-both-sides',
+      start_menu_context(s6, 'wordpad') == [
+          {'action': 'host', 'label': 'Open here',
+           'enabled': True},
+          {'action': 'guest', 'label': 'Open in guest',
+           'enabled': True}])
+check('menu-context-guest-only',
+      start_menu_context(s6, 'notepad') == [
+          {'action': 'host', 'label': 'Open here',
+           'enabled': False},
+          {'action': 'guest', 'label': 'Open in guest',
+           'enabled': True}])
+check('menu-context-routes-explicit-side',
+      menu_context_route(s6, 'wordpad', 'host')
+          == 'launch wordpad side=host'
+      and menu_context_route(s6, 'wordpad', 'guest')
+          == 'launch wordpad side=guest')
+check('menu-context-refusals',
+      start_menu_context(s6, 'tray:identity')
+          == 'refused marker-app tray:identity'
+      and start_menu_context(s6, 'nope')
+          == 'refused stale-app nope'
+      and menu_context_route(s6, 'wordpad', 'local')
+          == 'refused bad-launch-side local'
+      and menu_context_route(s6, 'notepad', 'host')
+          == 'refused side-unavailable notepad host'
+      and menu_click_route(s6, 'tray:start')
+          == 'refused marker-app tray:start')
+s6a = parse_state(
+    'guest|asleep\n'
+    'app|wordpad|WordPad|accessories-text-editor|-|host+guest|guest|profile|save|1\n'
+    'established=false\n')
+check('menu-context-asleep-guest-disabled',
+      start_menu_context(s6a, 'wordpad')[1]['enabled']
+          is False
+      and start_menu_context(s6a, 'wordpad')[0]['enabled']
+          is True
+      and menu_context_route(s6a, 'wordpad', 'guest')
+          == 'refused guest-asleep wordpad '
+             'power-on-available')
+check('menu-context-js-qml-mirror',
+      'function menuContext(state, appId)' in start_js
+      and 'function menuContextRoute(state, appId, action)'
+          in start_js
+      and '"Open here"' in start_js
+      and '"Open in guest"' in start_js
+      and 'Seat.menuContext(' in start_qml
+      and 'Seat.menuContextRoute(' in start_qml
+      and 'modelData.enabled' in start_qml
+      and 'sides.length > 1' not in start_qml)
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

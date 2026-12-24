@@ -556,6 +556,7 @@ impl Host {
                 Ok(format!("{verb} {id} route={route} \
                     {kind}-pending={n}"))
             }
+            ["launch", id, side] => self.launch_guest(id, side),
             ["minimize", id] | ["restore", id] => {
                 let verb = f[0];
                 if !self.wins.contains_key(*id) {
@@ -686,6 +687,49 @@ impl Host {
             let route = if side == "guest" { "guest-focus" } else { "linux-focus" };
             Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}{restore_suffix}"))
         }
+    }
+    fn launch_guest(&mut self, id: &str, side: &str)
+        -> Result<String, String>
+    {
+        // Start right-click choose-side mirror of
+        // vmci-seat launch|id|guest exact: only guest
+        // crosses, catalog-grammar app id capped at
+        // seat id bound, markers refuse whole, bad
+        // side refuses whole, dedup pending kind
+        // launch (guest kind 11). Catalog truth is
+        // the host sink's; no purge source here.
+        if id.is_empty() {
+            self.refused += 1;
+            return Err("empty-id".into());
+        }
+        if id.len() > 64 {
+            self.refused += 1;
+            return Err("field-too-long".into());
+        }
+        if matches!(id, "tray:start" | "tray:identity"
+                    | "tray:profile") {
+            self.refused += 1;
+            return Err(format!("marker-app {id}"));
+        }
+        let mut chars = id.chars();
+        let id_bad = !matches!(chars.next(),
+                Some(c) if c.is_ascii_lowercase()
+                           || c.is_ascii_digit())
+            || !chars.all(|c| c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, '.' | '_' | '-'));
+        if id_bad {
+            self.refused += 1;
+            return Err(format!("bad-app-id {id}"));
+        }
+        if side != "guest" {
+            self.refused += 1;
+            return Err(format!("bad-launch-side {side}"));
+        }
+        let pending = self.queue_intent("launch", id)?;
+        Ok(format!(
+            "launch {id} side=guest route=guest-launch \
+             pending={pending}"))
     }
     fn tray_click(&mut self, id: &str) -> Result<String, String> {
         if id == "tray:identity" || id == "tray:profile" {
@@ -1022,6 +1066,32 @@ fn main() {
         check("tray_middleclick_purge",
             hm.taskbar().contains("focus-pending count=0 ids=[]"),
             hm.taskbar());
+    }
+    // Start choose-side launch (2026-12-24): guest
+    // side queues kind launch, dedup exact; host
+    // side/marker/bad id refuse whole exact.
+    {
+        let mut hl = Host::new();
+        let a = hl.apply_guest("launch|notepad|guest")
+            .unwrap();
+        let a2 = hl.launch_guest("notepad", "guest")
+            .unwrap();
+        let host_side = hl.launch_guest("notepad", "host")
+            .unwrap_err();
+        let marker = hl.apply_guest(
+            "launch|tray:profile|guest").unwrap_err();
+        let bad = hl.launch_guest("Bad Id", "guest")
+            .unwrap_err();
+        check("launch_choose_guest",
+            a == "launch notepad side=guest \
+                  route=guest-launch pending=1"
+            && a2.contains("pending=1")
+            && host_side == "bad-launch-side host"
+            && marker == "marker-app tray:profile"
+            && bad == "bad-app-id Bad Id"
+            && hl.taskbar().contains(
+                "focus-pending count=1 ids=[launch:notepad]"),
+            format!("{a} | {}", hl.taskbar()));
     }
     // host merge: Linux windows same taskbar
     let l1 = host.add_linux("wayland:dolphin", "dolphin", "Home - Dolphin").unwrap();

@@ -3,6 +3,10 @@
  * only. Reads one source snapshot from stdin:
  *   identity|<sid>|<session>|<profile>|<start 0/1>
  *   win|<hwnd>|<pid>|<group>|<title>|<focused 0/1>
+ *   launch|<name>|<target>|<args>|<workdir>
+ * Launch fixture entries feed the registry (stderr
+ * launch=/launch_skipped= counts); target truth is
+ * guest-local and originates no svc86 record.
  * and prints the svc86 records the agent originates, one
  * per line, through the real diff/sanitize/fail-closed
  * code path. The fixture is a labelled stand-in for the
@@ -21,6 +25,9 @@ static struct shell_agent_window wins[SHELL_AGENT_MAX_WINS];
 static uint32_t nwins;
 static struct shell_agent_tray tray[SHELL_AGENT_MAX_TRAY];
 static uint32_t ntray;
+static struct shell_agent_launch
+    launch[SHELL_AGENT_MAX_LAUNCH];
+static uint32_t nlaunch;
 static int have_identity;
 
 static int probe_read(void *ctx,
@@ -28,7 +35,10 @@ static int probe_read(void *ctx,
                       struct shell_agent_window *out_wins,
                       uint32_t cap, uint32_t *out_n,
                       struct shell_agent_tray *out_tray,
-                      uint32_t tray_cap, uint32_t *out_ntray)
+                      uint32_t tray_cap, uint32_t *out_ntray,
+                      struct shell_agent_launch *out_launch,
+                      uint32_t launch_cap,
+                      uint32_t *out_nlaunch)
 {
     uint32_t i;
     (void)ctx;
@@ -41,6 +51,9 @@ static int probe_read(void *ctx,
     for (i = 0; i < ntray && i < tray_cap; i++)
         out_tray[i] = tray[i];
     *out_ntray = ntray;
+    for (i = 0; i < nlaunch && i < launch_cap; i++)
+        out_launch[i] = launch[i];
+    *out_nlaunch = nlaunch;
     return 0;
 }
 
@@ -126,6 +139,18 @@ int main(void)
             if (n == 9 && strcmp(f[8], "-") != 0)
                 snprintf(t->icon_ref, sizeof(t->icon_ref),
                          "%s", f[8]);
+        } else if (n == 5 && strcmp(f[0], "launch") == 0) {
+            struct shell_agent_launch *l;
+            if (nlaunch >= SHELL_AGENT_MAX_LAUNCH)
+                return 2;
+            l = &launch[nlaunch++];
+            memset(l, 0, sizeof(*l));
+            snprintf(l->name, sizeof(l->name), "%s", f[1]);
+            snprintf(l->target, sizeof(l->target), "%s",
+                     f[2]);
+            snprintf(l->args, sizeof(l->args), "%s", f[3]);
+            snprintf(l->workdir, sizeof(l->workdir), "%s",
+                     f[4]);
         } else {
             fprintf(stderr, "probe: bad fixture line\n");
             return 2;
@@ -136,8 +161,10 @@ int main(void)
                           NULL, &res);
     fprintf(stderr,
             "probe rc=%d originated=%u refused=%u "
-            "skipped=%u clipped=%u established=false\n",
+            "skipped=%u clipped=%u launch=%u "
+            "launch_skipped=%u established=false\n",
             rc, res.originated, res.refused, res.skipped,
-            res.clipped);
+            res.clipped, res.launch_registered,
+            res.launch_skipped);
     return rc == 0 ? 0 : 2;
 }

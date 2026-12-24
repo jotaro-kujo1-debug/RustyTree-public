@@ -216,3 +216,10 @@ of vmci-seat tray-middleclick, distinct pending kind
 owner exact, tray-remove purges. PASS=33 FAIL=0 (was
 31). Membrane, established=false, no PC/VM/guest run,
 not driver-ready, not fully built.
+
+Start choose-side launch (2026-12-24): launch_guest
+mirror of vmci-seat launch|id|guest, pending kind
+launch (guest kind 11), dedup exact, host side/
+marker/bad id refuse whole. PASS=34 FAIL=0 (was 33).
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

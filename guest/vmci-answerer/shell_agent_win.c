@@ -10,6 +10,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shlobj.h>
+#include <shellapi.h>
 #include <userenv.h>
 #include <sddl.h>
 #include <stdio.h>
@@ -338,21 +340,195 @@ static int read_tray(struct shell_agent_tray *tray,
     return 0;
 }
 
+/* Start-menu launch enumeration (2026-12-24): walk
+ * user (CSIDL_PROGRAMS) + common
+ * (CSIDL_COMMON_PROGRAMS) Start Menu Programs
+ * recursively (depth cap 4, Microsoft SHGetFolderPath
+ * known-folder shape), resolve each .lnk through
+ * IShellLinkA/IPersistFile (target, arguments,
+ * working directory; env vars expanded). Shortcuts
+ * with no filesystem target (apps-folder/MSIX) or a
+ * target that does not fit are skipped, never
+ * truncated into a wrong path. Enumeration failure
+ * of one folder is not whole-poll failure: the other
+ * folder plus windows/tray truth still land, and a
+ * missing app id refuses launch fail-closed. COM is
+ * initialized per read and uninitialized after; an
+ * already-initialized apartment (S_FALSE) is used
+ * as-is and left alone. */
+struct launch_ctx {
+    struct shell_agent_launch *launch;
+    uint32_t cap;
+    uint32_t count; /* may exceed cap: overflow count */
+};
+
+static void resolve_lnk(const char *lnk_path,
+                        const char *name,
+                        struct launch_ctx *lc)
+{
+    IShellLinkA *link = NULL;
+    IPersistFile *file = NULL;
+    WCHAR wide[MAX_PATH];
+    char target[SHELL_AGENT_MAX_TARGET + 1];
+    char expanded[SHELL_AGENT_MAX_TARGET + 1];
+    struct shell_agent_launch *ent;
+    DWORD n;
+
+    if (CoCreateInstance(&CLSID_ShellLink, NULL,
+                         CLSCTX_INPROC_SERVER,
+                         &IID_IShellLinkA,
+                         (void **)&link) != S_OK)
+        return;
+    if (link->lpVtbl->QueryInterface(
+            link, &IID_IPersistFile,
+            (void **)&file) != S_OK)
+        goto out;
+    if (MultiByteToWideChar(CP_ACP, 0, lnk_path, -1,
+                            wide, MAX_PATH) == 0)
+        goto out;
+    if (file->lpVtbl->Load(file, wide, STGM_READ) != S_OK)
+        goto out;
+    target[0] = '\0';
+    if (link->lpVtbl->GetPath(link, target, sizeof(target),
+                              NULL, 0) != S_OK ||
+        !target[0])
+        goto out; /* no filesystem target: skip exact */
+    n = ExpandEnvironmentStringsA(target, expanded,
+                                  sizeof(expanded));
+    if (n == 0 || n > sizeof(expanded))
+        goto out;
+    lc->count++;
+    if (lc->count > lc->cap)
+        goto out; /* counted overflow, core skips exact */
+    ent = &lc->launch[lc->count - 1];
+    memset(ent, 0, sizeof(*ent));
+    snprintf(ent->name, sizeof(ent->name), "%s", name);
+    snprintf(ent->target, sizeof(ent->target), "%s",
+             expanded);
+    link->lpVtbl->GetArguments(link, ent->args,
+                               sizeof(ent->args));
+    link->lpVtbl->GetWorkingDirectory(
+        link, ent->workdir, sizeof(ent->workdir));
+    if (ent->workdir[0]) {
+        n = ExpandEnvironmentStringsA(
+            ent->workdir, expanded, sizeof(expanded));
+        if (n == 0 || n > sizeof(expanded))
+            ent->workdir[0] = '\0';
+        else
+            snprintf(ent->workdir, sizeof(ent->workdir),
+                     "%s", expanded);
+    }
+out:
+    if (file)
+        file->lpVtbl->Release(file);
+    if (link)
+        link->lpVtbl->Release(link);
+}
+
+static void walk_programs(const char *dir, int depth,
+                          struct launch_ctx *lc)
+{
+    char pattern[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE find;
+    if (depth > 4)
+        return;
+    if (snprintf(pattern, sizeof(pattern), "%s\\*",
+                 dir) >= (int)sizeof(pattern))
+        return;
+    find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        char path[MAX_PATH];
+        size_t len;
+        if (strcmp(fd.cFileName, ".") == 0 ||
+            strcmp(fd.cFileName, "..") == 0)
+            continue;
+        if (snprintf(path, sizeof(path), "%s\\%s", dir,
+                     fd.cFileName) >= (int)sizeof(path))
+            continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            walk_programs(path, depth + 1, lc);
+            continue;
+        }
+        len = strlen(fd.cFileName);
+        if (len > 4 &&
+            _stricmp(fd.cFileName + len - 4, ".lnk") == 0) {
+            char name[MAX_PATH];
+            snprintf(name, sizeof(name), "%s",
+                     fd.cFileName);
+            name[len - 4] = '\0';
+            resolve_lnk(path, name, lc);
+        }
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+}
+
+static void read_launch(struct shell_agent_launch *launch,
+                        uint32_t launch_cap,
+                        uint32_t *nlaunch)
+{
+    struct launch_ctx lc;
+    HRESULT hr;
+    int csidls[2] = { CSIDL_PROGRAMS,
+                      CSIDL_COMMON_PROGRAMS };
+    int i;
+    lc.launch = launch;
+    lc.cap = launch_cap;
+    lc.count = 0;
+    *nlaunch = 0;
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
+        return; /* zero registry: launch refuses exact */
+    for (i = 0; i < 2; i++) {
+        char dir[MAX_PATH];
+        if (SHGetFolderPathA(NULL, csidls[i], NULL,
+                             SHGFP_TYPE_CURRENT,
+                             dir) == S_OK)
+            walk_programs(dir, 0, &lc);
+    }
+    if (hr == S_OK)
+        CoUninitialize();
+    *nlaunch = lc.count;
+}
+
+int shell_agent_win_launch(
+    void *ctx, const struct shell_agent_launch *launch)
+{
+    HINSTANCE rc;
+    (void)ctx;
+    if (!launch || !launch->target[0])
+        return -1;
+    rc = ShellExecuteA(NULL, "open", launch->target,
+                       launch->args[0] ? launch->args
+                                        : NULL,
+                       launch->workdir[0]
+                           ? launch->workdir : NULL,
+                       SW_SHOWNORMAL);
+    return (INT_PTR)rc > 32 ? 0 : -1;
+}
+
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
                          uint32_t cap, uint32_t *nwins,
                          struct shell_agent_tray *tray,
-                         uint32_t tray_cap, uint32_t *ntray)
+                         uint32_t tray_cap, uint32_t *ntray,
+                         struct shell_agent_launch *launch,
+                         uint32_t launch_cap,
+                         uint32_t *nlaunch)
 {
     struct shell_agent_win *w = ctx;
     struct enum_ctx c;
     *nwins = 0;
     *ntray = 0;
+    *nlaunch = 0;
     if (read_identity(w, identity) != 0)
         return -1;
     if (read_tray(tray, tray_cap, ntray) != 0)
         return -1;
+    read_launch(launch, launch_cap, nlaunch);
     c.wins = wins;
     c.cap = cap;
     c.count = 0;
@@ -432,6 +608,13 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
                                 ? WM_MBUTTONUP
                                 : WM_LBUTTONUP))
             ? 0 : -1;
+    }
+    if (kind == SHELL_AGENT_INTENT_LAUNCH) {
+        /* Launch needs registry truth this fn does not
+         * carry: fail closed here. main_win drain
+         * routes kind 11 to shell_agent_apply_launch +
+         * shell_agent_win_launch (exact .lnk target). */
+        return -1;
     }
     if (kind == SHELL_AGENT_INTENT_START) {
         if (!FindWindowA("Shell_TrayWnd", NULL))

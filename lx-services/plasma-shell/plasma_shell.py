@@ -244,12 +244,17 @@ def start_menu(state):
                  pressed=e['id'] in pressed)
             for e in _catalog.menu_entries(state.get('apps',[]))]
 
+MENU_MARKERS=('tray:start','tray:identity','tray:profile')
 def menu_click_route(state,app_id,side=None):
     """Start-menu click record in the shape shell_bridge.sink
     already consumes ('launch <id> [side=host|guest]', svc89
     launch split decides there; widget claim never trusted).
     Unknown or non-Start app and unavailable explicit side
-    refuse here, fail closed, catalog refusal names."""
+    refuse here, fail closed, catalog refusal names.
+    Identity/profile/Start markers are session truth, not
+    apps: marker-app refusal whole, never a launch."""
+    if app_id in MENU_MARKERS:
+        return f"refused marker-app {app_id}"
     entry={e['id']:e for e in start_menu(state)}.get(
         (app_id or '').lower())
     if entry is None: return f"refused stale-app {app_id}"
@@ -257,6 +262,49 @@ def menu_click_route(state,app_id,side=None):
     if side not in entry['sides']:
         return f"refused side-unavailable {entry['id']} {side}"
     return f"launch {entry['id']} side={side}"
+
+MENU_ACTIONS=('host','guest')
+def start_menu_context(state,app_id):
+    """Start-item right-click menu model (2026-12-24,
+    approved ring plan right-click choose side): plain
+    'Open here' / 'Open in guest' only -- no silent
+    flip to the other side, no invented entries.
+    Enabled is catalog truth: host needs the host side,
+    guest needs the guest side AND guest awake (asleep
+    guest paints disabled, power-on stays the Start
+    header, never a faked launch). Marker/stale refuse
+    string, same shape as task_menu."""
+    if app_id in MENU_MARKERS:
+        return f"refused marker-app {app_id}"
+    entry={e['id']:e for e in start_menu(state)}.get(
+        (app_id or '').lower())
+    if entry is None: return f"refused stale-app {app_id}"
+    return [
+        {'action':'host','label':'Open here',
+         'enabled':'host' in entry['sides']},
+        {'action':'guest','label':'Open in guest',
+         'enabled':'guest' in entry['sides']
+                   and bool(state['guest_awake'])}]
+
+def menu_context_route(state,app_id,action):
+    """Right-click menu click record: explicit side
+    always carried ('launch <id> side=host|guest') so
+    the sink/seat see the choice, never auto. Bad
+    action refuses bad-launch-side; marker/stale/
+    unavailable side refuse exact as menu_click_route;
+    guest chosen while asleep refuses guest-asleep
+    (menu paints it disabled, a claimed record is
+    never trusted)."""
+    if action not in MENU_ACTIONS:
+        return f"refused bad-launch-side {action}"
+    route=menu_click_route(state,app_id,action)
+    if route.startswith('refused'): return route
+    if action=='guest' and not state['guest_awake']:
+        entry={e['id']:e for e in start_menu(state)}.get(
+            (app_id or '').lower())
+        return (f"refused guest-asleep {entry['id']} "
+                f"power-on-available")
+    return route
 
 def click_route(state,record_id):
     """Mirror weston_nest.click_route exactly. Modal owner
@@ -596,6 +644,19 @@ if __name__=='__main__':
     elif '--task' in args:
         i=args.index('--task')
         print(task_menu_route(state,args[i+1],args[i+2]))
+    elif '--menu-context' in args:
+        i=args.index('--menu-context')
+        if len(args)>i+2:
+            print(menu_context_route(state,args[i+1],
+                                     args[i+2]))
+        else:
+            m=start_menu_context(state,args[i+1])
+            if isinstance(m,str): print(m)
+            else:
+                for e in m:
+                    print(f"menu-context|{e['action']}|"
+                          f"{e['label']}|"
+                          f"{1 if e['enabled'] else 0}")
     elif '--launch' in args:
         i=args.index('--launch')
         print(menu_click_route(state,args[i+1],

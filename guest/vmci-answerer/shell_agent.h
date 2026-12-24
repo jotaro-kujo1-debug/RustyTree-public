@@ -114,6 +114,8 @@
 #define SHELL_AGENT_MAX_ID 64u
 #define SHELL_AGENT_MAX_GROUP 32u
 #define SHELL_AGENT_MAX_TITLE 128u
+#define SHELL_AGENT_MAX_LAUNCH 256u /* Start .lnk registry */
+#define SHELL_AGENT_MAX_TARGET 512u
 
 struct shell_agent_identity {
     char sid[128];
@@ -206,16 +208,36 @@ int shell_agent_tray_from_explorer(const unsigned char *raw,
                                    size_t len,
                                    struct shell_agent_tray *out);
 
+/* One enumerated Start-menu launch target: name is
+ * the shortcut name, target/args/workdir the resolved
+ * .lnk truth (args/workdir may be empty). id is
+ * derived by the core from the target exe basename;
+ * the source leaves it empty. */
+struct shell_agent_launch {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char name[SHELL_AGENT_MAX_TITLE + 1];
+    char target[SHELL_AGENT_MAX_TARGET + 1];
+    char args[SHELL_AGENT_MAX_TARGET + 1];
+    char workdir[SHELL_AGENT_MAX_TARGET + 1];
+};
+
 /* Source read: fill identity + up to cap windows.
  * Returns 0 ok, -1 error (whole poll refused). Setting
  * *nwins > cap is also a whole-poll refusal (overflow
- * is never truncated into a partial truth). */
+ * is never truncated into a partial truth). Launch
+ * entries are the exception: *nlaunch may exceed
+ * launch_cap, the core registers the first launch_cap
+ * valid and counts the rest launch_skipped (partial
+ * registry = those ids refuse launch fail-closed,
+ * window/tray truth unaffected). */
 typedef int (*shell_agent_read_fn)(
     void *ctx, struct shell_agent_identity *identity,
     struct shell_agent_window *wins, uint32_t cap,
     uint32_t *nwins,
     struct shell_agent_tray *tray, uint32_t tray_cap,
-    uint32_t *ntray);
+    uint32_t *ntray,
+    struct shell_agent_launch *launch, uint32_t launch_cap,
+    uint32_t *nlaunch);
 
 /* Sink: one svc86 record, no version prefix.
  * Returns 1 accepted, 0 refused by svc86 state,
@@ -229,6 +251,8 @@ struct shell_agent_result {
     uint32_t skipped;    /* empty-title windows skipped */
     uint32_t clipped;    /* fields clipped/flattened */
     uint32_t focus_cleared;
+    uint32_t launch_registered; /* registry size now */
+    uint32_t launch_skipped; /* dup/bad/overflow .lnk */
     int established; /* always 0 */
 };
 
@@ -261,6 +285,11 @@ struct shell_agent {
     /* Real tray icons, last accepted set. */
     struct shell_agent_tray prev_tray[SHELL_AGENT_MAX_TRAY];
     uint32_t nprev_tray;
+    /* Launch registry: current Start enumeration
+     * truth, refreshed every poll, cleared on a
+     * whole-poll refusal. Kind 11 looks up here. */
+    struct shell_agent_launch launch[SHELL_AGENT_MAX_LAUNCH];
+    uint32_t nlaunch;
     uint64_t polls;
     uint64_t originated_total;
     uint64_t refused_total;
@@ -307,6 +336,35 @@ void shell_agent_init(struct shell_agent *a);
  * id/owner rules; apply posts WM_MBUTTONUP classic
  * and VERSION_4 (mouse-message event, Microsoft
  * NOTIFYICONDATA). tray:start never kind 10.
+ * Kind 11 launch (Start right-click Open in guest):
+ * id is the svc88 catalog app id (lowercase catalog
+ * grammar, markers never). Launcher truth is real
+ * guest enumeration (2026-12-24): each poll the Win32
+ * source walks the user + common Start Menu Programs
+ * folders, resolves every .lnk (IShellLink target /
+ * arguments / working directory), and the core keeps
+ * a launch registry id -> exact target/args/workdir,
+ * id derived in core from the target exe basename
+ * (sanitize_group shape, so notepad.exe -> notepad,
+ * the catalog id convention). The target path never
+ * crosses the seat: the guest is the authority for
+ * its own exe paths, the seat carries launch|<id>|
+ * guest byte-exact, and apply looks the id up in the
+ * current registry only. Unknown/stale (shortcut
+ * removed since last poll)/marker/bad id refuses -1,
+ * launch fn never called, a path is never invented
+ * from an app id. Registry refreshes every poll;
+ * a whole-poll refusal clears it (fail closed).
+ * Duplicate id exact (same target/args/workdir, the
+ * user+common Start overlap) dedupes; conflicting
+ * duplicate id, relative/control-char target, or
+ * registry overflow skips that entry counted in
+ * result launch_skipped, never a partial registration
+ * and never a dead agent over one messy shortcut.
+ * App id+name seat origination for the host catalog
+ * is a later seam: svc86 tray cap 64 is the wrong
+ * vehicle for a Start catalog, it needs its own
+ * app table; labelled exact, not faked here.
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
@@ -320,6 +378,7 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_TRAY_CONTEXT 8
 #define SHELL_AGENT_INTENT_TRAY_DBLCLICK 9
 #define SHELL_AGENT_INTENT_TRAY_MIDDLECLICK 10
+#define SHELL_AGENT_INTENT_LAUNCH 11
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd,
                                     uint32_t uid,
@@ -335,6 +394,21 @@ int shell_agent_apply_intent_ex(int kind, const char *id,
                                 uint32_t version,
                                 shell_agent_apply_fn apply_fn,
                                 void *apply_ctx);
+
+/* Kind 11 launch apply against the agent registry:
+ * id exact catalog grammar, markers never, must be
+ * in the current registry or refuse -1 with the
+ * launch fn never called. On a hit the launch fn
+ * receives the exact enumerated target/args/workdir
+ * (Win32: ShellExecuteA open, shell_agent_win.c);
+ * its result is returned exact (0 = launch accepted
+ * by the shell, window truth originates next poll). */
+typedef int (*shell_agent_launch_fn)(
+    void *ctx, const struct shell_agent_launch *launch);
+int shell_agent_apply_launch(struct shell_agent *a,
+                             const char *id,
+                             shell_agent_launch_fn launch_fn,
+                             void *launch_ctx);
 
 int shell_agent_poll(struct shell_agent *a,
                      shell_agent_read_fn read_fn,

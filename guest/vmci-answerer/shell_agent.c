@@ -249,7 +249,10 @@ int shell_agent_poll(struct shell_agent *a,
     static struct cur_win cur[SHELL_AGENT_MAX_WINS];
     static struct shell_agent_tray raw_tray[SHELL_AGENT_MAX_TRAY];
     static struct shell_agent_tray cur_tray[SHELL_AGENT_MAX_TRAY];
+    static struct shell_agent_launch
+        raw_launch[SHELL_AGENT_MAX_LAUNCH];
     uint32_t nraw_tray = 0, ncur_tray = 0;
+    uint32_t nraw_launch = 0;
     struct shell_agent_identity ident;
     struct shell_agent_result res;
     uint32_t nraw = 0, ncur = 0, i, j;
@@ -267,11 +270,18 @@ int shell_agent_poll(struct shell_agent *a,
     if (!a || !read_fn || !sink_fn)
         return 1;
     a->polls++;
+    /* Registry is current-enumeration truth only: a
+     * refused poll leaves it empty, kind 11 then
+     * refuses fail-closed instead of launching from
+     * stale truth. Rebuilt below after validation. */
+    a->nlaunch = 0;
 
     memset(&ident, 0, sizeof(ident));
     if (read_fn(read_ctx, &ident, raw, SHELL_AGENT_MAX_WINS,
                 &nraw, raw_tray, SHELL_AGENT_MAX_TRAY,
-                &nraw_tray) != 0)
+                &nraw_tray, raw_launch,
+                SHELL_AGENT_MAX_LAUNCH,
+                &nraw_launch) != 0)
         return 1;
     if (nraw > SHELL_AGENT_MAX_WINS ||
         nraw_tray > SHELL_AGENT_MAX_TRAY)
@@ -417,6 +427,100 @@ int shell_agent_poll(struct shell_agent *a,
                      SHELL_AGENT_MAX_TITLE))
             res.clipped++;
         ncur_tray++;
+    }
+
+    /* Launch registry from Start enumeration truth:
+     * id derived from target exe basename exact,
+     * target must be an absolute drive/UNC path with
+     * no control chars or '|' (illegal in Windows
+     * filenames), args/workdir printable-or-empty.
+     * Bad/conflicting-duplicate/overflow entries skip
+     * counted; exact duplicates (user+common Start)
+     * dedupe. Never invent a path, never register
+     * partial truth. */
+    {
+        uint32_t nreg = nraw_launch < SHELL_AGENT_MAX_LAUNCH
+            ? nraw_launch : SHELL_AGENT_MAX_LAUNCH;
+        if (nraw_launch > SHELL_AGENT_MAX_LAUNCH)
+            res.launch_skipped +=
+                nraw_launch - SHELL_AGENT_MAX_LAUNCH;
+        for (i = 0; i < nreg; i++) {
+            struct shell_agent_launch *src = &raw_launch[i];
+            struct shell_agent_launch ent;
+            const char *base, *s;
+            int bad = 0, dup = 0;
+            size_t tl = strlen(src->target);
+            memset(&ent, 0, sizeof(ent));
+            if (tl < 4 || tl > SHELL_AGENT_MAX_TARGET ||
+                (!((((src->target[0] >= 'A' &&
+                      src->target[0] <= 'Z') ||
+                     (src->target[0] >= 'a' &&
+                      src->target[0] <= 'z')) &&
+                    src->target[1] == ':' &&
+                    (src->target[2] == '\\' ||
+                     src->target[2] == '/'))) &&
+                 !(src->target[0] == '\\' &&
+                   src->target[1] == '\\')))
+                bad = 1;
+            for (s = src->target; *s && !bad; s++)
+                if ((unsigned char)*s < 0x20 ||
+                    (unsigned char)*s > 0x7e || *s == '|')
+                    bad = 1;
+            for (s = src->args; *s && !bad; s++)
+                if ((unsigned char)*s < 0x20 ||
+                    (unsigned char)*s > 0x7e)
+                    bad = 1;
+            for (s = src->workdir; *s && !bad; s++)
+                if ((unsigned char)*s < 0x20 ||
+                    (unsigned char)*s > 0x7e || *s == '|')
+                    bad = 1;
+            if (bad) {
+                res.launch_skipped++;
+                continue;
+            }
+            base = strrchr(src->target, '\\');
+            {
+                const char *slash = strrchr(src->target,
+                                            '/');
+                if (slash && (!base || slash > base))
+                    base = slash;
+            }
+            base = base ? base + 1 : src->target;
+            if (!base[0]) {
+                res.launch_skipped++;
+                continue;
+            }
+            sanitize_group(ent.id, base);
+            /* Catalog grammar exact, unknown never. */
+            if (strcmp(ent.id, "unknown") == 0 ||
+                !((ent.id[0] >= 'a' && ent.id[0] <= 'z') ||
+                  (ent.id[0] >= '0' && ent.id[0] <= '9'))) {
+                res.launch_skipped++;
+                continue;
+            }
+            if (sanitize(ent.name, sizeof(ent.name),
+                         src->name,
+                         SHELL_AGENT_MAX_TITLE))
+                res.clipped++;
+            strcpy(ent.target, src->target);
+            strcpy(ent.args, src->args);
+            strcpy(ent.workdir, src->workdir);
+            for (j = 0; j < a->nlaunch; j++) {
+                if (strcmp(a->launch[j].id, ent.id) != 0)
+                    continue;
+                dup = 1;
+                break;
+            }
+            if (dup) {
+                /* Exact duplicate dedupes silent-ish
+                 * (counted); conflicting same-id
+                 * target keeps first, counted. */
+                res.launch_skipped++;
+                continue;
+            }
+            a->launch[a->nlaunch++] = ent;
+        }
+        res.launch_registered = a->nlaunch;
     }
 
     /* win-remove: gone or changed (no win-update verb). */
@@ -707,6 +811,26 @@ int shell_agent_apply_intent_ex(int kind, const char *id,
             return -1;
         return apply_fn(apply_ctx, kind, 0, 0, 0, 0);
     }
+    if (kind == SHELL_AGENT_INTENT_LAUNCH) {
+        /* Catalog app id exact, markers never; then
+         * fail closed here: this entry has no registry,
+         * so no launcher truth, apply fn never called.
+         * The registry path is shell_agent_apply_launch
+         * below (main_win drain routes kind 11 there). */
+        if (strcmp(id, "tray:start") == 0 ||
+            strcmp(id, "tray:identity") == 0 ||
+            strcmp(id, "tray:profile") == 0)
+            return -1;
+        if (!((id[0] >= 'a' && id[0] <= 'z') ||
+              (id[0] >= '0' && id[0] <= '9')))
+            return -1;
+        for (p = id + 1; *p; p++)
+            if (!((*p >= 'a' && *p <= 'z') ||
+                  (*p >= '0' && *p <= '9') ||
+                  *p == '.' || *p == '_' || *p == '-'))
+                return -1;
+        return -1;
+    }
     if (kind == SHELL_AGENT_INTENT_TRAY ||
         kind == SHELL_AGENT_INTENT_TRAY_CONTEXT ||
         kind == SHELL_AGENT_INTENT_TRAY_DBLCLICK ||
@@ -750,4 +874,34 @@ int shell_agent_apply_intent_ex(int kind, const char *id,
     if (hwnd == 0)
         return -1;
     return apply_fn(apply_ctx, kind, hwnd, 0, 0, 0);
+}
+
+/* Kind 11 launch against the current registry (see
+ * header): exact id grammar, markers never, registry
+ * hit or refuse whole with the launch fn uncalled. */
+int shell_agent_apply_launch(struct shell_agent *a,
+                             const char *id,
+                             shell_agent_launch_fn launch_fn,
+                             void *launch_ctx)
+{
+    const char *p;
+    uint32_t i;
+    if (!a || !id || !launch_fn)
+        return -1;
+    if (strcmp(id, "tray:start") == 0 ||
+        strcmp(id, "tray:identity") == 0 ||
+        strcmp(id, "tray:profile") == 0)
+        return -1;
+    if (!((id[0] >= 'a' && id[0] <= 'z') ||
+          (id[0] >= '0' && id[0] <= '9')))
+        return -1;
+    for (p = id + 1; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') ||
+              *p == '.' || *p == '_' || *p == '-'))
+            return -1;
+    for (i = 0; i < a->nlaunch; i++)
+        if (strcmp(a->launch[i].id, id) == 0)
+            return launch_fn(launch_ctx, &a->launch[i]);
+    return -1; /* unknown/stale: never invent a path */
 }

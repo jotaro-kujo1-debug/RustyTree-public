@@ -2751,9 +2751,40 @@ fn svc86_shell_tray_context_right_click() {
     assert!(r.text.contains(
         "focus-pending count=4 ids=[tray:tray:vol,tray-context:tray:vol,tray-dblclick:tray:vol,tray-middleclick:tray:vol]"),
         "{}", r.text);
+    // Start choose-side launch (2026-12-24): guest
+    // side queues kind launch beside tray kinds,
+    // dedup exact; host side, marker, bad id refuse
+    // whole; tray-remove does not purge launch (no
+    // catalog purge source in svc86, labelled).
+    let r = call(&mut st, "launch|notepad|guest");
+    assert!(r.accepted && r.text.contains("shell verb=launch")
+        && r.text.contains(
+        "launch notepad side=guest route=guest-launch pending=5"),
+        "{}", r.text);
+    let r = call(&mut st, "launch|notepad|guest");
+    assert!(r.accepted && r.text.contains("pending=5"),
+        "launch dedup exact: {}", r.text);
+    for (rec, want) in [
+        ("launch|notepad|host", "bad-launch-side host"),
+        ("launch|notepad|local", "bad-launch-side local"),
+        ("launch|tray:identity|guest",
+         "marker-app tray:identity"),
+        ("launch|Bad Id|guest", "bad-app-id Bad Id"),
+        ("launch||guest", "empty-id"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "focus-pending count=5 ids=[tray:tray:vol,tray-context:tray:vol,tray-dblclick:tray:vol,tray-middleclick:tray:vol,launch:notepad]"),
+        "{}", r.text);
     assert!(call(&mut st, "tray-remove|tray:vol").accepted);
     let r = call(&mut st, "snapshot");
-    assert!(r.text.contains("focus-pending count=0 ids=[]"),
-        "remove purges all four: {}", r.text);
+    assert!(r.text.contains(
+        "focus-pending count=1 ids=[launch:notepad]"),
+        "remove purges tray four, launch stays: {}",
+        r.text);
     assert!(!r.established);
 }

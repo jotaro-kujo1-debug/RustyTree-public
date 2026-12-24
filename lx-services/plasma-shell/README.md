@@ -740,3 +740,44 @@ cargo 43+12+3 PASS, shell-merge PASS=33 FAIL=0 (was
 seat.js trayMiddleclick under bun matches Python exact.
 Membrane, established=false, QML unrendered, no
 PC/VM/guest run, not driver-ready, not fully built.
+
+Start right-click choose-side (2026-12-24 weave):
+relevance plain -- approved ring plan launch split is
+right-click choose side, same icon/profile/saves, but
+the Start item right-click silently flipped to the
+other side (single-side items launched with no choice
+shown) and a guest choice never crossed the seat
+(sink_to_seat seat|none for every launch). Now
+plasma_shell.start_menu_context/menu_context_route +
+start seat.js menuContext/menuContextRoute (bun parity
+exact) paint the plain Open here / Open in guest menu
+in Start QML (tasks right-click pattern, disabled =
+catalog side missing or guest asleep, no silent flip);
+choice emits explicit launch <id> side=host|guest.
+shell_bridge sink parses the record exact (extra
+tokens/markers/bad side refuse whole), guest decision
+emits svc86 launch|<id>|guest and sink_to_seat
+forwards it under the bound-session gate (host choice
+stays host, seat|none). vmci-seat + shell-merge +
+guest C seat_core queue pending kind launch (guest
+kind 11, dedup exact, snapshot ids launch:<id>,
+host/local side + marker + bad catalog id refuse
+whole byte-exact; catalog truth stays host sink-side,
+no svc86 purge source, labelled). Guest agent drains
+kind 11 into its Start-menu .lnk launch registry
+(landed same day, guest/vmci-answerer/README):
+exact enumerated target ShellExecuteA, unknown/
+stale/marker/bad id refuses, never faked from an
+app id. Proof container: plasma PASS=146 FAIL=0
+(was 140), shell_bridge PASS=274 FAIL=0 (was 268),
+vmci-seat cargo 43+12+3 PASS, shell-merge PASS=34
+FAIL=0 (was 33), guest C harness 470 PASS RESULT PASS
+all (was 462), cross_e2e Rust<->C PASS, seat.js
+menuContext under bun matches Python exact. mingw
+absent in container at re-check (was present at beat
+start; system dirs wiped mid-beat, python json/shutil
+likewise -- bridge re-run used /tmp-only shims, first
+274 run needed none), so guest exe compile unproven
+this beat. Membrane, established=false, QML
+unrendered, no PC/VM/guest run, not driver-ready,
+not fully built.

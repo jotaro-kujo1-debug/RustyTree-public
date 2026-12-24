@@ -2075,6 +2075,58 @@ impl ShellState {
                 (true, self.render(
                     &format!("shell verb={verb}"), &detail))
             }
+            ["launch", id, side] => {
+                // Start right-click choose-side
+                // (2026-12-24): host Start menu Open in
+                // guest crosses the seat as launch|<id>|
+                // guest, queued pending kind launch
+                // (guest kind 11), dedup exact. Only the
+                // guest side crosses: host choice stays
+                // host (sink seat|none), a host/local/
+                // auto side field here refuses
+                // bad-launch-side whole. App id is svc88
+                // catalog grammar capped at the seat id
+                // bound; markers are session truth, not
+                // apps. Catalog/side-availability/guest-
+                // awake truth is the host sink's (catalog
+                // is not svc86 state, no stale check or
+                // purge source here -- labelled exact);
+                // guest apply fails closed with no real
+                // launcher truth, never a faked launch.
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if matches!(*id, "tray:start"
+                            | "tray:identity"
+                            | "tray:profile") {
+                    return self.refuse(
+                        format!("marker-app {id}"));
+                }
+                let mut chars = id.chars();
+                let id_bad = !matches!(chars.next(),
+                        Some(c) if c.is_ascii_lowercase()
+                                   || c.is_ascii_digit())
+                    || !chars.all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '.' | '_' | '-'));
+                if id_bad {
+                    return self.refuse(
+                        format!("bad-app-id {id}"));
+                }
+                if *side != "guest" {
+                    return self.refuse(
+                        format!("bad-launch-side {side}"));
+                }
+                match self.queue_intent("launch", id) {
+                    Ok(n) => {
+                        let detail = format!(
+                            "launch {id} side=guest \
+                             route=guest-launch pending={n}");
+                        (true, self.render(
+                            "shell verb=launch", &detail))
+                    }
+                    Err(()) => self.refuse(
+                        "intent-queue-full".into()),
+                }
+            }
             ["tray-click", id] | ["tray-context", id]
             | ["tray-dblclick", id]
             | ["tray-middleclick", id] => {

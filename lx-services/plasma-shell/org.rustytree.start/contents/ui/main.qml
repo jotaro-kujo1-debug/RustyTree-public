@@ -20,6 +20,12 @@ PlasmoidItem {
     property string statePath: "~/.local/share/rustytree/shell-state.txt"
     property string clickSink: "rustytree-shell-click"
     property var seatState: ({windows: [], tray: [], apps: [], guestAwake: false})
+    // Right-click choose-side menu truth: app id +
+    // Seat.menuContext entries (Open here / Open in
+    // guest); empty id = menu closed. Widget-local
+    // paint only, sink recomputes side from catalog.
+    property string menuFor: ""
+    property var menuEntries: []
     preferredRepresentation: compactRepresentation
     function emitClick(record) {
         exec.run(root.clickSink + " '" + record + "' 2>/dev/null || " +
@@ -61,14 +67,17 @@ PlasmoidItem {
             anchors.fill: parent
             onClicked: {
                 root.expanded = !root.expanded;
+                root.menuFor = "";
                 root.emitClick(Seat.startRoute(root.seatState));
             }
         }
     }
     // Start menu: svc88 catalog entries (Seat.menuEntries),
     // same icon-ref + pressed truth as the task buttons.
-    // Click emits sink 'launch <id>' (svc89 decides side);
-    // right-click chooses the other side when both exist.
+    // Left click emits sink 'launch <id>' (svc89 decides
+    // side); right-click paints the plain Open here /
+    // Open in guest menu (Seat.menuContext truth, no
+    // silent flip), choice emits explicit side=.
     fullRepresentation: Rectangle {
         implicitWidth: 380; implicitHeight: 520
         color: root.oliveLight
@@ -112,21 +121,83 @@ PlasmoidItem {
                         acceptedButtons: Qt.LeftButton
                             | Qt.RightButton
                         onClicked: function(mouse) {
-                            var side = null;
-                            if (mouse.button === Qt.RightButton
-                                    && modelData.sides.length > 1)
-                                side = modelData.sides[0]
-                                    === modelData.preferred
-                                    ? modelData.sides[1]
-                                    : modelData.sides[0];
-                            root.emitClick(Seat.menuClickRoute(
-                                root.seatState, modelData.id, side));
-                            root.expanded = false;
+                            if (mouse.button
+                                    === Qt.RightButton) {
+                                var m = Seat.menuContext(
+                                    root.seatState,
+                                    modelData.id);
+                                root.menuEntries =
+                                    typeof m === "string"
+                                        ? [] : m;
+                                root.menuFor =
+                                    typeof m === "string"
+                                        ? "" : modelData.id;
+                                if (typeof m === "string")
+                                    root.emitClick(m);
+                            } else {
+                                root.menuFor = "";
+                                root.emitClick(
+                                    Seat.menuClickRoute(
+                                        root.seatState,
+                                        modelData.id, null));
+                                root.expanded = false;
+                            }
                         }
                     }
                 }
             }
             Item { Layout.fillHeight: true }
+        }
+        // Choose-side popup: Open here / Open in guest,
+        // disabled entries greyed from catalog + guest-
+        // awake truth, click emits explicit side= route
+        // to the sink and closes menu + Start.
+        Rectangle {
+            visible: root.menuFor !== ""
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 6
+            anchors.left: parent.left
+            anchors.leftMargin: 6
+            implicitWidth: 200
+            implicitHeight: root.menuEntries.length * 32 + 4
+            color: root.oliveLight
+            border.color: root.oliveDark
+            radius: 3
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 2
+                spacing: 0
+                Repeater {
+                    model: root.menuEntries
+                    delegate: Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        implicitHeight: 32
+                        color: root.oliveLight
+                        PlasmaComponents.Label {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            verticalAlignment: Text.AlignVCenter
+                            text: modelData.label
+                            color: modelData.enabled
+                                ? root.inkText : root.oliveBar
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: modelData.enabled
+                            onClicked: {
+                                root.emitClick(
+                                    Seat.menuContextRoute(
+                                        root.seatState,
+                                        root.menuFor,
+                                        modelData.action));
+                                root.menuFor = "";
+                                root.expanded = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

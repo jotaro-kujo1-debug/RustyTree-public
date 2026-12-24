@@ -146,16 +146,59 @@ function menuEntries(state) {
                     pressed: !!pressed[a.id]};
         });
 }
-function menuClickRoute(state, appId, side) {
+function menuMarker(appId) {
+    // Identity/profile/Start markers are session truth,
+    // not apps (plasma_shell MENU_MARKERS mirror).
+    return appId === "tray:start"
+        || appId === "tray:identity"
+        || appId === "tray:profile";
+}
+function menuEntry(state, appId) {
     var entries = menuEntries(state), i, e = null;
     for (i = 0; i < entries.length; i++)
         if (entries[i].id === String(appId).toLowerCase())
             e = entries[i];
+    return e;
+}
+function menuClickRoute(state, appId, side) {
+    if (menuMarker(appId))
+        return "refused marker-app " + appId;
+    var e = menuEntry(state, appId);
     if (!e) return "refused stale-app " + appId;
     if (!side) return "launch " + e.id;
     if (e.sides.indexOf(side) < 0)
         return "refused side-unavailable " + e.id + " " + side;
     return "launch " + e.id + " side=" + side;
+}
+function menuContext(state, appId) {
+    // plasma_shell.start_menu_context mirror: plain
+    // Open here / Open in guest, enabled = catalog
+    // sides (+ guest awake for guest), marker/stale
+    // refusal string.
+    if (menuMarker(appId))
+        return "refused marker-app " + appId;
+    var e = menuEntry(state, appId);
+    if (!e) return "refused stale-app " + appId;
+    return [
+        {action: "host", label: "Open here",
+         enabled: e.sides.indexOf("host") >= 0},
+        {action: "guest", label: "Open in guest",
+         enabled: e.sides.indexOf("guest") >= 0
+             && !!state.guestAwake}];
+}
+function menuContextRoute(state, appId, action) {
+    // plasma_shell.menu_context_route mirror: explicit
+    // side always carried, bad action / asleep guest
+    // refuse exact, claim never trusted.
+    if (action !== "host" && action !== "guest")
+        return "refused bad-launch-side " + action;
+    var route = menuClickRoute(state, appId, action);
+    if (route.indexOf("refused") === 0) return route;
+    if (action === "guest" && !state.guestAwake)
+        return "refused guest-asleep "
+            + menuEntry(state, appId).id
+            + " power-on-available";
+    return route;
 }
 function clickRoute(state, recordId) {
     // Task-button toggle basic mirror (focused top, not

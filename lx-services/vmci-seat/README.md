@@ -687,3 +687,20 @@ PASS=33, guest C harness 462 PASS, cross_e2e PASS,
 plasma PASS=140, shell_bridge PASS=268. Membrane,
 established=false, no real guest run, not
 driver-ready, not fully built.
+
+Start choose-side launch (2026-12-24): svc86
+launch|app-id|guest queues distinct pending kind
+launch (guest kind 11) beside tray kinds; dedup
+exact, snapshot ids carry launch:<id>, host/local
+side + markers + bad catalog id refuse whole
+byte-exact with shell-merge + guest C seat_core.
+Catalog/side truth is host sink-side (not svc86
+state, no purge source); guest launcher truth
+landed guest-side same day (Start .lnk registry +
+ShellExecuteA exact target, unknown/stale refuses;
+see guest/vmci-answerer/README), seat wire
+unchanged. Proof container: vmci-seat
+cargo 43+12+3 PASS, shell-merge PASS=34, guest C
+harness 470 PASS, cross_e2e PASS, plasma PASS=146,
+shell_bridge PASS=274. Membrane, established=false,
+no real guest run, not driver-ready, not fully built.

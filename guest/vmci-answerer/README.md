@@ -692,3 +692,32 @@ focused truth re-originates from the agent poll.
 Harness 446 PASS, cross_e2e PASS. Membrane,
 established=false, no real guest run, not driver-ready,
 not fully built.
+
+Guest launcher truth (2026-12-24): shell agent poll
+also enumerates user + common Start Menu Programs
+.lnk files (CSIDL_PROGRAMS/CSIDL_COMMON_PROGRAMS
+recursive walk, IShellLinkA/IPersistFile target/
+args/workdir, env expanded, unresolvable skipped)
+into a guest-local launch registry, id derived in
+core from target exe basename (notepad.exe ->
+notepad, catalog convention); exact duplicates
+dedupe, conflicting duplicate/relative target/
+overflow skip counted (launch=/launch_skipped= in
+poll log), refused poll clears registry. Kind 11
+drain routes to shell_agent_apply_launch +
+ShellExecuteA open of the exact registered target;
+unknown/stale/marker/bad id refuses, launch fn
+uncalled, path never invented and never crosses the
+seat (guest is authority for its own exe paths;
+seat carries launch|<id>|guest byte-exact). App
+id+name seat origination for host catalog is the
+next seam (svc86 tray cap 64 wrong vehicle, needs
+own app table). Proof container: guest C harness
+477 PASS (was 470), test_shell_agent.sh PASS=47
+FAIL=0 SKIP=0 incl Wine leg (real .lnk written by
+start_shortcut_probe, enumerated, launch|notepad|
+guest opens real notepad window originated back,
+unknown id applied=0 no window, launched window
+closed), mingw guest exe compiles (-lshell32
+-luuid added). Membrane, established=false, no real
+guest run, not driver-ready, not fully built.

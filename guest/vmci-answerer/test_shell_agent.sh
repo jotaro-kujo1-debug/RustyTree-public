@@ -120,6 +120,19 @@ sed 's/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|0|win-pro
   "$TMP/rec-icon.txt"
 leg "probe icon tray originates icon-ref exact" $?
 
+# Launch fixture registers exact, originates no record:
+# target truth is guest-local, records stay the same 7.
+{ cat "$TMP/fixture.txt"
+  printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal\n'
+  printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal\n'
+  printf 'launch|Rel|notepad.exe||\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-launch.txt" \
+    2> "$TMP/probe-launch.log"; rc=$?
+[ $rc = 0 ] && cmp -s "$TMP/rec-launch.txt" \
+    "$TMP/expected-records.txt" && \
+    has "$TMP/probe-launch.log" "launch=1 launch_skipped=2"
+leg "probe launch registry exact no record" $?
+
 sed 's/|1|C:/|0|C:/' "$TMP/fixture.txt" | \
     "$TMP/shell_agent_probe" > "$TMP/rec0.txt" 2>/dev/null
 rc=$?
@@ -234,7 +247,7 @@ if [ -n "$MINGW" ]; then
         "$HERE/seat_core.c" "$HERE/clip_listener.c" \
         "$HERE/clip_source.c" "$HERE/clip_source_win.c" \
         "$HERE/shell_agent.c" "$HERE/shell_agent_win.c" \
-        -lws2_32 -ladvapi32 -luser32 -lole32 -luserenv \
+        -lws2_32 -ladvapi32 -luser32 -lole32 -lshell32 -luuid -luserenv \
         2> "$TMP/mingw.log"
     leg "guest exe cross-compiles with shell agent" $?
 else
@@ -478,6 +491,76 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
         grep -q "shell agent intent kind=6 id=$NPID applied=1" \
             "$TMP/answerer.log"
     leg "wine agent applies close, win-remove truth" $?
+
+    # Guest launcher truth, real Wine Start shortcut:
+    # start_shortcut_probe writes a genuine .lnk into
+    # the Wine user Start Menu Programs; agent poll
+    # enumerates + resolves it (launch= count in poll
+    # log), host launch|notepad|guest queues kind 11,
+    # agent drains and ShellExecuteA opens the exact
+    # target, next poll originates the real notepad
+    # window. Unknown id first: applied=0, no window.
+    # Membrane: Wine container only, not a real guest.
+    # shellcheck disable=SC2086
+    "$MINGW" $MINGW_FLAGS -O2 -Wall -Wextra -std=c11 \
+        -o "$TMP/start-shortcut-probe.exe" \
+        "$HERE/start_shortcut_probe.c" \
+        -lole32 -lshell32 -luuid 2> "$TMP/mingw-launch.log"
+    leg "start shortcut probe cross-compiles" $?
+    env -u TMPDIR WINEARCH=win64 \
+        WINEPREFIX="$TMP/wineprefix" WINEDEBUG=-all \
+        timeout 60 xvfb-run -a wine \
+        "$TMP/start-shortcut-probe.exe" Notepad \
+        'C:\windows\system32\notepad.exe' \
+        > "$TMP/shortcut.log" 2>&1; rc=$?
+    cat "$TMP/shortcut.log"
+    [ $rc = 0 ] && grep -q "shortcut written" \
+        "$TMP/shortcut.log"
+    leg "wine start shortcut written exact" $?
+    out="$("$SESSION" shell "$WADDR" --record \
+        "launch|nosuchapp|guest" 2>&1)"
+    printf '%s' "$out" | grep -q "route=guest-launch"
+    leg "wine launch unknown queues kind 11" $?
+    out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+    grep -q "shell agent intent kind=11 id=nosuchapp applied=0" \
+        "$TMP/answerer.log" && \
+        ! printf '%s' "$out" | grep -Eq \
+          "win hwnd:[0-9]+ group=notepad"
+    leg "wine launch unknown refuses no window" $?
+    grep -Eq "launch=[1-9][0-9]* launch_skipped=[0-9]+" \
+        "$TMP/answerer.log"
+    leg "wine agent registry enumerated shortcut" $?
+    out="$("$SESSION" shell "$WADDR" --record \
+        "launch|notepad|guest" 2>&1)"
+    printf '%s' "$out" | grep -q \
+      "launch notepad side=guest route=guest-launch"
+    leg "wine launch notepad queues kind 11" $?
+    for i in $(seq 1 60); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        printf '%s' "$out" | grep -Eq \
+            "win hwnd:[0-9]+ group=notepad" && break
+        sleep 0.5
+    done
+    printf '%s\n' "$out" > "$TMP/wine-launch.txt"
+    cat "$TMP/wine-launch.txt"
+    grep -Eq "win hwnd:[0-9]+ group=notepad title=.*[Nn]otepad" \
+        "$TMP/wine-launch.txt" && \
+        grep -q "shell agent intent kind=11 id=notepad applied=1" \
+            "$TMP/answerer.log"
+    leg "wine launch opens exact target window" $?
+    # Close the launched window through the same path.
+    LPID="$(grep -oE 'win hwnd:[0-9]+ group=notepad' \
+        "$TMP/wine-launch.txt" | head -1 | \
+        sed 's/win //;s/ group=notepad//')"
+    out="$("$SESSION" shell "$WADDR" --record \
+        "task-close|$LPID" 2>&1)"
+    for i in $(seq 1 40); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        printf '%s' "$out" | grep -q "win $LPID " || break
+        sleep 0.5
+    done
+    ! printf '%s' "$out" | grep -q "win $LPID " && [ -n "$LPID" ]
+    leg "wine launched window closed exact" $?
 
     # Agent off: fresh answerer, no RT_SHELL_AGENT, the
     # svc86 state must stay empty (nothing originates).

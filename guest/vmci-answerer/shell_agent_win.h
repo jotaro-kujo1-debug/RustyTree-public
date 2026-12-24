@@ -45,13 +45,29 @@ int shell_agent_win_apply(void *ctx, int kind,
                           uint32_t callback,
                           uint32_t version);
 
-/* shell_agent_read_fn shape. */
+/* shell_agent_read_fn shape. Launch entries come from
+ * the real user + common Start Menu Programs .lnk
+ * walk (IShellLink target/args/workdir resolved);
+ * unresolvable shortcuts (apps-folder/MSIX, empty
+ * target) are not returned, never invented. */
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
                          uint32_t cap, uint32_t *nwins,
                          struct shell_agent_tray *tray,
                          uint32_t tray_cap,
-                         uint32_t *ntray);
+                         uint32_t *ntray,
+                         struct shell_agent_launch *launch,
+                         uint32_t launch_cap,
+                         uint32_t *nlaunch);
+
+/* shell_agent_launch_fn shape: ShellExecuteA "open"
+ * the exact enumerated target with its args/workdir
+ * (empty = NULL). 0 = shell accepted the launch
+ * (return > 32, Microsoft ShellExecute), -1 exact
+ * failure; the window truth originates next poll,
+ * never claimed here. Unproven in a real guest. */
+int shell_agent_win_launch(
+    void *ctx, const struct shell_agent_launch *launch);
 
 #endif

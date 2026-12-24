@@ -2668,7 +2668,9 @@ struct shell_pending_rec {
     uint32_t kind; /* 1 focus, 2 start, 3 dismiss,
                      * 4 restore, 5 minimize, 6 close,
                      * 7 tray icon click, 8 tray
-                     * context (right-click) */
+                     * context (right-click), 9 tray
+                     * dblclick, 10 tray middleclick,
+                     * 11 launch (Start choose guest) */
     char id[SEAT_SHELL_MAX_ID + 1];
     /* Kind 7/8 owner snapshot at click time. */
     uint64_t owner_hwnd;
@@ -3313,7 +3315,9 @@ static int32_t handle_shell(const uint8_t *payload,
                      : shell_pending[i].kind == 9
                          ? "tray-dblclick:"
                      : shell_pending[i].kind == 10
-                         ? "tray-middleclick:" : "tray:") &&
+                         ? "tray-middleclick:"
+                     : shell_pending[i].kind == 11
+                         ? "launch:" : "tray:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -4027,6 +4031,73 @@ static int32_t handle_shell(const uint8_t *payload,
                      &dlen, " coupled=") &&
                  text_append_u32(detail, sizeof(detail),
                      &dlen, shell_coupled_count(pos));
+        }
+    } else if (nf == 3 &&
+               shell_field_eq(f[0], fl[0], "launch")) {
+        /* Start right-click choose-side (2026-12-24):
+         * launch|<app-id>|guest queues kind 11, dedup
+         * exact, mirror vmci-seat/shell-merge byte-
+         * exact. Only guest crosses (host choice stays
+         * host); bad side/id/marker refuse whole.
+         * Catalog truth is the host sink's (not svc86
+         * state, no purge source here); guest apply
+         * fails closed, no launcher truth faked. */
+        const char *bad;
+        size_t ci;
+        int id_bad = 0;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (shell_field_eq(f[1], fl[1],
+                       "tray:start") ||
+                   shell_field_eq(f[1], fl[1],
+                       "tray:identity") ||
+                   shell_field_eq(f[1], fl[1],
+                       "tray:profile")) {
+            SHELL_REFUSE_ID("marker-app ", f[1], fl[1]);
+        } else {
+            if (!((f[1][0] >= 'a' && f[1][0] <= 'z') ||
+                  (f[1][0] >= '0' && f[1][0] <= '9')))
+                id_bad = 1;
+            for (ci = 1; ci < fl[1]; ci++) {
+                char c = f[1][ci];
+                if (!((c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' || c == '-'))
+                    id_bad = 1;
+            }
+            if (id_bad) {
+                SHELL_REFUSE_ID("bad-app-id ",
+                                f[1], fl[1]);
+            } else if (!shell_field_eq(f[2], fl[2],
+                           "guest")) {
+                SHELL_REFUSE_ID("bad-launch-side ",
+                                f[2], fl[2]);
+            } else {
+                int npend = shell_queue_intent(11, f[1],
+                                               fl[1]);
+                if (npend < 0) {
+                    SHELL_REFUSE("intent-queue-full");
+                } else {
+                    SHELL_ACCEPT("launch");
+                    dlen = 0;
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             "launch ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[1], fl[1]) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             " side=guest"
+                             " route=guest-launch"
+                             " pending=") &&
+                         text_append_u32(detail,
+                             sizeof(detail), &dlen,
+                             (uint32_t)npend);
+                }
+            }
         }
     } else if (nf == 2 &&
                (shell_field_eq(f[0], fl[0], "tray-click") ||

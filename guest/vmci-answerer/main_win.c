@@ -468,9 +468,16 @@ static void shell_agent_drain_intents(void)
     while ((kind = seat_shell_drain_intent_ex(id,
                         sizeof(id), &ohwnd, &ouid,
                         &ocb, &over)) > 0) {
-        int arc = shell_agent_apply_intent_ex(kind, id,
-                      ohwnd, ouid, ocb, over,
-                      shell_agent_win_apply, NULL);
+        /* Kind 11 launch applies against the agent
+         * Start-menu registry (exact enumerated .lnk
+         * target, unknown/stale refuses); every other
+         * kind keeps the apply-fn path. */
+        int arc = kind == SHELL_AGENT_INTENT_LAUNCH
+            ? shell_agent_apply_launch(&shell_ag, id,
+                  shell_agent_win_launch, NULL)
+            : shell_agent_apply_intent_ex(kind, id,
+                  ohwnd, ouid, ocb, over,
+                  shell_agent_win_apply, NULL);
         printf("shell agent intent kind=%d id=%s "
                "applied=%d established=false\n",
                kind, id, arc == 0);
@@ -532,9 +539,11 @@ static void shell_agent_poll_now(const char *when)
                           &res);
     printf("shell agent poll %s rc=%d originated=%u "
            "refused=%u skipped=%u clipped=%u "
+           "launch=%u launch_skipped=%u "
            "established=false\n",
            when, rc, res.originated, res.refused,
-           res.skipped, res.clipped);
+           res.skipped, res.clipped,
+           res.launch_registered, res.launch_skipped);
     fflush(stdout);
 }
 

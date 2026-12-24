@@ -93,6 +93,9 @@ struct fake_shell_source {
     uint32_t nwins;
     struct shell_agent_tray tray[4];
     uint32_t ntray;
+    struct shell_agent_launch launch[8];
+    uint32_t nlaunch;
+    uint32_t nlaunch_report; /* 0 = report nlaunch */
     int read_error;
     int overflow; /* report nwins > cap */
 };
@@ -101,7 +104,10 @@ static int fake_shell_read(void *ctx,
                            struct shell_agent_window *wins,
                            uint32_t cap, uint32_t *nwins,
                            struct shell_agent_tray *tray,
-                           uint32_t tray_cap, uint32_t *ntray)
+                           uint32_t tray_cap, uint32_t *ntray,
+                           struct shell_agent_launch *launch,
+                           uint32_t launch_cap,
+                           uint32_t *nlaunch)
 {
     struct fake_shell_source *f = ctx;
     uint32_t i, n = f->nwins < cap ? f->nwins : cap;
@@ -114,6 +120,20 @@ static int fake_shell_read(void *ctx,
     for (i = 0; i < f->ntray && i < tray_cap; i++)
         tray[i] = f->tray[i];
     *ntray = f->ntray;
+    for (i = 0; i < f->nlaunch && i < launch_cap; i++)
+        launch[i] = f->launch[i];
+    /* Overflow fixture: fill the rest of cap with
+     * generated distinct entries, report over cap. */
+    for (; i < launch_cap && i < f->nlaunch_report; i++) {
+        memset(&launch[i], 0, sizeof(launch[i]));
+        snprintf(launch[i].name, sizeof(launch[i].name),
+                 "App %u", i);
+        snprintf(launch[i].target,
+                 sizeof(launch[i].target),
+                 "C:\\Apps\\app%u.exe", i);
+    }
+    *nlaunch = f->nlaunch_report ? f->nlaunch_report
+                                  : f->nlaunch;
     return 0;
 }
 static int seat_sink(void *ctx, const char *record)
@@ -213,6 +233,43 @@ static int fake_shell_apply_fn(void *ctx, int kind,
         a->fs->wins[i].focused =
             a->fs->wins[i].hwnd == hwnd;
     return 0;
+}
+
+/* Fake kind-11 launch fn: records the exact registry
+ * entry handed over. Real launch is
+ * shell_agent_win_launch (ShellExecuteA), Wine-proven
+ * by test_shell_agent.sh. */
+struct fake_shell_launch {
+    int calls;
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char target[SHELL_AGENT_MAX_TARGET + 1];
+    char args[SHELL_AGENT_MAX_TARGET + 1];
+    char workdir[SHELL_AGENT_MAX_TARGET + 1];
+};
+static int fake_shell_launch_fn(
+    void *ctx, const struct shell_agent_launch *launch)
+{
+    struct fake_shell_launch *l = ctx;
+    l->calls++;
+    snprintf(l->id, sizeof(l->id), "%s", launch->id);
+    snprintf(l->target, sizeof(l->target), "%s",
+             launch->target);
+    snprintf(l->args, sizeof(l->args), "%s", launch->args);
+    snprintf(l->workdir, sizeof(l->workdir), "%s",
+             launch->workdir);
+    return 0;
+}
+static void fake_shell_launch_entry(
+    struct fake_shell_source *f, const char *name,
+    const char *target, const char *args,
+    const char *workdir)
+{
+    struct shell_agent_launch *l = &f->launch[f->nlaunch++];
+    memset(l, 0, sizeof(*l));
+    snprintf(l->name, sizeof(l->name), "%s", name);
+    snprintf(l->target, sizeof(l->target), "%s", target);
+    snprintf(l->args, sizeof(l->args), "%s", args);
+    snprintf(l->workdir, sizeof(l->workdir), "%s", workdir);
 }
 
 /* ---- fake Windows clipboard ops for the real change
@@ -4950,41 +5007,41 @@ int main(void)
         SHELL_CHECK("tray-add|tray:ico|Ico|hwnd:9301"
                     "|uid:9|cb:32769|ver:0|hidden:1"
                     "|icon:win-explorer",
-                    1, 24, 5,
+                    1, 25, 5,
                     "tray-added tray:ico owner=hwnd:9301 "
                     "uid=9 cb=32769 ver=0 hidden=1 "
                     "icon=win-explorer\n",
                     "shell 86 tray icon originated");
-        SHELL_CHECK("snapshot", 1, 24, 5,
+        SHELL_CHECK("snapshot", 1, 25, 5,
                     "tray tray:ico tip=Ico hidden=1 "
                     "icon=win-explorer\n",
                     "shell 86 snapshot tray icon exact");
         SHELL_CHECK("tray-add|tray:bad|Bad|icon:",
-                    0, 24, 5, "bad-tray-icon",
+                    0, 25, 5, "bad-tray-icon",
                     "shell 86 tray icon empty refused");
         SHELL_CHECK("tray-add|tray:start|Start"
                     "|icon:win-explorer",
-                    0, 24, 5, "bad-tray-icon",
+                    0, 25, 5, "bad-tray-icon",
                     "shell 86 tray icon marker refused");
         SHELL_CHECK("tray-add|tray:bad|Bad"
                     "|icon:win-x|hidden:1",
-                    0, 24, 5, "bad-tray-icon",
+                    0, 25, 5, "bad-tray-icon",
                     "shell 86 tray icon misplaced refused");
         SHELL_CHECK("tray-update|tray:ico|Ico2",
-                    1, 24, 5,
+                    1, 25, 5,
                     "tray-updated tray:ico tip=Ico2 "
                     "hidden=1 icon=win-explorer\n",
                     "shell 86 old update keeps icon");
-        SHELL_CHECK("tray-click|tray:ico", 1, 24, 5,
+        SHELL_CHECK("tray-click|tray:ico", 1, 25, 5,
                     "tray-click tray:ico route=guest-tray "
                     "pending=1 owner=hwnd:9301\n",
                     "shell 86 icon tray click routes");
         SHELL_CHECK("tray-update|tray:ico|Ico2|icon:-",
-                    1, 24, 5,
+                    1, 25, 5,
                     "tray-updated tray:ico tip=Ico2 "
                     "hidden=1\n",
                     "shell 86 tray icon clears exact");
-        SHELL_CHECK("tray-remove|tray:ico", 1, 24, 4,
+        SHELL_CHECK("tray-remove|tray:ico", 1, 25, 4,
                     "tray-removed tray:ico",
                     "shell 86 tray icon icon removed");
         /* Tray right-click (2026-12-24): tray-context
@@ -5152,6 +5209,169 @@ int main(void)
         SHELL_CHECK("tray-remove|tray:ctx", 1, 25, 4,
                     "tray-removed tray:ctx",
                     "shell 86 tray ctx icon removed");
+        /* Start choose-side launch (2026-12-24):
+         * kind 11 distinct, dedup, snapshot ids,
+         * drain exact, apply fails closed (no
+         * launcher truth, apply fn never called),
+         * host side/marker/bad id refuse whole. */
+        SHELL_CHECK("launch|notepad|guest", 1, 25, 4,
+                    "launch notepad side=guest "
+                    "route=guest-launch pending=1\n",
+                    "shell 86 launch queues kind 11");
+        SHELL_CHECK("launch|notepad|guest", 1, 25, 4,
+                    "pending=1",
+                    "shell 86 launch dedup exact");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "focus-pending count=1 "
+                    "ids=[launch:notepad]\n",
+                    "shell 86 snapshot launch ids exact");
+        {
+            static struct fake_shell_source fs12;
+            struct fake_shell_apply fa12;
+            char iid[65];
+            int k11;
+            memset(&fs12, 0, sizeof(fs12));
+            memset(&fa12, 0, sizeof(fa12));
+            fa12.fs = &fs12;
+            k11 = seat_shell_drain_intent(iid,
+                      sizeof(iid));
+            CHECK(k11 == 11 &&
+                  strcmp(iid, "notepad") == 0 &&
+                  shell_agent_apply_intent(k11, iid,
+                      fake_shell_apply_fn, &fa12) == -1 &&
+                  fa12.calls == 0,
+                  "shell launch drain+apply fails closed");
+            CHECK(shell_agent_apply_intent(11,
+                      "tray:identity",
+                      fake_shell_apply_fn, &fa12) == -1 &&
+                  fa12.calls == 0,
+                  "shell launch marker never calls");
+        }
+        SHELL_CHECK("launch|notepad|host", 0, 25, 4,
+                    "bad-launch-side host",
+                    "shell 86 launch host side refused");
+        SHELL_CHECK("launch|tray:start|guest", 0, 25, 4,
+                    "marker-app tray:start",
+                    "shell 86 launch marker refused");
+        SHELL_CHECK("launch|Bad Id|guest", 0, 25, 4,
+                    "bad-app-id Bad Id",
+                    "shell 86 launch bad id refused");
+        /* Guest launcher truth (2026-12-24): poll
+         * registers Start enumeration entries, id from
+         * target exe basename exact; exact duplicate
+         * dedupes, conflicting duplicate / relative
+         * target skip counted; kind 11 apply launches
+         * the exact registered target/args/workdir,
+         * unknown/marker/bad/stale refuse uncalled;
+         * refused poll clears the registry. */
+        {
+            static struct shell_agent agl;
+            static struct fake_shell_source fsl;
+            static struct capture_sink capl;
+            struct fake_shell_launch fl;
+            struct shell_agent_result resl;
+            shell_agent_init(&agl);
+            memset(&fsl, 0, sizeof(fsl));
+            memset(&capl, 0, sizeof(capl));
+            memset(&fl, 0, sizeof(fl));
+            snprintf(fsl.ident.sid, sizeof(fsl.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fsl.ident.session = 1;
+            snprintf(fsl.ident.profile,
+                     sizeof(fsl.ident.profile),
+                     "C:\\Users\\mikal");
+            fake_shell_launch_entry(
+                &fsl, "Notepad",
+                "C:\\Windows\\System32\\notepad.exe", "",
+                "C:\\Users\\mikal");
+            /* user+common exact duplicate dedupes */
+            fake_shell_launch_entry(
+                &fsl, "Notepad",
+                "C:\\Windows\\System32\\notepad.exe", "",
+                "C:\\Users\\mikal");
+            /* conflicting same-id keeps first */
+            fake_shell_launch_entry(
+                &fsl, "Notepad 2",
+                "C:\\Other\\notepad.exe", "/x", "");
+            fake_shell_launch_entry(
+                &fsl, "Steam",
+                "C:\\Program Files (x86)\\Steam\\steam.exe",
+                "-silent", "C:\\Program Files (x86)\\Steam");
+            /* relative target never registers */
+            fake_shell_launch_entry(&fsl, "Rel",
+                                    "notepad.exe", "", "");
+            CHECK(shell_agent_poll(&agl, fake_shell_read,
+                      &fsl, capture_sink_fn, &capl,
+                      &resl) == 0 &&
+                  resl.launch_registered == 2 &&
+                  resl.launch_skipped == 3 &&
+                  agl.nlaunch == 2 &&
+                  strcmp(agl.launch[0].id, "notepad") == 0 &&
+                  strcmp(agl.launch[1].id, "steam") == 0,
+                  "shell launch registry exact dedup skip");
+            CHECK(shell_agent_apply_launch(
+                      &agl, "notepad",
+                      fake_shell_launch_fn, &fl) == 0 &&
+                  fl.calls == 1 &&
+                  strcmp(fl.target,
+                         "C:\\Windows\\System32\\"
+                         "notepad.exe") == 0 &&
+                  fl.args[0] == '\0' &&
+                  strcmp(fl.workdir,
+                         "C:\\Users\\mikal") == 0,
+                  "shell launch apply exact target");
+            CHECK(shell_agent_apply_launch(
+                      &agl, "steam", fake_shell_launch_fn,
+                      &fl) == 0 &&
+                  fl.calls == 2 &&
+                  strcmp(fl.args, "-silent") == 0,
+                  "shell launch apply exact args");
+            CHECK(shell_agent_apply_launch(
+                      &agl, "nosuchapp",
+                      fake_shell_launch_fn, &fl) == -1 &&
+                  shell_agent_apply_launch(
+                      &agl, "tray:start",
+                      fake_shell_launch_fn, &fl) == -1 &&
+                  shell_agent_apply_launch(
+                      &agl, "Bad Id",
+                      fake_shell_launch_fn, &fl) == -1 &&
+                  fl.calls == 2,
+                  "shell launch unknown marker bad refuse");
+            /* Shortcut removed: re-poll, stale refuses. */
+            fsl.nlaunch = 1; /* only notepad entry left */
+            capl.text[0] = '\0'; capl.calls = 0;
+            CHECK(shell_agent_poll(&agl, fake_shell_read,
+                      &fsl, capture_sink_fn, &capl,
+                      &resl) == 0 &&
+                  resl.launch_registered == 1 &&
+                  shell_agent_apply_launch(
+                      &agl, "steam", fake_shell_launch_fn,
+                      &fl) == -1 &&
+                  fl.calls == 2,
+                  "shell launch stale refuses after repoll");
+            /* Overflow count skips counted, poll lands. */
+            fsl.nlaunch_report = SHELL_AGENT_MAX_LAUNCH + 5;
+            capl.text[0] = '\0'; capl.calls = 0;
+            CHECK(shell_agent_poll(&agl, fake_shell_read,
+                      &fsl, capture_sink_fn, &capl,
+                      &resl) == 0 &&
+                  resl.launch_registered ==
+                      SHELL_AGENT_MAX_LAUNCH &&
+                  resl.launch_skipped == 5,
+                  "shell launch overflow counted exact");
+            fsl.nlaunch_report = 0;
+            /* Refused poll clears registry fail-closed. */
+            fsl.ident.session = 0;
+            CHECK(shell_agent_poll(&agl, fake_shell_read,
+                      &fsl, capture_sink_fn, &capl,
+                      &resl) == 1 &&
+                  agl.nlaunch == 0 &&
+                  shell_agent_apply_launch(
+                      &agl, "notepad",
+                      fake_shell_launch_fn, &fl) == -1 &&
+                  fl.calls == 2,
+                  "shell launch refused poll clears registry");
+        }
         /* Agent tray origination diff: fake source icon
          * with owner originates tray-add suffix exact,
          * tip change tray-update, gone tray-remove;

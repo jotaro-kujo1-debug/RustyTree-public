@@ -1286,5 +1286,47 @@ out=b.sink_to_seat(tm,'tray-middleclick|tray:net',fs,armed=ARMED)
 ck('tray middleclick seat sent bound',
    fs.sent_records()==['snapshot','tray-middleclick|tray:net']
    and out[-1].startswith('seat|svc86|accepted=1'))
+# Start right-click choose-side (2026-12-24): guest
+# choice emits svc86 launch intent + sink_to_seat
+# forwards launch|<id>|guest under bound gate; host
+# choice stays host (seat|none); marker/bad-side/
+# extra-token refuse whole, nothing sent on drift.
+ck('launch guest svc86 intent line',
+   b.sink(tm,'launch notepad side=guest')[-1]
+       == 'svc86 launch|notepad|guest'
+   and b.sink(tm,'launch steam')[-1]
+       == 'svc86 launch|steam|guest')
+ck('launch host no svc86 line',
+   not any(x.startswith('svc86 launch|')
+           for x in b.sink(tm,'launch notepad side=host')))
+ck('launch marker/bad refusals',
+   b.sink(tm,'launch tray:identity')
+       == ['refused marker-app tray:identity']
+   and b.sink(tm,'launch notepad side=bogus')[0]
+       == 'refused bad-side bogus'
+   and b.sink(tm,'launch notepad side=guest extra')[0]
+       .startswith('refused bad-launch-record')
+   and b.sink(tm,'launch notepad side=guest side=host')[0]
+       .startswith('refused bad-launch-record'))
+LAUNCH_OK=render('shell verb=launch',
+  'launch notepad side=guest route=guest-launch pending=1',1,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,1,4,LAUNCH_OK)])
+out=b.sink_to_seat(tm,'launch notepad side=guest',fs,armed=ARMED)
+ck('launch guest seat sent bound',
+   fs.sent_records()==['snapshot','launch|notepad|guest']
+   and 'binding-source|seat established=false' in out
+   and out[-1].startswith('seat|svc86|accepted=1'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tm,'launch notepad side=host',fs,armed=ARMED)
+ck('launch host seat none',
+   fs.sent_records()==['snapshot']
+   and out[-1]=='seat|none established=false')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tm,'launch notepad side=guest',fs,
+                   armed=('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'))
+ck('launch armed drift sends nothing',
+   out==['refused armed-record-drift']
+   and fs.sent_records()==['snapshot'])
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)
