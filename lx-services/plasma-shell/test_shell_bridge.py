@@ -764,6 +764,100 @@ with tempfile.TemporaryDirectory() as d:
        and hdr.startswith('rt-frame-pixels hwnd=7001 ')
        and hdr.endswith('binding=bound source=seat '
                         'established=false'))
+# bounded live presenter loop (2026-12-24): snapshot per
+# tick under seat-fetched binding, pull+repaint only on
+# seq change, unchanged pulls no pixels, drift/stale keep
+# old file exact, dwm_top scripted pointer record routes
+# once into svc87 queue under same gate, mismatch/drift
+# queue nothing. Membrane, established=false always.
+PX4=bytes((i*11+5)%256 or 1 for i in range(64*48*4))
+PX4_SUM='%08x' % b.frame_checksum(PX4)
+SURF4=SURF.replace('seq=3','seq=4').replace(
+    'checksum=deadbeef','checksum='+PX4_SUM)
+FRAME_SNAP4=FRAME_SNAP.replace(SURF,SURF4)
+PULL4_OK=frame_render('frame-input verb=pull-pixels',
+    PULL_DETAIL.replace('seq=3','seq=4').replace(
+        PX_SUM,PX4_SUM))
+PTR_INPUT_OK=frame_render('frame-input verb=input',
+    'input hwnd=7001 seq=9 kind=2 x=5 y=6 code=0 flags=1 '
+    'queued=1',queued=1)
+with tempfile.TemporaryDirectory() as d:
+    fp=os.path.join(d,'frame.pixels')
+    pf=os.path.join(d,'pointer.txt')
+    open(pf,'w').write('frame-pointer hwnd=7001 seq=9 '
+        'kind=2 x=5 y=6 code=0 flags=1 established=false\n')
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,PTR_INPUT_OK),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP4),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP4),
+        pull_reply(1,1,PULL4_OK,PX4)])
+    out=b.presenter_loop(fs,7001,fp,ticks=3,
+                         pointer_file=pf)
+    raw=open(fp,'rb').read()
+    ck('presenter loop paint unchanged repaint pointer exact',
+       out['painted']==2 and out['unchanged']==1
+       and out['refused']==0 and out['seq']==4
+       and out['input_queued']==1
+       and out['input_refused']==0
+       and out['established'] is False
+       and b'seq=4' in raw.split(b'\n')[0]
+       and raw.split(b'\n',1)[1]==PX4
+       and 'painted=2|unchanged=1|refused=0|'
+           'input-queued=1|input-refused=0' in out['lines'][-1])
+    # drift: env armed mismatch refuses tick whole, old
+    # file kept exact, pointer record queues nothing
+    # (svc86 snapshots only, zero svc87 traffic)
+    open(pf,'w').write('frame-pointer hwnd=7001 seq=10 '
+        'kind=2 x=5 y=6 code=0 flags=1 established=false\n')
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 shell_reply(1,1,4,SNAP_ARMED)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,pointer_file=pf,
+        armed=('S-1-5-21-100-200-300-1002',1,
+               'C:\\Users\\mikal'))
+    ck('presenter drift refused old kept pointer unqueued',
+       out['painted']==0 and out['refused']==1
+       and out['input_queued']==0
+       and out['input_refused']==1
+       and 'armed-record-drift' in out['lines'][0]
+       and sent_svcs(fs)==[86,86]
+       and open(fp,'rb').read()==raw)
+    # stale seq + bad pointer records refuse, file kept
+    SURF2=SURF.replace('seq=3','seq=2').replace(
+        'checksum=deadbeef','checksum='+PX_SUM)
+    FRAME_SNAP2=FRAME_SNAP.replace(SURF,SURF2)
+    open(pf,'w').write(
+        'frame-pointer hwnd=9999 seq=11 kind=2 x=5 y=6 '
+        'code=0 flags=1 established=false\n'
+        'garbage established=true\n')
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP2)])
+    out=b.presenter_loop(fs,7001,fp,ticks=2,pointer_file=pf)
+    ck('presenter stale refused bad pointer unqueued',
+       out['painted']==1 and out['refused']==1
+       and out['seq']==3 and out['input_queued']==0
+       and out['input_refused']==2
+       and 'stale-seq' in out['lines'][1]
+       and open(fp,'rb').read().split(b'\n',1)[1]==PX)
+    try: b.presenter_loop(fs,7001,fp,ticks=0)
+    except ValueError as e:
+        ck('presenter bad ticks refused', 'bad-ticks' in str(e))
+    else: ck('presenter bad ticks refused',False)
 # sink-side seat fetch: click sink resolves armed tuple from
 # svc86 snapshot binding line before gating (same
 # snapshot_binding helper as writer/frame paths). Seat armed

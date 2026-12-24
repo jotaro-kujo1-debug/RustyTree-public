@@ -365,3 +365,49 @@ loop pulling/painting on frame seq change + input route
 from dwm_top pointer into svc87 queue under same binding;
 guest agent originates markers/frames live (Mikal exact
 yes).
+
+2026-12-24 live presenter loop + dwm_top pointer route
+(membrane): relevance plain -- seat ring owns shared
+truth both sides paint into, one root/session/shell/
+profile; guest native frames must paint host-side live
+and host pointer input must reach the guest window, only
+for the bound one-user session, or it is two shells not
+one. shell_bridge presenter_loop / CLI --frame-presenter
+<hwnd> --seat --out --ticks N --interval S
+[--pointer-file f]: bounded ticks, each tick re-resolves
+seat-fetched binding + svc87 snapshot, pulls pixels and
+atomically repaints the pixel file only on seq change
+(first paint counts), unchanged seq pulls no pixels;
+drift/unarmed/incomplete/torn/unknown/stale refuse that
+tick whole, old pixel file kept exact, never fake/zero
+pixels, never paint unbound, exact per-tick + done lines
+(seq/painted/unchanged/refused/input-queued/input-
+refused), any refusal exits 2. dwm_top scripted pointer
+records (RT_FRAME_POINTER, labelled scripted=1, no real
+Wayland pointer claim) in pointer_file route once each
+via route_frame_input_to_seat under the same seat-fetched
+binding gate; bad record/hwnd mismatch/drift queue
+nothing, count input-refused. dwm_top bounded reload
+(RT_FRAME_RELOAD_TICKS/INTERVAL_MS) polls the repainted
+pixel file pre-present, seq change revalidates+paints,
+torn/drift reload keeps old frame exact. Proof container:
+test_shell_bridge.py PASS=183 FAIL=0 (179 + 4 presenter
+legs); real loopback stub seat e2e in dwm-top
+test-menu-launch.sh PASS=679 FAIL=0 (seq3 painted once,
+unchanged no pull, seq4 deposit+repaint while dwm_top
+reload-polls, reload_checked=60 changed=1 refused=0,
+painted_px=exact_px=3072, PPM pixel-read seq4 bar exact
+old bar gone, torn=0, pointer x=32 y=24 recorded,
+queued-input=1, env drift rc=2 queues nothing still 1,
+outside pointer records nothing); neighbours FAIL=0:
+plasma-shell 43, weston-nest 17, launch-split 29,
+profile-overlay 33, app-catalog 29. Limits exact:
+membrane, established=false always; bounded loop only
+(no infinite daemon), one surface, pixel file is the
+presenter handoff (dwm_top reload is pre-present poll,
+no in-process live Wayland/KWin surface), scripted
+pointer only, stub seat is not a guest, no PC/VM/guest
+run, not driver-ready, not fully built. Next seam:
+in-process presenter repaint on Wayland/KWin surface +
+real pointer capture under same binding; guest agent
+originates markers/frames live (Mikal exact yes).

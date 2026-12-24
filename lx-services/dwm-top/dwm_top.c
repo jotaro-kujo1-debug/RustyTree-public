@@ -896,6 +896,30 @@ static long frame_nonzero = 0, frame_pixel_bytes = 0;
 static unsigned frame_checksum = 0;
 static char frame_source[16] = "";
 static unsigned char frame_pixels[FRAME_PIXEL_MAX];
+/* Live presenter reload + pointer route (2026-12-24):
+ * relevance plain -- seat ring owns shared truth both
+ * sides paint into, one root/session/shell/profile;
+ * guest frames must paint host-side live and host
+ * pointer input must reach the guest window, only for
+ * the bound one-user session. RT_FRAME_RELOAD_TICKS /
+ * RT_FRAME_RELOAD_INTERVAL_MS bound a pre-present poll
+ * of the bridge-repainted pixel file: seq change reloads
+ * (revalidated exact by load_frame_pixels), torn/drift
+ * reload keeps the old frame exact and counts refused,
+ * never fake/zero pixels. RT_FRAME_POINTER=x,y is
+ * scripted harness input (labelled exact, no real
+ * Wayland pointer claim): a click inside the painted
+ * surface appends one frame-pointer record (surface-
+ * local coords) to RT_FRAME_POINTER_FILE for the bridge
+ * presenter loop to route into the svc87 input queue
+ * under the same seat-fetched binding; outside/refused
+ * frame records nothing. Membrane, established=false. */
+static int frame_reload_checked = 0, frame_reload_changed = 0;
+static int frame_reload_refused = 0;
+static int pointer_mode = 0, pointer_state = 1;
+static char pointer_reason[64] = "none";
+static int pointer_x = 0, pointer_y = 0;
+static unsigned long long pointer_seq = 1;
 static unsigned frame_px_color(long i)
 {
     const unsigned char *q = frame_pixels + i * 4;
@@ -4492,6 +4516,85 @@ static void load_frame_pixels(const char *path)
     frame_reason[0] = 0;
 }
 
+/* Bounded live reload: poll the bridge pixel file, repaint
+ * on seq change. A refused reload restores the old frame
+ * exact (globals + pixels) and counts refused; the old
+ * frame is never replaced by fake/zero pixels. */
+static void reload_frame_pixels(const char *path, int ticks,
+                                int interval_ms)
+{
+    static unsigned char keep_pixels[FRAME_PIXEL_MAX];
+    for (int t = 0; t < ticks; t++) {
+        if (interval_ms > 0) {
+            struct timespec ts = {interval_ms / 1000,
+                (long)(interval_ms % 1000) * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+        int k_state = frame_state, k_x = frame_x, k_y = frame_y;
+        int k_w = frame_w, k_h = frame_h, k_fmt = frame_format;
+        unsigned long long k_hwnd = frame_hwnd, k_rail = frame_rail;
+        unsigned long long k_seq = frame_seq;
+        long k_nonzero = frame_nonzero, k_bytes = frame_pixel_bytes;
+        unsigned k_sum = frame_checksum;
+        char k_reason[64], k_source[16];
+        strcpy(k_reason, frame_reason);
+        strcpy(k_source, frame_source);
+        memcpy(keep_pixels, frame_pixels, FRAME_PIXEL_MAX);
+        load_frame_pixels(path);
+        frame_reload_checked++;
+        if (frame_state != 0) {
+            frame_reload_refused++;
+            frame_state = k_state; frame_x = k_x; frame_y = k_y;
+            frame_w = k_w; frame_h = k_h; frame_format = k_fmt;
+            frame_hwnd = k_hwnd; frame_rail = k_rail;
+            frame_seq = k_seq; frame_nonzero = k_nonzero;
+            frame_pixel_bytes = k_bytes; frame_checksum = k_sum;
+            strcpy(frame_reason, k_reason);
+            strcpy(frame_source, k_source);
+            memcpy(frame_pixels, keep_pixels, FRAME_PIXEL_MAX);
+        } else if (k_state != 0 || frame_seq != k_seq ||
+                   frame_hwnd != k_hwnd)
+            frame_reload_changed++;
+    }
+}
+
+/* Scripted pointer click -> frame-pointer record file.
+ * Inside the painted surface only; surface-local coords.
+ * Refused/outside appends nothing, queues nothing. */
+static void record_frame_pointer(int cx, int cy,
+                                 const char *path)
+{
+    pointer_state = 1;
+    if (frame_state != 0) {
+        snprintf(pointer_reason, sizeof pointer_reason,
+                 "frame-refused");
+        return;
+    }
+    if (cx < frame_x || cx >= frame_x + frame_w ||
+        cy < frame_y || cy >= frame_y + frame_h ||
+        cy >= H - 40) {
+        snprintf(pointer_reason, sizeof pointer_reason,
+                 "outside-surface");
+        return;
+    }
+    pointer_x = cx - frame_x;
+    pointer_y = cy - frame_y;
+    FILE *f = fopen(path, "a");
+    if (!f ||
+        fprintf(f, "frame-pointer hwnd=%llu seq=%llu kind=2 "
+                   "x=%d y=%d code=0 flags=1 "
+                   "established=false\n",
+                frame_hwnd, pointer_seq, pointer_x,
+                pointer_y) < 0 ||
+        fclose(f) != 0) {
+        snprintf(pointer_reason, sizeof pointer_reason,
+                 "pointer-file-unwritable");
+        return;
+    }
+    pointer_state = 0;
+    snprintf(pointer_reason, sizeof pointer_reason, "none");
+}
+
 int main(int argc, char **argv)
 {
     const char *out = argc > 1 ? argv[1] : "dwm-top.ppm";
@@ -5034,6 +5137,64 @@ int main(int argc, char **argv)
         }
         frame_mode = 1;
         load_frame_pixels(epath);
+        const char *ert = getenv("RT_FRAME_RELOAD_TICKS");
+        if (ert) {
+            char *end = NULL, *iend = NULL;
+            long ticks = strtol(ert, &end, 10);
+            long interval_ms = 0;
+            const char *eri =
+                getenv("RT_FRAME_RELOAD_INTERVAL_MS");
+            if (eri)
+                interval_ms = strtol(eri, &iend, 10);
+            if (ticks < 1 || ticks > 10000 || interval_ms < 0 ||
+                interval_ms > 5000 || !end || *end ||
+                (eri && (!iend || *iend))) {
+                fprintf(stderr, "RT_FRAME_RELOAD_TICKS/"
+                                "INTERVAL_MS bad; refusing\n");
+                return 1;
+            }
+            reload_frame_pixels(epath, (int)ticks,
+                                (int)interval_ms);
+        }
+        const char *eptr = getenv("RT_FRAME_POINTER");
+        if (eptr) {
+            const char *epfile =
+                getenv("RT_FRAME_POINTER_FILE");
+            if (!epfile || !*epfile) {
+                fprintf(stderr, "RT_FRAME_POINTER set but "
+                                "RT_FRAME_POINTER_FILE unset; "
+                                "refusing\n");
+                return 1;
+            }
+            int cx = 0, cy = 0, consumed = 0;
+            const char *epseq = getenv("RT_FRAME_POINTER_SEQ");
+            if (epseq) {
+                char *end = NULL;
+                long v = strtol(epseq, &end, 10);
+                if (!end || *end || v < 1 || v > 999999999) {
+                    fprintf(stderr, "RT_FRAME_POINTER_SEQ %s "
+                                    "bad; refusing\n", epseq);
+                    return 1;
+                }
+                pointer_seq = (unsigned long long)v;
+            }
+            if (sscanf(eptr, "%d,%d%n", &cx, &cy,
+                       &consumed) != 2 ||
+                consumed != (int)strlen(eptr) ||
+                cx < 0 || cx >= W || cy < 0 || cy >= H) {
+                fprintf(stderr, "RT_FRAME_POINTER %s bad "
+                                "(want x,y in %dx%d); "
+                                "refusing\n", eptr, W, H);
+                return 1;
+            }
+            pointer_mode = 1;
+            record_frame_pointer(cx, cy, epfile);
+        }
+    } else if (getenv("RT_FRAME_RELOAD_TICKS") ||
+               getenv("RT_FRAME_POINTER")) {
+        fprintf(stderr, "RT_FRAME_RELOAD_TICKS/RT_FRAME_POINTER "
+                        "without RT_FRAME_PIXELS=1; refusing\n");
+        return 1;
     }
 
     pthread_t th;
@@ -5768,7 +5929,9 @@ int main(int argc, char **argv)
                "nonzero=%ld checksum=%08x pixel_bytes=%ld "
                "binding=bound source=%s painted_px=%ld "
                "exact_px=%ld diff_px=%ld text_px=%ld "
-               "reason=%s established=false\n",
+               "reason=%s established=false "
+               "reload_checked=%d reload_changed=%d "
+               "reload_refused=%d\n",
                frame_state ? "refused" : "painted",
                frame_hwnd, frame_rail, frame_seq,
                frame_x, frame_y, frame_w, frame_h,
@@ -5777,7 +5940,16 @@ int main(int argc, char **argv)
                frame_source[0] ? frame_source : "none",
                frame_px, frame_exact_px, frame_diff_px,
                frame_text_px,
-               frame_state ? frame_reason : "none");
+               frame_state ? frame_reason : "none",
+               frame_reload_checked, frame_reload_changed,
+               frame_reload_refused);
+    if (pointer_mode)
+        printf("framepointer state=%s hwnd=%llu seq=%llu "
+               "kind=2 x=%d y=%d code=0 flags=1 reason=%s "
+               "scripted=1 established=false\n",
+               pointer_state ? "refused" : "recorded",
+               frame_hwnd, pointer_seq, pointer_x, pointer_y,
+               pointer_reason);
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "

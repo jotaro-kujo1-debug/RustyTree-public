@@ -5608,6 +5608,127 @@ out=$(RT_FRAME_PIXELS=2 RT_FRAME_PIXEL_FILE="$TMP/frame.pixels" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_PIXELS 2 not 1'
 ok $? "RT_FRAME_PIXELS=2 refuses rc=1"
+
+# Live presenter loop + pointer route e2e (2026-12-24):
+# bridge bounded loop paints seq3 once, unchanged tick
+# pulls no pixels; dwm_top bounded reload polls the pixel
+# file while seq4 deposits and the loop repaints it, then
+# dwm_top paints seq4 exact (PPM pixel-read, torn=0) and
+# records scripted pointer inside the surface; next loop
+# tick routes that record into svc87 queue under the same
+# seat-fetched binding (queued-input=1), env drift queues
+# nothing. Membrane, scripted input, established=false.
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 2 --interval 0 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'frame-presenter done ticks=2 seq=3 painted=1 unchanged=1 refused=0 input-queued=0 input-refused=0 established=false'
+ok $? "presenter loop paints seq3 once unchanged tick no pull"
+rm -f "$TMP/pointer.txt"
+RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_RELOAD_TICKS=60 RT_FRAME_RELOAD_INTERVAL_MS=50 \
+  RT_FRAME_POINTER=42,44 RT_FRAME_POINTER_SEQ=9 \
+  RT_FRAME_POINTER_FILE="$TMP/pointer.txt" \
+  "$TMP/dwm_top" "$TMP/live.ppm" > "$TMP/live-dwm.log" 2>&1 &
+LIVE_PID=$!
+sleep 0.5
+NKSEAT_ADDR="$NKSEAT_ADDR" python3 - <<'PYEOF'
+import os, socket, struct
+sid=b'S-1-5-21-111-222-333-1001'; seq=4
+px=bytearray()
+for y in range(48):
+    for x in range(64):
+        if x==0 or y==0 or x==63 or y==47:
+            b,g,r=32,128,64
+        elif y==1+(seq%46):
+            b,g,r=255,255,255
+        else:
+            b,g,r=x*255//64,y*255//48,200
+        px+=bytes([b,g,r,255])
+h=0x811c9dc5
+for byte in px: h=((h^byte)*0x01000193)&0xffffffff
+body=(struct.pack('<4I',1,1,1,len(sid))+sid
+  +struct.pack('<QQ',7001,seq)
+  +struct.pack('<8I',10,20,64,48,1,256,1,1)
+  +struct.pack('<QQQ',0,0,len(px))
+  +struct.pack('<II',h,0)
+  +struct.pack('<4I',0,0,64,48)+bytes(px))
+host,port=os.environ['NKSEAT_ADDR'].rsplit(':',1)
+with socket.create_connection((host,int(port)),timeout=2) as sk:
+    sk.sendall(struct.pack('<II',87,len(body))+body)
+    hdr=sk.recv(8); svc,ln=struct.unpack('<II',hdr)
+    data=b''
+    while len(data)<ln: data+=sk.recv(ln-len(data))
+assert svc==87 and b'nonzero-pixels=3072' in data, data
+print('deposit seq4 checksum=%08x' % h)
+PYEOF
+ok $? "svc87 frame deposit seq4 64x48 nonzero=3072 on stub seat"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 2 --interval 0.1 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'frame-presenter done ticks=2 seq=4 painted=1 unchanged=1 refused=0 input-queued=0 input-refused=0 established=false'
+ok $? "presenter loop repaints seq4 on seq change only"
+wait "$LIVE_PID"; rc=$?
+cat "$TMP/live-dwm.log" | grep -E 'framepixels|framepointer|presenter|PASS|FAIL'
+[ $rc = 0 ] && grep -q 'framepixels state=painted hwnd=7001 rail=7001 seq=4 .*painted_px=3072 exact_px=3072 .*reason=none established=false reload_checked=60 reload_changed=1 reload_refused=0' "$TMP/live-dwm.log" \
+  && grep -q 'framepointer state=recorded hwnd=7001 seq=9 kind=2 x=32 y=24 code=0 flags=1 reason=none scripted=1 established=false' "$TMP/live-dwm.log" \
+  && grep -q 'torn=0' "$TMP/live-dwm.log" \
+  && [ "$(cat "$TMP/pointer.txt")" = 'frame-pointer hwnd=7001 seq=9 kind=2 x=32 y=24 code=0 flags=1 established=false' ]
+ok $? "dwm_top live reload paints seq4 exact pointer recorded torn=0"
+python3 - "$TMP/live.ppm" <<'PYEOF'
+import sys
+raw=open(sys.argv[1],'rb').read()
+hdr=b'P6\n640 480\n255\n'
+assert raw.startswith(hdr), raw[:20]
+px=raw[len(hdr):]
+def at(x,y):
+    i=(y*640+x)*3; return tuple(px[i:i+3])
+assert at(10,20)==(64,128,32), at(10,20)
+assert at(11,25)==(255,255,255), at(11,25)    # seq4 bar y=20+5
+assert at(11,24)==(200,21,3), at(11,24)       # old seq3 bar gone
+print('live ppm pixel-read seq4 bar exact old bar gone')
+PYEOF
+ok $? "live PPM pixel-read seq4 repaint exact RGB"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --pointer-file "$TMP/pointer.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top pointer into svc87 queue bound"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-surfaces 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'frame-surfaces count=1 queued-input=1 binding=bound source=seat established=false'
+ok $? "svc87 queued-input=1 after pointer route"
+out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1002' \
+      RT_ARMED_SESSION=1 RT_ARMED_PROFILE='C:\Users\mikal' \
+      python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --pointer-file "$TMP/pointer.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && echo "$out" | grep -q 'refused=1|input-queued=0|input-refused=1|reason=refused armed-record-drift'
+ok $? "presenter env drift rc=2 pointer queues nothing"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-surfaces 2>&1); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -q 'queued-input=1'
+ok $? "svc87 queued-input still 1 after drift refusal"
+rm -f "$TMP/pointer-out.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+      RT_FRAME_POINTER=630,200 \
+      RT_FRAME_POINTER_FILE="$TMP/pointer-out.txt" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepointer|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'framepointer state=refused .*reason=outside-surface scripted=1 established=false' \
+  && [ ! -e "$TMP/pointer-out.txt" ] && echo "$out" | grep -q 'torn=0'
+ok $? "dwm_top outside pointer refused records nothing torn=0"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+      RT_FRAME_RELOAD_TICKS=0 \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_RELOAD_TICKS/INTERVAL_MS bad; refusing'
+ok $? "RT_FRAME_RELOAD_TICKS=0 refuses rc=1"
 stop_nkseat
 
 # 336 regression after shell legs: baseline intent-only

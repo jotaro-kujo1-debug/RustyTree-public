@@ -1310,6 +1310,123 @@ def route_frame_input_to_seat(sock, hwnd, seq, kind, x, y,
             'armed': armed, 'queued': result['count'],
             'established': False, 'lines': [line]}
 
+_POINTER_LINE = re.compile(
+    r'^frame-pointer hwnd=(\d+) seq=(\d+) kind=(\d+) '
+    r'x=(-?\d+) y=(-?\d+) code=(\d+) flags=(\d+) '
+    r'established=false$')
+
+def presenter_loop(sock, hwnd, out_path, ticks=1,
+                   interval=0.0, armed=None, sleep=time.sleep,
+                   on_tick=None, pointer_file=None):
+    """Bounded live presenter loop (2026-12-24): relevance
+    plain -- seat ring owns shared truth both sides paint
+    into, one root/session/shell/profile; guest native
+    frames must paint host-side live and host pointer input
+    must reach the guest window, only for the bound
+    one-user session, or it is two shells not one. Each
+    tick re-resolves the seat-fetched binding and svc87
+    snapshot (frame_surfaces_from_seat as-is); pixels are
+    pulled (frame_pixels_from_seat as-is) and the pixel
+    file repainted atomically only when the surface seq
+    changed (or first paint). Unchanged seq pulls no
+    pixels. Drift/unarmed/incomplete/torn/unknown/stale
+    refuse that tick whole: old pixel file kept exact,
+    never fake/zero pixels, never paint unbound, loop
+    stays bounded and counts the refusal exact. Pointer
+    records dwm_top appended to pointer_file (scripted
+    harness input, labelled exact, no real Wayland
+    pointer claim) route once each into the svc87 input
+    queue via route_frame_input_to_seat under the same
+    seat-fetched binding gate; bad record / hwnd mismatch
+    / binding drift queue nothing and count input-refused.
+    Membrane: stub seat is not a guest, pixel file is the
+    presenter handoff (dwm_top bounded reload paints it),
+    no Wayland/KWin/PC proof, established=false always."""
+    _validate_watch_bounds(ticks, interval)
+    if (not isinstance(hwnd, int) or isinstance(hwnd, bool)
+            or hwnd < 1):
+        raise ValueError('refused bad-hwnd')
+    last_seq = None
+    painted = unchanged = refused = 0
+    input_queued = input_refused = 0
+    seen_pointer, lines = set(), []
+    for n in range(1, ticks + 1):
+        reason = 'none'
+        try:
+            snap = frame_surfaces_from_seat(sock, armed=armed)
+            record = [s for s in snap['surfaces']
+                      if s['hwnd'] == hwnd]
+            if len(record) != 1:
+                raise ValueError('refused unknown-surface')
+            seq = record[0]['seq']
+            if last_seq is not None and seq < last_seq:
+                raise ValueError('refused stale-seq')
+            if seq == last_seq:
+                unchanged += 1
+            else:
+                pulled = frame_pixels_from_seat(
+                    sock, hwnd, armed=armed)
+                pseq = pulled['surface']['seq']
+                if last_seq is not None and pseq < last_seq:
+                    raise ValueError('refused stale-seq')
+                if pseq == last_seq:
+                    unchanged += 1
+                else:
+                    write_frame_pixel_file(out_path, pulled)
+                    painted += 1
+                    last_seq = pseq
+        except (ValueError, SeatRefused) as e:
+            refused += 1
+            reason = str(e)
+        if pointer_file is not None:
+            try:
+                with open(pointer_file) as fh:
+                    plines = [l.strip() for l in fh
+                              if l.strip()]
+            except OSError:
+                plines = None
+                input_refused += 1
+                if reason == 'none':
+                    reason = 'refused pointer-file-missing'
+            for pline in plines or []:
+                if pline in seen_pointer:
+                    continue
+                seen_pointer.add(pline)
+                m = _POINTER_LINE.match(pline)
+                if not m or int(m.group(1)) != hwnd:
+                    input_refused += 1
+                    if reason == 'none':
+                        reason = 'refused bad-pointer-record'
+                    continue
+                vals = [int(v) for v in m.groups()]
+                try:
+                    route_frame_input_to_seat(
+                        sock, vals[0], vals[1], vals[2],
+                        vals[3], vals[4], vals[5], vals[6],
+                        armed=armed)
+                    input_queued += 1
+                except (ValueError, SeatRefused) as e:
+                    input_refused += 1
+                    if reason == 'none':
+                        reason = str(e)
+        line = ('frame-presenter|tick=%d|hwnd:%d|seq=%d|'
+                'painted=%d|unchanged=%d|refused=%d|'
+                'input-queued=%d|input-refused=%d|reason=%s '
+                'binding=bound established=false'
+                % (n, hwnd, last_seq or 0, painted, unchanged,
+                   refused, input_queued, input_refused,
+                   reason))
+        lines.append(line)
+        if on_tick is not None:
+            on_tick(line)
+        if n < ticks and interval:
+            sleep(interval)
+    return {'hwnd': hwnd, 'seq': last_seq or 0,
+            'painted': painted, 'unchanged': unchanged,
+            'refused': refused, 'input_queued': input_queued,
+            'input_refused': input_refused, 'ticks': ticks,
+            'established': False, 'lines': lines}
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     def _arg(flag):
@@ -1447,6 +1564,40 @@ if __name__ == '__main__':
                     sock, *vals, armed=_armed())
             for line in out['lines']:
                 print(line)
+        elif '--frame-presenter' in args:
+            # bounded live loop: 'hwnd' + --seat + --out,
+            # --ticks/--interval bounds, optional
+            # --pointer-file dwm_top scripted pointer records
+            # routed under the same binding. Any refused
+            # tick/input exits 2 exact, old frame kept.
+            try:
+                hwnd = int(_arg('--frame-presenter'))
+                ticks = int(_arg('--ticks')) \
+                    if '--ticks' in args else 1
+                interval = float(_arg('--interval')) \
+                    if '--interval' in args else 0.0
+            except ValueError:
+                raise ValueError(
+                    'refused bad-hwnd-or-ticks-or-interval')
+            _validate_watch_bounds(ticks, interval)
+            with connect_seat(_arg('--seat')) as sock:
+                out = presenter_loop(
+                    sock, hwnd, _arg('--out'), ticks=ticks,
+                    interval=interval, armed=_armed(),
+                    pointer_file=(_arg('--pointer-file')
+                                  if '--pointer-file' in args
+                                  else None),
+                    on_tick=lambda l: print(l, flush=True))
+            print('frame-presenter done ticks=%d seq=%d '
+                  'painted=%d unchanged=%d refused=%d '
+                  'input-queued=%d input-refused=%d '
+                  'established=false'
+                  % (out['ticks'], out['seq'], out['painted'],
+                     out['unchanged'], out['refused'],
+                     out['input_queued'],
+                     out['input_refused']))
+            if out['refused'] or out['input_refused']:
+                sys.exit(2)
     except SeatRefused as e:
         print(str(e))
         sys.exit(6 if 'seat-unreachable' in str(e)
