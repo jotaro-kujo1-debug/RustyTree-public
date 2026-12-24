@@ -1,0 +1,52 @@
+name: stub-wsl-kernel (kernel shell build, dispatch only)
+
+# Mikal order 2026-12-24 ~02:44 PST "Do it, dude. Do it." plus
+# execution-risk blocker: building Microsoft WSL2 kernel source
+# needs his plain go-ahead, so this workflow is dispatch ONLY.
+# Push never triggers it. Runner clones kernel source, resolves
+# stub config (keep/cut report), builds bzImage, uploads artifact.
+# No Microsoft binaries committed. established=false until Mikal
+# boots it in guest WSL and pastes uname -r.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: stub-wsl-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison libssl-dev \
+            libelf-dev bc python3 pahole cpio dwarves
+          gcc --version | head -1; nproc; free -h | head -2
+      - name: Config resolve only (keep/cut report, fails on violation)
+        working-directory: lx-services/nested-wsl-bridge/cachyos/stub
+        env:
+          WSL_KERNEL_SRC: ${{ runner.temp }}/WSL2-Linux-Kernel
+          WSL_KERNEL_OUT: ${{ runner.temp }}/out
+        run: bash build-stub-kernel.sh --config-only 2>&1 | tee config-report.log
+      - name: Build bzImage-stub
+        working-directory: lx-services/nested-wsl-bridge/cachyos/stub
+        env:
+          WSL_KERNEL_SRC: ${{ runner.temp }}/WSL2-Linux-Kernel
+          WSL_KERNEL_OUT: ${{ runner.temp }}/out
+        run: |
+          bash build-stub-kernel.sh 2>&1 | tee build.log
+          ls -l "$WSL_KERNEL_OUT/bzImage-stub"
+          sha256sum "$WSL_KERNEL_OUT/bzImage-stub" \
+            "$WSL_KERNEL_SRC/.config"
+          cp "$WSL_KERNEL_SRC/.config" "$WSL_KERNEL_OUT/stub-resolved.config"
+          cp config-report.log build.log "$WSL_KERNEL_OUT/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bzImage-stub
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error

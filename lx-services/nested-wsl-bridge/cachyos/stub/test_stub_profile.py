@@ -115,5 +115,19 @@ check("reply drift refused", reply is None and bridge.refused == 1 and bridge.fo
 check("clean exit no server", sib.main(retries=1, delay=0) == 0)
 check("readme established=false", "established=false" in read("README.md"))
 
+
+# --- build lane: branch match, config-only, dispatch-only workflow ---
+check("dry-run branch 6.18 matches guest", "linux-msft-wsl-6.18.y" in out.stdout)
+check("script config-only mode", "--config-only" in read("build-stub-kernel.sh"))
+check("script cut-violation report", "CUT-VIOLATION" in read("build-stub-kernel.sh"))
+wf = open(os.path.join(HERE, "..", "..", "..", "..", ".github",
+                       "workflows", "stub-wsl-kernel.yml")).read()
+check("workflow dispatch only", "workflow_dispatch:" in wf
+      and "push:" not in wf)
+check("workflow artifact bzImage-stub", "bzImage-stub" in wf)
+check("readme guest steps + rollback", "wsl --shutdown" in read("README.md")
+      and "rollback" in read("README.md").lower())
+check("readme blocker exact", "execution-risk" in read("README.md"))
+
 print(f"stub-profile PASS={PASS} FAIL={FAIL}")
 sys.exit(1 if FAIL else 0)

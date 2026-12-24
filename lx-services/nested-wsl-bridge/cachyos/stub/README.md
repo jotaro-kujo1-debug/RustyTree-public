@@ -50,3 +50,48 @@ guest forwarder still the Python model in ../../. Next seam:
 build in container/Actions and read resulting .config for cut
 violations, then guest+WSL test only per 2026-12-24 rule with
 exact yes; Fedora host tests still no.
+
+## Build lane 2026-12-24 (Mikal: "Do it, dude. Do it.")
+
+Default branch now linux-msft-wsl-6.18.y, matching his guest
+stock kernel 6.18.58.1-microsoft-standard-WSL2 (CachyOS distro
+alive, WSLg up, paste 2026-12-24 ~02:43 PST). Script gained
+--config-only: merge + olddefconfig + full keep/cut violation
+report + .config sha256, no bzImage. Actions workflow
+.github/workflows/stub-wsl-kernel.yml is workflow_dispatch
+ONLY (push never triggers it): runner clones Microsoft kernel
+source, config-only report first, then bzImage build, artifact
+bzImage-stub + resolved .config. No Microsoft binaries are
+committed to either repo; image exists only as Actions artifact.
+
+BLOCKER exact: local container clone of the Microsoft kernel
+tree failed an execution-risk check, so no local olddefconfig
+or build was run from it, and the Actions build was not
+dispatched either. Building that source anywhere needs Mikal's
+plain go-ahead first. Config-resolve proof, cut violations,
+image size, and config hash are therefore NOT yet measured.
+established=false.
+
+## Guest test steps for Mikal (staged, NOT applied)
+
+Only on his exact yes. Guest PowerShell unless noted.
+
+1. Download artifact bzImage-stub from the Actions run, put it at
+   C:\Users\<user>\rustytree\bzImage-stub in the guest.
+2. Back up then edit %USERPROFILE%\.wslconfig, [wsl2] section:
+
+       kernel=C:\\Users\\<user>\\rustytree\\bzImage-stub
+
+   Doubled backslashes required. No kernelModules line: stub is
+   built-in only. This kernel applies to ALL WSL2 distros.
+3. Restart WSL:
+
+       wsl --shutdown
+       wsl -d cachyos -- uname -r
+
+   Expected: 6.18.x-microsoft-standard-WSL2+ (the + marks a
+   locally built kernel; exact string recorded from his paste).
+   If WSL hangs or errors, rollback immediately, do not retry.
+4. Rollback: remove the kernel= line from .wslconfig (or run
+   ../rollback-wslconfig.ps1), then wsl --shutdown, start WSL,
+   uname -r must show stock 6.18.58.1-microsoft-standard-WSL2.

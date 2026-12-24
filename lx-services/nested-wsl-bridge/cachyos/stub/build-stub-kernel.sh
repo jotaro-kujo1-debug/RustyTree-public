@@ -4,7 +4,7 @@
 # touches guest/PC. established=false.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BRANCH="${WSL_KERNEL_BRANCH:-linux-msft-wsl-6.6.y}"
+BRANCH="${WSL_KERNEL_BRANCH:-linux-msft-wsl-6.18.y}" # matches guest stock 6.18.58.1
 SRC="${WSL_KERNEL_SRC:-$PWD/WSL2-Linux-Kernel}"
 OUT="${WSL_KERNEL_OUT:-$PWD/out}"
 FRAG1="$HERE/../rustytree-wsl.config"
@@ -34,15 +34,21 @@ for frag in "$FRAG1" "$FRAG2"; do
   fi
 done
 make olddefconfig
+viol=0
 for s in $REQUIRED; do
-  grep -Eq "^CONFIG_${s}=y$" .config || { echo "MISSING required-y CONFIG_$s" >&2; exit 1; }
+  grep -Eq "^CONFIG_${s}=y$" .config || { echo "MISSING required-y CONFIG_$s"; viol=1; }
 done
 for s in $CUT; do
-  grep -Eq "^CONFIG_${s}=(y|m)$" .config && { echo "CUT symbol present CONFIG_$s" >&2; exit 1; }
+  grep -Eq "^CONFIG_${s}=(y|m)$" .config && { echo "CUT-VIOLATION force-selected CONFIG_$s=$(grep -E "^CONFIG_${s}=" .config | cut -d= -f2)"; viol=1; }
 done
+[ "$viol" = 0 ] || { echo "config-resolve FAILED established=false"; exit 1; }
+echo "config-resolve OK keep-present cut-absent"
 for s in $OPTIONAL; do
   grep -Eq "^CONFIG_${s}=(y|m)$" .config || echo "warn: CONFIG_$s absent on this branch (ok)"
 done
+echo "config-report branch=$BRANCH sha256=$(sha256sum .config | cut -d' ' -f1)"
+grep -cE '^CONFIG_[A-Z0-9_]+=y$' .config | xargs echo "built-in-y count:"
+if [ "${1:-}" = "--config-only" ]; then echo "config-only done established=false no bzImage"; exit 0; fi
 make -j"$(nproc)" bzImage
 mkdir -p "$OUT"
 cp arch/x86/boot/bzImage "$OUT/bzImage-stub"
