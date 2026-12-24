@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, tray_context, tray_overflow_context, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -513,5 +513,28 @@ check('tasks-qml-right-click-menu',
       and 'modelData.enabled' in tasks_qml
       and 'root.menuFor' in tasks_qml)
 
+# Tray right-click context (2026-12-24): main + overflow
+# route tray-context, markers incl. start/stale/visible
+# refuse; JS+QML mirror exact.
+check('tray-context-routes',
+      tray_context(s7f, 'tray:net')
+      == 'tray-context|tray:net route=guest-tray'
+      and tray_overflow_context(s7f, 'tray:hid')
+      == 'tray-context|tray:hid route=guest-tray')
+check('tray-context-refusals',
+      tray_context(s7f, 'tray:start')
+      == 'refused marker-tray tray:start'
+      and tray_context(s7f, 'tray:identity')
+      == 'refused marker-tray tray:identity'
+      and tray_context(s7f, 'tray:gone')
+      == 'refused stale-tray tray:gone'
+      and tray_overflow_context(s7f, 'tray:net')
+      == 'refused not-hidden-tray tray:net')
+check('tray-js-qml-context-mirror',
+      'function trayContext(state, trayId)' in tray_js
+      and 'function trayOverflowContext(state, trayId)' in tray_js
+      and 'Seat.trayContext(' in tray_qml
+      and 'Seat.trayOverflowContext(' in tray_qml
+      and 'Qt.RightButton' in tray_qml)
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

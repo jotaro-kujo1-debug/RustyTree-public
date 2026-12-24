@@ -2528,3 +2528,54 @@ fn svc86_task_menu_minimize_close_intents() {
     assert!(r.text.contains(
         "focus-pending count=0 ids=[]"), "{}", r.text);
 }
+
+#[test]
+fn svc86_shell_tray_context_right_click() {
+    // Tray right-click (2026-12-24): tray-context queues
+    // a distinct pending kind from tray-click (left+right
+    // both queue, dedup per kind), owner suffix exact,
+    // markers incl. tray:start + stale refuse whole,
+    // tray-remove purges both kinds. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:4",
+        "tray-add|tray:start|Start",
+        "tray-add|tray:identity|sid=S-1-5-21-1 session=1",
+    ] { assert!(call(&mut st, rec).accepted, "{rec}"); }
+    let r = call(&mut st, "tray-click|tray:vol");
+    assert!(r.accepted && r.text.contains(
+        "tray-click tray:vol route=guest-tray pending=1 owner=hwnd:9301"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-context|tray:vol");
+    assert!(r.accepted && r.text.contains("shell verb=tray-context")
+        && r.text.contains(
+        "tray-context tray:vol route=guest-tray pending=2 owner=hwnd:9301"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-context|tray:vol");
+    assert!(r.accepted && r.text.contains("pending=2"),
+        "context dedup exact: {}", r.text);
+    for rec in ["tray-context|tray:start",
+                "tray-context|tray:identity"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains("marker-tray"),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "tray-context|tray:ghost");
+    assert!(!r.accepted && r.text.contains(
+        "shell refusal: stale-tray tray:ghost"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "focus-pending count=2 ids=[tray:tray:vol,tray-context:tray:vol]"),
+        "{}", r.text);
+    assert!(call(&mut st, "tray-remove|tray:vol").accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("focus-pending count=0 ids=[]"),
+        "remove purges both: {}", r.text);
+    assert!(!r.established);
+}

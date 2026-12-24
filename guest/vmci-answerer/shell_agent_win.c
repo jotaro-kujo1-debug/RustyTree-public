@@ -380,28 +380,37 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
                           uint32_t version)
 {
     (void)ctx;
-    if (kind == SHELL_AGENT_INTENT_TRAY) {
+    if (kind == SHELL_AGENT_INTENT_TRAY ||
+        kind == SHELL_AGENT_INTENT_TRAY_CONTEXT) {
         /* Post the real Shell_NotifyIcon callback to the
          * originated owner (Microsoft NOTIFYICONDATA):
          * classic ver 0/3 wParam=uID lParam=mouse msg;
          * VERSION_4 lParam low=event high=uID, wParam
          * anchor coords (0,0: no icon rect originated,
-         * labelled exact). Left click = WM_LBUTTONUP;
-         * right-click verb is a later seam. Posted only:
-         * 0 never means the app acted. */
+         * labelled exact). Left = WM_LBUTTONUP; right
+         * (kind 8) = WM_RBUTTONUP classic, VERSION_4
+         * WM_CONTEXTMENU per Microsoft NOTIFYICONDATA
+         * (shell sends WM_CONTEXTMENU, not RBUTTONUP,
+         * under VERSION_4). Posted only: 0 never means
+         * the app acted / menu opened. */
         HWND owner = (HWND)(uintptr_t)hwnd;
         if (hwnd == 0 || callback == 0 || !IsWindow(owner))
             return -1;
         if (version == 4)
             return PostMessageA(owner, callback, 0,
-                (LPARAM)MAKELONG(WM_LBUTTONUP,
-                                 (WORD)uid))
+                (LPARAM)MAKELONG(
+                    kind == SHELL_AGENT_INTENT_TRAY_CONTEXT
+                        ? WM_CONTEXTMENU : WM_LBUTTONUP,
+                    (WORD)uid))
                 ? 0 : -1;
         if (version != 0 && version != 3)
             return -1;
         return PostMessageA(owner, callback,
                             (WPARAM)uid,
-                            (LPARAM)WM_LBUTTONUP)
+                            (LPARAM)(kind ==
+                                SHELL_AGENT_INTENT_TRAY_CONTEXT
+                                ? WM_RBUTTONUP
+                                : WM_LBUTTONUP))
             ? 0 : -1;
     }
     if (kind == SHELL_AGENT_INTENT_START) {

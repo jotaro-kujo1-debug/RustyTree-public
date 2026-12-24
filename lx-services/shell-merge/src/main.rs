@@ -395,7 +395,8 @@ impl Host {
             ["tray-remove", id] => {
                 if self.tray.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
-                        !((*k == "start" || *k == "tray")
+                        !((*k == "start" || *k == "tray"
+                            || *k == "tray-context")
                           && i == id));
                     Ok(format!("tray-removed {id}"))
                 }
@@ -630,6 +631,24 @@ impl Host {
         }
         else { self.refused += 1; Err(format!("stale-tray {id}")) }
     }
+    fn tray_context(&mut self, id: &str) -> Result<String, String> {
+        // Right-click mirror of vmci-seat tray-context:
+        // markers incl. tray:start refuse, distinct
+        // pending kind from left tray-click.
+        if id == "tray:identity" || id == "tray:profile"
+            || id == "tray:start" {
+            self.refused += 1;
+            Err(format!("marker-tray {id}"))
+        } else if self.tray.contains_key(id) {
+            let pending = self.queue_intent("tray-context", id)?;
+            let mut d = format!("tray-context {id} route=guest-tray pending={pending}");
+            if let Some((h, _, _, _)) = self.tray[id].owner {
+                d.push_str(&format!(" owner=hwnd:{h}"));
+            }
+            Ok(d)
+        }
+        else { self.refused += 1; Err(format!("stale-tray {id}")) }
+    }
     // Bound render: the only taskbar text a presenter/bar
     // may paint guest truth from. armed = svc82-armed
     // record (sid, session, profile); None = unarmed.
@@ -784,6 +803,31 @@ fn main() {
             && kept && !hh.tray["tray:hid"].hidden
             && hh.taskbar().contains("tray=[tray:hid,tray:vol]"),
             format!("bar={bar1} click={click}"));
+    }
+    // Tray right-click (2026-12-24): distinct pending
+    // kind, markers incl. start/stale refuse, owner exact.
+    {
+        let mut hc = Host::new();
+        hc.apply_guest("tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:4").unwrap();
+        hc.apply_guest("tray-add|tray:start|Start").unwrap();
+        let left = hc.tray_click("tray:vol").unwrap();
+        let right = hc.tray_context("tray:vol").unwrap();
+        let right2 = hc.tray_context("tray:vol").unwrap();
+        let m1 = hc.tray_context("tray:start").unwrap_err();
+        let m2 = hc.tray_context("tray:ghost").unwrap_err();
+        check("tray_context_right_click",
+            left.contains("pending=1")
+            && right == "tray-context tray:vol route=guest-tray pending=2 owner=hwnd:9301"
+            && right2.contains("pending=2")
+            && m1 == "marker-tray tray:start"
+            && m2 == "stale-tray tray:ghost"
+            && hc.taskbar().contains(
+                "ids=[tray:tray:vol,tray-context:tray:vol]"),
+            format!("{left} | {right} | {}", hc.taskbar()));
+        hc.apply_guest("tray-remove|tray:vol").unwrap();
+        check("tray_context_purge",
+            hc.taskbar().contains("focus-pending count=0 ids=[]"),
+            hc.taskbar());
     }
     // host merge: Linux windows same taskbar
     let l1 = host.add_linux("wayland:dolphin", "dolphin", "Home - Dolphin").unwrap();

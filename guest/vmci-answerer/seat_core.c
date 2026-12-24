@@ -2661,9 +2661,10 @@ static uint32_t shell_ntray;
 struct shell_pending_rec {
     uint32_t kind; /* 1 focus, 2 start, 3 dismiss,
                      * 4 restore, 5 minimize, 6 close,
-                     * 7 tray icon click */
+                     * 7 tray icon click, 8 tray
+                     * context (right-click) */
     char id[SEAT_SHELL_MAX_ID + 1];
-    /* Kind 7 owner snapshot at click time. */
+    /* Kind 7/8 owner snapshot at click time. */
     uint64_t owner_hwnd;
     uint32_t uid, callback, version;
 };
@@ -3246,7 +3247,9 @@ static int32_t handle_shell(const uint8_t *payload,
                      : shell_pending[i].kind == 5
                          ? "minimize:"
                      : shell_pending[i].kind == 6
-                         ? "close:" : "tray:") &&
+                         ? "close:"
+                     : shell_pending[i].kind == 8
+                         ? "tray-context:" : "tray:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3612,6 +3615,7 @@ static int32_t handle_shell(const uint8_t *payload,
             shell_ntray--;
             shell_purge_pending(2, f[1], fl[1]);
             shell_purge_pending(7, f[1], fl[1]);
+            shell_purge_pending(8, f[1], fl[1]);
             SHELL_ACCEPT("tray-remove");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -3912,7 +3916,12 @@ static int32_t handle_shell(const uint8_t *payload,
                      &dlen, shell_coupled_count(pos));
         }
     } else if (nf == 2 &&
-               shell_field_eq(f[0], fl[0], "tray-click")) {
+               (shell_field_eq(f[0], fl[0], "tray-click") ||
+                shell_field_eq(f[0], fl[0],
+                               "tray-context"))) {
+        /* tray-context = right-click (2026-12-24):
+         * distinct kind 8 so left+right both queue;
+         * tray:start context refuses marker below. */
         const char *bad;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
@@ -3921,23 +3930,29 @@ static int32_t handle_shell(const uint8_t *payload,
         } else if (shell_field_eq(f[1], fl[1],
                        "tray:identity") ||
                    shell_field_eq(f[1], fl[1],
-                       "tray:profile")) {
+                       "tray:profile") ||
+                   (shell_field_eq(f[0], fl[0],
+                        "tray-context") &&
+                    shell_field_eq(f[1], fl[1],
+                        "tray:start"))) {
             /* Session markers are truth, not icons. */
             SHELL_REFUSE_ID("marker-tray ", f[1], fl[1]);
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
             /* Non-start icon queues kind 7 tray intent
              * for the guest agent to drain; before this
              * the click was accepted and dropped. */
+            uint32_t ikind = shell_field_eq(f[0], fl[0],
+                                 "tray-context") ? 8 : 7;
             int npend = shell_field_eq(f[1], fl[1],
                             "tray:start")
                 ? shell_queue_intent(2, f[1], fl[1])
-                : shell_queue_intent(7, f[1], fl[1]);
+                : shell_queue_intent(ikind, f[1], fl[1]);
             if (npend >= 0 &&
                 !shell_field_eq(f[1], fl[1], "tray:start") &&
                 shell_tray[pos].has_owner) {
                 uint32_t qi;
                 for (qi = 0; qi < shell_npending; qi++)
-                    if (shell_pending[qi].kind == 7 &&
+                    if (shell_pending[qi].kind == ikind &&
                         strlen(shell_pending[qi].id) ==
                             fl[1] &&
                         memcmp(shell_pending[qi].id, f[1],
@@ -3955,10 +3970,18 @@ static int32_t handle_shell(const uint8_t *payload,
             if (npend < 0) {
                 SHELL_REFUSE("intent-queue-full");
             } else {
-            SHELL_ACCEPT("tray-click");
+            /* Verb echoed exact: tray-click/tray-context. */
+            hlen = 0;
+            ok = ok && text_append_str(head, sizeof(head),
+                     &hlen, "shell verb=") &&
+                 text_append(head, sizeof(head), &hlen,
+                     f[0], fl[0]);
+            accepted = 1;
             dlen = 0;
-            ok = ok && text_append_str(detail, sizeof(detail),
-                     &dlen, "tray-click ") &&
+            ok = ok && text_append(detail, sizeof(detail),
+                     &dlen, f[0], fl[0]) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " ") &&
                  text_append(detail, sizeof(detail), &dlen,
                      f[1], fl[1]) &&
                  text_append_str(detail, sizeof(detail), &dlen,

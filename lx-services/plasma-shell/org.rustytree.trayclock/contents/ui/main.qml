@@ -75,6 +75,18 @@ PlasmoidItem {
                     root.emitClick(Seat.trayClick(
                         root.seatState, modelData.id));
                 }
+                // Right-click: guest app owns its tray
+                // menu; forward tray-context (kind 8),
+                // left click stays ToolButton's.
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.RightButton
+                    onClicked: {
+                        root.overflowOpen = false;
+                        root.emitClick(Seat.trayContext(
+                            root.seatState, modelData.id));
+                    }
+                }
             }
         }
         PlasmaComponents.Label {
@@ -119,9 +131,15 @@ PlasmoidItem {
                     }
                     MouseArea {
                         anchors.fill: parent
-                        onClicked: {
-                            root.emitClick(Seat.trayOverflowClick(
-                                root.seatState, modelData.id));
+                        acceptedButtons: Qt.LeftButton
+                            | Qt.RightButton
+                        onClicked: function(mouse) {
+                            root.emitClick(
+                                mouse.button === Qt.RightButton
+                                ? Seat.trayOverflowContext(
+                                    root.seatState, modelData.id)
+                                : Seat.trayOverflowClick(
+                                    root.seatState, modelData.id));
                             root.overflowOpen = false;
                         }
                     }

@@ -1201,5 +1201,20 @@ ck('task seat linux close seat none',
    and 'seat|none established=false' in out
    and 'kwin-close-script' in out)
 
+# Tray right-click context (2026-12-24): sink routes +
+# forwards svc86 tray-context under bound gate; marker/
+# start/stale refuse whole, nothing sent.
+ck('tray context sink', b.sink(tm,'tray-context|tray:net')[-1]=='svc86 tray-context|tray:net')
+ck('tray context marker refused', b.sink(tm,'tray-context|tray:identity')==['refused marker-tray tray:identity'])
+ck('tray context start refused', b.sink(tm,'tray-context|tray:start')==['refused marker-tray tray:start'])
+ck('tray context stale refused', b.sink(tm,'tray-context|tray:nope')[0].startswith('refused stale-tray'))
+CTX_OK=render('shell verb=tray-context',
+  'tray-context tray:net route=guest-tray pending=1',5,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,5,4,CTX_OK)])
+out=b.sink_to_seat(tm,'tray-context|tray:net',fs,armed=ARMED)
+ck('tray context seat sent bound',
+   fs.sent_records()==['snapshot','tray-context|tray:net']
+   and out[-1].startswith('seat|svc86|accepted=1'))
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

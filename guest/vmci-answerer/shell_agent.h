@@ -284,6 +284,10 @@ void shell_agent_init(struct shell_agent *a);
  * lParam=WM_LBUTTONUP; VERSION_4: lParam low=event,
  * high=uID). Missing/invalid owner fields refuse
  * whole, apply fn never called, never faked.
+ * Kind 8 tray-context (right-click): same id/owner
+ * rules; apply posts WM_RBUTTONUP classic,
+ * VERSION_4 WM_CONTEXTMENU (Microsoft
+ * NOTIFYICONDATA). tray:start never kind 8.
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
@@ -294,6 +298,7 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_MINIMIZE 5
 #define SHELL_AGENT_INTENT_CLOSE 6
 #define SHELL_AGENT_INTENT_TRAY 7
+#define SHELL_AGENT_INTENT_TRAY_CONTEXT 8
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd,
                                     uint32_t uid,

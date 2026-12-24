@@ -576,3 +576,33 @@ plasma PASS=113 (was 108), shell_bridge PASS=248 (was
 247), seat.js (trayclock/tasks/start) under bun exact.
 Membrane, established=false, QML unrendered, no PC/VM/
 guest run, not driver-ready, not fully built.
+
+Tray right-click context (2026-12-24 weave): relevance
+plain -- one Olive tray both sides paint; left click
+reached the guest (kind 7) but right-click had no verb
+at all, so a guest app's tray menu (the classic way to
+quit/settings) was unreachable from the host bar. Now
+tray-context|id end to end: plasma_shell.tray_context /
+tray_overflow_context + trayclock seat.js/QML right
+button (main row + overflow popup), shell_bridge sink +
+sink_to_seat forwards under the same bound-session gate,
+vmci-seat + shell-merge + guest C seat_core queue a
+distinct pending kind (guest kind 8, left+right both
+queue, dedup per kind, tray-remove purges both,
+snapshot ids=[tray:...,tray-context:...]), guest agent
+drains/applies kind 8 posting the real originated-owner
+callback: WM_RBUTTONUP classic, VERSION_4
+WM_CONTEXTMENU (Microsoft NOTIFYICONDATA: shell sends
+WM_CONTEXTMENU not RBUTTONUP under VERSION_4; source
+learn.microsoft.com NOTIFYICONDATAA). Markers incl.
+tray:start refuse marker-tray whole everywhere (Start
+right-click is host taskbar menu, not a guest callback);
+stale/visible-overflow refuse exact; no owner originated
+= apply fails closed -1, menu-open never faked (posted
+only). Proof container: plasma PASS=121 FAIL=0,
+shell_bridge PASS=215 FAIL=0 (public subset; private 253), vmci-seat cargo 41+12 PASS,
+shell-merge PASS=28 FAIL=0, guest C harness 471 PASS (public; private 435)
+RESULT PASS all, mingw guest exe compiles, seat.js
+trayContext under bun matches Python exact. Membrane,
+established=false, QML unrendered, no PC/VM/guest run,
+not driver-ready, not fully built.

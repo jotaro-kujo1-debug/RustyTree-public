@@ -670,7 +670,8 @@ int shell_agent_apply_intent_ex(int kind, const char *id,
             return -1;
         return apply_fn(apply_ctx, kind, 0, 0, 0, 0);
     }
-    if (kind == SHELL_AGENT_INTENT_TRAY) {
+    if (kind == SHELL_AGENT_INTENT_TRAY ||
+        kind == SHELL_AGENT_INTENT_TRAY_CONTEXT) {
         if (strncmp(id, "tray:", 5) != 0 || !id[5] ||
             strcmp(id, "tray:start") == 0 ||
             strcmp(id, "tray:identity") == 0 ||

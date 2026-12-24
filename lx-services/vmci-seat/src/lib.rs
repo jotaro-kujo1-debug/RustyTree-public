@@ -1745,7 +1745,8 @@ impl ShellState {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if self.tray.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
-                        !((*k == "start" || *k == "tray")
+                        !((*k == "start" || *k == "tray"
+                            || *k == "tray-context")
                           && i == id));
                     let detail = format!("tray-removed {id}");
                     (true, self.render("shell verb=tray-remove", &detail))
@@ -1959,10 +1960,19 @@ impl ShellState {
                 (true, self.render(
                     &format!("shell verb={verb}"), &detail))
             }
-            ["tray-click", id] => {
+            ["tray-click", id] | ["tray-context", id] => {
+                // tray-context = right-click (2026-12-24):
+                // distinct pending kind so left+right on
+                // one icon both queue; guest kind 8.
+                // tray:start context refuses marker: Start
+                // right-click is host taskbar menu truth,
+                // not a guest tray callback.
+                let verb = f[0];
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if *id == "tray:identity"
-                    || *id == "tray:profile" {
+                    || *id == "tray:profile"
+                    || (verb == "tray-context"
+                        && *id == "tray:start") {
                     // Session markers are truth, not icons.
                     self.refuse(format!("marker-tray {id}"))
                 } else if self.tray.contains_key(*id) {
@@ -1972,13 +1982,15 @@ impl ShellState {
                     // and silently dropped.
                     let queued = if *id == "tray:start" {
                         self.queue_intent("start", id)
+                    } else if verb == "tray-context" {
+                        self.queue_intent("tray-context", id)
                     } else {
                         self.queue_intent("tray", id)
                     };
                     match queued {
                         Ok(n) => {
                             let mut detail = format!(
-                                "tray-click {id} route=guest-tray \
+                                "{verb} {id} route=guest-tray \
                                  pending={n}");
                             if *id != "tray:start" {
                                 if let Some((h, _, _, _)) =
@@ -1988,7 +2000,8 @@ impl ShellState {
                                 }
                             }
                             (true, self.render(
-                                "shell verb=tray-click", &detail))
+                                &format!("shell verb={verb}"),
+                                &detail))
                         }
                         Err(()) => self.refuse(
                             "intent-queue-full".into()),

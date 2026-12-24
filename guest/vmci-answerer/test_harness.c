@@ -4941,6 +4941,69 @@ int main(void)
         SHELL_CHECK("tray-remove|tray:hid", 1, 25, 4,
                     "tray-removed tray:hid",
                     "shell 86 tray hidden icon removed");
+        /* Tray right-click (2026-12-24): tray-context
+         * queues kind 8 distinct from kind 7 (both
+         * queue, dedup per kind), owner snapshot exact,
+         * start/identity markers + stale refuse,
+         * snapshot ids tray-context:, remove purges. */
+        SHELL_CHECK("tray-add|tray:ctx|Ctx|hwnd:9301"
+                    "|uid:7|cb:32769|ver:4",
+                    1, 25, 5,
+                    "tray-added tray:ctx owner=hwnd:9301 "
+                    "uid=7 cb=32769 ver=4\n",
+                    "shell 86 tray ctx originated");
+        SHELL_CHECK("tray-click|tray:ctx", 1, 25, 5,
+                    "tray-click tray:ctx route=guest-tray "
+                    "pending=1 owner=hwnd:9301\n",
+                    "shell 86 tray ctx left queues");
+        SHELL_CHECK("tray-context|tray:ctx", 1, 25, 5,
+                    "tray-context tray:ctx route=guest-tray "
+                    "pending=2 owner=hwnd:9301\n",
+                    "shell 86 tray context queues kind 8");
+        SHELL_CHECK("tray-context|tray:ctx", 1, 25, 5,
+                    "pending=2",
+                    "shell 86 tray context dedup exact");
+        SHELL_CHECK("snapshot", 1, 25, 5,
+                    "focus-pending count=2 "
+                    "ids=[tray:tray:ctx,"
+                    "tray-context:tray:ctx]\n",
+                    "shell 86 snapshot context ids exact");
+        {
+            static struct fake_shell_source fs9;
+            struct fake_shell_apply fa9;
+            char iid[65];
+            uint64_t oh = 0;
+            uint32_t ou = 0, oc = 0, ov = 0;
+            int k7, k8;
+            memset(&fs9, 0, sizeof(fs9));
+            memset(&fa9, 0, sizeof(fa9));
+            fa9.fs = &fs9;
+            k7 = seat_shell_drain_intent_ex(iid, sizeof(iid),
+                     &oh, &ou, &oc, &ov);
+            k8 = seat_shell_drain_intent_ex(iid, sizeof(iid),
+                     &oh, &ou, &oc, &ov);
+            CHECK(k7 == 7 && k8 == 8 && oh == 9301 &&
+                  ou == 7 && oc == 32769 && ov == 4 &&
+                  shell_agent_apply_intent_ex(k8, iid, oh,
+                      ou, oc, ov, fake_shell_apply_fn,
+                      &fa9) == 0 && fa9.last_kind == 8 &&
+                  fa9.last_hwnd == 9301,
+                  "shell tray context drain+apply exact");
+            CHECK(shell_agent_apply_intent_ex(8,
+                      "tray:start", 9301, 7, 32769, 4,
+                      fake_shell_apply_fn, &fa9) == -1 &&
+                  fa9.calls == 1,
+                  "shell tray context start never calls");
+        }
+        SHELL_CHECK("tray-context|tray:start", 0, 25, 5,
+                    "marker-tray tray:start",
+                    "shell 86 tray context start refused");
+        SHELL_CHECK("tray-context|tray:ghost", 0, 25, 5,
+                    "stale-tray tray:ghost",
+                    "shell 86 tray context stale refused");
+        SHELL_CHECK("tray-remove|tray:ctx", 1, 25, 4,
+                    "tray-removed tray:ctx",
+                    "shell 86 tray ctx icon removed");
         /* Agent tray origination diff: fake source icon
          * with owner originates tray-add suffix exact,
          * tip change tray-update, gone tray-remove;

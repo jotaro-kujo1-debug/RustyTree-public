@@ -325,6 +325,34 @@ def start_button(state,expanded=False):
             'guest_awake':bool(state['guest_awake']),
             'route':start_route(state)}
 
+def tray_context(state,tray_id):
+    # Right-click (2026-12-24): classic tray context --
+    # guest app owns its menu, host only forwards the
+    # intent (svc86 tray-context, guest kind 8 posts
+    # WM_RBUTTONUP / VERSION_4 WM_CONTEXTMENU to the
+    # originated owner). Markers incl. tray:start are
+    # not guest icons: Start right-click is the host
+    # taskbar menu, never a guest tray callback.
+    if tray_id in ('tray:identity','tray:profile',
+                   'tray:start'):
+        return f"refused marker-tray {tray_id}"
+    if tray_id not in {t['id'] for t in state['tray']}:
+        return f"refused stale-tray {tray_id}"
+    return f"tray-context|{tray_id} route=guest-tray"
+
+def tray_overflow_context(state,tray_id):
+    """Right-click from overflow popup: same
+    tray-context record, visible/stale/marker refuse
+    exact as tray_overflow_click."""
+    if tray_id in ('tray:identity','tray:profile'):
+        return f"refused marker-tray {tray_id}"
+    t={x['id']:x for x in state['tray']}.get(tray_id)
+    if t is None or tray_id in TRAY_MARKERS:
+        return f"refused stale-tray {tray_id}"
+    if not t.get('hidden'):
+        return f"refused not-hidden-tray {tray_id}"
+    return f"tray-context|{tray_id} route=guest-tray"
+
 def tray_click(state,tray_id):
     # Identity/profile markers are session truth, not
     # icons: click refuses whole, never forwards (seat
@@ -408,6 +436,12 @@ if __name__=='__main__':
     elif '--tray-overflow' in args:
         for t in tray_overflow(state):
             print(f"tray-overflow|{t['id']}|{t['title']}")
+    elif '--tray-context' in args:
+        print(tray_context(
+            state,args[args.index('--tray-context')+1]))
+    elif '--tray-overflow-context' in args:
+        print(tray_overflow_context(
+            state,args[args.index('--tray-overflow-context')+1]))
     elif '--tray-overflow-click' in args:
         print(tray_overflow_click(
             state,args[args.index('--tray-overflow-click')+1]))

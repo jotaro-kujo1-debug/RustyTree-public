@@ -106,6 +106,35 @@ function trayOverflowClick(state, trayId) {
         }
     return "refused stale-tray " + trayId;
 }
+function trayContext(state, trayId) {
+    // plasma_shell.tray_context mirror: right-click,
+    // markers incl. tray:start/stale refuse whole.
+    if (trayId === "tray:identity"
+            || trayId === "tray:profile"
+            || trayId === "tray:start")
+        return "refused marker-tray " + trayId;
+    for (var i = 0; i < state.tray.length; i++)
+        if (state.tray[i].id === trayId)
+            return "tray-context|" + trayId
+                + " route=guest-tray";
+    return "refused stale-tray " + trayId;
+}
+function trayOverflowContext(state, trayId) {
+    // plasma_shell.tray_overflow_context mirror.
+    if (trayId === "tray:identity"
+            || trayId === "tray:profile")
+        return "refused marker-tray " + trayId;
+    for (var i = 0; i < state.tray.length; i++)
+        if (state.tray[i].id === trayId) {
+            if (trayId === "tray:start")
+                return "refused stale-tray " + trayId;
+            if (!state.tray[i].hidden)
+                return "refused not-hidden-tray " + trayId;
+            return "tray-context|" + trayId
+                + " route=guest-tray";
+        }
+    return "refused stale-tray " + trayId;
+}
 function trayClick(state, trayId) {
     // plasma_shell.tray_click mirror: markers/stale refuse.
     if (trayId === "tray:identity"
