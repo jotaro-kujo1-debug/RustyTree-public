@@ -15,9 +15,54 @@ enumerate/delete, query/flush, value set/query (all classes),
 registry callbacks (CmRegisterCallbackEx arm), rename, notify
 (CmNotifyChangeKey), key security, load/unload key, save/
 restore key (CmSaveKey/CmRestoreKey/CmDumpKey),
-save-merged-keys, and now query-multiple-value.
+save-merged-keys, query-multiple-value, and now
+set-information-key (last-write-time + user flags).
 
-## Query-multiple-value closure (this lane)
+## Set-information-key closure (this lane)
+
+Relevance, plain words: registry truth is core to one
+root/session/shell/profile — UE-V profile hive
+semantics need exact NtSetInformationKey-class
+behavior (last-write-time + user flags) answered by
+the NK/WRK arm, not faked, so Windows apps see one
+coherent registry on Linux.
+
+Real `CmSetLastWriteTimeKey` + `CmSetKeyUserFlags`
+(cmapi.o, linked by the value/query lanes but never
+exercised), own NtSetInformationKey-shaped wrapper in
+`cm-setinfo-shims.c`, proof in `cm-setinfo-test.c`,
+build/run `build-cm-setinfo.sh`.
+
+Proven (container Wine, SYSTEM hive copy only):
+last-write-time sentinel/zero/max read back exact via
+KeyBasicInformation; user flags 0/0x5/0xF/0 read back
+exact via KeyFlagsInformation, node/KCB flag bits
+12-15 packed with low bits preserved;
+`CmSetKeyUserFlags` bumps LastWriteTime to system
+time (window-checked, sentinel gone); invalid flag
+bits `STATUS_INVALID_PARAMETER` with flags/time
+unchanged; class/length contract
+(`STATUS_INVALID_INFO_CLASS` /
+`STATUS_INFO_LENGTH_MISMATCH`, validated before body
+and mode, donor Nt order); UserMode
+`STATUS_ACCESS_DENIED`, NULL/wrong-type body, NULL
+info, read-only KCB `STATUS_ACCESS_DENIED`; deleted
+key `STATUS_KEY_DELETED` both classes, deleted wins
+over invalid flags (real body order). Flush +
+fresh-process reopen: write-time sentinel and flags
+0x5 persist exact on one key; flags 0xF and the
+bumped system time persist on the other. Create 101
+checks, verify 20 checks, both PASS. Regression:
+multi 145+119, merged 189+131, save/restore 157+58,
+load/unload 65+26 PASS.
+
+Not proven: registry callbacks
+(RegNtPre/PostSetInformationKey not fired by the
+wrapper, same as the value lane), real token/access
+checks (KernelMode membrane stand-in), PC/NK guest
+behaviour, UE-V itself.
+
+## Query-multiple-value closure (previous lane)
 
 Relevance, plain words: registry truth is core to one
 root/session/shell/profile — UE-V profile hive reads
@@ -58,7 +103,7 @@ wrapper, same as the value lane), real token/access
 checks (KernelMode membrane stand-in), PC/NK guest
 behaviour, UE-V itself.
 
-## Save-merged-keys closure (previous lane)
+## Save-merged-keys closure (earlier lane)
 
 Real `CmSaveMergedKeys` (cmsavres.o, linked by the save/restore
 lane but never exercised) + real `CmpMergeKeyValues`/
@@ -87,10 +132,8 @@ stand-in), PC/NK guest behaviour, UE-V itself.
 
 ## Next seam
 
-`CmSetLastWriteTimeKey` + `CmSetKeyUserFlags` (the
-NtSetInformationKey classes; real bodies in
-already-linked cmapi.o, unexercised; `CmMoveKey` and
-`CmCompressKey` also remain in cmapi.o after them).
+`CmMoveKey` + `CmCompressKey` (real bodies in
+already-linked cmapi.o, unexercised).
 Note: `CmReplaceKey` and
 `CmRenameValueKey` are declaration-only in the WRK donor
 (cmp.h + ntapi.c caller, no body), so they cannot be closed
