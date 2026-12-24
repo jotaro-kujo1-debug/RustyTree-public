@@ -241,6 +241,21 @@ def tray_click(state,tray_id):
         return f"refused stale-tray {tray_id}"
     return f"tray-click|{tray_id} route=guest-focus"
 
+# Session markers ride tray records (shell_bridge.session_
+# markers) but are identity truth, not paintable tray icons:
+# tray:identity/profile must never paint SID/profile into
+# the bar, tray:start paints as the Start button instead.
+TRAY_MARKERS={'tray:identity','tray:profile','tray:start'}
+def tray_buttons(state):
+    """Tray widget paint model: seat tray order (tray-add
+    update keeps first position, tray-remove drops, both
+    parse_state dict semantics), markers excluded. No
+    pressed/focus field exists on tray records, so none
+    is invented here."""
+    return [{'id':t['id'],'title':t['title']}
+            for t in state['tray']
+            if t['id'] not in TRAY_MARKERS]
+
 if __name__=='__main__':
     args=sys.argv[1:]
     state=parse_state(open(args[args.index('--state')+1]).read())
@@ -258,6 +273,9 @@ if __name__=='__main__':
             print(f"menu|{e['id']}|{e['label']}|{e['icon']}|"
                   f"{'+'.join(e['sides'])}|{e['preferred']}|"
                   f"{1 if e['running'] else 0}|{1 if e['pressed'] else 0}")
+    elif '--tray' in args:
+        for t in tray_buttons(state):
+            print(f"tray|{t['id']}|{t['title']}")
     elif '--launch' in args:
         i=args.index('--launch')
         print(menu_click_route(state,args[i+1],

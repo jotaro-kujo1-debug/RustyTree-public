@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, hidden, dismiss_route, start_menu, menu_click_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, hidden, dismiss_route, start_menu, menu_click_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -284,6 +284,57 @@ check('start-qml-button-pressed-paint',
       'Seat.startButton(root.seatState, root.expanded).pressed'
           in start_qml
       and '? root.oliveDark : root.startGreen' in start_qml)
+
+# Trayclock seat format (2026-12-24): tray-add update keeps
+# first position, tray-remove drops, re-add appends; paint
+# model excludes session markers (identity/profile/start
+# stay in state tray for shell_bridge) and invents no
+# pressed truth; removed icon click refuses stale.
+s7 = parse_state("""guest|awake
+win|hwnd:400|notepad|notes|1|400|-|top|0|-|0|0|win-notepad
+tray-add|tray:net|Network
+tray-add|tray:identity|sid=S-1-5-21-1 session=1
+tray-add|tray:vol|Volume
+tray-add|tray:profile|C:\\Users\\mikal
+tray-add|tray:start|Start
+tray-add|tray:net|Network 2
+tray-remove|tray:vol
+tray-remove|tray:absent
+tray-add|tray:vol|Volume 2
+established=false
+""")
+check('tray-update-remove-readd-order',
+      [(t['id'], t['title']) for t in tray_buttons(s7)]
+      == [('tray:net', 'Network 2'), ('tray:vol', 'Volume 2')])
+check('tray-markers-kept-in-state-not-painted',
+      {t['id'] for t in s7['tray']} >= {'tray:identity',
+          'tray:profile', 'tray:start'}
+      and not ({t['id'] for t in tray_buttons(s7)}
+               & {'tray:identity', 'tray:profile', 'tray:start'}))
+check('tray-buttons-no-invented-pressed',
+      all(set(t) == {'id', 'title'} for t in tray_buttons(s7)))
+s7b = parse_state('tray-add|tray:net|Network\n'
+                  'tray-remove|tray:net\nestablished=false\n')
+check('tray-removed-click-stale',
+      tray_buttons(s7b) == []
+      and tray_click(s7b, 'tray:net')
+          == 'refused stale-tray tray:net')
+check('tray-win13-icon-parsed',
+      s7['windows'][0]['icon_ref'] == 'win-notepad'
+      and task_buttons(s7)[0]['pressed'] is True)
+tray_js = open(f'{base}/org.rustytree.trayclock/contents/code/seat.js').read()
+tray_qml = open(f'{base}/org.rustytree.trayclock/contents/ui/main.qml').read()
+check('tray-js-current-format-mirror',
+      'p.length === 13' in tray_js
+      and 'p[0] === "tray-remove"' in tray_js
+      and 'function trayButtons(state)' in tray_js
+      and 'function trayClick(state, trayId)' in tray_js
+      and 'refused stale-tray' in tray_js
+      and 'tray:identity' in tray_js)
+check('tray-qml-paints-buttons-route',
+      'Seat.trayButtons(root.seatState)' in tray_qml
+      and 'Seat.trayClick(' in tray_qml
+      and 'root.seatState.tray' not in tray_qml)
 
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

@@ -47,13 +47,16 @@ PlasmoidItem {
 
     compactRepresentation: RowLayout {
         spacing: 4
+        // Paint Seat.trayButtons: seat tray order, session
+        // markers excluded; click emits Seat.trayClick so a
+        // removed icon refuses stale instead of routing.
         Repeater {
-            model: root.seatState.tray
+            model: Seat.trayButtons(root.seatState)
             delegate: PlasmaComponents.ToolButton {
                 required property var modelData
                 text: modelData.title
-                onClicked: root.emitClick("tray-click|" +
-                    modelData.id + " route=guest-focus")
+                onClicked: root.emitClick(Seat.trayClick(
+                    root.seatState, modelData.id))
             }
         }
         PlasmaComponents.Label {
