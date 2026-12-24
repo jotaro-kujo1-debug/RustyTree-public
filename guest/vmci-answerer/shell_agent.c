@@ -13,6 +13,71 @@ void shell_agent_init(struct shell_agent *a)
     memset(a, 0, sizeof(*a));
 }
 
+/* Explorer TrayItem parse (shell_agent.h): 64-bit
+ * layout offsets exact. Reads are little-endian byte
+ * assembly, no alignment or host-endian assumption. */
+static uint32_t tray_rd32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t tray_rd64(const unsigned char *p)
+{
+    return (uint64_t)tray_rd32(p) |
+        ((uint64_t)tray_rd32(p + 4) << 32);
+}
+/* WCHAR[260] at raw+off -> printable ASCII in dst
+ * (cap includes NUL); non-ASCII/control -> '?', the
+ * core sanitize flattens '|' after. */
+static void tray_wide_ascii(char *dst, size_t cap,
+                            const unsigned char *src)
+{
+    size_t i, n = 0;
+    for (i = 0; i < 260 && n + 1 < cap; i++) {
+        uint32_t w = (uint32_t)src[i * 2] |
+            ((uint32_t)src[i * 2 + 1] << 8);
+        if (w == 0)
+            break;
+        dst[n++] = (w >= 0x20 && w <= 0x7e) ? (char)w : '?';
+    }
+    dst[n] = '\0';
+}
+int shell_agent_tray_from_explorer(const unsigned char *raw,
+                                   size_t len,
+                                   struct shell_agent_tray *out)
+{
+    char exe[SHELL_AGENT_MAX_TITLE + 1];
+    const char *base;
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    /* Through szIconText end (568 + 260*2). */
+    if (!raw || len < 1088u)
+        return -1;
+    out->owner_hwnd = tray_rd64(raw + 0);
+    out->uid = tray_rd32(raw + 8);
+    out->callback = tray_rd32(raw + 12);
+    out->version = tray_rd32(raw + 20);
+    if (out->owner_hwnd == 0 || out->callback == 0 ||
+        (out->version != 0 && out->version != 3 &&
+         out->version != 4) ||
+        (out->version == 4 && out->uid > 0xffffu)) {
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+    tray_wide_ascii(out->tip, sizeof(out->tip), raw + 568);
+    if (!out->tip[0]) {
+        tray_wide_ascii(exe, sizeof(exe), raw + 48);
+        base = strrchr(exe, '\\');
+        snprintf(out->tip, sizeof(out->tip), "%s",
+                 base ? base + 1 : exe);
+    }
+    snprintf(out->id, sizeof(out->id), "tray:%llu-%u",
+             (unsigned long long)out->owner_hwnd,
+             out->uid);
+    return 0;
+}
+
 /* Flatten to printable ASCII, clip at max. Returns 1 if
  * anything changed (flattened or clipped). */
 static int sanitize(char *dst, size_t dst_cap, const char *src,

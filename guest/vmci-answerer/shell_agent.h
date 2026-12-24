@@ -142,6 +142,48 @@ struct shell_agent_tray {
     uint32_t version; /* 0, 3, or 4 */
 };
 
+/* Explorer tray enumeration (2026-12-24): the guest
+ * agent originates tray-add records from the actual
+ * Explorer tray toolbar buttons, not only synthetic
+ * records. Win32 glue (shell_agent_win.c) walks
+ * Shell_TrayWnd > TrayNotifyWnd > [SysPager >]
+ * ToolbarWindow32 plus NotifyIconOverflowWindow >
+ * ToolbarWindow32, TB_BUTTONCOUNT/TB_GETBUTTON into a
+ * buffer allocated in the Explorer process
+ * (VirtualAllocEx + ReadProcessMemory; Microsoft
+ * TB_GETBUTTON doc, lParam is a TBBUTTON pointer in
+ * the toolbar owner's address space), then reads the
+ * per-button dwData TrayItem Explorer keeps for each
+ * Shell_NotifyIcon icon. TrayItem layout is the
+ * ManagedShell-documented Explorer shape (pattern
+ * credit, no donor code): hWnd, uID, uCallbackMessage,
+ * dwState, uVersion, hIcon, timer, dwUserPref,
+ * dwLastSoundTime, szExeName WCHAR[260], szIconText
+ * WCHAR[260], uNumSeconds, guidItem. 64-bit Explorer
+ * only (the guest shape); offsets below are exact for
+ * that layout and the parser fails closed on anything
+ * that does not validate (zero owner/callback, version
+ * not 0/3/4, VERSION_4 uID over 16 bits, short read).
+ * Hidden/overflow icons originate too: svc86 has no
+ * hidden flag yet, the icon exists and its callback
+ * posts the same either way, labelled exact. Wine
+ * Explorer has Shell_TrayWnd with __wine_tray_icon
+ * children and no toolbar (container-verified
+ * 2026-12-24), so under Wine enumeration honestly
+ * originates zero icons; real-guest run unproven,
+ * established=false. */
+#define SHELL_AGENT_TRAY_ITEM_SIZE 1112u
+/* Parse one raw 64-bit Explorer TrayItem (len bytes at
+ * raw, little-endian) into a tray record: id
+ * "tray:<owner_hwnd>-<uid>", tip from szIconText
+ * (WCHAR flattened to printable ASCII, '?' otherwise;
+ * empty icon text falls back to the szExeName basename
+ * Explorer stored, never invented text). Returns 0 ok,
+ * -1 refuse (out zeroed). */
+int shell_agent_tray_from_explorer(const unsigned char *raw,
+                                   size_t len,
+                                   struct shell_agent_tray *out);
+
 /* Source read: fill identity + up to cap windows.
  * Returns 0 ok, -1 error (whole poll refused). Setting
  * *nwins > cap is also a whole-poll refusal (overflow

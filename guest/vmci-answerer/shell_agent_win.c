@@ -181,6 +181,153 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
     return TRUE;
 }
 
+/* Explorer tray enumeration (2026-12-24, layout and
+ * fail-closed rules in shell_agent.h). Toolbar button
+ * data lives in the Explorer process: TB_GETBUTTON
+ * writes a TBBUTTON into a buffer allocated there
+ * (VirtualAllocEx), ReadProcessMemory brings it and
+ * the dwData TrayItem back. Least privilege:
+ * PROCESS_VM_READ | PROCESS_VM_OPERATION only, no
+ * write/thread rights. SendMessageTimeout so a hung
+ * Explorer cannot hang the poll. */
+#define RT_TB_BUTTONCOUNT (WM_USER + 24)
+#define RT_TB_GETBUTTON (WM_USER + 23)
+/* 64-bit TBBUTTON: iBitmap, idCommand, fsState,
+ * fsStyle, reserved[6], dwData at 16, iString at 24. */
+#define RT_TBBUTTON_SIZE 32u
+#define RT_TBBUTTON_DWDATA_OFF 16u
+
+static int read_tray_toolbar(HWND toolbar,
+                             struct shell_agent_tray *tray,
+                             uint32_t tray_cap,
+                             uint32_t *count,
+                             uint32_t *attempted,
+                             uint32_t *parsed)
+{
+    DWORD pid = 0;
+    DWORD_PTR result = 0;
+    LRESULT buttons;
+    HANDLE proc = NULL;
+    void *remote = NULL;
+    int i;
+
+    GetWindowThreadProcessId(toolbar, &pid);
+    if (!pid)
+        return -1;
+    if (!SendMessageTimeoutA(toolbar, RT_TB_BUTTONCOUNT,
+                             0, 0, SMTO_ABORTIFHUNG, 1000,
+                             &result))
+        return -1;
+    buttons = (LRESULT)result;
+    if (buttons < 0 || buttons > 4096)
+        return -1;
+    if (buttons == 0)
+        return 0;
+    proc = OpenProcess(PROCESS_VM_READ |
+                       PROCESS_VM_OPERATION, FALSE, pid);
+    if (!proc)
+        return -1;
+    remote = VirtualAllocEx(proc, NULL, RT_TBBUTTON_SIZE,
+                            MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE);
+    if (!remote) {
+        CloseHandle(proc);
+        return -1;
+    }
+    for (i = 0; i < buttons; i++) {
+        unsigned char tb[RT_TBBUTTON_SIZE];
+        unsigned char raw[SHELL_AGENT_TRAY_ITEM_SIZE];
+        struct shell_agent_tray icon;
+        uint64_t dwdata;
+        uint32_t j;
+        int dup = 0;
+        /* Per-button failures skip that icon only: an
+         * icon removed mid-poll is a normal race, and
+         * the next poll re-reads the truth. Whole-
+         * toolbar failure is handled by the caller. */
+        if (!SendMessageTimeoutA(toolbar, RT_TB_GETBUTTON,
+                                 (WPARAM)i, (LPARAM)remote,
+                                 SMTO_ABORTIFHUNG, 1000,
+                                 &result) || !result)
+            continue;
+        if (!ReadProcessMemory(proc, remote, tb,
+                               sizeof(tb), NULL))
+            continue;
+        memcpy(&dwdata, tb + RT_TBBUTTON_DWDATA_OFF,
+               sizeof(dwdata));
+        if (!dwdata)
+            continue; /* separator/system button */
+        (*attempted)++;
+        if (!ReadProcessMemory(proc, (void *)(uintptr_t)dwdata,
+                               raw, sizeof(raw), NULL))
+            continue;
+        if (shell_agent_tray_from_explorer(raw, sizeof(raw),
+                                           &icon) != 0)
+            continue;
+        for (j = 0; j < *count && j < tray_cap; j++)
+            if (strcmp(tray[j].id, icon.id) == 0)
+                dup = 1;
+        if (dup)
+            continue; /* main + overflow transition */
+        if (*count < tray_cap)
+            tray[*count] = icon;
+        (*count)++; /* may exceed cap: core refuses */
+        (*parsed)++;
+    }
+    VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+    CloseHandle(proc);
+    return 0;
+}
+
+static HWND find_tray_toolbar(void)
+{
+    HWND traywnd = FindWindowA("Shell_TrayWnd", NULL);
+    HWND notify, pager, parent;
+    if (!traywnd)
+        return NULL;
+    notify = FindWindowExA(traywnd, NULL,
+                           "TrayNotifyWnd", NULL);
+    parent = notify ? notify : traywnd;
+    pager = FindWindowExA(parent, NULL, "SysPager", NULL);
+    return FindWindowExA(pager ? pager : parent, NULL,
+                         "ToolbarWindow32", NULL);
+}
+
+static int read_tray(struct shell_agent_tray *tray,
+                     uint32_t tray_cap, uint32_t *ntray)
+{
+    HWND main_bar = find_tray_toolbar();
+    HWND overflow = FindWindowA("NotifyIconOverflowWindow",
+                                NULL);
+    HWND over_bar = overflow
+        ? FindWindowExA(overflow, NULL,
+                        "ToolbarWindow32", NULL)
+        : NULL;
+    uint32_t count = 0, attempted = 0, parsed = 0;
+    *ntray = 0;
+    if (!main_bar && !over_bar)
+        return 0; /* no Explorer toolbar: zero is truth
+                   * (Wine shape, container-verified) */
+    if (main_bar &&
+        read_tray_toolbar(main_bar, tray, tray_cap,
+                          &count, &attempted,
+                          &parsed) != 0)
+        return -1;
+    if (over_bar && over_bar != main_bar &&
+        read_tray_toolbar(over_bar, tray, tray_cap,
+                          &count, &attempted,
+                          &parsed) != 0)
+        return -1;
+    /* Buttons carried TrayItem pointers but none
+     * parsed: layout/access mismatch. Fail closed
+     * whole poll instead of silently originating a
+     * zero tray that tray-removes every real icon. */
+    if (attempted > 0 && parsed == 0)
+        return -1;
+    *ntray = count;
+    return 0;
+}
+
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
@@ -190,15 +337,11 @@ int shell_agent_win_read(void *ctx,
 {
     struct shell_agent_win *w = ctx;
     struct enum_ctx c;
-    (void)tray; (void)tray_cap;
     *nwins = 0;
-    /* Real tray enumeration (explorer toolbar truth)
-     * is the next seam, labelled exact: zero icons
-     * originated here, never invented owner fields.
-     * Icons originated with owner fields (agent core /
-     * seat record) already click through kind 7. */
     *ntray = 0;
     if (read_identity(w, identity) != 0)
+        return -1;
+    if (read_tray(tray, tray_cap, ntray) != 0)
         return -1;
     c.wins = wins;
     c.cap = cap;

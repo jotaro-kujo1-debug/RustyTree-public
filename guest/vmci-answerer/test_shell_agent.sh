@@ -279,6 +279,15 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
             "$TMP/wine-snap.txt"
     leg "wine snapshot carries real sid/session/profile" $?
 
+    # Explorer tray enumeration wired, Wine truth exact:
+    # Wine Explorer Shell_TrayWnd has __wine_tray_icon
+    # children, no ToolbarWindow32, so enumeration
+    # originates zero tray:<owner>-<uid> icons and the
+    # poll still lands windows/identity (legs around).
+    ! grep -Eq "^tray tray:[0-9]+-[0-9]+ " \
+        "$TMP/wine-snap.txt"
+    leg "wine tray enumeration zero icons no toolbar" $?
+
     grep -Eq "win hwnd:[0-9]+ group=notepad title=.*[Nn]otepad focused=[01] surface=[0-9]+" \
         "$TMP/wine-snap.txt"
     leg "wine snapshot carries real notepad window" $?
@@ -342,8 +351,11 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
     # answerer svc86, host tray-click queues kind 7,
     # agent drains between connections and posts the
     # real callback; owner log is the proof. Membrane:
-    # Wine container only, enumeration of explorer tray
-    # truth is still the next seam, established=false.
+    # Wine container only. Explorer tray enumeration is
+    # wired in the agent (toolbar scrape), but Wine
+    # Explorer has no TrayNotifyWnd toolbar, so it
+    # originates zero icons here exact (leg above);
+    # real-guest enumeration unproven, established=false.
     # shellcheck disable=SC2086
     "$MINGW" $MINGW_FLAGS -O2 -Wall -Wextra -std=c11 \
         -o "$TMP/tray-owner-probe.exe" \

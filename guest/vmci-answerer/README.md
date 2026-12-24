@@ -507,8 +507,13 @@ the header. vsock/VMCI port **27351**.
   callback -- classic wParam=uid/lParam=WM_LBUTTONUP,
   VERSION_4 lParam low=event high=uid; legacy icons
   without owner fail closed, never faked; explorer
-  tray enumeration is the next seam, Wine owner-window
-  proof in test_shell_agent.sh) in seat state
+  tray enumeration wired 2026-12-24 -- agent scrapes
+  the Explorer tray/overflow ToolbarWindow32 buttons
+  (TB_GETBUTTON cross-process + dwData TrayItem parse,
+  portable parser harness-proven, Wine Explorer has no
+  toolbar so zero icons there exact, real-guest run
+  unproven), Wine owner-window proof in
+  test_shell_agent.sh) in seat state
   (deduped, cap 16,
   intent-queue-full refused whole, snapshot
   focus-pending line exact, win/tray-remove purge

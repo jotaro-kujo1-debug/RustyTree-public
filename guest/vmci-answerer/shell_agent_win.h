@@ -3,9 +3,13 @@
  * windows + GetForegroundWindow focus + process image
  * basename as group; token SID + session id + profile
  * directory as the one user's identity; Shell_TrayWnd
- * presence as the Start marker. Membrane exact:
- * established=false, guest run only on Mikal exact yes;
- * container proof is Wine, labelled exact. */
+ * presence as the Start marker; Explorer tray/overflow
+ * ToolbarWindow32 enumeration for real tray icons
+ * (2026-12-24, layout/fail-closed in shell_agent.h;
+ * Wine Explorer has no toolbar, zero icons there
+ * exact). Membrane exact: established=false, guest run
+ * only on Mikal exact yes; container proof is Wine,
+ * labelled exact. */
 #ifndef SHELL_AGENT_WIN_H
 #define SHELL_AGENT_WIN_H
 

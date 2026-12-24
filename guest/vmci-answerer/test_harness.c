@@ -5034,6 +5034,122 @@ int main(void)
                       &(struct fake_shell_apply){&fs6,0,0,0,0,0,0})
                       == 0,
                   "shell agent dismiss restore intents");
+            /* Explorer tray enumeration parse
+             * (2026-12-24): raw 64-bit TrayItem fixture
+             * bytes at the documented offsets, labelled
+             * fixture -- the Win32 toolbar scrape that
+             * reads these bytes from a real Explorer is
+             * shell_agent_win.c, unproven in a guest;
+             * Wine Explorer has no toolbar (zero icons
+             * honest there). */
+            {
+                static unsigned char raw[SHELL_AGENT_TRAY_ITEM_SIZE];
+                struct shell_agent_tray icon;
+                uint64_t owner = 9301;
+                uint32_t v;
+                const char *tip = "Volume|40%";
+                const char *exe = "C:\\Windows\\explorer.exe";
+                size_t k;
+                memset(raw, 0, sizeof(raw));
+                memcpy(raw + 0, &owner, 8);
+                v = 7; memcpy(raw + 8, &v, 4);
+                v = 32769; memcpy(raw + 12, &v, 4);
+                v = 0; memcpy(raw + 20, &v, 4);
+                for (k = 0; exe[k]; k++)
+                    raw[48 + k * 2] = (unsigned char)exe[k];
+                for (k = 0; tip[k]; k++)
+                    raw[568 + k * 2] = (unsigned char)tip[k];
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == 0 &&
+                      strcmp(icon.id, "tray:9301-7") == 0 &&
+                      strcmp(icon.tip, "Volume|40%") == 0 &&
+                      icon.owner_hwnd == 9301 &&
+                      icon.uid == 7 &&
+                      icon.callback == 32769 &&
+                      icon.version == 0,
+                      "shell explorer tray parse classic exact");
+                /* VERSION_4 + empty icon text: tip falls
+                 * back to the stored exe basename. */
+                memset(raw + 568, 0, 520);
+                v = 8; memcpy(raw + 8, &v, 4);
+                v = 4; memcpy(raw + 20, &v, 4);
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == 0 &&
+                      strcmp(icon.id, "tray:9301-8") == 0 &&
+                      strcmp(icon.tip, "explorer.exe") == 0 &&
+                      icon.version == 4,
+                      "shell explorer tray parse v4 exe tip");
+                /* Non-ASCII wide char flattens to '?'. */
+                raw[568] = 0xe9; raw[569] = 0x00;
+                raw[570] = 'x'; raw[571] = 0;
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == 0 &&
+                      strcmp(icon.tip, "?x") == 0,
+                      "shell explorer tray tip flatten exact");
+                memset(raw + 568, 0, 520);
+                v = 5; memcpy(raw + 20, &v, 4);
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == -1 &&
+                      icon.owner_hwnd == 0,
+                      "shell explorer tray bad version refuses");
+                v = 4; memcpy(raw + 20, &v, 4);
+                v = 0x10000; memcpy(raw + 8, &v, 4);
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == -1,
+                      "shell explorer tray v4 uid overflow refuses");
+                v = 7; memcpy(raw + 8, &v, 4);
+                v = 0; memcpy(raw + 12, &v, 4);
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == -1,
+                      "shell explorer tray zero callback refuses");
+                v = 32769; memcpy(raw + 12, &v, 4);
+                owner = 0; memcpy(raw + 0, &owner, 8);
+                CHECK(shell_agent_tray_from_explorer(
+                          raw, sizeof(raw), &icon) == -1 &&
+                      shell_agent_tray_from_explorer(
+                          raw, 100, &icon) == -1 &&
+                      shell_agent_tray_from_explorer(
+                          NULL, sizeof(raw), &icon) == -1,
+                      "shell explorer tray zero owner short null refuse");
+                /* Parsed icon originates through the poll
+                 * diff exact (core sanitize flattens |). */
+                owner = 9301; memcpy(raw + 0, &owner, 8);
+                v = 0; memcpy(raw + 20, &v, 4);
+                for (k = 0; tip[k]; k++)
+                    raw[568 + k * 2] = (unsigned char)tip[k];
+                {
+                    static struct shell_agent ag8;
+                    static struct fake_shell_source fs8;
+                    struct capture_sink cap8;
+                    struct shell_agent_result res8;
+                    shell_agent_init(&ag8);
+                    memset(&fs8, 0, sizeof(fs8));
+                    memset(&cap8, 0, sizeof(cap8));
+                    snprintf(fs8.ident.sid,
+                             sizeof(fs8.ident.sid),
+                             "S-1-5-21-111-222-333-1001");
+                    fs8.ident.session = 1;
+                    snprintf(fs8.ident.profile,
+                             sizeof(fs8.ident.profile),
+                             "C:\\Users\\mikal");
+                    fs8.ident.start_present = 1;
+                    CHECK(shell_agent_tray_from_explorer(
+                              raw, sizeof(raw),
+                              &fs8.tray[0]) == 0,
+                          "shell explorer tray fixture reparses");
+                    fs8.ntray = 1;
+                    CHECK(shell_agent_poll(
+                              &ag8, fake_shell_read, &fs8,
+                              capture_sink_fn, &cap8,
+                              &res8) == 0 &&
+                          strstr(cap8.text,
+                              "tray-add|tray:9301-7|"
+                              "Volume/40%|hwnd:9301|uid:7|"
+                              "cb:32769|ver:0\n") != NULL &&
+                          res8.established == 0,
+                          "shell explorer tray originates exact");
+                }
+            }
         }
         /* Service 87 frame/input ring guest leg: host
          * verb-2 input queues under the bound one-user
