@@ -449,8 +449,10 @@ static int shell_sink(void *ctx, const char *record)
     return seat_shell_apply(record);
 }
 
-/* Drain + apply pending host->guest focus/start
- * intents queued by svc86 click/tray-click, then poll
+/* Drain + apply pending host->guest focus/start/
+ * dismiss/restore/minimize/close intents queued by
+ * svc86 click/tray-click/dismiss/task-minimize/
+ * task-close, then poll
  * so the real new guest focus originates back into the
  * same svc86 state both taskbars paint from. Agent off
  * = intents stay pending exact (snapshot shows them),

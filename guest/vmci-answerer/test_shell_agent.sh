@@ -331,6 +331,48 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
       "accepted=1 established=0"
     leg "wine identity marker click routes" $?
 
+    # Classic task menu apply, real Wine window: host
+    # task-minimize/task-close queue kinds 5/6, agent
+    # drains between connections and applies SW_MINIMIZE
+    # / WM_CLOSE to the real notepad; next poll
+    # originates min=1 truth, then win-remove. Membrane:
+    # Wine container only, not a real guest.
+    NPID="$(grep -oE 'win hwnd:[0-9]+ group=notepad' \
+        "$TMP/wine-snap.txt" | head -1 | \
+        sed 's/win //;s/ group=notepad//')"
+    out="$("$SESSION" shell "$WADDR" --record \
+        "task-minimize|$NPID" 2>&1)"; rc=$?
+    [ $rc = 0 ] && [ -n "$NPID" ] && printf '%s' "$out" | \
+        grep -q "route=guest-minimize"
+    leg "wine task-minimize queues guest intent" $?
+    for i in $(seq 1 40); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        printf '%s' "$out" | grep -Eq \
+            "win $NPID group=notepad .* min=1" && break
+        sleep 0.5
+    done
+    printf '%s\n' "$out" > "$TMP/wine-min.txt"
+    grep -Eq "win $NPID group=notepad .* min=1" \
+        "$TMP/wine-min.txt" && \
+        grep -q "shell agent intent kind=5 id=$NPID applied=1" \
+            "$TMP/answerer.log"
+    leg "wine agent applies minimize, min truth exact" $?
+    out="$("$SESSION" shell "$WADDR" --record \
+        "task-close|$NPID" 2>&1)"; rc=$?
+    [ $rc = 0 ] && printf '%s' "$out" | \
+        grep -q "route=guest-close"
+    leg "wine task-close queues guest intent" $?
+    for i in $(seq 1 40); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        printf '%s' "$out" | grep -q "win $NPID " || break
+        sleep 0.5
+    done
+    printf '%s\n' "$out" > "$TMP/wine-close.txt"
+    ! grep -q "win $NPID " "$TMP/wine-close.txt" && \
+        grep -q "shell agent intent kind=6 id=$NPID applied=1" \
+            "$TMP/answerer.log"
+    leg "wine agent applies close, win-remove truth" $?
+
     # Agent off: fresh answerer, no RT_SHELL_AGENT, the
     # svc86 state must stay empty (nothing originates).
     OPORT=$((31000 + ($$ % 900)))

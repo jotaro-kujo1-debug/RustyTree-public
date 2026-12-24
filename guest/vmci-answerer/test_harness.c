@@ -175,6 +175,26 @@ static int fake_shell_apply_fn(void *ctx, int kind,
     a->last_hwnd = hwnd;
     if (kind == SHELL_AGENT_INTENT_START)
         return a->fs->ident.start_present ? 0 : -1;
+    if (kind == SHELL_AGENT_INTENT_MINIMIZE) {
+        for (i = 0; i < a->fs->nwins; i++)
+            if (a->fs->wins[i].hwnd == hwnd) {
+                a->fs->wins[i].minimized = 1;
+                a->fs->wins[i].focused = 0;
+            }
+        return 0;
+    }
+    if (kind == SHELL_AGENT_INTENT_CLOSE) {
+        for (i = 0; i < a->fs->nwins; i++)
+            if (a->fs->wins[i].hwnd == hwnd) {
+                memmove(&a->fs->wins[i],
+                        &a->fs->wins[i + 1],
+                        (a->fs->nwins - i - 1) *
+                            sizeof(a->fs->wins[0]));
+                a->fs->nwins--;
+                break;
+            }
+        return 0;
+    }
     for (i = 0; i < a->fs->nwins; i++)
         a->fs->wins[i].focused =
             a->fs->wins[i].hwnd == hwnd;
@@ -4728,6 +4748,75 @@ int main(void)
                     "-|top|0|100,50,800,600",
                     1, 25, 4, "win-added hwnd:9201",
                     "shell 86 task window re-added");
+        /* Guest apply closed loop (2026-12-24): queued
+         * minimize/close drain FIFO as kinds 5/6 and
+         * shell_agent_apply_intent accepts them exact;
+         * bad id/kind never reaches the apply fn. */
+        SHELL_CHECK("win|hwnd:9208|notepad|apply me|0|9208",
+                    1, 25, 4, "win-added hwnd:9208",
+                    "shell 86 apply target added");
+        SHELL_CHECK("task-minimize|hwnd:9208", 1, 26, 4,
+                    "minimize-pending=2\n",
+                    "shell 86 minimize queues for drain");
+        {
+            static struct fake_shell_source fs2;
+            struct fake_shell_apply fa2;
+            char iid[65];
+            int k1, k2, k3, calls_before;
+            memset(&fs2, 0, sizeof(fs2));
+            fake_shell_win(&fs2, 9208, "notepad.exe",
+                           "apply me", 1);
+            memset(&fa2, 0, sizeof(fa2));
+            fa2.fs = &fs2;
+            k1 = seat_shell_drain_intent(iid, sizeof(iid));
+            CHECK(k1 == SHELL_AGENT_INTENT_DISMISS &&
+                  strcmp(iid, "hwnd:9205") == 0,
+                  "shell drain dismiss before minimize");
+            k2 = seat_shell_drain_intent(iid, sizeof(iid));
+            CHECK(k2 == SHELL_AGENT_INTENT_MINIMIZE &&
+                  strcmp(iid, "hwnd:9208") == 0 &&
+                  shell_agent_apply_intent(k2, iid,
+                      fake_shell_apply_fn, &fa2) == 0 &&
+                  fa2.last_kind ==
+                      SHELL_AGENT_INTENT_MINIMIZE &&
+                  fa2.last_hwnd == 9208 &&
+                  fs2.wins[0].minimized == 1 &&
+                  fs2.wins[0].focused == 0,
+                  "shell guest applies minimize intent");
+            SHELL_CHECK("task-close|hwnd:9208", 1, 26, 4,
+                        "close-pending=1\n",
+                        "shell 86 close queues for drain");
+            k3 = seat_shell_drain_intent(iid, sizeof(iid));
+            CHECK(k3 == SHELL_AGENT_INTENT_CLOSE &&
+                  strcmp(iid, "hwnd:9208") == 0 &&
+                  shell_agent_apply_intent(k3, iid,
+                      fake_shell_apply_fn, &fa2) == 0 &&
+                  fa2.last_kind == SHELL_AGENT_INTENT_CLOSE &&
+                  fa2.last_hwnd == 9208 &&
+                  fs2.nwins == 0 &&
+                  seat_shell_drain_intent(iid,
+                      sizeof(iid)) == 0,
+                  "shell guest applies close intent");
+            calls_before = fa2.calls;
+            CHECK(shell_agent_apply_intent(
+                      SHELL_AGENT_INTENT_MINIMIZE,
+                      "hwnd:0", fake_shell_apply_fn,
+                      &fa2) == -1 &&
+                  shell_agent_apply_intent(
+                      SHELL_AGENT_INTENT_CLOSE,
+                      "tray:start", fake_shell_apply_fn,
+                      &fa2) == -1 &&
+                  shell_agent_apply_intent(7, "hwnd:9208",
+                      fake_shell_apply_fn, &fa2) == -1 &&
+                  fa2.calls == calls_before,
+                  "shell bad min close intent never calls");
+        }
+        SHELL_CHECK("win-remove|hwnd:9208", 1, 25, 4,
+                    "win-removed hwnd:9208",
+                    "shell 86 apply target removed");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "focus-pending count=0 ids=[]\n",
+                    "shell 86 intents drained exact");
         {
             static struct shell_agent ag6;
             static struct fake_shell_source fs6;
@@ -4770,6 +4859,21 @@ int main(void)
                                     &cap6, &res6);
             CHECK(arc6 == 1 && cap6.calls == 0,
                   "shell agent top grab refuses whole");
+            fs6.wins[0].minimized = 0;
+            CHECK(shell_agent_apply_intent(
+                      SHELL_AGENT_INTENT_MINIMIZE,
+                      "hwnd:9401", fake_shell_apply_fn,
+                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      == 0 &&
+                  fs6.wins[0].minimized == 1 &&
+                  shell_agent_apply_intent(
+                      SHELL_AGENT_INTENT_CLOSE,
+                      "hwnd:9402", fake_shell_apply_fn,
+                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      == 0 &&
+                  fs6.nwins == 1 &&
+                  fs6.wins[0].hwnd == 9401,
+                  "shell agent minimize close source truth");
             CHECK(shell_agent_apply_intent(
                       SHELL_AGENT_INTENT_DISMISS,
                       "hwnd:9402", fake_shell_apply_fn,

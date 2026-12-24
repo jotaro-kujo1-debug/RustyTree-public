@@ -483,7 +483,9 @@ int shell_agent_apply_intent(int kind, const char *id,
     }
     if (kind != SHELL_AGENT_INTENT_FOCUS &&
         kind != SHELL_AGENT_INTENT_DISMISS &&
-        kind != SHELL_AGENT_INTENT_RESTORE)
+        kind != SHELL_AGENT_INTENT_RESTORE &&
+        kind != SHELL_AGENT_INTENT_MINIMIZE &&
+        kind != SHELL_AGENT_INTENT_CLOSE)
         return -1;
     if (strncmp(id, "hwnd:", 5) != 0 || !id[5])
         return -1;

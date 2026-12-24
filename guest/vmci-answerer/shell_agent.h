@@ -192,6 +192,11 @@ void shell_agent_init(struct shell_agent *a);
  * faked focused flag. Kind 1 focus: id "hwnd:<n>"
  * nonzero decimal. Kind 2 start: id "tray:start".
  * Kind 3 dismiss / kind 4 restore: id "hwnd:<n>".
+ * Kind 5 minimize / kind 6 close (classic task menu
+ * 2026-12-24): id "hwnd:<n>"; guest applies real
+ * ShowWindow SW_MINIMIZE / PostMessage WM_CLOSE, next
+ * poll originates min truth / win-remove, never faked
+ * seat-side (app may refuse close; that truth stands).
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
@@ -199,6 +204,8 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_START 2
 #define SHELL_AGENT_INTENT_DISMISS 3
 #define SHELL_AGENT_INTENT_RESTORE 4
+#define SHELL_AGENT_INTENT_MINIMIZE 5
+#define SHELL_AGENT_INTENT_CLOSE 6
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd);
 int shell_agent_apply_intent(int kind, const char *id,

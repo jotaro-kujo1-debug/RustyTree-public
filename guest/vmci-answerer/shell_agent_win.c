@@ -208,7 +208,11 @@ int shell_agent_win_read(void *ctx,
  * returns -1 honest, the next poll originates whatever
  * focus truth actually is. Start: guest Shell_TrayWnd
  * must exist, then a VK_LWIN tap opens its Start menu;
- * no tray, no tap, -1. */
+ * no tray, no tap, -1. Minimize (kind 5): ShowWindow
+ * SW_MINIMIZE, verified IsIconic exact. Close (kind 6):
+ * PostMessage WM_CLOSE only -- the app may prompt or
+ * refuse, so 0 means posted, never closed; next poll
+ * originates win-remove or the still-open truth. */
 int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
 {
     (void)ctx;
@@ -220,7 +224,9 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
         return 0;
     }
     if (kind == SHELL_AGENT_INTENT_DISMISS ||
-        kind == SHELL_AGENT_INTENT_RESTORE) {
+        kind == SHELL_AGENT_INTENT_RESTORE ||
+        kind == SHELL_AGENT_INTENT_MINIMIZE ||
+        kind == SHELL_AGENT_INTENT_CLOSE) {
         HWND w = (HWND)(uintptr_t)hwnd;
         if (hwnd == 0 || !IsWindow(w))
             return -1;
@@ -229,6 +235,17 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
              * originates grab end / win-remove truth. */
             return PostMessageA(w, WM_CANCELMODE, 0, 0)
                 ? 0 : -1;
+        if (kind == SHELL_AGENT_INTENT_CLOSE)
+            /* Ask, never force: WM_CLOSE posted exact;
+             * app refusal/prompt is guest truth the
+             * next poll originates. */
+            return PostMessageA(w, WM_CLOSE, 0, 0)
+                ? 0 : -1;
+        if (kind == SHELL_AGENT_INTENT_MINIMIZE) {
+            if (!IsIconic(w))
+                ShowWindow(w, SW_MINIMIZE);
+            return IsIconic(w) ? 0 : -1;
+        }
         if (IsIconic(w))
             ShowWindow(w, SW_RESTORE);
         return IsIconic(w) ? -1 : 0;
