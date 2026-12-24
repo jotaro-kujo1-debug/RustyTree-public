@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         target_session: 1,
         existing_sessions: Vec::new(),
         target: nk_logon::Target::SoftwareHive,
+        ..Default::default()
     };
     let Some(logon_payload) = nk_logon::encode_arm_request(&logon_cfg) else {
         eprintln!("seat-arm-probe: logon payload encode failed");

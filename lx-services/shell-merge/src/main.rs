@@ -1,4 +1,13 @@
 // shell-merge membrane: guest ManagedShell-shaped truth -> host merge.
+// One-user session binding (2026-12-23): relevance plain
+// -- the seat ring owns shared truth both sides paint
+// into; guest shell records paint into this bar only when
+// their identity SID + session + profile markers match
+// the one svc82-armed session record, else refused whole
+// with the exact reason, no partial render, no session-0
+// fallback, no second user in the bar. Binding proven in
+// container is not an established guest session:
+// established=false always.
 // Focus/taskbar sync both sides (2026-12-23): relevance
 // plain -- the seat ring owns shared shell truth both
 // sides paint into; guest identity/session/profile/Start
@@ -183,6 +192,41 @@ impl Host {
             Ok(format!("tray-click {id} route=guest-tray pending={pending}"))
         }
         else { self.refused += 1; Err(format!("stale-tray {id}")) }
+    }
+    // Bound render: the only taskbar text a presenter/bar
+    // may paint guest truth from. armed = svc82-armed
+    // record (sid, session, profile); None = unarmed.
+    // Mismatch/missing/malformed refuses whole -- Err
+    // carries the exact reason and no taskbar text, so a
+    // second user's windows never partially render.
+    fn taskbar_bound(&self, armed: Option<(&str, u32, &str)>)
+        -> Result<String, String>
+    {
+        let refuse = |r: &str|
+            Err(format!("session-binding refused: {r}"));
+        let Some((armed_sid, armed_session, armed_profile)) = armed
+        else { return refuse("unarmed-session") };
+        if armed_sid.is_empty() || armed_profile.is_empty() {
+            return refuse("armed-record-incomplete");
+        }
+        if !self.tray.contains_key("tray:identity") {
+            return refuse("missing-identity-marker");
+        }
+        let Some((sid, session)) = self.identity() else {
+            return refuse("malformed-identity-marker");
+        };
+        if sid != armed_sid { return refuse("sid-mismatch"); }
+        if session.parse::<u32>().ok() != Some(armed_session) {
+            return refuse("session-mismatch");
+        }
+        let Some(profile) = self.profile() else {
+            return refuse("missing-profile-marker");
+        };
+        if profile != armed_profile {
+            return refuse("profile-mismatch");
+        }
+        Ok(format!("{} bound sid={} session={} profile={} established=false",
+            self.taskbar(), sid, armed_session, profile))
     }
     fn taskbar(&self) -> String {
         // grouped: group -> window ids, both sides merged, sorted
@@ -386,6 +430,67 @@ fn main() {
             && ssnap.text.contains(
                 "win hwnd:1002 group=notepad title=notes.txt - Notepad focused=0"),
         "svc86 click queues intent, guest focus truth unflipped established=false".into());
+    // One-user session binding leg: arm svc82 with the
+    // expected SID/profile on a fresh seat, feed the same
+    // agent markers through svc86, binding passes and the
+    // bound bar renders; every mismatch/unarmed/malformed
+    // case refuses whole with its exact reason and renders
+    // nothing. established=false throughout.
+    let sid = "S-1-5-21-111-222-333-1001";
+    let profile = "C:\\Users\\mikal";
+    let mut bseat = rt_vmci_seat::StubNkSeat::default();
+    let cfg = nk_logon::LogonConfig {
+        user: "mikal".into(), domain: "RUSTYTREE".into(),
+        secret_ref: "lsa:DefaultPassword".into(),
+        target_session: 1, sid: sid.into(),
+        profile: profile.into(), ..Default::default()
+    };
+    let payload = nk_logon::encode_arm_request(&cfg).unwrap();
+    let (status, data) = bseat.handle(
+        rt_vmci_seat::SVC_LOGON_ARM, &payload);
+    let arm_ok = status == rt_vmci_seat::STATUS_OK
+        && rt_vmci_seat::parse_logon_arm_result(&data)
+            .map(|r| r.established).unwrap_or(false);
+    for rec in [
+        "win|hwnd:7001|notepad|agent notes - Notepad|1|7001",
+        "tray-add|tray:start|Start",
+        "tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1",
+        "tray-add|tray:profile|C:\\Users\\mikal",
+    ] {
+        let p = rt_vmci_seat::encode_shell_request(rec).unwrap();
+        let (status, data) = bseat.handle(
+            rt_vmci_seat::SVC_SHELL, &p);
+        assert_eq!(status, rt_vmci_seat::STATUS_OK);
+        assert!(rt_vmci_seat::parse_shell_result(&data)
+            .map(|r| r.accepted && !r.established).unwrap_or(false));
+    }
+    let bound = bseat.shell_binding();
+    let bar = h2.taskbar_bound(Some((sid, 1, profile)));
+    check("session_binding_matched",
+        arm_ok && bound.as_ref().map(|b| !b.established
+            && b.sid == sid && b.session == 1
+            && b.profile == profile).unwrap_or(false)
+            && bar.as_ref().map(|t| t.contains("bound sid=")
+                && t.contains("established=false")).unwrap_or(false),
+        format!("bound={bound:?}"));
+    let refusals: Vec<String> = [
+        h2.taskbar_bound(None),
+        h2.taskbar_bound(Some(("", 1, ""))),
+        h2.taskbar_bound(Some(("S-1-5-21-111-222-333-1002", 1, profile))),
+        h2.taskbar_bound(Some((sid, 2, profile))),
+        h2.taskbar_bound(Some((sid, 1, "C:\\Users\\other"))),
+        Host::new().taskbar_bound(Some((sid, 1, profile))),
+    ].into_iter().map(|r| r.unwrap_err()).collect();
+    check("session_binding_refusals",
+        refusals == [
+            "session-binding refused: unarmed-session",
+            "session-binding refused: armed-record-incomplete",
+            "session-binding refused: sid-mismatch",
+            "session-binding refused: session-mismatch",
+            "session-binding refused: profile-mismatch",
+            "session-binding refused: missing-identity-marker",
+        ],
+        format!("refusals={refusals:?}"));
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);
     if fail > 0 { std::process::exit(1); }

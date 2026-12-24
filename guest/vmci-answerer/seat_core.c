@@ -214,6 +214,12 @@ static char fence_recorded_ipc[1024];
 static int fence_recorded;
 static uint32_t logon_recorded_session;
 static char logon_recorded_user[4097];
+/* Expected identity binding of the armed session (svc82
+ * optional sid/profile pair): svc86 identity/profile
+ * markers must match this record or the host binding
+ * refuses whole. Empty = legacy unbound arm. */
+static char logon_recorded_sid[129];
+static char logon_recorded_profile[129];
 static int logon_recorded_force_auto;
 static int logon_recorded;
 
@@ -454,6 +460,35 @@ static int bytes_bad_name(const uint8_t *p, size_t len)
         if (p[i] == '\\' || p[i] == '"' || p[i] < 0x20 || p[i] == 0x7f)
             return 1;
     return 0;
+}
+
+/* nk-logon valid_sid shape: S-1-<digits>(-<digits>)+. */
+static int bytes_valid_sid(const uint8_t *p, size_t len)
+{
+    size_t i = 4, groups = 0;
+    if (len < 8 || memcmp(p, "S-1-", 4) != 0) return 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && p[i] >= '0' && p[i] <= '9') i++;
+        if (i == start) return 0;
+        groups++;
+        if (i < len) {
+            if (p[i] != '-') return 0;
+            i++;
+            if (i >= len) return 0;
+        }
+    }
+    return groups >= 2;
+}
+/* nk-logon valid_profile shape: printable, no '|', <=128. */
+static int bytes_valid_profile(const uint8_t *p, size_t len)
+{
+    size_t i;
+    if (len == 0 || len > 128) return 0;
+    if (p[0] == ' ' || p[len - 1] == ' ') return 0;
+    for (i = 0; i < len; i++)
+        if (p[i] < 0x20 || p[i] > 0x7e || p[i] == '|') return 0;
+    return 1;
 }
 
 /* Rust u32 parse shape: optional '+', digits, no overflow. */
@@ -4047,11 +4082,11 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
          * recorded then fragment FAILED (no hive merge/LSA/
          * autologon wired here yet). Second arm hits the
          * recorded-session single-session guard. */
-        static const char *keys[8] = { "user", "domain", "secret-ref",
+        static const char *keys[10] = { "user", "domain", "secret-ref",
             "count", "force", "target-session", "existing-sessions",
-            "target" };
-        const uint8_t *val[8];
-        size_t vlen[8], off = 0, tlen;
+            "target", "sid", "profile" };
+        const uint8_t *val[10];
+        size_t vlen[10], off = 0, tlen;
         const uint8_t *text;
         int seen = 0;
         uint32_t count = 0, target_session = 0;
@@ -4074,9 +4109,9 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
             if (bytes_ci_eq(line, eq, "password") ||
                 bytes_ci_eq(line, eq, "defaultpassword"))
                 return STATUS_INVALID_PARAMETER;
-            for (ki = 0; ki < 8; ki++)
+            for (ki = 0; ki < 10; ki++)
                 if (bytes_eq(line, eq, keys[ki])) break;
-            if (ki == 8 || (seen & (1 << ki)))
+            if (ki == 10 || (seen & (1 << ki)))
                 return STATUS_INVALID_PARAMETER;
             seen |= 1 << ki;
             val[ki] = line + eq + 1;
@@ -4084,7 +4119,9 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
             if (next == off) break;
             off = next;
         }
-        if (seen != 0xff)
+        /* 8 required keys; sid+profile optional as a pair. */
+        if ((seen & 0xff) != 0xff ||
+            ((seen & 0x100) != 0) != ((seen & 0x200) != 0))
             return STATUS_INVALID_PARAMETER;
         if (bytes_eq(val[3], vlen[3], "omit"))
             count_omit = 1;
@@ -4135,6 +4172,11 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
         else if (!bytes_eq(val[2], vlen[2], "lsa:DefaultPassword"))
             refusal = "bad secret reference: the only accepted "
                       "reference is lsa:DefaultPassword (fail closed)";
+        else if ((seen & 0x100) &&
+                 (!bytes_valid_sid(val[8], vlen[8]) ||
+                  !bytes_valid_profile(val[9], vlen[9])))
+            refusal = "bad identity binding: sid/profile shape "
+                      "refused (fail closed)";
         else if (!count_omit && count == 0)
             refusal = "AutoLogonCount 0 refused: 0 is the exhausted "
                       "state; omit the count for unlimited autologon";
@@ -4175,6 +4217,15 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
          * is bounded by the 4096 payload cap. */
         memcpy(logon_recorded_user, val[0], vlen[0]);
         logon_recorded_user[vlen[0]] = '\0';
+        if (seen & 0x100) {
+            memcpy(logon_recorded_sid, val[8], vlen[8]);
+            logon_recorded_sid[vlen[8]] = '\0';
+            memcpy(logon_recorded_profile, val[9], vlen[9]);
+            logon_recorded_profile[vlen[9]] = '\0';
+        } else {
+            logon_recorded_sid[0] = '\0';
+            logon_recorded_profile[0] = '\0';
+        }
         logon_recorded_force_auto = bytes_eq(val[4], vlen[4], "1");
         return arm_reply(out, out_cap, out_len, 1, 2, 0,
             "logon-arm step validate ok\n"
@@ -4383,6 +4434,8 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
         logon_recorded = 0;
         logon_recorded_session = 0;
         logon_recorded_user[0] = '\0';
+        logon_recorded_sid[0] = '\0';
+        logon_recorded_profile[0] = '\0';
         logon_recorded_force_auto = 0;
         return session_end_reply(out, out_cap, out_len, 1,
                                  SEAT_LOGOFF_STEPS,

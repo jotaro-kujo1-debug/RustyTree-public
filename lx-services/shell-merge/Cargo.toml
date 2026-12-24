@@ -10,3 +10,4 @@ edition = "2021"
 # (own glue, no donor code).
 [dependencies]
 rt-vmci-seat = { path = "../vmci-seat" }
+nk-logon = { path = "../nk-logon" }

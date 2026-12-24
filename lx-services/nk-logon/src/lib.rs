@@ -114,6 +114,9 @@ pub enum Error {
     /// Malformed seat wire payload (svc82). Never carries a
     /// password value.
     Wire(String),
+    /// Expected identity binding (SID + profile) for the
+    /// one armed session is malformed or half-supplied.
+    BadIdentity(String),
 }
 
 impl fmt::Display for Error {
@@ -157,6 +160,7 @@ impl fmt::Display for Error {
             Error::Hive(m) => write!(f, "hive: {m}"),
             Error::Io(m) => write!(f, "io: {m}"),
             Error::Wire(m) => write!(f, "wire: {m} (fail closed)"),
+            Error::BadIdentity(m) => write!(f, "bad identity binding: {m} (fail closed)"),
         }
     }
 }
@@ -197,6 +201,15 @@ pub struct LogonConfig {
     /// Must be empty.
     pub existing_sessions: Vec<u32>,
     pub target: Target,
+    /// Expected guest identity binding for the one armed
+    /// session: account SID + profile directory the guest
+    /// shell agent must report in its svc86 identity/profile
+    /// markers before its records may paint into the host
+    /// bar. Both empty = legacy unbound arm (binding check
+    /// then refuses whole: armed-record-incomplete); one
+    /// without the other is refused in plan().
+    pub sid: String,
+    pub profile: String,
 }
 
 impl Default for LogonConfig {
@@ -210,6 +223,8 @@ impl Default for LogonConfig {
             target_session: 1,
             existing_sessions: Vec::new(),
             target: Target::SoftwareHive,
+            sid: String::new(),
+            profile: String::new(),
         }
     }
 }
@@ -232,6 +247,10 @@ pub struct LogonPlan {
     pub user: String,
     pub domain: String,
     pub target_session: u32,
+    /// Expected identity binding carried through the plan
+    /// (empty = unbound legacy arm).
+    pub sid: String,
+    pub profile: String,
     pub values: Vec<RegValue>,
     /// Values that must be absent/deleted in the target hive.
     pub deletions: Vec<&'static str>,
@@ -239,6 +258,23 @@ pub struct LogonPlan {
     pub steps: Vec<String>,
 }
 
+/// SID shape exact: S-1-<digits>(-<digits>)+, no spaces.
+/// Shared shape with the svc86 tray:identity marker tip
+/// "sid=<SID> session=<n>" the guest shell agent originates.
+pub fn valid_sid(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("S-1-") else { return false };
+    let groups: Vec<&str> = rest.split('-').collect();
+    groups.len() >= 2 && groups.iter().all(|g| {
+        !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+/// Profile directory shape: printable ASCII, no svc86
+/// record separator, fits the 128-byte marker tip cap.
+pub fn valid_profile(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128
+        && s.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b'|')
+        && s.trim() == s
+}
 fn check_name(what: &str, s: &str) -> std::result::Result<(), String> {
     if s.is_empty() {
         return Err(format!("{what} is empty"));
@@ -279,6 +315,22 @@ pub fn plan(cfg: &LogonConfig) -> Result<LogonPlan> {
     }
     if cfg.target_session == 0 {
         return Err(Error::BadSession(0));
+    }
+    // Identity binding: both or neither, shapes exact.
+    match (cfg.sid.is_empty(), cfg.profile.is_empty()) {
+        (true, true) => {}
+        (false, false) => {
+            if !valid_sid(&cfg.sid) {
+                return Err(Error::BadIdentity(format!(
+                    "sid {:?} is not S-1-<digits>-<digits>...", cfg.sid)));
+            }
+            if !valid_profile(&cfg.profile) {
+                return Err(Error::BadIdentity(format!(
+                    "profile {:?} is not a printable profile directory", cfg.profile)));
+            }
+        }
+        _ => return Err(Error::BadIdentity(
+            "sid and profile must be supplied together".into())),
     }
     if !cfg.existing_sessions.is_empty() {
         return Err(Error::SessionAlreadyExists {
@@ -338,6 +390,8 @@ pub fn plan(cfg: &LogonConfig) -> Result<LogonPlan> {
         user: cfg.user.clone(),
         domain: cfg.domain.clone(),
         target_session: cfg.target_session,
+        sid: cfg.sid.clone(),
+        profile: cfg.profile.clone(),
         values,
         deletions: vec!["DefaultPassword"],
         steps,
@@ -358,6 +412,9 @@ impl LogonPlan {
             s.push_str(&format!("  {d} DELETE (must be absent; password is LSA secret {LSA_SECRET_NAME} only)\n"));
         }
         s.push_str(&format!("session: {} (interactive; no session-0 fallback)\n", self.target_session));
+        if !self.sid.is_empty() {
+            s.push_str(&format!("identity-binding: sid={} profile={} (svc86 markers must match this armed record or refuse whole)\n", self.sid, self.profile));
+        }
         for (i, step) in self.steps.iter().enumerate() {
             s.push_str(&format!("step {}: {step}\n", i + 1));
         }
@@ -503,18 +560,25 @@ pub const LOGON_ARM_STEPS: usize = 6;
 
 pub fn encode_arm_request(cfg: &LogonConfig) -> Option<Vec<u8>> {
     // No field may inject extra wire lines.
-    for f in [&cfg.user, &cfg.domain, &cfg.secret_ref] {
+    for f in [&cfg.user, &cfg.domain, &cfg.secret_ref,
+              &cfg.sid, &cfg.profile] {
         if f.contains(['\n', '\r']) { return None; }
     }
+    if cfg.sid.is_empty() != cfg.profile.is_empty() { return None; }
     let existing = cfg.existing_sessions.iter()
         .map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-    let text = format!(
+    let mut text = format!(
         "user={}\ndomain={}\nsecret-ref={}\ncount={}\nforce={}\ntarget-session={}\nexisting-sessions={}\ntarget={}\n",
         cfg.user, cfg.domain, cfg.secret_ref,
         cfg.auto_logon_count.map(|n| n.to_string()).unwrap_or_else(|| "omit".into()),
         cfg.force_auto_logon as u32, cfg.target_session, existing,
         match cfg.target { Target::SoftwareHive => "software-hive", Target::NkOverlay => "nk-overlay" },
     );
+    // Optional identity binding keys: emitted only when
+    // supplied, so legacy unbound payloads stay byte-exact.
+    if !cfg.sid.is_empty() {
+        text.push_str(&format!("sid={}\nprofile={}\n", cfg.sid, cfg.profile));
+    }
     if text.len() + 4 > LOGON_ARM_MAX { return None; }
     let mut v = LOGON_ARM_VERSION.to_le_bytes().to_vec();
     v.extend_from_slice(text.as_bytes());
@@ -537,8 +601,9 @@ pub fn decode_arm_request(payload: &[u8]) -> Result<LogonConfig> {
         if k.eq_ignore_ascii_case("password")
             || k.eq_ignore_ascii_case("defaultpassword")
         { return Err(Error::PlaintextPasswordRefused); }
-        const KEYS: [&str; 8] = ["user", "domain", "secret-ref", "count",
-            "force", "target-session", "existing-sessions", "target"];
+        const KEYS: [&str; 10] = ["user", "domain", "secret-ref", "count",
+            "force", "target-session", "existing-sessions", "target",
+            "sid", "profile"];
         if !KEYS.contains(&k) {
             return Err(Error::Wire(format!("unknown key {k:?}")));
         }
@@ -548,7 +613,12 @@ pub fn decode_arm_request(payload: &[u8]) -> Result<LogonConfig> {
         seen.push(k);
         get.insert(k, v);
     }
-    if seen.len() != 8 {
+    // 8 required keys; sid+profile optional as a pair.
+    let required = ["user", "domain", "secret-ref", "count",
+        "force", "target-session", "existing-sessions", "target"];
+    if required.iter().any(|k| !seen.contains(k))
+        || seen.contains(&"sid") != seen.contains(&"profile")
+    {
         return Err(Error::Wire("missing key(s)".into()));
     }
     let num = |k: &str| get[k].parse::<u32>()
@@ -577,6 +647,8 @@ pub fn decode_arm_request(payload: &[u8]) -> Result<LogonConfig> {
             "nk-overlay" => Target::NkOverlay,
             _ => return Err(Error::Wire("bad target".into())),
         },
+        sid: get.get("sid").copied().unwrap_or("").into(),
+        profile: get.get("profile").copied().unwrap_or("").into(),
     })
 }
 
@@ -637,6 +709,11 @@ pub struct StubNkLogonArm {
     /// session+user bound; a logoff naming anyone else is
     /// refused, never applied to the armed session).
     pub armed_user: Option<String>,
+    /// Expected identity binding of the armed session
+    /// (svc86 markers must match; None = legacy unbound
+    /// arm, binding refuses armed-record-incomplete).
+    pub armed_sid: Option<String>,
+    pub armed_profile: Option<String>,
     /// ForceAutoLogon was armed: a logoff immediately
     /// re-logons (rendered as a warning on the logoff
     /// result, exactly as the plan labels it).
@@ -709,6 +786,10 @@ impl StubNkLogonArm {
                     if self.armed_session.is_none() {
                         self.armed_session = Some(cfg.target_session);
                         self.armed_user = Some(cfg.user.clone());
+                        self.armed_sid = if cfg.sid.is_empty() { None }
+                            else { Some(cfg.sid.clone()) };
+                        self.armed_profile = if cfg.profile.is_empty() { None }
+                            else { Some(cfg.profile.clone()) };
                         self.armed_force_auto = cfg.force_auto_logon;
                         false
                     } else { true }
@@ -732,6 +813,8 @@ impl StubNkLogonArm {
                             _ => {
                                 self.armed_session = None;
                                 self.armed_user = None;
+                                self.armed_sid = None;
+                                self.armed_profile = None;
                                 self.armed_force_auto = false;
                             }
                         }
@@ -943,6 +1026,8 @@ impl StubNkLogonArm {
         res.steps.push(LogonArmStep { name: "logoff-session", ok: true });
         self.armed_session = None;
         self.armed_user = None;
+        self.armed_sid = None;
+        self.armed_profile = None;
         self.armed_force_auto = false;
         res.steps.push(LogonArmStep { name: "disarm-session", ok: true });
         res.logged_off = true;
@@ -1152,6 +1237,8 @@ impl StubNkLogonArm {
         res.steps.push(LogonArmStep { name: "shutdown-session", ok: true });
         self.armed_session = None;
         self.armed_user = None;
+        self.armed_sid = None;
+        self.armed_profile = None;
         self.armed_force_auto = false;
         res.steps.push(LogonArmStep { name: "disarm-session", ok: true });
         res.shut_down = true;
@@ -1551,4 +1638,33 @@ mod tests {
         assert!(r.render().contains("nothing was powered off"));
     }
 
+    #[test]
+    fn identity_binding_arm_record() {
+        // SID+profile ride the arm as a pair; legacy payload
+        // without them stays byte-exact and arms unbound.
+        let mut cfg = good();
+        cfg.sid = "S-1-5-21-111-222-333-1001".into();
+        cfg.profile = r"C:\Users\mikal".into();
+        let p = plan(&cfg).unwrap();
+        assert!(p.render().contains("identity-binding: sid=S-1-5-21-111-222-333-1001"));
+        let payload = encode_arm_request(&cfg).unwrap();
+        assert_eq!(decode_arm_request(&payload).unwrap(), cfg);
+        let mut arm = StubNkLogonArm::default();
+        assert!(arm.apply(&payload).unwrap().established);
+        assert_eq!(arm.armed_sid.as_deref(), Some(cfg.sid.as_str()));
+        assert_eq!(arm.armed_profile.as_deref(), Some(cfg.profile.as_str()));
+        // Half-supplied / malformed binding refuses in plan.
+        let mut bad = good(); bad.sid = cfg.sid.clone();
+        assert!(matches!(plan(&bad), Err(Error::BadIdentity(_))));
+        assert!(encode_arm_request(&bad).is_none());
+        let mut bad = good();
+        bad.sid = "S-1-5".into(); bad.profile = cfg.profile.clone();
+        assert!(matches!(plan(&bad), Err(Error::BadIdentity(_))));
+        // Legacy unbound: no sid/profile lines on the wire.
+        let payload = encode_arm_request(&good()).unwrap();
+        assert!(!String::from_utf8_lossy(&payload).contains("sid="));
+        let mut arm = StubNkLogonArm::default();
+        assert!(arm.apply(&payload).unwrap().established);
+        assert!(arm.armed_sid.is_none() && arm.armed_profile.is_none());
+    }
 }

@@ -1981,7 +1981,9 @@ int main(void)
             "user=mikal\ndomain=RUSTYTREE\n"
             "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
             "target-session=1\nexisting-sessions=\n"
-            "target=software-hive\n";
+            "target=software-hive\n"
+            "sid=S-1-5-21-111-222-333-1001\n"
+            "profile=C:\\Users\\mikal\n";
         uint8_t pl[2048];
         /* build version+text payload into pl, return frame len */
         #define ARM_FRAME(svc, ver, txt) \
@@ -2156,6 +2158,30 @@ int main(void)
               resp_u32(&m, 1) == 0 &&
               OUT_HAS("target nk-overlay refused"),
               "logon 82 nk-overlay/bad-config refused established=false");
+        /* 82 identity binding: sid without profile is
+         * malformed (INVALID, no state); bad sid shape is a
+         * semantic refusal; neither records a session, so
+         * the happy arm below still records. */
+        n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\nsid=S-1-5-21-111-222-333-1001\n");
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_INVALID_PARAMETER,
+              "logon 82 sid without profile malformed INVALID");
+        n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1,
+            "user=mikal\ndomain=RUSTYTREE\n"
+            "secret-ref=lsa:DefaultPassword\ncount=omit\nforce=0\n"
+            "target-session=1\nexisting-sessions=\n"
+            "target=software-hive\nsid=bogus\n"
+            "profile=C:\\Users\\mikal\n");
+        SERVE();
+        CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 0 &&
+              OUT_HAS("bad identity binding") &&
+              OUT_HAS("logon-arm established=false"),
+              "logon 82 bad identity binding refused established=false");
         /* 82 happy: validate ok, fragment FAILED, recorded,
          * established=false. Header ok=1 total=2 unwound=0. */
         n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);

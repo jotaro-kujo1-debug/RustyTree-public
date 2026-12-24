@@ -1379,6 +1379,71 @@ pub fn answer_shell_with_state(
 pub fn answer_shell(payload: &[u8]) -> (i32, Vec<u8>) {
     answer_shell_with_state(&mut ShellState::default(), payload)
 }
+
+/// One-user session binding (2026-12-23): relevance plain --
+/// the seat ring owns shared truth both sides paint into;
+/// one root/session/shell/profile means guest shell records
+/// must belong to the one svc82-armed user session or be
+/// refused whole, no session-0 fallback, no second user
+/// painting into the bar. The guest shell agent originates
+/// tray:identity (sid=<SID> session=<n>) + tray:profile
+/// markers in svc86 state; this check binds them to the
+/// svc82-armed record (session + user + expected SID +
+/// profile carried on the arm). Any mismatch, missing or
+/// malformed marker, incomplete armed record, or unarmed
+/// session refuses whole with the exact reason -- the
+/// presenter/bar must render nothing guest-side on Err.
+/// Membrane: a passing binding proves the records match
+/// the armed record in this container only; it is NOT an
+/// established real guest session (svc86 established stays
+/// false always, never faked from recorded/stub truth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundShellSession {
+    pub user: String,
+    pub sid: String,
+    pub session: u32,
+    pub profile: String,
+    /// Always false in the membrane.
+    pub established: bool,
+}
+pub fn shell_session_binding(
+    logon: &LogonArmState, shell: &ShellState,
+) -> Result<BoundShellSession, String> {
+    let refuse = |r: &str| Err(format!("session-binding refused: {r}"));
+    let (Some(session), Some(user)) =
+        (logon.arm.armed_session, logon.arm.armed_user.clone())
+    else { return refuse("unarmed-session") };
+    let (Some(armed_sid), Some(armed_profile)) =
+        (logon.arm.armed_sid.clone(), logon.arm.armed_profile.clone())
+    else { return refuse("armed-record-incomplete") };
+    let Some(tip) = shell.tray.get("tray:identity") else {
+        return refuse("missing-identity-marker");
+    };
+    let parsed = tip.strip_prefix("sid=").and_then(|rest| {
+        let (sid, sess) = rest.split_once(" session=")?;
+        if !nk_logon::valid_sid(sid) || sess.is_empty()
+            || !sess.bytes().all(|b| b.is_ascii_digit())
+            || (sess.len() > 1 && sess.starts_with('0'))
+        { return None; }
+        Some((sid.to_string(), sess.parse::<u32>().ok()?))
+    });
+    let Some((sid, marker_session)) = parsed else {
+        return refuse("malformed-identity-marker");
+    };
+    if sid != armed_sid { return refuse("sid-mismatch"); }
+    if marker_session != session { return refuse("session-mismatch"); }
+    let Some(profile) = shell.tray.get("tray:profile") else {
+        return refuse("missing-profile-marker");
+    };
+    if !nk_logon::valid_profile(profile) {
+        return refuse("malformed-profile-marker");
+    }
+    if *profile != armed_profile { return refuse("profile-mismatch"); }
+    Ok(BoundShellSession {
+        user, sid, session, profile: profile.clone(),
+        established: false,
+    })
+}
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
 pub const REG_ENUM_SUBKEYS: u32 = 1;
@@ -3288,6 +3353,12 @@ pub struct StubNkSeat {
 }
 
 impl StubNkSeat {
+    /// svc86 records bound to the svc82-armed session on
+    /// this same seat, or refused whole (exact reason).
+    /// established=false always in the membrane.
+    pub fn shell_binding(&self) -> Result<BoundShellSession, String> {
+        shell_session_binding(&self.logon, &self.shell)
+    }
     pub fn handle(&mut self, service: u32, payload: &[u8]) -> (i32, Vec<u8>) {
         match service {
             SVC_SEAT_PING => (STATUS_OK, payload.to_vec()),

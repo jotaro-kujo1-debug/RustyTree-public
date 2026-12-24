@@ -281,6 +281,7 @@ pub fn run_rope(cfg: &RopeConfig) -> Result<RopeReport, String> {
         target_session: cfg.fence_session,
         existing_sessions: Vec::new(),
         target: nk_logon::Target::SoftwareHive,
+        ..Default::default()
     };
     let logon_payload = nk_logon::encode_arm_request(&logon_cfg)
         .ok_or("logon-arm: plan too large or bad field (launch not proceeding)")?;

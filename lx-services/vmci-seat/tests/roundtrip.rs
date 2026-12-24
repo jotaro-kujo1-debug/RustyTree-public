@@ -1710,3 +1710,104 @@ fn svc86_shell_malformed_and_bounds_fail_closed() {
     assert!(!r.accepted && r.text.contains("too-many-windows"));
     assert_eq!(r.wins as usize, SHELL_MAX_WINS);
 }
+
+#[test]
+fn svc86_records_bound_to_svc82_armed_session() {
+    // One-user session binding: svc86 identity/profile
+    // markers must match the svc82-armed record (SID +
+    // session + profile) or refuse whole, exact reason,
+    // no session-0 fallback. established=false always:
+    // a passing binding in this container is not an
+    // established real guest session.
+    const SID: &str = "S-1-5-21-111-222-333-1001";
+    const PROFILE: &str = r"C:\Users\mikal";
+    fn arm(seat: &mut StubNkSeat, sid: &str, profile: &str) {
+        let cfg = nk_logon::LogonConfig {
+            user: "mikal".into(), domain: "RUSTYTREE".into(),
+            secret_ref: "lsa:DefaultPassword".into(),
+            target_session: 1, sid: sid.into(),
+            profile: profile.into(), ..Default::default()
+        };
+        let payload = nk_logon::encode_arm_request(&cfg).unwrap();
+        let (status, data) = seat.handle(SVC_LOGON_ARM, &payload);
+        assert_eq!(status, STATUS_OK);
+        assert!(parse_logon_arm_result(&data).unwrap().established);
+    }
+    fn shell(seat: &mut StubNkSeat, rec: &str) {
+        let (status, data) = seat.handle(
+            SVC_SHELL, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        let r = parse_shell_result(&data).unwrap();
+        assert!(r.accepted && !r.established, "{rec}: {}", r.text);
+    }
+    fn markers(seat: &mut StubNkSeat, sid: &str, session: u32,
+               profile: &str) {
+        shell(seat, &format!(
+            "tray-add|tray:identity|sid={sid} session={session}"));
+        shell(seat, &format!("tray-add|tray:profile|{profile}"));
+        shell(seat, "win|hwnd:7001|notepad|notes - Notepad|1|7001");
+    }
+    // Matched binding passes, established stays false.
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, SID, PROFILE);
+    markers(&mut seat, SID, 1, PROFILE);
+    let bound = seat.shell_binding().unwrap();
+    assert_eq!(bound.user, "mikal");
+    assert_eq!(bound.sid, SID);
+    assert_eq!(bound.session, 1);
+    assert_eq!(bound.profile, PROFILE);
+    assert!(!bound.established);
+    // Each mismatch refuses whole with its exact reason.
+    for (sid, session, profile, reason) in [
+        ("S-1-5-21-111-222-333-1002", 1, PROFILE, "sid-mismatch"),
+        (SID, 2, PROFILE, "session-mismatch"),
+        (SID, 0, PROFILE, "session-mismatch"),
+        (SID, 1, r"C:\Users\other", "profile-mismatch"),
+    ] {
+        let mut seat = StubNkSeat::default();
+        arm(&mut seat, SID, PROFILE);
+        markers(&mut seat, sid, session, profile);
+        assert_eq!(seat.shell_binding().unwrap_err(),
+            format!("session-binding refused: {reason}"));
+    }
+    // Unarmed refuses even with perfect markers.
+    let mut seat = StubNkSeat::default();
+    markers(&mut seat, SID, 1, PROFILE);
+    assert_eq!(seat.shell_binding().unwrap_err(),
+        "session-binding refused: unarmed-session");
+    // Legacy arm without SID/profile cannot bind.
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, "", "");
+    markers(&mut seat, SID, 1, PROFILE);
+    assert_eq!(seat.shell_binding().unwrap_err(),
+        "session-binding refused: armed-record-incomplete");
+    // Missing / malformed markers refuse whole.
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, SID, PROFILE);
+    assert_eq!(seat.shell_binding().unwrap_err(),
+        "session-binding refused: missing-identity-marker");
+    shell(&mut seat, "tray-add|tray:identity|sid=bogus session=1");
+    shell(&mut seat, &format!("tray-add|tray:profile|{PROFILE}"));
+    assert_eq!(seat.shell_binding().unwrap_err(),
+        "session-binding refused: malformed-identity-marker");
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, SID, PROFILE);
+    shell(&mut seat,
+        &format!("tray-add|tray:identity|sid={SID} session=1"));
+    assert_eq!(seat.shell_binding().unwrap_err(),
+        "session-binding refused: missing-profile-marker");
+    // Logoff disarms: binding refuses again afterwards.
+    let mut seat = StubNkSeat::default();
+    arm(&mut seat, SID, PROFILE);
+    markers(&mut seat, SID, 1, PROFILE);
+    assert!(seat.shell_binding().is_ok());
+    let cfg = nk_logon::LogoffConfig {
+        session: 1, user: "mikal".into(), force: false,
+    };
+    let payload = nk_logon::encode_logoff_request(&cfg).unwrap();
+    let (status, data) = seat.handle(SVC_LOGOFF, &payload);
+    assert_eq!(status, STATUS_OK);
+    assert!(parse_logoff_result(&data).unwrap().logged_off);
+    assert_eq!(seat.shell_binding().unwrap_err(),
+        "session-binding refused: unarmed-session");
+}

@@ -110,3 +110,35 @@ run, driver not ready, not fully built. Next seam:
 established one-user session binding these records to
 the svc82-armed session, then frame/input ring; guest
 run only Mikal exact yes.
+
+2026-12-23 One-user session binding done (membrane):
+relevance plain -- the seat ring owns shared truth both
+sides paint into; one root/session/shell/profile means
+guest shell records must belong to the one svc82-armed
+user session or be refused whole, no session-0 fallback,
+no second user painting into the bar. svc82 arm record
+now carries the expected identity binding (optional
+sid=/profile= wire pair in nk-logon, legacy payloads
+byte-exact, guest C answerer mirrors decode/record;
+half-supplied = malformed, bad shape = semantic refusal).
+vmci-seat shell_session_binding / StubNkSeat::shell_binding
+binds svc86 tray:identity (sid+session) and tray:profile
+markers to that armed record; shell-merge Host::
+taskbar_bound is the only bound bar render. Refusals
+whole, exact: unarmed-session, armed-record-incomplete
+(legacy arm without SID/profile), missing/malformed
+identity or profile marker, sid/session/profile-mismatch;
+Err carries no taskbar text, no partial render. Logoff/
+shutdown disarm clears the binding. Proof: nk-logon
+19 unit + 5 CLI tests, vmci-seat 34 roundtrip (33+1
+binding: matched, SID/session/profile mismatch, unarmed,
+incomplete, missing/malformed, logoff-disarm) + 11 tcp
++ 3 bin, shell-merge PASS=17 FAIL=0 (15+2 binding legs),
+guest harness 335 PASS (333+2 identity legs), rope-launch
+6 tests. established=false always -- binding proven in
+container is not an established real guest session, no
+PC/VM/guest run, not driver-ready, not fully built.
+Limit: dwm-top/weston-nest presenter scripts do not yet
+call the binding gate (they consume snapshot text);
+wiring the armed record into them is owed. Next seam:
+frame/input ring; guest run only Mikal exact yes.
