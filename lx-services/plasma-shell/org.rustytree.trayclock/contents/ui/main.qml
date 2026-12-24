@@ -1,5 +1,7 @@
 // RustyTree tray/clock widget: guest tray paged from seat
-// state beside host clock. Membrane, established=false.
+// state beside host clock; ^ overflow popup paints the
+// hidden icons the main row excludes. Membrane,
+// established=false.
 import QtQuick
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
@@ -18,6 +20,11 @@ PlasmoidItem {
     property string clickSink: "rustytree-shell-click"
     property var seatState: ({windows: [], tray: [], guestAwake: false})
     property string clockText: ""
+    // Overflow popup open truth: widget-local paint only
+    // (tasks menuFor shape), never seat-claimed; host-local
+    // popup holds no guest grab, so closing it emits no
+    // svc86 dismiss -- that verb is guest popup truth.
+    property bool overflowOpen: false
     preferredRepresentation: compactRepresentation
     function emitClick(record) {
         exec.run(root.clickSink + " '" + record + "' 2>/dev/null || " +
@@ -47,20 +54,79 @@ PlasmoidItem {
 
     compactRepresentation: RowLayout {
         spacing: 4
+        // Overflow ^: paints only while hidden icons exist
+        // (Seat.trayOverflow), toggles the popup below.
+        PlasmaComponents.ToolButton {
+            visible: Seat.trayOverflow(root.seatState).length > 0
+            text: "^"
+            onClicked: root.overflowOpen = !root.overflowOpen
+        }
         // Paint Seat.trayButtons: seat tray order, session
-        // markers excluded; click emits Seat.trayClick so a
-        // removed icon refuses stale instead of routing.
+        // markers + hidden excluded; click emits
+        // Seat.trayClick so a removed icon refuses stale
+        // instead of routing, and closes the overflow.
         Repeater {
             model: Seat.trayButtons(root.seatState)
             delegate: PlasmaComponents.ToolButton {
                 required property var modelData
                 text: modelData.title
-                onClicked: root.emitClick(Seat.trayClick(
-                    root.seatState, modelData.id))
+                onClicked: {
+                    root.overflowOpen = false;
+                    root.emitClick(Seat.trayClick(
+                        root.seatState, modelData.id));
+                }
             }
         }
         PlasmaComponents.Label {
             text: root.clockText; color: root.inkText
+        }
+    }
+
+    // Overflow popup: hidden icons (Seat.trayOverflow) in
+    // seat order; click emits Seat.trayOverflowClick
+    // (existing tray-click sink record, guest kind 7) and
+    // closes. Visible binding also drops the popup when
+    // the last hidden icon unhides/removes under it.
+    Rectangle {
+        visible: root.overflowOpen
+            && Seat.trayOverflow(root.seatState).length > 0
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 40
+        anchors.left: parent.left
+        implicitWidth: 200
+        implicitHeight: Seat.trayOverflow(root.seatState).length * 32 + 4
+        color: root.oliveLight
+        border.color: root.oliveDark
+        radius: 3
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 2
+            spacing: 0
+            Repeater {
+                model: Seat.trayOverflow(root.seatState)
+                delegate: Rectangle {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    implicitHeight: 32
+                    color: root.oliveLight
+                    PlasmaComponents.Label {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        text: modelData.title
+                        color: root.inkText
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            root.emitClick(Seat.trayOverflowClick(
+                                root.seatState, modelData.id));
+                            root.overflowOpen = false;
+                        }
+                    }
+                }
+            }
         }
     }
 }

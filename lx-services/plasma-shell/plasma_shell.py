@@ -24,8 +24,8 @@ State file shape (one record per line, svc86 grammar):
   tray-add|<id>|<title>[|hidden:0|1]   tray-remove|<id>
       (hidden/overflow guest truth 2026-12-24: absent =
       visible old record, malformed refuses whole;
-      tray_buttons main row excludes hidden, click on a
-      hidden icon still routes)
+      tray_buttons main row excludes hidden, tray_overflow
+      is the ^ popup list, click on a hidden icon routes)
   guest|awake|asleep      established=false
 """
 import os, re, sys
@@ -353,12 +353,37 @@ def tray_buttons(state):
             if t['id'] not in TRAY_MARKERS
             and not t.get('hidden')]
 
+def tray_overflow(state):
+    """Overflow (^) popup paint model (2026-12-24): the
+    hidden icons tray_buttons excludes, seat tray order,
+    markers excluded even if a marker record carries
+    hidden:1. Same {id,title} shape as the main row;
+    empty list = no ^ button paints."""
+    return [{'id':t['id'],'title':t['title']}
+            for t in state['tray']
+            if t['id'] not in TRAY_MARKERS
+            and t.get('hidden')]
+
+def tray_overflow_click(state,tray_id):
+    """Click from the overflow popup: same tray-click
+    record tray_click emits (sink -> svc86 tray-click ->
+    guest kind-7 intent), fail closed exact -- marker
+    and stale refuse as tray_click, a visible icon is
+    not in the popup so it refuses not-hidden instead
+    of routing through the wrong face."""
+    if tray_id in ('tray:identity','tray:profile'):
+        return f"refused marker-tray {tray_id}"
+    t={x['id']:x for x in state['tray']}.get(tray_id)
+    if t is None or tray_id in TRAY_MARKERS:
+        return f"refused stale-tray {tray_id}"
+    if not t.get('hidden'):
+        return f"refused not-hidden-tray {tray_id}"
+    return f"tray-click|{tray_id} route=guest-focus"
+
 def tray_hidden_count(state):
     """Hidden/overflow icons in state, markers excluded:
-    paint-model count only, no invented overflow UI."""
-    return sum(1 for t in state['tray']
-               if t.get('hidden')
-               and t['id'] not in TRAY_MARKERS)
+    exactly len(tray_overflow(state)), one truth."""
+    return len(tray_overflow(state))
 
 if __name__=='__main__':
     args=sys.argv[1:]
@@ -380,6 +405,12 @@ if __name__=='__main__':
     elif '--tray' in args:
         for t in tray_buttons(state):
             print(f"tray|{t['id']}|{t['title']}")
+    elif '--tray-overflow' in args:
+        for t in tray_overflow(state):
+            print(f"tray-overflow|{t['id']}|{t['title']}")
+    elif '--tray-overflow-click' in args:
+        print(tray_overflow_click(
+            state,args[args.index('--tray-overflow-click')+1]))
     elif '--task-menu' in args:
         m=task_menu(state,args[args.index('--task-menu')+1])
         if isinstance(m,str): print(m)

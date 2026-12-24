@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -379,6 +379,45 @@ check('tray-js-hidden-mirror',
 check('tray-qml-paints-buttons-route',
       'Seat.trayButtons(root.seatState)' in tray_qml
       and 'Seat.trayClick(' in tray_qml
+      and 'root.seatState.tray' not in tray_qml)
+
+# Overflow ^ popup (2026-12-24): hidden list in seat
+# order, markers excluded even hidden:1, empty = no ^,
+# popup click routes the same tray-click record, visible
+# /stale/marker refuse whole; JS+QML mirror exact.
+s7f = parse_state('tray-add|tray:net|Network\n'
+                  'tray-add|tray:hid|Hid|hidden:1\n'
+                  'tray-add|tray:identity|SID|hidden:1\n'
+                  'tray-add|tray:hid2|Hid2|hidden:1\n'
+                  'tray-add|tray:start|Start|hidden:1\n'
+                  'established=false\n')
+check('tray-overflow-list-order-markers',
+      tray_overflow(s7f) == [{'id': 'tray:hid', 'title': 'Hid'},
+                             {'id': 'tray:hid2', 'title': 'Hid2'}]
+      and tray_hidden_count(s7f) == len(tray_overflow(s7f)) == 2
+      and tray_overflow(s) == [])
+check('tray-overflow-click-routes',
+      tray_overflow_click(s7f, 'tray:hid2')
+      == 'tray-click|tray:hid2 route=guest-focus')
+check('tray-overflow-click-refusals',
+      tray_overflow_click(s7f, 'tray:net')
+      == 'refused not-hidden-tray tray:net'
+      and tray_overflow_click(s7f, 'tray:gone')
+      == 'refused stale-tray tray:gone'
+      and tray_overflow_click(s7f, 'tray:identity')
+      == 'refused marker-tray tray:identity'
+      and tray_overflow_click(s7f, 'tray:start')
+      == 'refused stale-tray tray:start')
+check('tray-js-overflow-mirror',
+      'function trayOverflow(state)' in tray_js
+      and 'function trayOverflowClick(state, trayId)' in tray_js
+      and 'refused not-hidden-tray' in tray_js
+      and 'return trayOverflow(state).length' in tray_js)
+check('tray-qml-overflow-popup',
+      'Seat.trayOverflow(root.seatState)' in tray_qml
+      and 'text: "^"' in tray_qml
+      and 'Seat.trayOverflowClick(' in tray_qml
+      and 'root.overflowOpen = false' in tray_qml
       and 'root.seatState.tray' not in tray_qml)
 
 # Classic task-button right-click menu (2026-12-24):

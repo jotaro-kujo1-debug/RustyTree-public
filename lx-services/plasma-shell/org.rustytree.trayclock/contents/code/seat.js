@@ -10,7 +10,8 @@
 // Hidden/overflow (2026-12-24): tray-add may carry
 // trailing hidden:0|1 (absent = visible/keep, malformed
 // record skipped); trayButtons main row excludes hidden,
-// trayClick still routes a hidden icon.
+// trayOverflow is the ^ popup list, trayOverflowClick
+// routes a hidden icon, visible/marker/stale refuse.
 function parseState(text) {
     var wins = [], tray = [], guestAwake = false, seen = {};
     var lines = text.split("\n");
@@ -73,14 +74,37 @@ function trayButtons(state) {
         return {id: t.id, title: t.title};
     });
 }
-function trayHiddenCount(state) {
-    // plasma_shell.tray_hidden_count mirror: count only,
-    // no invented overflow UI.
+function trayOverflow(state) {
+    // plasma_shell.tray_overflow mirror: hidden icons in
+    // seat order, markers excluded, empty = no ^ button.
     return state.tray.filter(function (t) {
         return t.hidden && t.id !== "tray:identity"
             && t.id !== "tray:profile"
             && t.id !== "tray:start";
-    }).length;
+    }).map(function (t) {
+        return {id: t.id, title: t.title};
+    });
+}
+function trayHiddenCount(state) {
+    // plasma_shell.tray_hidden_count mirror.
+    return trayOverflow(state).length;
+}
+function trayOverflowClick(state, trayId) {
+    // plasma_shell.tray_overflow_click mirror: marker,
+    // stale, and visible (not-hidden) refuse whole.
+    if (trayId === "tray:identity"
+            || trayId === "tray:profile")
+        return "refused marker-tray " + trayId;
+    for (var i = 0; i < state.tray.length; i++)
+        if (state.tray[i].id === trayId) {
+            if (trayId === "tray:start")
+                return "refused stale-tray " + trayId;
+            if (!state.tray[i].hidden)
+                return "refused not-hidden-tray " + trayId;
+            return "tray-click|" + trayId
+                + " route=guest-focus";
+        }
+    return "refused stale-tray " + trayId;
 }
 function trayClick(state, trayId) {
     // plasma_shell.tray_click mirror: markers/stale refuse.
