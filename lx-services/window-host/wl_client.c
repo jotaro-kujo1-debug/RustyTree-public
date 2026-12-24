@@ -26,6 +26,29 @@
  * no wl_seat; real pointer proof is PC/KDE). Unset env =
  * demo behavior unchanged. Membrane, established=false.
  *
+ * Registry mode (opt-in, 2026-12-24):
+ * RT_WINDOW_HOST_SNAPSHOT_FILE=<path> consumes an svc86
+ * snapshot render (seat truth handoff file; the binding line
+ * inside it is the seat-fetched armed record, mirror of
+ * shell_bridge snapshot_records/snapshot_binding grammar).
+ * Armed binding + tray:identity/tray:profile markers must
+ * match exact or the snapshot refuses whole and no surface
+ * is created/changed (fail closed, last good kept). Each
+ * win hwnd:<n> record becomes its own xdg_toplevel titled
+ * from seat truth (WL_MAX=32), reconciled on poll:
+ * create/retitle/focus-change/destroy. Focus is recorded
+ * truth only; compositor owns activation. Optional
+ * RT_WINDOW_HOST_PIXEL_DIR=<dir>: <hwnd>.pixels per window,
+ * validated exact like frame mode, hwnd must match the
+ * window, painted on that window's surface; no pixel file
+ * yet = labelled black+olive placeholder, never guest
+ * pixels. RT_FRAME_POINTER_FILE + real wl_pointer route
+ * frame-pointer records to the entered window's hwnd;
+ * RT_WINDOW_HOST_POINTER_TEST=hwnd,x,y is the labelled
+ * scripted hook. Snapshot file is a recorded handoff, not
+ * a live seat socket; guest origination/KWin proof is PC.
+ * Membrane, established=false always.
+ *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
  * Usage: wl_client [--once] [timeout_ms]
@@ -47,6 +70,29 @@
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
+
+#define WL_MAX 32 /* donor ntview-wl cap, registry mode */
+struct regwin {
+    struct client *c;
+    int in_use;
+    unsigned long long hwnd, surface_id;
+    char title[256];
+    int focused, configured, closed, placeholder;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_toplevel *toplevel;
+    struct zxdg_toplevel_decoration_v1 *deco;
+    /* per-window frame state, same rules as frame mode */
+    int have_frame, f_w, f_h, f_format, f_dirty;
+    unsigned long long f_seq, next_input_seq;
+    long f_nonzero;
+    unsigned f_checksum;
+    unsigned char *f_pixels;
+    int f_commits, f_refused, f_unchanged;
+    int sig_have, sig_missing;
+    ino_t sig_ino; off_t sig_size;
+    long sig_msec, sig_mnsec;
+};
 
 struct client {
     struct wl_display *display;
@@ -80,6 +126,22 @@ struct client {
     int ptr_records, ptr_refused;
     unsigned long long next_input_seq;
     int hook_have, hook_done, hook_x, hook_y;
+    /* registry mode state */
+    int registry_mode;
+    const char *snapshot_path, *pixel_dir;
+    struct regwin wins[WL_MAX];
+    int nwins;
+    struct regwin *ptr_win;
+    int r_checks, r_created, r_destroyed, r_retitled;
+    int r_focus_changes, r_snapshot_refused;
+    int r_frame_commits, r_frame_refused;
+    int rsig_have, rsig_missing;
+    ino_t rsig_ino; off_t rsig_size;
+    long rsig_msec, rsig_mnsec;
+    int rhook_have, rhook_done, rhook_x, rhook_y;
+    unsigned long long rhook_hwnd;
+    char bound_sid[128], bound_profile[160];
+    long bound_session;
 };
 
 static void die_plain(const char *what) {
@@ -369,6 +431,675 @@ static void check_pixel_file(struct client *c) {
     if (c->configured) present_frame(c);
 }
 
+static void tl_bounds(void *d, struct xdg_toplevel *t,
+                      int32_t w, int32_t h);
+static void tl_caps(void *d, struct xdg_toplevel *t,
+                    struct wl_array *caps);
+
+/* ---- registry mode: svc86 snapshot -> per-HWND surfaces ---- */
+static unsigned reg_argb(struct regwin *w, long i) {
+    const unsigned char *q = w->f_pixels + i * 4;
+    if (w->f_format == 1)
+        return ((unsigned)q[3] << 24) | ((unsigned)q[2] << 16) |
+               ((unsigned)q[1] << 8) | q[0];
+    return ((unsigned)q[3] << 24) | ((unsigned)q[0] << 16) |
+           ((unsigned)q[1] << 8) | q[2];
+}
+
+static void record_reg_pointer(struct client *c,
+                               struct regwin *w,
+                               const char *source, int kind,
+                               int x, int y, int code, int flags) {
+    const char *reason = NULL;
+    if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->pointer_path) reason = "no-pointer-file";
+    else if (x < 0 || x >= w->f_w || y < 0 || y >= w->f_h)
+        reason = "outside-surface";
+    if (reason) {
+        c->ptr_refused++;
+        printf("window-host: registry-pointer refused source=%s "
+               "hwnd=%llu reason=%s records=%d "
+               "pointer-refused=%d established=false\n", source,
+               w ? w->hwnd : 0, reason,
+               c->ptr_records, c->ptr_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    FILE *f = fopen(c->pointer_path, "a");
+    if (!f || fprintf(f, "frame-pointer hwnd=%llu seq=%llu "
+                      "kind=%d x=%d y=%d code=%d flags=%d "
+                      "established=false\n", w->hwnd, seq,
+                      kind, x, y, code, flags) < 0 ||
+        fclose(f) != 0) {
+        if (f) fclose(f);
+        c->ptr_refused++;
+        printf("window-host: registry-pointer refused source=%s "
+               "hwnd=%llu reason=pointer-file-unwritable "
+               "records=%d pointer-refused=%d "
+               "established=false\n", source, w->hwnd,
+               c->ptr_records, c->ptr_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->ptr_records++;
+    printf("window-host: registry-pointer recorded source=%s "
+           "hwnd=%llu seq=%llu frame-seq=%llu kind=%d x=%d "
+           "y=%d code=%d flags=%d records=%d "
+           "established=false\n", source, w->hwnd, seq,
+           w->f_seq, kind, x, y, code, flags, c->ptr_records);
+}
+
+static void reg_frame_done(void *d, struct wl_callback *cb,
+                           uint32_t t) {
+    (void)d; (void)t;
+    wl_callback_destroy(cb);
+}
+static const struct wl_callback_listener reg_frame_listener = {
+    reg_frame_done
+};
+
+static int reg_commit(struct regwin *w, int width, int height,
+                      const unsigned char *pixels, int format) {
+    struct client *c = w->c;
+    int stride = width * 4, size = stride * height;
+    int fd = memfd_create("rustytree-frame", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, size) < 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return -1; }
+    if (pixels) {
+        struct regwin tmp = *w;
+        tmp.f_pixels = (unsigned char *)pixels;
+        tmp.f_format = format;
+        for (long i = 0; i < (long)width * height; i++)
+            px[i] = reg_argb(&tmp, i);
+    } else {
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                px[y * width + x] =
+                    (y >= height - 40) ? 0xff6b8e23u
+                                       : 0xff000000u;
+    }
+    struct wl_shm_pool *pool = wl_shm_create_pool(c->shm, fd, size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(
+        pool, 0, width, height, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    munmap(px, size);
+    close(fd);
+    wl_surface_attach(w->surface, buf, 0, 0);
+    wl_surface_damage_buffer(w->surface, 0, 0, width, height);
+    struct wl_callback *cb = wl_surface_frame(w->surface);
+    wl_callback_add_listener(cb, &reg_frame_listener, w);
+    wl_surface_commit(w->surface);
+    wl_buffer_destroy(buf);
+    return 0;
+}
+
+static void reg_maybe_hook(struct regwin *w) {
+    struct client *c = w->c;
+    if (c->rhook_have && !c->rhook_done &&
+        c->rhook_hwnd == w->hwnd && w->have_frame) {
+        c->rhook_done = 1;
+        printf("window-host: registry-pointer-test-hook "
+               "scripted=1 real=0 hwnd=%llu x=%d y=%d "
+               "established=false\n", w->hwnd, c->rhook_x,
+               c->rhook_y);
+        record_reg_pointer(c, w, "test-hook", 2, c->rhook_x,
+                           c->rhook_y, 0, 1);
+    }
+}
+
+static void reg_present_frame(struct regwin *w) {
+    struct client *c = w->c;
+    if (reg_commit(w, w->f_w, w->f_h, w->f_pixels,
+                   w->f_format) != 0) {
+        die_plain("shm frame failed");
+        return;
+    }
+    w->placeholder = 0;
+    w->f_dirty = 0;
+    w->f_commits++;
+    c->r_frame_commits++;
+    long n = (long)w->f_w * w->f_h;
+    printf("window-host: registry-frame committed hwnd=%llu "
+           "seq=%llu geometry=%dx%d format=%d nonzero=%ld "
+           "checksum=%08x commits=%d refused=%d unchanged=%d "
+           "px00=%08x pxcenter=%08x pxlast=%08x "
+           "binding=bound established=false\n", w->hwnd,
+           w->f_seq, w->f_w, w->f_h, w->f_format, w->f_nonzero,
+           w->f_checksum, w->f_commits, w->f_refused,
+           w->f_unchanged, reg_argb(w, 0), reg_argb(w, n / 2),
+           reg_argb(w, n - 1));
+    reg_maybe_hook(w);
+}
+
+static void reg_present_placeholder(struct regwin *w) {
+    if (reg_commit(w, 320, 240, NULL, 1) != 0) {
+        die_plain("shm frame failed");
+        return;
+    }
+    w->placeholder = 1;
+    printf("window-host: registry-window placeholder hwnd=%llu "
+           "320x240 placeholder=black-olive guest-pixels=none "
+           "established=false\n", w->hwnd);
+}
+
+/* Per-window pixel file <dir>/<hwnd>.pixels, frame-mode rules
+ * exact; refused keeps last good/placeholder, counted. */
+static void reg_check_pixel(struct regwin *w) {
+    struct client *c = w->c;
+    if (!c->pixel_dir || w->closed) return;
+    char path[1024];
+    if (snprintf(path, sizeof path, "%s/%llu.pixels",
+                 c->pixel_dir, w->hwnd) >= (int)sizeof path)
+        return;
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        if (w->sig_have && w->sig_missing) return;
+        w->sig_have = 1; w->sig_missing = 1;
+        return; /* no guest pixels yet: placeholder stands */
+    }
+    if (w->sig_have && !w->sig_missing &&
+        w->sig_ino == st.st_ino && w->sig_size == st.st_size &&
+        w->sig_msec == (long)st.st_mtim.tv_sec &&
+        w->sig_mnsec == st.st_mtim.tv_nsec)
+        return;
+    w->sig_have = 1; w->sig_missing = 0;
+    w->sig_ino = st.st_ino; w->sig_size = st.st_size;
+    w->sig_msec = (long)st.st_mtim.tv_sec;
+    w->sig_mnsec = st.st_mtim.tv_nsec;
+    struct loaded_frame o;
+    const char *reason = load_pixel_file(path, &o);
+    if (!reason && o.hwnd != w->hwnd) reason = "hwnd-mismatch";
+    if (!reason && w->have_frame && o.seq < w->f_seq)
+        reason = "stale-seq";
+    if (!reason && w->have_frame && o.seq == w->f_seq &&
+        o.checksum != w->f_checksum)
+        reason = "pixel-drift";
+    if (reason) {
+        free(o.pixels);
+        w->f_refused++;
+        c->r_frame_refused++;
+        printf("window-host: registry-frame refused hwnd=%llu "
+               "reason=%s seq=%llu commits=%d refused=%d "
+               "last-seq=%llu established=false\n", w->hwnd,
+               reason, o.seq, w->f_commits, w->f_refused,
+               w->have_frame ? w->f_seq : 0);
+        return;
+    }
+    if (w->have_frame && o.seq == w->f_seq) {
+        free(o.pixels);
+        w->f_unchanged++;
+        printf("window-host: registry-frame unchanged hwnd=%llu "
+               "seq=%llu commits=%d unchanged=%d "
+               "established=false\n", w->hwnd, o.seq,
+               w->f_commits, w->f_unchanged);
+        return;
+    }
+    free(w->f_pixels);
+    w->f_seq = o.seq; w->f_w = o.w; w->f_h = o.h;
+    w->f_format = o.format; w->f_nonzero = o.nonzero;
+    w->f_checksum = o.checksum; w->f_pixels = o.pixels;
+    w->have_frame = 1;
+    w->f_dirty = 1;
+    if (w->configured) reg_present_frame(w);
+}
+
+static void reg_xs_configure(void *d, struct xdg_surface *s,
+                             uint32_t serial) {
+    struct regwin *w = d;
+    xdg_surface_ack_configure(s, serial);
+    w->configured = 1;
+    printf("window-host: registry-window configure acked "
+           "hwnd=%llu serial=%u established=false\n",
+           w->hwnd, serial);
+    if (w->f_dirty && w->have_frame) reg_present_frame(w);
+    else if (!w->have_frame) reg_present_placeholder(w);
+}
+static const struct xdg_surface_listener reg_xs_listener = {
+    reg_xs_configure
+};
+
+static void reg_tl_configure(void *d, struct xdg_toplevel *t,
+                             int32_t width, int32_t height,
+                             struct wl_array *states) {
+    (void)t; (void)states;
+    struct regwin *w = d;
+    printf("window-host: registry-window toplevel configure "
+           "hwnd=%llu %dx%d established=false\n", w->hwnd,
+           width, height);
+}
+static void reg_tl_close(void *d, struct xdg_toplevel *t) {
+    (void)t;
+    struct regwin *w = d;
+    w->closed = 1;
+    printf("window-host: registry-window host close hwnd=%llu "
+           "-> WM_CLOSE to guest established=false\n", w->hwnd);
+}
+static const struct xdg_toplevel_listener reg_tl_listener = {
+    reg_tl_configure, reg_tl_close, tl_bounds, tl_caps
+};
+
+static struct regwin *reg_find(struct client *c,
+                               unsigned long long hwnd) {
+    for (int i = 0; i < WL_MAX; i++)
+        if (c->wins[i].in_use && c->wins[i].hwnd == hwnd)
+            return &c->wins[i];
+    return NULL;
+}
+
+static void reg_destroy(struct regwin *w, const char *why) {
+    struct client *c = w->c;
+    printf("window-host: registry-window destroyed hwnd=%llu "
+           "why=%s windows=%d established=false\n", w->hwnd,
+           why, c->nwins - 1);
+    if (c->ptr_win == w) c->ptr_win = NULL;
+    if (w->deco) zxdg_toplevel_decoration_v1_destroy(w->deco);
+    if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
+    if (w->xdg_surface) xdg_surface_destroy(w->xdg_surface);
+    if (w->surface) wl_surface_destroy(w->surface);
+    free(w->f_pixels);
+    memset(w, 0, sizeof *w);
+    c->nwins--;
+    c->r_destroyed++;
+}
+
+struct snapwin {
+    unsigned long long hwnd, surface_id;
+    char title[256];
+    int focused;
+};
+
+static int valid_sid_str(const char *s) {
+    if (strncmp(s, "S-1-", 4) != 0) return 0;
+    int groups = 0;
+    const char *p = s + 4;
+    if (!*p) return 0;
+    while (*p) {
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        groups++;
+        if (*p == '-') { p++; if (!*p) return 0; }
+        else if (*p) return 0;
+    }
+    return groups >= 2;
+}
+static int valid_profile_str(const char *s) {
+    size_t n = strlen(s);
+    if (!n || n > 128 || s[0] == ' ' || s[n - 1] == ' ')
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)s[i] < 0x20 ||
+            (unsigned char)s[i] > 0x7e || s[i] == '|')
+            return 0;
+    return 1;
+}
+static int digits_only(const char *s, size_t n) {
+    if (!n) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+
+/* Parse one svc86 snapshot render. Returns NULL + fills
+ * wins/binding on a bound snapshot, else refusal reason.
+ * Grammar mirrors shell_bridge.snapshot_records +
+ * snapshot_binding + session_markers; stricter where the
+ * bridge labels legacy fallback: here missing/unarmed/
+ * incomplete binding refuses whole, no surfaces change. */
+static const char *parse_snapshot(char *text,
+                                  struct snapwin *wins,
+                                  int *nwins, char *sid,
+                                  long *session, char *profile) {
+    *nwins = 0;
+    char ident[256] = "", prof[256] = "";
+    char bs[128] = "", bp[160] = "";
+    long bsession = 0;
+    int binding = 0; /* 0 missing 1 armed 2 unarmed 3 incomplete */
+    int seen_pending = 0, seen_binding = 0, seen_counts = 0;
+    int tray_count = 0, focused_count = 0;
+    long want_wins = -1, want_tray = -1;
+    char tray_ids[64][64];
+    int ntray_ids = 0;
+    char *save = NULL;
+    char *line = strtok_r(text, "\n", &save);
+    if (!line || strcmp(line, "shell verb=snapshot") != 0)
+        return "seat-bad-snapshot";
+    while ((line = strtok_r(NULL, "\n", &save)) != NULL) {
+        size_t ln = strlen(line);
+        if (ln && line[ln - 1] == '\r') line[--ln] = 0;
+        if (!ln) return "seat-bad-snapshot";
+        if (strncmp(line, "taskbar groups=", 15) == 0)
+            continue;
+        if (strncmp(line, "focus-pending count=", 20) == 0) {
+            seen_pending = 1;
+            continue;
+        }
+        if (strncmp(line, "shell binding ", 14) == 0) {
+            if (!seen_pending || seen_binding || seen_counts)
+                return "seat-bad-snapshot";
+            seen_binding = 1;
+            if (strcmp(line, "shell binding state=unarmed "
+                             "established=false") == 0) {
+                binding = 2;
+                continue;
+            }
+            if (strncmp(line, "shell binding "
+                        "state=armed-record-incomplete "
+                        "session=", 52) == 0) {
+                const char *sv = line + 52;
+                const char *suf2 = " established=false";
+                size_t vl = strlen(sv), sl2 = strlen(suf2);
+                if (vl <= sl2 ||
+                    strcmp(sv + vl - sl2, suf2) != 0 ||
+                    !digits_only(sv, vl - sl2) ||
+                    (vl - sl2 > 1 && sv[0] == '0') ||
+                    strtol(sv, NULL, 10) < 1)
+                    return "seat-bad-snapshot";
+                binding = 3;
+                continue;
+            }
+            const char *pre = "shell binding state=armed sid=";
+            const char *suf = " established=false";
+            size_t pl = strlen(pre), sl = strlen(suf);
+            if (ln <= pl + sl ||
+                strncmp(line, pre, pl) != 0 ||
+                strcmp(line + ln - sl, suf) != 0)
+                return "seat-bad-snapshot";
+            line[ln - sl] = 0;
+            char *rest = line + pl;
+            char *sp = strstr(rest, " session=");
+            if (!sp) return "seat-bad-snapshot";
+            *sp = 0;
+            char *sess = sp + 9;
+            char *pp = strstr(sess, " profile=");
+            if (!pp) return "seat-bad-snapshot";
+            *pp = 0;
+            char *pr = pp + 9;
+            if (!valid_sid_str(rest) ||
+                !digits_only(sess, strlen(sess)) ||
+                (strlen(sess) > 1 && sess[0] == '0') ||
+                !valid_profile_str(pr) ||
+                strlen(rest) >= sizeof bs ||
+                strlen(pr) >= sizeof bp)
+                return "seat-bad-snapshot";
+            bsession = strtol(sess, NULL, 10);
+            if (bsession < 1) return "seat-bad-snapshot";
+            strcpy(bs, rest);
+            strcpy(bp, pr);
+            binding = 1;
+            continue;
+        }
+        if (strncmp(line, "shell wins=", 11) == 0) {
+            long r, g;
+            int consumed = 0;
+            if (sscanf(line, "shell wins=%ld tray=%ld "
+                       "refused=%ld gen=%ld%n", &want_wins,
+                       &want_tray, &r, &g, &consumed) != 4 ||
+                consumed != (int)ln || want_wins < 0 ||
+                want_tray < 0)
+                return "seat-bad-snapshot";
+            seen_counts = 1;
+            continue;
+        }
+        if (strncmp(line, "shell established=false", 23) == 0)
+            continue;
+        if (strncmp(line, "win hwnd:", 9) == 0) {
+            char *grp = strstr(line, " group=");
+            char *tit = grp ? strstr(grp, " title=") : NULL;
+            char *foc = tit ? strstr(tit + 7, " focused=")
+                            : NULL;
+            if (!grp || !tit || !foc) return "seat-bad-snapshot";
+            if (!digits_only(line + 9, (size_t)(grp - line - 9)))
+                return "seat-bad-snapshot";
+            unsigned long long hwnd =
+                strtoull(line + 9, NULL, 10);
+            *grp = 0; *tit = 0; *foc = 0;
+            char *group = grp + 7, *title = tit + 7;
+            char *tail = foc + 9;
+            long surface = 0;
+            int consumed = 0, focused = -1;
+            if (sscanf(tail, "%d surface=%ld%n", &focused,
+                       &surface, &consumed) != 2 ||
+                consumed != (int)strlen(tail) ||
+                (focused != 0 && focused != 1) ||
+                surface < 1 || hwnd < 1 || !*group ||
+                strchr(group, '|') || strchr(title, '|') ||
+                strstr(group, " title=") ||
+                strlen(title) >= 256)
+                return "seat-bad-snapshot";
+            for (int i = 0; i < *nwins; i++)
+                if (wins[i].hwnd == hwnd)
+                    return "seat-bad-snapshot";
+            if (*nwins >= WL_MAX) return "too-many-windows";
+            focused_count += focused;
+            if (focused_count > 1) return "two-focused";
+            struct snapwin *sw = &wins[(*nwins)++];
+            sw->hwnd = hwnd;
+            sw->surface_id = (unsigned long long)surface;
+            sw->focused = focused;
+            strcpy(sw->title, title);
+            continue;
+        }
+        if (strncmp(line, "tray ", 5) == 0) {
+            char *tip = strstr(line, " tip=");
+            if (!tip || tip == line + 5)
+                return "seat-bad-snapshot";
+            *tip = 0;
+            char *id = line + 5, *tv = tip + 5;
+            if (strchr(id, ' ') || strchr(tv, '|') ||
+                strlen(id) >= 64 || ntray_ids >= 64)
+                return "seat-bad-snapshot";
+            for (int i = 0; i < ntray_ids; i++)
+                if (strcmp(tray_ids[i], id) == 0)
+                    return "seat-bad-snapshot";
+            strcpy(tray_ids[ntray_ids++], id);
+            tray_count++;
+            if (strcmp(id, "tray:identity") == 0) {
+                if (strlen(tv) >= sizeof ident)
+                    return "seat-bad-snapshot";
+                strcpy(ident, tv);
+            } else if (strcmp(id, "tray:profile") == 0) {
+                if (strlen(tv) >= sizeof prof)
+                    return "seat-bad-snapshot";
+                strcpy(prof, tv);
+            }
+            continue;
+        }
+        return "seat-bad-snapshot";
+    }
+    if (want_wins != *nwins || want_tray != tray_count)
+        return "seat-bad-snapshot";
+    if (binding == 0) return "missing-binding";
+    if (binding == 2) return "unarmed-session";
+    if (binding == 3) return "armed-record-incomplete";
+    if (!ident[0]) return "missing-identity-marker";
+    if (!prof[0]) return "missing-profile-marker";
+    /* identity marker: sid=<sid> session=<n>, exact match */
+    char msid[128] = "";
+    long msession = 0;
+    const char *sp = strstr(ident, " session=");
+    if (strncmp(ident, "sid=", 4) != 0 || !sp ||
+        (size_t)(sp - ident - 4) >= sizeof msid)
+        return "malformed-identity-marker";
+    memcpy(msid, ident + 4, (size_t)(sp - ident - 4));
+    msid[sp - ident - 4] = 0;
+    if (!digits_only(sp + 9, strlen(sp + 9)))
+        return "malformed-identity-marker";
+    msession = strtol(sp + 9, NULL, 10);
+    if (!valid_sid_str(msid) || msession < 1)
+        return "malformed-identity-marker";
+    if (!valid_profile_str(prof))
+        return "malformed-profile-marker";
+    if (strcmp(msid, bs) != 0) return "sid-mismatch";
+    if (msession != bsession) return "session-mismatch";
+    if (strcmp(prof, bp) != 0) return "profile-mismatch";
+    strcpy(sid, bs);
+    *session = bsession;
+    strcpy(profile, bp);
+    return NULL;
+}
+
+static void reg_create(struct client *c, struct snapwin *sw) {
+    struct regwin *w = NULL;
+    for (int i = 0; i < WL_MAX; i++)
+        if (!c->wins[i].in_use) { w = &c->wins[i]; break; }
+    if (!w) return;
+    memset(w, 0, sizeof *w);
+    w->c = c;
+    w->in_use = 1;
+    w->hwnd = sw->hwnd;
+    w->surface_id = sw->surface_id;
+    w->focused = sw->focused;
+    strcpy(w->title, sw->title);
+    w->surface = wl_compositor_create_surface(c->compositor);
+    w->xdg_surface = xdg_wm_base_get_xdg_surface(c->wm_base,
+                                                 w->surface);
+    xdg_surface_add_listener(w->xdg_surface,
+                             &reg_xs_listener, w);
+    w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
+    xdg_toplevel_add_listener(w->toplevel, &reg_tl_listener, w);
+    xdg_toplevel_set_title(w->toplevel, w->title);
+    xdg_toplevel_set_app_id(w->toplevel, "rustytree");
+    if (c->deco_mgr) {
+        w->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(
+            c->deco_mgr, w->toplevel);
+        zxdg_toplevel_decoration_v1_set_mode(
+            w->deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+    wl_surface_commit(w->surface);
+    c->nwins++;
+    c->r_created++;
+    printf("window-host: registry-window created hwnd=%llu "
+           "surface=%llu title=%s focused=%d windows=%d "
+           "binding=bound established=false\n", w->hwnd,
+           w->surface_id, w->title, w->focused, c->nwins);
+}
+
+/* Poll snapshot file once per distinct file state; refused
+ * snapshot changes nothing (last good surfaces kept). */
+static void check_snapshot_file(struct client *c) {
+    struct stat st;
+    if (stat(c->snapshot_path, &st) != 0) {
+        if (c->rsig_have && c->rsig_missing) return;
+        c->rsig_have = 1; c->rsig_missing = 1;
+        c->r_checks++; c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=missing-snapshot-file windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    if (c->rsig_have && !c->rsig_missing &&
+        c->rsig_ino == st.st_ino && c->rsig_size == st.st_size &&
+        c->rsig_msec == (long)st.st_mtim.tv_sec &&
+        c->rsig_mnsec == st.st_mtim.tv_nsec)
+        return;
+    c->rsig_have = 1; c->rsig_missing = 0;
+    c->rsig_ino = st.st_ino; c->rsig_size = st.st_size;
+    c->rsig_msec = (long)st.st_mtim.tv_sec;
+    c->rsig_mnsec = st.st_mtim.tv_nsec;
+    c->r_checks++;
+    static char text[65536];
+    FILE *f = fopen(c->snapshot_path, "rb");
+    if (!f) {
+        c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=missing-snapshot-file windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    size_t used = fread(text, 1, sizeof text - 1, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if (extra != EOF) {
+        c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=seat-bad-snapshot windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    text[used] = 0;
+    struct snapwin wins[WL_MAX];
+    int nwins = 0;
+    char sid[128], profile[160];
+    long session = 0;
+    const char *reason = parse_snapshot(text, wins, &nwins,
+                                        sid, &session,
+                                        profile);
+    if (reason) {
+        c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=%s windows=%d snapshot-refused=%d "
+               "established=false\n", reason, c->nwins,
+               c->r_snapshot_refused);
+        return;
+    }
+    if (c->bound_sid[0] &&
+        (strcmp(c->bound_sid, sid) != 0 ||
+         c->bound_session != session ||
+         strcmp(c->bound_profile, profile) != 0)) {
+        c->r_snapshot_refused++;
+        printf("window-host: registry-snapshot refused "
+               "reason=binding-drift windows=%d "
+               "snapshot-refused=%d established=false\n",
+               c->nwins, c->r_snapshot_refused);
+        return;
+    }
+    strcpy(c->bound_sid, sid);
+    c->bound_session = session;
+    strcpy(c->bound_profile, profile);
+    /* destroy absent (incl. host-closed once seat drops it) */
+    for (int i = 0; i < WL_MAX; i++) {
+        struct regwin *w = &c->wins[i];
+        if (!w->in_use) continue;
+        int present = 0;
+        for (int j = 0; j < nwins; j++)
+            if (wins[j].hwnd == w->hwnd) present = 1;
+        if (!present) reg_destroy(w, "seat-removed");
+    }
+    for (int j = 0; j < nwins; j++) {
+        struct regwin *w = reg_find(c, wins[j].hwnd);
+        if (!w) {
+            reg_create(c, &wins[j]);
+            continue;
+        }
+        if (w->closed) continue; /* WM_CLOSE sent, no respawn */
+        if (strcmp(w->title, wins[j].title) != 0) {
+            strcpy(w->title, wins[j].title);
+            xdg_toplevel_set_title(w->toplevel, w->title);
+            wl_surface_commit(w->surface);
+            c->r_retitled++;
+            printf("window-host: registry-window retitled "
+                   "hwnd=%llu title=%s established=false\n",
+                   w->hwnd, w->title);
+        }
+        if (w->focused != wins[j].focused) {
+            w->focused = wins[j].focused;
+            c->r_focus_changes++;
+            printf("window-host: registry-window focus "
+                   "hwnd=%llu focused=%d "
+                   "activation=compositor established=false\n",
+                   w->hwnd, w->focused);
+        }
+        w->surface_id = wins[j].surface_id;
+    }
+    printf("window-host: registry-snapshot accepted wins=%d "
+           "windows=%d created=%d destroyed=%d retitled=%d "
+           "focus-changes=%d sid=%s session=%ld "
+           "binding=bound established=false\n", nwins,
+           c->nwins, c->r_created, c->r_destroyed,
+           c->r_retitled, c->r_focus_changes, sid, session);
+}
+
 static void present(struct client *c) {
     if (c->frame_mode) {
         check_pixel_file(c);
@@ -439,9 +1170,20 @@ static const struct xdg_toplevel_listener tl_listener = {
 /* ---- seat: pointer + keyboard, plain event words ---- */
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s,
                       struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)s; (void)sf;
+    (void)p; (void)s;
     struct client *c = d;
     c->ptr_inside = 1;
+    c->ptr_win = NULL;
+    if (c->registry_mode) {
+        for (int i = 0; i < WL_MAX; i++)
+            if (c->wins[i].in_use &&
+                c->wins[i].surface == sf)
+                c->ptr_win = &c->wins[i];
+        printf("window-host: registry-pointer enter hwnd=%llu "
+               "%d,%d established=false\n",
+               c->ptr_win ? c->ptr_win->hwnd : 0,
+               wl_fixed_to_int(x), wl_fixed_to_int(y));
+    }
     c->ptr_x = wl_fixed_to_int(x);
     c->ptr_y = wl_fixed_to_int(y);
     printf("window-host: pointer enter %d,%d\n",
@@ -453,6 +1195,7 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s,
     struct client *c = d;
     c->ptr_inside = 0;
     c->ptr_held = 0;
+    c->ptr_win = NULL;
     printf("window-host: pointer leave\n");
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
@@ -463,6 +1206,9 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
     c->ptr_y = wl_fixed_to_int(y);
     if (c->frame_mode && c->ptr_held)
         record_pointer(c, "real", 1, c->ptr_x, c->ptr_y, 0, 0);
+    if (c->registry_mode && c->ptr_held && c->ptr_win)
+        record_reg_pointer(c, c->ptr_win, "real", 1, c->ptr_x,
+                           c->ptr_y, 0, 0);
     printf("window-host: pointer motion %d,%d (WM_MOUSEMOVE)\n",
            wl_fixed_to_int(x), wl_fixed_to_int(y));
 }
@@ -472,6 +1218,25 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s,
     struct client *c = d;
     printf("window-host: pointer button 0x%x %s\n", btn,
            state ? "down" : "up");
+    if (c->registry_mode) {
+        int code = btn == 0x110 ? 0 : btn == 0x111 ? 1 :
+                   btn == 0x112 ? 2 : -1;
+        c->ptr_held = state ? 1 : 0;
+        if (code < 0 || !c->ptr_inside || !c->ptr_win) {
+            c->ptr_refused++;
+            printf("window-host: registry-pointer refused "
+                   "source=real hwnd=%llu reason=%s "
+                   "records=%d pointer-refused=%d "
+                   "established=false\n",
+                   c->ptr_win ? c->ptr_win->hwnd : 0,
+                   code < 0 ? "bad-button" :
+                   "outside-surface", c->ptr_records,
+                   c->ptr_refused);
+        } else
+            record_reg_pointer(c, c->ptr_win, "real", 2,
+                               c->ptr_x, c->ptr_y, code,
+                               state ? 1 : 2);
+    }
     if (c->frame_mode) {
         /* BTN_LEFT/RIGHT/MIDDLE -> code 0/1/2, flags 1/2 */
         int code = btn == 0x110 ? 0 : btn == 0x111 ? 1 :
@@ -526,8 +1291,16 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt,
 }
 static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t s,
                       struct wl_surface *sf, struct wl_array *keys) {
-    (void)d; (void)k; (void)s; (void)sf; (void)keys;
-    printf("window-host: keyboard enter (WM_SETFOCUS)\n");
+    (void)k; (void)s; (void)keys;
+    struct client *c = d;
+    unsigned long long hwnd = 0;
+    if (c->registry_mode)
+        for (int i = 0; i < WL_MAX; i++)
+            if (c->wins[i].in_use &&
+                c->wins[i].surface == sf)
+                hwnd = c->wins[i].hwnd;
+    printf("window-host: keyboard enter hwnd=%llu "
+           "(WM_SETFOCUS) established=false\n", hwnd);
 }
 static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s,
                       struct wl_surface *sf) {
@@ -619,13 +1392,45 @@ int main(int argc, char **argv) {
     c.pointer_path = getenv("RT_FRAME_POINTER_FILE");
     const char *einterval = getenv("RT_FRAME_RELOAD_INTERVAL_MS");
     const char *ehook = getenv("RT_FRAME_POINTER_TEST");
+    c.snapshot_path = getenv("RT_WINDOW_HOST_SNAPSHOT_FILE");
+    c.pixel_dir = getenv("RT_WINDOW_HOST_PIXEL_DIR");
+    const char *erhook = getenv("RT_WINDOW_HOST_POINTER_TEST");
     if (c.pixel_path && *c.pixel_path) c.frame_mode = 1;
-    if ((c.pointer_path && !c.frame_mode) ||
-        (einterval && !c.frame_mode) || (ehook && !c.frame_mode)) {
+    if (c.snapshot_path && *c.snapshot_path) c.registry_mode = 1;
+    if (c.frame_mode && c.registry_mode) {
+        die_plain("RT_FRAME_PIXEL_FILE and "
+                  "RT_WINDOW_HOST_SNAPSHOT_FILE both set; "
+                  "refusing");
+        return 1;
+    }
+    if ((c.pixel_dir && !c.registry_mode) ||
+        (erhook && !c.registry_mode)) {
+        die_plain("RT_WINDOW_HOST_PIXEL_DIR/POINTER_TEST "
+                  "without RT_WINDOW_HOST_SNAPSHOT_FILE; "
+                  "refusing");
+        return 1;
+    }
+    if ((c.pointer_path && !c.frame_mode && !c.registry_mode) ||
+        (einterval && !c.frame_mode && !c.registry_mode) ||
+        (ehook && !c.frame_mode)) {
         die_plain("RT_FRAME_POINTER_FILE/RELOAD_INTERVAL_MS/"
                   "POINTER_TEST without RT_FRAME_PIXEL_FILE; "
                   "refusing");
         return 1;
+    }
+    if (erhook) {
+        int consumed = 0;
+        if (!c.pointer_path ||
+            sscanf(erhook, "%llu,%d,%d%n", &c.rhook_hwnd,
+                   &c.rhook_x, &c.rhook_y, &consumed) != 3 ||
+            consumed != (int)strlen(erhook) ||
+            c.rhook_hwnd < 1) {
+            die_plain("RT_WINDOW_HOST_POINTER_TEST bad (want "
+                      "hwnd,x,y and RT_FRAME_POINTER_FILE); "
+                      "refusing");
+            return 1;
+        }
+        c.rhook_have = 1;
     }
     if (einterval) {
         char *end = NULL;
@@ -649,6 +1454,13 @@ int main(int argc, char **argv) {
         }
         c.hook_have = 1;
     }
+    if (c.registry_mode)
+        printf("window-host: registry mode snapshot-file=%s "
+               "pixel-dir=%s pointer-file=%s poll-ms=%d "
+               "established=false\n", c.snapshot_path,
+               c.pixel_dir ? c.pixel_dir : "none",
+               c.pointer_path ? c.pointer_path : "none",
+               c.poll_ms);
     if (c.frame_mode)
         printf("window-host: frame mode pixel-file=%s "
                "pointer-file=%s poll-ms=%d established=false\n",
@@ -672,6 +1484,13 @@ int main(int argc, char **argv) {
     }
     if (!c.seat) /* headless compositor: draw-only, named plainly */
         printf("window-host: no wl_seat (headless): input pending PC\n");
+    if (c.registry_mode) {
+        check_snapshot_file(&c);
+        wl_display_roundtrip(c.display);
+        for (int i = 0; i < WL_MAX; i++)
+            if (c.wins[i].in_use) reg_check_pixel(&c.wins[i]);
+        wl_display_roundtrip(c.display);
+    } else {
     c.surface = wl_compositor_create_surface(c.compositor);
     c.xdg_surface = xdg_wm_base_get_xdg_surface(c.wm_base, c.surface);
     xdg_surface_add_listener(c.xdg_surface, &xs_listener, &c);
@@ -687,12 +1506,20 @@ int main(int argc, char **argv) {
         printf("window-host: server-side decoration set\n");
     }
     wl_surface_commit(c.surface); /* first commit: configure follows */
+    }
 
     if (once) {
         wl_display_roundtrip(c.display);
         if (c.frame_mode) {
             check_pixel_file(&c);
             if (c.f_dirty && c.configured) present_frame(&c);
+            wl_display_roundtrip(c.display);
+        }
+        if (c.registry_mode) {
+            check_snapshot_file(&c);
+            for (int i = 0; i < WL_MAX; i++)
+                if (c.wins[i].in_use)
+                    reg_check_pixel(&c.wins[i]);
             wl_display_roundtrip(c.display);
         }
         printf("window-host: once roundtrip configured=%d frames=%d\n",
@@ -712,6 +1539,12 @@ int main(int argc, char **argv) {
             else wl_display_cancel_read(c.display);
             wl_display_dispatch_pending(c.display);
             if (c.frame_mode) check_pixel_file(&c);
+            if (c.registry_mode) {
+                check_snapshot_file(&c);
+                for (int i = 0; i < WL_MAX; i++)
+                    if (c.wins[i].in_use)
+                        reg_check_pixel(&c.wins[i]);
+            }
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             long elapsed = (now.tv_sec - start.tv_sec) * 1000 +
@@ -738,6 +1571,46 @@ int main(int argc, char **argv) {
                c.f_unchanged, c.ptr_records, c.ptr_refused,
                c.have_frame ? c.f_seq : 0);
         free(c.f_pixels);
+    }
+    if (c.registry_mode) {
+        if (c.rhook_have && !c.rhook_done) {
+            c.rhook_done = 1;
+            printf("window-host: registry-pointer-test-hook "
+                   "scripted=1 real=0 hwnd=%llu x=%d y=%d "
+                   "established=false\n", c.rhook_hwnd,
+                   c.rhook_x, c.rhook_y);
+            record_reg_pointer(&c, reg_find(&c, c.rhook_hwnd),
+                               "test-hook", 2, c.rhook_x,
+                               c.rhook_y, 0, 1);
+        }
+        printf("window-host: registry-mode done checks=%d "
+               "windows=%d created=%d destroyed=%d "
+               "retitled=%d focus-changes=%d "
+               "snapshot-refused=%d frame-commits=%d "
+               "frame-refused=%d pointer-records=%d "
+               "pointer-refused=%d established=false\n",
+               c.r_checks, c.nwins, c.r_created,
+               c.r_destroyed, c.r_retitled,
+               c.r_focus_changes, c.r_snapshot_refused,
+               c.r_frame_commits, c.r_frame_refused,
+               c.ptr_records, c.ptr_refused);
+        int any_configured = 0;
+        for (int i = 0; i < WL_MAX; i++)
+            if (c.wins[i].in_use) {
+                any_configured |= c.wins[i].configured;
+                struct regwin *w = &c.wins[i];
+                if (w->deco)
+                    zxdg_toplevel_decoration_v1_destroy(w->deco);
+                xdg_toplevel_destroy(w->toplevel);
+                xdg_surface_destroy(w->xdg_surface);
+                wl_surface_destroy(w->surface);
+                free(w->f_pixels);
+            }
+        wl_registry_destroy(reg);
+        wl_display_disconnect(c.display);
+        /* zero windows is a valid bound state (all refused
+         * snapshots also land here, counted exact above) */
+        return (c.nwins == 0 || any_configured) ? 0 : 3;
     }
     /* destroy order: decoration, toplevel, xdg_surface, wl_surface */
     if (c.deco) zxdg_toplevel_decoration_v1_destroy(c.deco);

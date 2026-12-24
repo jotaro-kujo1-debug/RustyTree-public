@@ -32,7 +32,11 @@ grep -qF '0.0.0.0' wl_client.c build.sh; [ $? != 0 ]; ok $? "no 0.0.0.0"
 grep -qi 'wine' wl_client.c; [ $? != 0 ]; ok $? "no Wine name in client UI strings"
 for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          torn-pixel-file pixel-drift unbound-pixel-file \
-         frame-pointer record_pointer check_pixel_file; do
+         frame-pointer record_pointer check_pixel_file \
+         RT_WINDOW_HOST_SNAPSHOT_FILE RT_WINDOW_HOST_PIXEL_DIR \
+         registry-window parse_snapshot check_snapshot_file \
+         unarmed-session sid-mismatch binding-drift \
+         too-many-windows; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -42,6 +46,13 @@ out=$(RT_FRAME_PIXEL_FILE=/tmp/x RT_FRAME_RELOAD_INTERVAL_MS=1 ./build/wl_client
 [ $rc = 1 ] && echo "$out" | grep -q "RELOAD_INTERVAL_MS bad"; ok $? "bad reload interval refuses"
 out=$(RT_FRAME_PIXEL_FILE=/tmp/x RT_FRAME_POINTER_TEST=1,1 ./build/wl_client --once 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "POINTER_TEST bad"; ok $? "pointer test hook without pointer file refuses"
+
+out=$(RT_WINDOW_HOST_PIXEL_DIR=/tmp/x ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "without RT_WINDOW_HOST_SNAPSHOT_FILE"; ok $? "pixel dir without snapshot refuses"
+out=$(RT_FRAME_PIXEL_FILE=/tmp/x RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "both set"; ok $? "frame+registry modes together refuse"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_POINTER_TEST=7001,1,1 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "POINTER_TEST bad"; ok $? "registry pointer hook without pointer file refuses"
 
 # real compositor leg when weston exists: headless backend, no seat
 if command -v weston >/dev/null; then
@@ -149,6 +160,108 @@ PYEOF
     echo "$out" | grep -q "frame-pointer refused source=test-hook reason=no-frame" && \
     echo "$out" | grep -q "checks=1 commits=0 refused=1 unchanged=0 pointer-records=0 pointer-refused=1 last-seq=0"
   ok $? "unbound only commits=0 hook no-frame records nothing"
+  # registry mode leg: svc86 snapshot (armed binding +
+  # identity/profile markers exact) drives per-HWND
+  # toplevels; per-HWND pixel files paint each surface;
+  # snapshot v2 destroys/retitles/focus-changes/creates;
+  # unarmed v3 refused whole, last good kept. Scripted
+  # pointer hook labelled (no wl_seat headless).
+  RT2=/tmp/wh-reg-$$
+  mkdir -p "$RT2/pixels"
+  gen_snap(){ python3 - "$RT2" "$1" <<'PYEOF'
+import os,sys
+d,mode=sys.argv[1],sys.argv[2]
+SID='S-1-5-21-100-200-300-1001'
+wins={'v1':[(7001,'Notepad',1,7001),(7002,'Explorer',0,7002)],
+      'v2':[(7001,'Notepad - notes',0,7001),(7003,'Calc',1,7003)],
+      'unarmed':[(7001,'Notepad',1,7001)],
+      'mismatch':[(7001,'Notepad',1,7001)]}[mode]
+ident='S-1-5-21-100-200-300-1002' if mode=='mismatch' else SID
+lines=['shell verb=snapshot','taskbar groups=x tray=[] wins=%d'%len(wins)]
+for hwnd,title,foc,surf in wins:
+  lines.append('win hwnd:%d group=app title=%s focused=%d surface=%d'%(hwnd,title,foc,surf))
+lines+=['tray tray:identity tip=sid=%s session=1'%ident,
+        'tray tray:profile tip=C:\\Users\\mikal',
+        'tray tray:start tip=Start','focus-pending count=0 ids=[]']
+if mode=='unarmed':
+  lines.append('shell binding state=unarmed established=false')
+else:
+  lines.append('shell binding state=armed sid=%s session=1 profile=C:\\Users\\mikal established=false'%SID)
+lines+=['shell wins=%d tray=3 refused=0 gen=3'%len(wins),
+        'shell established=false (membrane records only)']
+tmp=d+'/snap.txt.tmp'; open(tmp,'w').write('\n'.join(lines)+'\n')
+os.replace(tmp,d+'/snap.txt')
+def pixels(hwnd,seq,base):
+  w,h=64,48; raw=bytearray()
+  for y in range(h):
+    for x in range(w): raw+=bytes((0x30,0x50,base,255))
+  raw[0:4]=bytes((0,0,255,255))
+  raw[w*h//2*4:w*h//2*4+4]=bytes((0,255,0,255))
+  raw[-4:]=bytes((255,0,0,255))
+  ck=0x811c9dc5
+  for c in raw: ck=((ck^c)*0x01000193)&0xffffffff
+  nz=sum(1 for i in range(0,len(raw),4) if raw[i] or raw[i+1] or raw[i+2])
+  hdr=('rt-frame-pixels hwnd=%d rail=1 seq=%d geometry=0,0 64x48 format=1 nonzero=%d checksum=%08x pixel-bytes=%d binding=bound source=seat established=false\n'%(hwnd,seq,nz,ck,len(raw))).encode()
+  p='%s/pixels/%d.pixels'%(d,hwnd)
+  open(p+'.tmp','wb').write(hdr+bytes(raw)); os.replace(p+'.tmp',p)
+  print('%d %08x'%(hwnd,ck))
+if mode=='v1': pixels(7001,3,0x30); pixels(7002,1,0x90)
+if mode=='v2': pixels(7003,1,0x60)
+PYEOF
+  }
+  gen_snap v1 > "$RT2/ck1.txt"; cat "$RT2/ck1.txt"
+  : > "$RT2/pointer.txt"
+  WAYLAND_DISPLAY=wh-test-$$ RT_WINDOW_HOST_SNAPSHOT_FILE="$RT2/snap.txt" \
+    RT_WINDOW_HOST_PIXEL_DIR="$RT2/pixels" \
+    RT_FRAME_POINTER_FILE="$RT2/pointer.txt" \
+    RT_WINDOW_HOST_POINTER_TEST=7002,10,12 \
+    RT_FRAME_RELOAD_INTERVAL_MS=50 \
+    timeout 15 ./build/wl_client 7000 > "$RT2/client.log" 2>&1 &
+  CPID=$!
+  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 binding=bound" "$RT2/client.log"
+  ok $? "registry creates hwnd=7001 toplevel from seat truth"
+  wait_grep "registry-window created hwnd=7002 .*title=Explorer focused=0 windows=2" "$RT2/client.log"
+  ok $? "registry creates hwnd=7002 second toplevel"
+  CK7001=$(awk '$1==7001{print $2}' "$RT2/ck1.txt")
+  CK7002=$(awk '$1==7002{print $2}' "$RT2/ck1.txt")
+  wait_grep "registry-frame committed hwnd=7001 seq=3 .*checksum=$CK7001 .*px00=ffff0000 pxcenter=ff00ff00 pxlast=ff0000ff" "$RT2/client.log"
+  ok $? "registry frame hwnd=7001 exact pixels checksum=$CK7001"
+  wait_grep "registry-frame committed hwnd=7002 seq=1 .*checksum=$CK7002" "$RT2/client.log"
+  ok $? "registry frame hwnd=7002 exact pixels checksum=$CK7002"
+  wait_grep "registry-pointer-test-hook scripted=1 real=0 hwnd=7002" "$RT2/client.log"
+  ok $? "registry pointer hook labelled scripted not real"
+  [ "$(cat "$RT2/pointer.txt")" = 'frame-pointer hwnd=7002 seq=1 kind=2 x=10 y=12 code=0 flags=1 established=false' ]
+  ok $? "registry pointer record routed to hwnd=7002 exact"
+  gen_snap v2 > "$RT2/ck2.txt"
+  wait_grep "registry-window destroyed hwnd=7002 why=seat-removed windows=1" "$RT2/client.log"
+  ok $? "snapshot v2 destroys removed hwnd=7002"
+  wait_grep "registry-window retitled hwnd=7001 title=Notepad - notes" "$RT2/client.log"
+  ok $? "snapshot v2 retitles hwnd=7001"
+  wait_grep "registry-window focus hwnd=7001 focused=0 activation=compositor" "$RT2/client.log"
+  ok $? "snapshot v2 focus change recorded activation=compositor"
+  CK7003=$(awk '$1==7003{print $2}' "$RT2/ck2.txt")
+  wait_grep "registry-frame committed hwnd=7003 seq=1 .*checksum=$CK7003" "$RT2/client.log"
+  ok $? "snapshot v2 creates+paints hwnd=7003 checksum=$CK7003"
+  gen_snap unarmed >/dev/null
+  wait_grep "registry-snapshot refused reason=unarmed-session windows=2 snapshot-refused=1" "$RT2/client.log"
+  ok $? "unarmed snapshot refused whole last good kept"
+  wait $CPID; rc=$?
+  grep -E 'registry-' "$RT2/client.log"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=3 windows=2 created=3 destroyed=1 retitled=1 focus-changes=1 snapshot-refused=1 frame-commits=3 frame-refused=0 pointer-records=1 pointer-refused=0 established=false" "$RT2/client.log"
+  ok $? "registry-mode summary exact"
+  # sid mismatch from start: nothing created, hook refused
+  gen_snap mismatch >/dev/null; : > "$RT2/pointer.txt"
+  out=$(WAYLAND_DISPLAY=wh-test-$$ RT_WINDOW_HOST_SNAPSHOT_FILE="$RT2/snap.txt" \
+    RT_WINDOW_HOST_PIXEL_DIR="$RT2/pixels" \
+    RT_FRAME_POINTER_FILE="$RT2/pointer.txt" \
+    RT_WINDOW_HOST_POINTER_TEST=7001,1,1 \
+    timeout 10 ./build/wl_client 2000 2>&1); rc=$?
+  echo "$out" | grep -E 'registry-'
+  [ $rc = 0 ] && [ ! -s "$RT2/pointer.txt" ] && \
+    echo "$out" | grep -q "registry-snapshot refused reason=sid-mismatch windows=0" && \
+    echo "$out" | grep -q "registry-pointer refused source=test-hook hwnd=0 reason=unknown-window" && \
+    echo "$out" | grep -q "registry-mode done checks=1 windows=0 created=0 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=1"
+  ok $? "sid-mismatch creates nothing hook records nothing"
   kill $WPID 2>/dev/null
 else
   echo "SKIP weston leg (not installed)"

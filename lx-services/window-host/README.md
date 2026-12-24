@@ -100,9 +100,65 @@ zero-copy GPU path, shm copy is the GDI path.
   no wl_seat so real pointer listener is compile-checked +
   writer hook-proven only, one toplevel/one hwnd, not
   registry-driven per-HWND yet, not driver-ready, not
-  fully built. Next seam: registry/seat-driven per-HWND
-  wl_client surfaces + real pointer/focus on KWin (PC,
-  Mikal exact yes); guest live origination likewise.
+  fully built.
+- Registry mode in `wl_client.c` (2026-12-24, opt-in):
+  `RT_WINDOW_HOST_SNAPSHOT_FILE=<path>` consumes an svc86
+  snapshot render (seat truth handoff file; binding line
+  inside is the seat-fetched armed record, grammar mirrors
+  shell_bridge snapshot_records/snapshot_binding/
+  session_markers). Relevance plain: seat ring owns shared
+  truth both sides paint into; each guest HWND paints on
+  its own host Wayland surface only under the bound
+  one-user session. Armed binding + tray:identity/
+  tray:profile markers must match exact (sid/session/
+  profile), binding drift across snapshots refuses;
+  missing/unarmed/incomplete binding, torn snapshot,
+  duplicate hwnd/tray, zero surface, count mismatch,
+  two-focused, >32 windows (WL_MAX) all refuse whole,
+  last good surfaces kept, counted exact, nothing fake.
+  Each `win hwnd:<n>` becomes its own xdg_toplevel titled
+  from seat truth, app_id rustytree, server-side
+  decoration; poll reconcile create/retitle/focus-change/
+  destroy (host close -> WM_CLOSE log, no respawn while
+  seat still lists it). Focus is recorded truth only,
+  activation=compositor (no forced focus claim).
+  `RT_WINDOW_HOST_PIXEL_DIR=<dir>` optional: `<hwnd>.pixels`
+  per window validated exact like frame mode, hwnd must
+  match the window, seq monotonic per window, painted on
+  that window's surface; no pixel file yet = labelled
+  320x240 black+olive placeholder guest-pixels=none,
+  never guest pixels. Real wl_pointer enter/button/
+  motion-held route frame-pointer records to the entered
+  window's hwnd (bridge grammar); 
+  `RT_WINDOW_HOST_POINTER_TEST=hwnd,x,y` labelled scripted
+  hook. Frame+registry modes together refuse; env misuse
+  rc=1 before display. Proof container 2026-12-24:
+  test-window-host.sh PASS=67 FAIL=0 (was 42; registry
+  PASS=44 inside) incl. Weston 13.0.0 headless: snapshot
+  v1 creates hwnd=7001 Notepad focused=1 + hwnd=7002
+  Explorer, per-HWND frames committed exact px00=ffff0000
+  pxcenter=ff00ff00 pxlast=ff0000ff checksums 92ee0a58/
+  79bde5b8, scripted pointer record routed hwnd=7002
+  exact, v2 destroys 7002 / retitles 7001 / focus 7001->0
+  / creates+paints 7003 checksum=60d59408, unarmed v3
+  refused whole windows=2 kept, summary checks=3
+  created=3 destroyed=1 retitled=1 focus-changes=1
+  snapshot-refused=1 frame-commits=3 pointer-records=1;
+  sid-mismatch from start creates nothing, hook refused
+  unknown-window records nothing. shell_bridge PASS=183
+  FAIL=0 (grammar unchanged). Limits exact: membrane,
+  established=false always; snapshot/pixel files are
+  recorded handoffs not a live seat socket or guest
+  frames, Weston headless is not KWin/PC and has no
+  wl_seat (real pointer/keyboard/focus compile-checked +
+  hook-proven only), placeholder is not guest pixels,
+  popup/child/owned/modal shapes from window_host.py not
+  yet on wl_client surfaces, not driver-ready, not fully
+  built. Next seam: live seat-socket snapshot fetch in
+  wl_client (or bridge writer feeding the snapshot file)
+  + popup/owned parenting on registry surfaces; real
+  pointer/focus + guest live origination on KWin/PC
+  (Mikal exact yes).
 
 ## Pixel proof shape
 `present(hwnd, bgra, w, h)` returns a proof dict, never exit-0
@@ -114,15 +170,17 @@ PC this becomes: guest window paints -> seat HWND -> host surface
 commit -> screenshot of the real compositor window + histogram.
 
 ## Blockers / not built
-- Client loop runs against Weston headless and frame mode
-  repaints bridge pixel files in-process (above), but is not
-  yet driven by the registry/seat: one toplevel/one hwnd,
-  demo mode frame is generated black+olive, input records
+- Client loop runs against Weston headless; frame mode
+  repaints one bridge pixel file and registry mode drives
+  per-HWND toplevels from an svc86 snapshot file (above).
+  Not yet: live seat-socket fetch (snapshot file is a
+  recorded handoff), popup/child/owned/modal parenting
+  from window_host.py on wl_client surfaces, input records
   go to the pointer file for the bridge (not rev-102 frames
-  into the seat directly). Wiring HostWindowRegistry ops
-  onto wl_client per-HWND is the glue step. Weston headless
-  has no wl_seat, so real pointer/keyboard listeners are
-  compile-checked only; seat input proof is PC/KDE.
+  into the seat directly), demo mode frame is generated
+  black+olive. Weston headless has no wl_seat, so real
+  pointer/keyboard listeners are compile-checked only;
+  seat input proof is PC/KDE.
 - No live guest pixel source wired: frame mode consumes the
   bridge pixel file (stub-seat/recorded handoff). Production
   sources are the guest framebuffer crop (shm) or

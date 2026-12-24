@@ -149,9 +149,18 @@ seq change, dwm_top reload-paints + scripted pointer,
 window-host wl_client frame mode repaints in-process on
 a real Weston headless Wayland surface + real-pointer
 record writer (hook-proven, no wl_seat headless).
-Next: guest agent originates real frames + applies
-drained input (Mikal exact yes), KWin/PC real pointer +
-focus proof, registry-driven per-HWND surfaces.
+Registry mode 2026-12-24: svc86 snapshot file (armed
+binding + identity/profile markers exact, refuse whole
+otherwise) drives per-HWND xdg_toplevels on Weston
+headless, per-HWND pixel files paint each surface,
+reconcile create/retitle/focus/destroy, pointer records
+route by entered hwnd (scripted hook; PASS=67).
+Membrane, established=false; snapshot/pixel files are
+recorded handoffs, not live seat socket/guest frames.
+Next: live seat-socket snapshot fetch or bridge writer
+feeding the file, popup/owned parenting, guest agent
+originates real frames + applies drained input (Mikal
+exact yes), KWin/PC real pointer + focus proof.
 
 88 unified icons/catalog: implemented membrane 2026-12-23
 (app-catalog/): one app record (id/name/icon-ref+sha256/
