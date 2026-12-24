@@ -5098,6 +5098,57 @@ int main(void)
         SHELL_CHECK("tray-dblclick|tray:ghost", 0, 25, 5,
                     "stale-tray tray:ghost",
                     "shell 86 tray dblclick stale refused");
+        /* Tray middle-click (2026-12-24): kind 10
+         * distinct, dedup, snapshot ids, drain+apply
+         * exact, start marker never calls apply. */
+        SHELL_CHECK("tray-middleclick|tray:ctx", 1, 25, 5,
+                    "tray-middleclick tray:ctx "
+                    "route=guest-tray pending=1 "
+                    "owner=hwnd:9301\n",
+                    "shell 86 tray middleclick queues kind 10");
+        SHELL_CHECK("tray-middleclick|tray:ctx", 1, 25, 5,
+                    "pending=1",
+                    "shell 86 tray middleclick dedup exact");
+        SHELL_CHECK("snapshot", 1, 25, 5,
+                    "focus-pending count=1 "
+                    "ids=[tray-middleclick:tray:ctx]\n",
+                    "shell 86 snapshot middleclick ids exact");
+        {
+            static struct fake_shell_source fs11;
+            struct fake_shell_apply fa11;
+            char iid[65];
+            uint64_t oh = 0;
+            uint32_t ou = 0, oc = 0, ov = 0;
+            int k10;
+            memset(&fs11, 0, sizeof(fs11));
+            memset(&fa11, 0, sizeof(fa11));
+            fa11.fs = &fs11;
+            k10 = seat_shell_drain_intent_ex(iid,
+                     sizeof(iid), &oh, &ou, &oc, &ov);
+            CHECK(k10 == 10 && oh == 9301 && ou == 7 &&
+                  oc == 32769 && ov == 4 &&
+                  shell_agent_apply_intent_ex(k10, iid, oh,
+                      ou, oc, ov, fake_shell_apply_fn,
+                      &fa11) == 0 && fa11.last_kind == 10 &&
+                  fa11.last_hwnd == 9301,
+                  "shell tray middleclick drain+apply exact");
+            CHECK(shell_agent_apply_intent_ex(10,
+                      "tray:start", 9301, 7, 32769, 4,
+                      fake_shell_apply_fn, &fa11) == -1 &&
+                  fa11.calls == 1,
+                  "shell tray middleclick start never calls");
+            CHECK(shell_agent_apply_intent_ex(10,
+                      "tray:ctx", 0, 7, 32769, 4,
+                      fake_shell_apply_fn, &fa11) == -1 &&
+                  fa11.calls == 1,
+                  "shell tray middleclick no owner refuses");
+        }
+        SHELL_CHECK("tray-middleclick|tray:start", 0, 25, 5,
+                    "marker-tray tray:start",
+                    "shell 86 tray middleclick start refused");
+        SHELL_CHECK("tray-middleclick|tray:ghost", 0, 25, 5,
+                    "stale-tray tray:ghost",
+                    "shell 86 tray middleclick stale refused");
         SHELL_CHECK("tray-remove|tray:ctx", 1, 25, 4,
                     "tray-removed tray:ctx",
                     "shell 86 tray ctx icon removed");

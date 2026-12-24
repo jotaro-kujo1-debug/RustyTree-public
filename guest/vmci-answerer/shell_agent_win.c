@@ -382,7 +382,8 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
     (void)ctx;
     if (kind == SHELL_AGENT_INTENT_TRAY ||
         kind == SHELL_AGENT_INTENT_TRAY_CONTEXT ||
-        kind == SHELL_AGENT_INTENT_TRAY_DBLCLICK) {
+        kind == SHELL_AGENT_INTENT_TRAY_DBLCLICK ||
+        kind == SHELL_AGENT_INTENT_TRAY_MIDDLECLICK) {
         /* Post the real Shell_NotifyIcon callback to the
          * originated owner (Microsoft NOTIFYICONDATA):
          * classic ver 0/3 wParam=uID lParam=mouse msg;
@@ -394,7 +395,9 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
          * (shell sends WM_CONTEXTMENU, not RBUTTONUP,
          * under VERSION_4). Double-click (kind 9) =
          * WM_LBUTTONDBLCLK both shapes (mouse-message
-         * event in VERSION_4 low word). Posted only:
+         * event in VERSION_4 low word). Middle-click
+         * (kind 10) = WM_MBUTTONUP both shapes (same
+         * mouse-message event rule). Posted only:
          * 0 never means
          * the app acted / menu opened. */
         HWND owner = (HWND)(uintptr_t)hwnd;
@@ -408,6 +411,9 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
                     : kind ==
                           SHELL_AGENT_INTENT_TRAY_DBLCLICK
                         ? WM_LBUTTONDBLCLK
+                    : kind ==
+                          SHELL_AGENT_INTENT_TRAY_MIDDLECLICK
+                        ? WM_MBUTTONUP
                         : WM_LBUTTONUP,
                     (WORD)uid))
                 ? 0 : -1;
@@ -421,6 +427,9 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
                             : kind ==
                                 SHELL_AGENT_INTENT_TRAY_DBLCLICK
                                 ? WM_LBUTTONDBLCLK
+                            : kind ==
+                                SHELL_AGENT_INTENT_TRAY_MIDDLECLICK
+                                ? WM_MBUTTONUP
                                 : WM_LBUTTONUP))
             ? 0 : -1;
     }

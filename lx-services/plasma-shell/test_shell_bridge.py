@@ -1271,5 +1271,20 @@ out=b.sink_to_seat(tm,'tray-dblclick|tray:net',fs,armed=ARMED)
 ck('tray dblclick seat sent bound',
    fs.sent_records()==['snapshot','tray-dblclick|tray:net']
    and out[-1].startswith('seat|svc86|accepted=1'))
+# Tray middle-click (2026-12-24): sink routes +
+# forwards svc86 tray-middleclick under bound gate;
+# marker/start/stale refuse whole, nothing sent.
+ck('tray middleclick sink', b.sink(tm,'tray-middleclick|tray:net')[-1]=='svc86 tray-middleclick|tray:net')
+ck('tray middleclick marker refused', b.sink(tm,'tray-middleclick|tray:identity')==['refused marker-tray tray:identity'])
+ck('tray middleclick start refused', b.sink(tm,'tray-middleclick|tray:start')==['refused marker-tray tray:start'])
+ck('tray middleclick stale refused', b.sink(tm,'tray-middleclick|tray:nope')[0].startswith('refused stale-tray'))
+MID_OK=render('shell verb=tray-middleclick',
+  'tray-middleclick tray:net route=guest-tray pending=1',5,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,5,4,MID_OK)])
+out=b.sink_to_seat(tm,'tray-middleclick|tray:net',fs,armed=ARMED)
+ck('tray middleclick seat sent bound',
+   fs.sent_records()==['snapshot','tray-middleclick|tray:net']
+   and out[-1].startswith('seat|svc86|accepted=1'))
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

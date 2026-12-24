@@ -452,7 +452,8 @@ impl Host {
                     self.pending.retain(|(k, i)|
                         !((*k == "start" || *k == "tray"
                             || *k == "tray-context"
-                            || *k == "tray-dblclick")
+                            || *k == "tray-dblclick"
+                            || *k == "tray-middleclick")
                           && i == id));
                     Ok(format!("tray-removed {id}"))
                 }
@@ -742,6 +743,24 @@ impl Host {
         }
         else { self.refused += 1; Err(format!("stale-tray {id}")) }
     }
+    fn tray_middleclick(&mut self, id: &str) -> Result<String, String> {
+        // Middle-click mirror of vmci-seat
+        // tray-middleclick: markers incl. tray:start
+        // refuse, distinct pending kind (guest kind 10).
+        if id == "tray:identity" || id == "tray:profile"
+            || id == "tray:start" {
+            self.refused += 1;
+            Err(format!("marker-tray {id}"))
+        } else if self.tray.contains_key(id) {
+            let pending = self.queue_intent("tray-middleclick", id)?;
+            let mut d = format!("tray-middleclick {id} route=guest-tray pending={pending}");
+            if let Some((h, _, _, _)) = self.tray[id].owner {
+                d.push_str(&format!(" owner=hwnd:{h}"));
+            }
+            Ok(d)
+        }
+        else { self.refused += 1; Err(format!("stale-tray {id}")) }
+    }
     // Bound render: the only taskbar text a presenter/bar
     // may paint guest truth from. armed = svc82-armed
     // record (sid, session, profile); None = unarmed.
@@ -974,6 +993,35 @@ fn main() {
         check("tray_dblclick_purge",
             hd.taskbar().contains("focus-pending count=0 ids=[]"),
             hd.taskbar());
+    }
+    // Tray middle-click (2026-12-24): fourth distinct
+    // pending kind, markers incl. start/stale refuse.
+    {
+        let mut hm = Host::new();
+        hm.apply_guest("tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:4").unwrap();
+        hm.apply_guest("tray-add|tray:start|Start").unwrap();
+        let left = hm.tray_click("tray:vol").unwrap();
+        let right = hm.tray_context("tray:vol").unwrap();
+        let dbl = hm.tray_dblclick("tray:vol").unwrap();
+        let mid = hm.tray_middleclick("tray:vol").unwrap();
+        let mid2 = hm.tray_middleclick("tray:vol").unwrap();
+        let m1 = hm.tray_middleclick("tray:start").unwrap_err();
+        let m2 = hm.tray_middleclick("tray:ghost").unwrap_err();
+        check("tray_middleclick_middle_click",
+            left.contains("pending=1")
+            && right.contains("pending=2")
+            && dbl.contains("pending=3")
+            && mid == "tray-middleclick tray:vol route=guest-tray pending=4 owner=hwnd:9301"
+            && mid2.contains("pending=4")
+            && m1 == "marker-tray tray:start"
+            && m2 == "stale-tray tray:ghost"
+            && hm.taskbar().contains(
+                "ids=[tray:tray:vol,tray-context:tray:vol,tray-dblclick:tray:vol,tray-middleclick:tray:vol]"),
+            format!("{mid} | {}", hm.taskbar()));
+        hm.apply_guest("tray-remove|tray:vol").unwrap();
+        check("tray_middleclick_purge",
+            hm.taskbar().contains("focus-pending count=0 ids=[]"),
+            hm.taskbar());
     }
     // host merge: Linux windows same taskbar
     let l1 = host.add_linux("wayland:dolphin", "dolphin", "Home - Dolphin").unwrap();

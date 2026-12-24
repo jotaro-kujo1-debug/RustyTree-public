@@ -3311,7 +3311,9 @@ static int32_t handle_shell(const uint8_t *payload,
                      : shell_pending[i].kind == 8
                          ? "tray-context:"
                      : shell_pending[i].kind == 9
-                         ? "tray-dblclick:" : "tray:") &&
+                         ? "tray-dblclick:"
+                     : shell_pending[i].kind == 10
+                         ? "tray-middleclick:" : "tray:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3709,6 +3711,7 @@ static int32_t handle_shell(const uint8_t *payload,
             shell_purge_pending(7, f[1], fl[1]);
             shell_purge_pending(8, f[1], fl[1]);
             shell_purge_pending(9, f[1], fl[1]);
+            shell_purge_pending(10, f[1], fl[1]);
             SHELL_ACCEPT("tray-remove");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -4030,12 +4033,16 @@ static int32_t handle_shell(const uint8_t *payload,
                 shell_field_eq(f[0], fl[0],
                                "tray-context") ||
                 shell_field_eq(f[0], fl[0],
-                               "tray-dblclick"))) {
+                               "tray-dblclick") ||
+                shell_field_eq(f[0], fl[0],
+                               "tray-middleclick"))) {
         /* tray-context = right-click (2026-12-24):
          * distinct kind 8 so left+right both queue;
          * tray-dblclick = double-click kind 9
-         * WM_LBUTTONDBLCLK; tray:start context/
-         * dblclick refuses marker below. */
+         * WM_LBUTTONDBLCLK; tray-middleclick =
+         * middle-click kind 10 WM_MBUTTONUP;
+         * tray:start context/dblclick/middleclick
+         * refuses marker below. */
         const char *bad;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
@@ -4048,7 +4055,9 @@ static int32_t handle_shell(const uint8_t *payload,
                    ((shell_field_eq(f[0], fl[0],
                          "tray-context") ||
                      shell_field_eq(f[0], fl[0],
-                         "tray-dblclick")) &&
+                         "tray-dblclick") ||
+                     shell_field_eq(f[0], fl[0],
+                         "tray-middleclick")) &&
                     shell_field_eq(f[1], fl[1],
                         "tray:start"))) {
             /* Session markers are truth, not icons. */
@@ -4060,7 +4069,9 @@ static int32_t handle_shell(const uint8_t *payload,
             uint32_t ikind = shell_field_eq(f[0], fl[0],
                                  "tray-context") ? 8
                 : shell_field_eq(f[0], fl[0],
-                                 "tray-dblclick") ? 9 : 7;
+                                 "tray-dblclick") ? 9
+                : shell_field_eq(f[0], fl[0],
+                                 "tray-middleclick") ? 10 : 7;
             int npend = shell_field_eq(f[1], fl[1],
                             "tray:start")
                 ? shell_queue_intent(2, f[1], fl[1])
@@ -4089,7 +4100,7 @@ static int32_t handle_shell(const uint8_t *payload,
                 SHELL_REFUSE("intent-queue-full");
             } else {
             /* Verb echoed exact: tray-click/-context/
-             * -dblclick. */
+             * -dblclick/-middleclick. */
             hlen = 0;
             ok = ok && text_append_str(head, sizeof(head),
                      &hlen, "shell verb=") &&

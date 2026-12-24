@@ -1824,7 +1824,8 @@ impl ShellState {
                     self.pending.retain(|(k, i)|
                         !((*k == "start" || *k == "tray"
                             || *k == "tray-context"
-                            || *k == "tray-dblclick")
+                            || *k == "tray-dblclick"
+                            || *k == "tray-middleclick")
                           && i == id));
                     let detail = format!("tray-removed {id}");
                     (true, self.render("shell verb=tray-remove", &detail))
@@ -2075,14 +2076,18 @@ impl ShellState {
                     &format!("shell verb={verb}"), &detail))
             }
             ["tray-click", id] | ["tray-context", id]
-            | ["tray-dblclick", id] => {
+            | ["tray-dblclick", id]
+            | ["tray-middleclick", id] => {
                 // tray-context = right-click (2026-12-24):
                 // distinct pending kind so left+right on
                 // one icon both queue; guest kind 8.
                 // tray-dblclick = double-click, guest
                 // kind 9 WM_LBUTTONDBLCLK, distinct so
                 // click+context+dblclick all queue.
-                // tray:start context/dblclick refuses
+                // tray-middleclick = middle-click, guest
+                // kind 10 WM_MBUTTONUP, fourth distinct.
+                // tray:start context/dblclick/middleclick
+                // refuses
                 // marker: Start is host menu truth,
                 // not a guest tray callback.
                 let verb = f[0];
@@ -2090,7 +2095,8 @@ impl ShellState {
                 if *id == "tray:identity"
                     || *id == "tray:profile"
                     || ((verb == "tray-context"
-                         || verb == "tray-dblclick")
+                         || verb == "tray-dblclick"
+                         || verb == "tray-middleclick")
                         && *id == "tray:start") {
                     // Session markers are truth, not icons.
                     self.refuse(format!("marker-tray {id}"))
@@ -2105,6 +2111,8 @@ impl ShellState {
                         self.queue_intent("tray-context", id)
                     } else if verb == "tray-dblclick" {
                         self.queue_intent("tray-dblclick", id)
+                    } else if verb == "tray-middleclick" {
+                        self.queue_intent("tray-middleclick", id)
                     } else {
                         self.queue_intent("tray", id)
                     };

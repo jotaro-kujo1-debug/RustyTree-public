@@ -92,15 +92,22 @@ PlasmoidItem {
                         root.seatState, modelData.id));
                 }
                 // Right-click: guest app owns its tray
-                // menu; forward tray-context (kind 8),
-                // left click stays ToolButton's.
+                // menu; forward tray-context (kind 8).
+                // Middle-click: forward tray-middleclick
+                // (kind 10 WM_MBUTTONUP guest-side).
+                // Left click stays ToolButton's.
                 MouseArea {
                     anchors.fill: parent
                     acceptedButtons: Qt.RightButton
-                    onClicked: {
+                        | Qt.MiddleButton
+                    onClicked: function(mouse) {
                         root.overflowOpen = false;
-                        root.emitClick(Seat.trayContext(
-                            root.seatState, modelData.id));
+                        root.emitClick(
+                            mouse.button === Qt.MiddleButton
+                            ? Seat.trayMiddleclick(
+                                root.seatState, modelData.id)
+                            : Seat.trayContext(
+                                root.seatState, modelData.id));
                     }
                 }
             }
@@ -159,6 +166,7 @@ PlasmoidItem {
                         anchors.fill: parent
                         acceptedButtons: Qt.LeftButton
                             | Qt.RightButton
+                            | Qt.MiddleButton
                         onDoubleClicked: function(mouse) {
                             if (mouse.button
                                     !== Qt.LeftButton)
@@ -173,6 +181,10 @@ PlasmoidItem {
                             root.emitClick(
                                 mouse.button === Qt.RightButton
                                 ? Seat.trayOverflowContext(
+                                    root.seatState, modelData.id)
+                                : mouse.button
+                                    === Qt.MiddleButton
+                                ? Seat.trayOverflowMiddleclick(
                                     root.seatState, modelData.id)
                                 : Seat.trayOverflowClick(
                                     root.seatState, modelData.id));

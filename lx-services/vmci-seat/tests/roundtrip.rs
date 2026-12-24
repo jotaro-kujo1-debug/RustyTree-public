@@ -2727,9 +2727,33 @@ fn svc86_shell_tray_context_right_click() {
     assert!(r.text.contains(
         "focus-pending count=3 ids=[tray:tray:vol,tray-context:tray:vol,tray-dblclick:tray:vol]"),
         "{}", r.text);
+    // Tray middle-click (2026-12-24): fourth distinct
+    // pending kind (guest kind 10), dedup per kind,
+    // markers incl. tray:start + stale refuse whole.
+    let r = call(&mut st, "tray-middleclick|tray:vol");
+    assert!(r.accepted && r.text.contains("shell verb=tray-middleclick")
+        && r.text.contains(
+        "tray-middleclick tray:vol route=guest-tray pending=4 owner=hwnd:9301"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-middleclick|tray:vol");
+    assert!(r.accepted && r.text.contains("pending=4"),
+        "middleclick dedup exact: {}", r.text);
+    for rec in ["tray-middleclick|tray:start",
+                "tray-middleclick|tray:profile"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains("marker-tray"),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "tray-middleclick|tray:ghost");
+    assert!(!r.accepted && r.text.contains(
+        "shell refusal: stale-tray tray:ghost"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "focus-pending count=4 ids=[tray:tray:vol,tray-context:tray:vol,tray-dblclick:tray:vol,tray-middleclick:tray:vol]"),
+        "{}", r.text);
     assert!(call(&mut st, "tray-remove|tray:vol").accepted);
     let r = call(&mut st, "snapshot");
     assert!(r.text.contains("focus-pending count=0 ids=[]"),
-        "remove purges all three: {}", r.text);
+        "remove purges all four: {}", r.text);
     assert!(!r.established);
 }

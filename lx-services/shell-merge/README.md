@@ -209,3 +209,10 @@ kind 9), markers incl. tray:start/stale refuse, owner
 exact, tray-remove purges. PASS=31 FAIL=0 (was 29).
 Membrane, established=false, no PC/VM/guest run, not
 driver-ready, not fully built.
+
+Tray middle-click (2026-12-24): tray_middleclick mirror
+of vmci-seat tray-middleclick, distinct pending kind
+(guest kind 10), markers incl. tray:start/stale refuse,
+owner exact, tray-remove purges. PASS=33 FAIL=0 (was
+31). Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.

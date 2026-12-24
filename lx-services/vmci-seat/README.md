@@ -673,3 +673,17 @@ guest C harness 454 PASS, cross_e2e PASS, plasma
 PASS=137, shell_bridge PASS=263. Membrane,
 established=false, no real guest run, not
 driver-ready, not fully built.
+
+Tray middle-click (2026-12-24): svc86
+tray-middleclick|id queues distinct pending kind
+tray-middleclick (guest kind 10 WM_MBUTTONUP) beside
+tray (7), tray-context (8) and tray-dblclick (9);
+dedup per kind, owner suffix exact, markers incl.
+tray:start + stale refuse whole, tray-remove purges
+all four, snapshot ids carry tray-middleclick:. Guest
+C seat_core + shell-merge mirror exact. Proof
+container: vmci-seat cargo 43+12+3 PASS, shell-merge
+PASS=33, guest C harness 462 PASS, cross_e2e PASS,
+plasma PASS=140, shell_bridge PASS=268. Membrane,
+established=false, no real guest run, not
+driver-ready, not fully built.

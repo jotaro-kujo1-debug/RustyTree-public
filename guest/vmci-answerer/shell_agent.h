@@ -303,6 +303,10 @@ void shell_agent_init(struct shell_agent *a);
  * rules; apply posts WM_LBUTTONDBLCLK classic and
  * VERSION_4 (mouse-message event, Microsoft
  * NOTIFYICONDATA). tray:start never kind 9.
+ * Kind 10 tray-middleclick (middle-click): same
+ * id/owner rules; apply posts WM_MBUTTONUP classic
+ * and VERSION_4 (mouse-message event, Microsoft
+ * NOTIFYICONDATA). tray:start never kind 10.
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
@@ -315,6 +319,7 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_TRAY 7
 #define SHELL_AGENT_INTENT_TRAY_CONTEXT 8
 #define SHELL_AGENT_INTENT_TRAY_DBLCLICK 9
+#define SHELL_AGENT_INTENT_TRAY_MIDDLECLICK 10
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd,
                                     uint32_t uid,
