@@ -52,6 +52,57 @@ zero-copy GPU path, shm copy is the GDI path.
   a real Weston headless-backend leg when weston exists:
   configure acked, frame 1 committed 640x480, loop 31 frames
   in 1500ms frame-paced (2026-12-21 container run).
+- Frame mode in `wl_client.c` (2026-12-24, opt-in):
+  `RT_FRAME_PIXEL_FILE=<path>` consumes the bridge presenter
+  pixel file in-process — relevance plain: seat ring owns
+  shared truth both sides paint into, guest native frames
+  must paint on a real host Wayland surface and real host
+  pointer must reach the guest window, only for the bound
+  one-user session. Header+raw revalidated exact like
+  dwm_top (binding=bound, source seat/env-fallback,
+  established=false, exact length, FNV checksum, nonzero;
+  torn/drift/unbound/stale-seq/hwnd-mismatch refused whole,
+  last good frame kept, never fake/zero pixels, refused
+  counted exact, one check per distinct file state).
+  Poll in the dispatch loop (`RT_FRAME_RELOAD_INTERVAL_MS`
+  10-5000, default 100): seq change repaints the wl_shm
+  surface sized to frame geometry (format 1 BGRA8 / 2 RGBA8
+  converted exact to ARGB8888), unchanged seq+checksum does
+  not recommit, frame callback registered per commit.
+  Real wl_pointer button (BTN_LEFT/RIGHT/MIDDLE -> code
+  0/1/2, flags 1 down / 2 up) and motion-while-held
+  (kind 1) append bridge-grammar `frame-pointer` records
+  (surface-local x/y, painted hwnd, input seq from painted
+  frame seq incrementing) to `RT_FRAME_POINTER_FILE`;
+  no frame / outside / no pointer file records nothing,
+  counted exact. `RT_FRAME_POINTER_TEST=x,y` is a labelled
+  scripted hook (scripted=1 real=0) proving the record
+  writer only. Env misuse refuses rc=1 before display.
+  Unset env = demo black+olive behavior unchanged.
+  Proof container 2026-12-24: test-window-host.sh PASS=42
+  FAIL=0 (registry PASS=44 inside) incl. Weston 13.0.0
+  headless e2e 64x48 hwnd=7001: seq3 BGRA checksum=d9d4ad98
+  commits=1 px00=ffff0000 pxcenter=ff00ff00 pxlast=ff0000ff,
+  same-seq rewrite unchanged=1 no recommit, seq4 repaint
+  commits=2 checksum=0a8f6398, torn seq5 / unbound seq6 /
+  drift seq7 refused=3 last good kept, seq8 RGBA8
+  checksum=0b4c9688 commits=3 same converted ARGB pixels,
+  summary checks=7 commits=3 refused=3 unchanged=1
+  pointer-records=1 pointer-refused=0 last-seq=8;
+  pointer record exact `frame-pointer hwnd=7001 seq=3
+  kind=2 x=32 y=24 code=0 flags=1 established=false`
+  (test hook, not real pointer); outside hook and
+  unbound-only runs record nothing counted exact.
+  shell_bridge PASS=183 FAIL=0 (format unchanged).
+  Limits exact: membrane, established=false always; Weston
+  headless surface is not KWin/PC, pixel file is recorded/
+  stub-seat handoff not a guest frame, Weston headless has
+  no wl_seat so real pointer listener is compile-checked +
+  writer hook-proven only, one toplevel/one hwnd, not
+  registry-driven per-HWND yet, not driver-ready, not
+  fully built. Next seam: registry/seat-driven per-HWND
+  wl_client surfaces + real pointer/focus on KWin (PC,
+  Mikal exact yes); guest live origination likewise.
 
 ## Pixel proof shape
 `present(hwnd, bgra, w, h)` returns a proof dict, never exit-0
@@ -63,16 +114,19 @@ PC this becomes: guest window paints -> seat HWND -> host surface
 commit -> screenshot of the real compositor window + histogram.
 
 ## Blockers / not built
-- Client loop exists and runs against Weston headless, but is
-  not yet driven by the registry/seat: one demo toplevel, caller
-  frame is generated black+olive, input prints plain lines
-  instead of emitting rev-102 frames into the seat. Wiring
-  HostWindowRegistry ops onto wl_client per-HWND is the glue step.
-  Weston headless has no wl_seat, so pointer/keyboard listeners
-  are compile-checked only; seat input proof is PC/KDE.
-- No guest pixel source wired: frames arrive as caller bytes.
-  Production sources are the guest framebuffer crop (shm) or
-  avgpu/Venus dmabuf subsurface; neither feeds this registry yet.
+- Client loop runs against Weston headless and frame mode
+  repaints bridge pixel files in-process (above), but is not
+  yet driven by the registry/seat: one toplevel/one hwnd,
+  demo mode frame is generated black+olive, input records
+  go to the pointer file for the bridge (not rev-102 frames
+  into the seat directly). Wiring HostWindowRegistry ops
+  onto wl_client per-HWND is the glue step. Weston headless
+  has no wl_seat, so real pointer/keyboard listeners are
+  compile-checked only; seat input proof is PC/KDE.
+- No live guest pixel source wired: frame mode consumes the
+  bridge pixel file (stub-seat/recorded handoff). Production
+  sources are the guest framebuffer crop (shm) or
+  avgpu/Venus dmabuf subsurface; neither feeds this yet.
 - Service numbers renumbered in integration wave c44d9d4
   (window 10-15, reverse input 102).
 - HWND authority split vs guest win32k unresolved (seat-issued
