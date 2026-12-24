@@ -486,5 +486,166 @@ fs=FakeSock([shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,armed=ARMED)
 ck('binding sink seat bound sent', fs.sent_records()==['click|hwnd:100']
    and MLB in out and out[-1].startswith('seat|svc86|accepted=1'))
+# svc87 frame/input consumer under seat-fetched binding:
+# svc86 snapshot resolves armed tuple from seat truth first,
+# markers match exact, then svc87 snapshot/input; drift /
+# unarmed / incomplete / marker mismatch refuse whole with
+# zero svc87 traffic; bound-line drift and torn surface
+# records refuse whole. Membrane metadata only, pixels stay
+# seat-side, established=false always.
+def frame_reply(accepted,verb,count,text,established=0,
+                service=87,status=0):
+    hdr=struct.pack('<6I',1,accepted,verb,established,count,
+                    len(text))
+    body=struct.pack('<i',status)+hdr+text.encode()
+    return struct.pack('<II',service,len(body))+body
+def frame_render(head,detail,surfaces=1,queued=0):
+    return ('%s\n%s\nframe-input surfaces=%d queued-input=%d '
+            'refused=0 gen=5\nframe-input established=false '
+            '(membrane pattern/container payload only; no '
+            'real Windows window, no real IVSHMEM/GPU, no '
+            'Wayland/KWin surface, no PC/VM)\n'
+            % (head,detail,surfaces,queued))
+ARMED_LINE=('shell binding state=armed sid=%s session=1 '
+            'profile=C:\\Users\\mikal established=false' % SID)
+SNAP_ARMED=render('shell verb=snapshot',
+                  SNAP_DETAIL+'\n'+ARMED_LINE,1,4)
+SURF=('surface hwnd=7001 rail_surface=7001 seq=3 '
+      'geometry=10,20 64x48 format=1 nonzero-pixels=3072 '
+      'checksum=deadbeef frames=3 duplicates=1')
+FRAME_SNAP=frame_render(
+    'frame-input verb=snapshot',
+    'snapshot bound sid=%s session=1 '
+    'profile=C:\\Users\\mikal established=false\n%s'
+    % (SID,SURF))
+def sent_svcs(fs):
+    return [struct.unpack('<II',f[:8])[0] for f in fs.sent]
+def sent_frame_payload(fs):
+    f=fs.sent[-1]; svc,ln=struct.unpack('<II',f[:8])
+    assert svc==87 and ln==len(f)-8
+    return f[8:]
+ck('frame encode poll bad none',
+   b.encode_frame_poll_request('nope',1,4) is None
+   and b.encode_frame_poll_request(SID,0,4) is None
+   and b.encode_frame_poll_request(SID,1,1) is None
+   and b.encode_frame_input_request(SID,1,1,7001,4,0,0,0,1)
+       is None
+   and b.encode_frame_input_request(SID,1,0,7001,4,0,0,65,1)
+       is None)
+ck('frame parse lying established none',
+   b.parse_frame_input_result(
+       struct.pack('<6I',1,1,4,1,1,len(FRAME_SNAP))
+       +FRAME_SNAP.encode()) is None)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,4,1,FRAME_SNAP)])
+out=b.frame_surfaces_from_seat(fs)
+ck('frame surfaces seat-fetched bound exact',
+   out['binding']=='bound' and out['binding_source']=='seat'
+   and out['armed']==ARMED and out['established'] is False
+   and out['surfaces']==[{'hwnd':7001,'rail_surface':7001,
+       'seq':3,'x':10,'y':20,'w':64,'h':48,'format':1,
+       'nonzero_pixels':3072,'checksum':'deadbeef',
+       'frames':3,'duplicates':1}]
+   and out['lines'][-1]==('frame-surfaces count=1 '
+       'queued-input=0 binding=bound source=seat '
+       'established=false')
+   and 'frame|hwnd:7001|rail=7001|seq=3' in out['lines'][0])
+ck('frame surfaces wire svc86 then svc87 sid/session',
+   sent_svcs(fs)==[86,87]
+   and struct.unpack('<4I',sent_frame_payload(fs)[:16])
+       ==(1,4,1,len(SID))
+   and sent_frame_payload(fs)[16:]==SID.encode())
+# legacy snapshot (no binding line) + env copy = labelled
+# fallback; no env = unarmed refuse, zero svc87 traffic
+fs=FakeSock([shell_reply(1,1,4,SNAP),
+             frame_reply(1,4,1,FRAME_SNAP)])
+out=b.frame_surfaces_from_seat(fs,armed=ARMED)
+ck('frame surfaces env fallback labelled',
+   out['binding_source']=='env-fallback'
+   and 'source=env-fallback' in out['lines'][-1])
+for name,snap,armed,want in [
+  ('env drift',SNAP_ARMED,
+   ('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'),
+   'refused armed-record-drift'),
+  ('unarmed seat',
+   render('shell verb=snapshot',SNAP_DETAIL+'\n'
+          'shell binding state=unarmed established=false',1,4),
+   None,'refused unarmed-session'),
+  ('unarmed env drift',
+   render('shell verb=snapshot',SNAP_DETAIL+'\n'
+          'shell binding state=unarmed established=false',1,4),
+   ARMED,'refused armed-record-drift'),
+  ('incomplete',
+   render('shell verb=snapshot',SNAP_DETAIL+'\n'
+          'shell binding state=armed-record-incomplete '
+          'session=1 established=false',1,4),
+   None,'refused armed-record-incomplete'),
+  ('legacy no env',SNAP,None,'refused unarmed-session'),
+  ('marker sid mismatch',
+   SNAP_ARMED.replace('sid=%s session=1' % SID,
+                      'sid=S-1-5-21-100-200-300-1002 session=1',1),
+   None,'refused sid-mismatch')]:
+    fs=FakeSock([shell_reply(1,1,4,snap)])
+    try: b.frame_surfaces_from_seat(fs,armed=armed)
+    except ValueError as e:
+        ck('frame '+name+' refused no svc87',
+           str(e)==want and sent_svcs(fs)==[86])
+    else: ck('frame '+name+' refused no svc87',False)
+# svc87 reply faults refuse whole: bound-line drift, torn
+# surface, duplicate hwnd, count lie, seat refusal exact
+for name,reply,want in [
+  ('bound drift',frame_reply(1,4,1,FRAME_SNAP.replace(
+      'profile=C:\\Users\\mikal','profile=C:\\Users\\other')),
+   'refused armed-record-drift'),
+  ('torn surface',frame_reply(1,4,1,FRAME_SNAP.replace(
+      'nonzero-pixels=3072','nonzero-pixels=99999')),
+   'refused seat-bad-frame-snapshot'),
+  ('dup surface',frame_reply(1,4,2,FRAME_SNAP.replace(
+      SURF,SURF+'\n'+SURF).replace('surfaces=1','surfaces=2')),
+   'refused seat-bad-frame-snapshot'),
+  ('count lie',frame_reply(1,4,7,FRAME_SNAP),
+   'refused seat-bad-frame-snapshot'),
+  ('seat refusal',frame_reply(0,4,0,frame_render(
+      'frame-input refusal: unarmed-session',
+      'frame-input unchanged',surfaces=0)),
+   'refused seat-frame-unarmed-session'),
+  ('lying established',frame_reply(1,4,1,FRAME_SNAP,
+                                   established=1),
+   'refused seat-malformed-reply')]:
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),reply])
+    try: b.frame_surfaces_from_seat(fs)
+    except ValueError as e:
+        ck('frame reply '+name+' refused whole',str(e)==want)
+    else: ck('frame reply '+name+' refused whole',False)
+# input route: bound queue exact, unfocused refusal exact,
+# bad event zero traffic
+INPUT_OK=frame_render('frame-input verb=input',
+    'input hwnd=7001 seq=9 kind=4 x=0 y=0 code=65 flags=1 '
+    'queued=1',queued=1)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,2,1,INPUT_OK)])
+out=b.route_frame_input_to_seat(fs,7001,9,4,0,0,65,1)
+ck('frame input bound queued exact',
+   out['queued']==1 and out['established'] is False
+   and out['lines']==['frame-input|hwnd:7001|seq=9|kind=4|'
+       'queued=1 binding=bound source=seat established=false']
+   and sent_svcs(fs)==[86,87]
+   and struct.unpack('<4I',sent_frame_payload(fs)[:16])
+       ==(1,2,1,len(SID)))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(0,2,0,frame_render(
+                 'frame-input refusal: unfocused-input-target',
+                 'frame-input unchanged',queued=0))])
+try: b.route_frame_input_to_seat(fs,7001,9,4,0,0,65,1)
+except ValueError as e:
+    ck('frame input unfocused refused exact',
+       str(e)=='refused seat-frame-unfocused-input-target')
+else: ck('frame input unfocused refused exact',False)
+fs=FakeSock([])
+try: b.route_frame_input_to_seat(fs,7001,9,4,0,0,0,1)
+except ValueError as e:
+    ck('frame input bad event zero traffic',
+       str(e)=='refused bad-input-event' and fs.sent==[])
+else: ck('frame input bad event zero traffic',False)
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

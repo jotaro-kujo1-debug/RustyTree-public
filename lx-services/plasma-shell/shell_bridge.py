@@ -675,6 +675,343 @@ def sink_to_seat(state_text, click_record, sock, session=None,
                   'established=false'
                   % (result['wins'], result['tray'])]
 
+# --- svc87 frame/input ring consumer under seat-fetched binding ---
+# Relevance plain: seat ring owns shared truth both sides paint
+# into, one root/session/shell/profile; guest native windows
+# paint/input only for the bound one-user session. svc87
+# answerer + seat presenter landed in vmci-seat (frame deposit
+# retained seat-side, input queued for focused window), but no
+# host presenter/bridge consumed it. This glues the existing
+# wire as-is (mirror of vmci-seat encode_frame_poll_request /
+# encode_frame_input_request / parse_frame_input_result, svc74
+# InputEvent validation): first an svc86 snapshot resolves the
+# armed tuple from seat truth (snapshot_binding; drift /
+# unarmed / armed-record-incomplete refuse whole before any
+# svc87 traffic, env copy only as labelled legacy fallback),
+# svc86 identity/profile markers must match that tuple exact,
+# then svc87 snapshot/input rides with that sid/session and
+# the reply's bound line must equal the tuple exact or the
+# whole result refuses. Membrane exact: surface records are
+# presenter metadata (geometry/nonzero/checksum), pixels stay
+# in the seat presenter -- no pixel pull verb, no Wayland/KWin
+# surface painted here; established=false always, stub seat is
+# not a guest, no PC/VM/guest run (Mikal exact yes only).
+SVC_FRAME_INPUT = 87
+FRAME_INPUT_VERSION = 1
+FRAME_VERB_INPUT = 2
+FRAME_VERB_SNAPSHOT = 4
+FRAME_MAX_DIM = 1024
+FRAME_MAX_PIXEL_BYTES = 61440
+FRAME_MAX_SURFACES = 128
+
+def _frame_common(verb, sid, session):
+    return (struct.pack('<4I', FRAME_INPUT_VERSION, verb,
+                        session, len(sid)) + sid.encode('ascii'))
+
+def encode_frame_poll_request(sid, session, verb):
+    """Mirror vmci-seat encode_frame_poll_request (poll-input /
+    snapshot verbs; bridge consumes snapshot). None = bad
+    sid/session/verb, fail closed before sending."""
+    if (not _valid_sid(sid) or not isinstance(session, int)
+            or isinstance(session, bool) or session < 1
+            or verb not in (3, FRAME_VERB_SNAPSHOT)):
+        return None
+    return _frame_common(verb, sid, session)
+
+def _valid_input_event(hwnd, kind, x, y, code, flags):
+    """Mirror vmci-seat InputEvent::encode validation (svc74
+    shape) exact: move/button/wheel/key rules, coord range."""
+    vals = (hwnd, kind, x, y, code, flags)
+    if any(not isinstance(v, int) or isinstance(v, bool)
+           for v in vals):
+        return False
+    if hwnd < 1 or hwnd > 0xffffffffffffffff \
+            or code < 0 or code > 0xffffffff \
+            or flags < 0 or flags > 0xffffffff \
+            or not (-32768 <= x <= 65535
+                    and -32768 <= y <= 65535):
+        return False
+    if kind == 1:
+        return code == 0 and flags == 0
+    if kind == 2:
+        return code <= 2 and flags in (1, 2)
+    if kind == 3:
+        d = code - 0x100000000 if code >= 0x80000000 else code
+        return flags == 0 and d != 0 and -12000 <= d <= 12000
+    if kind == 4:
+        return (1 <= code <= 255 and not flags & ~7
+                and bool(flags & 1) != bool(flags & 2))
+    return False
+
+def encode_frame_input_request(sid, session, seq, hwnd, kind,
+                               x, y, code, flags):
+    """Mirror vmci-seat encode_frame_input_request. None =
+    cannot ride the wire, fail closed before sending."""
+    if (not _valid_sid(sid) or not isinstance(session, int)
+            or isinstance(session, bool) or session < 1
+            or not isinstance(seq, int)
+            or isinstance(seq, bool) or seq < 1
+            or seq > 0x7fffffffffffffff
+            or not _valid_input_event(hwnd, kind, x, y,
+                                      code, flags)):
+        return None
+    return (_frame_common(FRAME_VERB_INPUT, sid, session)
+            + struct.pack('<Qq', hwnd, seq)
+            + struct.pack('<6I', kind, x & 0xffffffff,
+                          y & 0xffffffff, code, flags, 0))
+
+def parse_frame_input_result(data):
+    """Mirror vmci-seat parse_frame_input_result exactly:
+    header must agree with render, established=true is a lie,
+    accepted and refusal text must not mix. None = malformed
+    or lying reply."""
+    if len(data) < SHELL_HDR_SIZE:
+        return None
+    f = struct.unpack('<6I', data[:SHELL_HDR_SIZE])
+    if (f[0] != FRAME_INPUT_VERSION or f[1] > 1
+            or not 1 <= f[2] <= 4 or f[3] != 0
+            or len(data) != SHELL_HDR_SIZE + f[5]):
+        return None
+    try:
+        text = data[SHELL_HDR_SIZE:].decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    if ('frame-input established=false' not in text
+            or 'membrane pattern/container payload only'
+            not in text
+            or 'no real Windows window' not in text):
+        return None
+    accepted = f[1] == 1
+    if accepted and ('frame-input verb=' not in text
+                     or 'frame-input refusal' in text):
+        return None
+    if not accepted and ('frame-input refusal: ' not in text
+                         or 'frame-input verb=' in text):
+        return None
+    return {'accepted': accepted, 'verb': f[2], 'count': f[4],
+            'established': False, 'text': text}
+
+def seat_frame_input(sock, payload):
+    """One svc87 record over an open seat stream -> result
+    dict. Transport/status/malformed/lying reply raises
+    SeatRefused whole; accepted=false is a real answer
+    returned as-is, caller surfaces the exact reason."""
+    if payload is None:
+        raise SeatRefused('refused seat-bad-frame-record')
+    try:
+        sock.sendall(struct.pack('<II', SVC_FRAME_INPUT,
+                                 len(payload)) + payload)
+        service, length = struct.unpack(
+            '<II', _recv_exact(sock, 8))
+        if service != SVC_FRAME_INPUT:
+            raise SeatRefused(
+                'refused seat-service-mismatch want=87 got=%d'
+                % service)
+        if length > MAX_FRAME:
+            raise SeatRefused('refused seat-oversize-frame')
+        body = _recv_exact(sock, length) if length else b''
+    except SeatRefused:
+        raise
+    except OSError as e:
+        raise SeatRefused('refused seat-unreachable %s'
+                          % (e.strerror or e))
+    if len(body) < 4:
+        raise SeatRefused('refused seat-malformed-reply')
+    status = struct.unpack('<i', body[:4])[0]
+    if status != STATUS_OK:
+        raise SeatRefused('refused seat-status=0x%08x'
+                          % (status & 0xffffffff))
+    result = parse_frame_input_result(body[4:])
+    if result is None:
+        raise SeatRefused('refused seat-malformed-reply')
+    return result
+
+def _frame_refusal_reason(text):
+    m = re.search(r'^frame-input refusal: (.+)$', text, re.M)
+    return m.group(1) if m else 'unknown'
+
+def _resolve_frame_binding(sock, armed):
+    """svc86 snapshot -> armed tuple from seat truth.
+    Returns ((sid, session, profile), 'seat'|'env-fallback').
+    Drift/unarmed/incomplete/missing-or-mismatched markers
+    refuse whole; caller sends no svc87 traffic on refusal.
+    Unbound never paints/routes frame/input: no seat line and
+    no env copy = refused unarmed-session."""
+    result = seat_shell(sock, 'snapshot')
+    if not result['accepted']:
+        raise SeatRefused('refused seat-snapshot %s'
+                          % _seat_refusal_reason(result['text']))
+    records = snapshot_records(result['text'])
+    seat = snapshot_binding(result['text'])
+    source = 'seat'
+    if seat is not None:
+        if seat[0] == 'armed-record-incomplete':
+            raise ValueError('refused armed-record-incomplete')
+        if seat[0] == 'unarmed':
+            if armed is not None:
+                raise ValueError('refused armed-record-drift')
+            raise ValueError('refused unarmed-session')
+        seat_armed = (seat[1], seat[2], seat[3])
+        if armed is not None and tuple(armed) != seat_armed:
+            raise ValueError('refused armed-record-drift')
+        armed = seat_armed
+    elif armed is None:
+        raise ValueError('refused unarmed-session')
+    else:
+        source = 'env-fallback'
+    # markers must match the resolved tuple exact (same gate
+    # the svc87 answerer applies seat-side), before svc87.
+    _binding, refusal = _binding_refusal(records, armed)
+    if refusal:
+        raise ValueError(refusal)
+    return tuple(armed), source
+
+_SURFACE_SNAP = re.compile(
+    r'^surface hwnd=(\d+) rail_surface=(\d+) seq=(\d+) '
+    r'geometry=(-?\d+),(-?\d+) (\d+)x(\d+) format=(\d+) '
+    r'nonzero-pixels=(\d+) checksum=([0-9a-f]{8}) '
+    r'frames=(\d+) duplicates=(\d+)$')
+
+def parse_frame_snapshot(text, armed):
+    """svc87 snapshot render -> (surfaces, queued_input).
+    Fail closed whole: bound line must equal the resolved
+    armed tuple exact (else armed-record-drift), surface
+    lines strict, duplicate hwnd / bad geometry / count
+    mismatch refuse seat-bad-frame-snapshot, nothing paints
+    from a torn snapshot."""
+    lines = text.splitlines()
+    bad = ValueError('refused seat-bad-frame-snapshot')
+    if not lines or lines[0] != 'frame-input verb=snapshot':
+        raise bad
+    surfaces, seen, queued, counts = [], set(), None, None
+    bound_seen = False
+    for line in lines[1:]:
+        if line.startswith('snapshot bound '):
+            if bound_seen or surfaces:
+                raise bad
+            bound_seen = True
+            want = ('snapshot bound sid=%s session=%d '
+                    'profile=%s established=false' % armed)
+            if line != want:
+                raise ValueError('refused armed-record-drift')
+            continue
+        m = _SURFACE_SNAP.match(line)
+        if m:
+            if not bound_seen:
+                raise bad
+            (hwnd, rail, seq, x, y, w, h, fmt, nonzero,
+             checksum, frames, dups) = m.groups()
+            hwnd, rail, seq = int(hwnd), int(rail), int(seq)
+            x, y, w, h = int(x), int(y), int(w), int(h)
+            fmt, nonzero = int(fmt), int(nonzero)
+            frames, dups = int(frames), int(dups)
+            if (hwnd < 1 or hwnd in seen or rail < 1
+                    or seq < 1 or w < 1 or h < 1
+                    or w > FRAME_MAX_DIM or h > FRAME_MAX_DIM
+                    or w * h * 4 > FRAME_MAX_PIXEL_BYTES
+                    or fmt not in (1, 2) or nonzero > w * h
+                    or frames < 1
+                    or len(surfaces) >= FRAME_MAX_SURFACES):
+                raise bad
+            seen.add(hwnd)
+            surfaces.append({
+                'hwnd': hwnd, 'rail_surface': rail, 'seq': seq,
+                'x': x, 'y': y, 'w': w, 'h': h, 'format': fmt,
+                'nonzero_pixels': nonzero, 'checksum': checksum,
+                'frames': frames, 'duplicates': dups})
+            continue
+        m = re.match(r'^frame-input surfaces=(\d+) '
+                     r'queued-input=(\d+) refused=\d+ '
+                     r'gen=\d+$', line)
+        if m:
+            counts = int(m.group(1)); queued = int(m.group(2))
+            continue
+        if line.startswith('frame-input established=false'):
+            continue
+        raise bad
+    if not bound_seen or counts != len(surfaces) \
+            or queued is None:
+        raise bad
+    return surfaces, queued
+
+def frame_surfaces_from_seat(sock, armed=None):
+    """Live presenter consumer: seat-fetched binding, then
+    svc87 snapshot surfaces for that bound session only.
+    Returns dict with surfaces + exact presenter lines;
+    established=false always, pixels stay seat-side."""
+    armed, source = _resolve_frame_binding(sock, armed)
+    result = seat_frame_input(
+        sock, encode_frame_poll_request(
+            armed[0], armed[1], FRAME_VERB_SNAPSHOT))
+    if not result['accepted']:
+        raise SeatRefused('refused seat-frame-%s'
+                          % _frame_refusal_reason(result['text']))
+    if result['verb'] != FRAME_VERB_SNAPSHOT:
+        raise SeatRefused('refused seat-malformed-reply')
+    surfaces, queued = parse_frame_snapshot(result['text'],
+                                            armed)
+    if result['count'] != len(surfaces):
+        raise ValueError('refused seat-bad-frame-snapshot')
+    lines = [
+        'frame|hwnd:%d|rail=%d|seq=%d|geometry=%d,%d %dx%d'
+        '|format=%d|nonzero=%d|checksum=%s|frames=%d '
+        'binding=bound established=false'
+        % (s['hwnd'], s['rail_surface'], s['seq'], s['x'],
+           s['y'], s['w'], s['h'], s['format'],
+           s['nonzero_pixels'], s['checksum'], s['frames'])
+        for s in surfaces]
+    lines.append(
+        'frame-surfaces count=%d queued-input=%d '
+        'binding=bound source=%s established=false'
+        % (len(surfaces), queued, source))
+    return {'binding': 'bound', 'binding_source': source,
+            'armed': armed, 'surfaces': surfaces,
+            'queued_input': queued, 'established': False,
+            'lines': lines}
+
+def route_frame_input_to_seat(sock, hwnd, seq, kind, x, y,
+                              code, flags, armed=None):
+    """Host input -> svc87 queue for the focused bound window
+    only, under the seat-fetched binding. Bad event refuses
+    before any seat traffic; seat refusal (unfocused /
+    unknown / stale / duplicate-conflict) surfaces exact,
+    never a fake queued claim."""
+    if not _valid_input_event(hwnd, kind, x, y, code, flags) \
+            or not isinstance(seq, int) \
+            or isinstance(seq, bool) or seq < 1 \
+            or seq > 0x7fffffffffffffff:
+        raise ValueError('refused bad-input-event')
+    armed, source = _resolve_frame_binding(sock, armed)
+    result = seat_frame_input(
+        sock, encode_frame_input_request(
+            armed[0], armed[1], seq, hwnd, kind, x, y,
+            code, flags))
+    if not result['accepted']:
+        raise SeatRefused('refused seat-frame-%s'
+                          % _frame_refusal_reason(result['text']))
+    if result['verb'] != FRAME_VERB_INPUT:
+        raise SeatRefused('refused seat-malformed-reply')
+    m = re.search(
+        r'^input(?:-duplicate)? hwnd=(\d+) seq=(\d+)'
+        r'(?: kind=(\d+) x=(-?\d+) y=(-?\d+) code=(\d+) '
+        r'flags=(\d+))? (?:requeued=0 )?queued=(\d+)$',
+        result['text'], re.M)
+    if (not m or int(m.group(1)) != hwnd
+            or int(m.group(2)) != seq
+            or int(m.group(8)) != result['count']
+            or (m.group(3) is not None
+                and (int(m.group(3)), int(m.group(4)),
+                     int(m.group(5)), int(m.group(6)),
+                     int(m.group(7)))
+                != (kind, x, y, code, flags))):
+        raise SeatRefused('refused seat-malformed-reply')
+    line = ('frame-input|hwnd:%d|seq=%d|kind=%d|queued=%d '
+            'binding=bound source=%s established=false'
+            % (hwnd, seq, kind, result['count'], source))
+    return {'binding': 'bound', 'binding_source': source,
+            'armed': armed, 'queued': result['count'],
+            'established': False, 'lines': [line]}
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     def _arg(flag):
@@ -775,6 +1112,29 @@ if __name__ == '__main__':
                 print(line)
             if out[0].startswith('refused'):
                 sys.exit(2)
+        elif '--frame-surfaces' in args:
+            # svc87 presenter surfaces under seat-fetched
+            # binding; refusal prints exact, exits 2/6.
+            with connect_seat(_arg('--seat')) as sock:
+                out = frame_surfaces_from_seat(
+                    sock, armed=_armed())
+            for line in out['lines']:
+                print(line)
+        elif '--frame-input' in args:
+            # 'hwnd,seq,kind,x,y,code,flags' -> svc87 queue
+            # for the focused bound window only.
+            try:
+                vals = [int(v) for v in
+                        _arg('--frame-input').split(',')]
+                if len(vals) != 7:
+                    raise ValueError
+            except ValueError:
+                raise ValueError('refused bad-input-event')
+            with connect_seat(_arg('--seat')) as sock:
+                out = route_frame_input_to_seat(
+                    sock, *vals, armed=_armed())
+            for line in out['lines']:
+                print(line)
     except SeatRefused as e:
         print(str(e))
         sys.exit(6 if 'seat-unreachable' in str(e)

@@ -247,3 +247,45 @@ driver-ready, not fully built. Next seam: frame/input
 ring live presenter under the seat-fetched binding,
 sink-side seat fetch; guest agent originates markers
 live (Mikal exact yes).
+
+2026-12-23 svc87 frame/input bridge consumer under the
+seat-fetched binding (membrane): relevance plain -- seat
+ring owns shared truth both sides paint into, one
+root/session/shell/profile; guest native windows paint and
+take input only for the bound one-user session. svc87
+answerer + seat presenter already landed in vmci-seat, but
+no host presenter/bridge consumed it (dwm-top/plasma-shell/
+explorer-split/weston-nest had zero svc87 code). shell_bridge
+now glues the existing wire as-is (mirror of vmci-seat
+encode_frame_poll_request/encode_frame_input_request/
+parse_frame_input_result, svc74 InputEvent validation):
+frame_surfaces_from_seat and route_frame_input_to_seat first
+take an svc86 snapshot and resolve the armed tuple from seat
+truth (snapshot_binding; armed-record-drift / unarmed-session
+/ armed-record-incomplete refuse whole before any svc87
+traffic, env copy only as labelled env-fallback on a legacy
+no-binding-line snapshot, unbound never paints/routes),
+svc86 identity/profile markers must match that tuple exact,
+then svc87 snapshot/input rides with that sid/session and
+the reply bound line must equal the tuple exact or the whole
+result refuses (armed-record-drift); torn/duplicate/count-
+lying surface records refuse seat-bad-frame-snapshot whole,
+seat refusals surface exact (seat-frame-<reason>), bad input
+event refuses before any seat traffic. CLI --frame-surfaces
+and --frame-input hwnd,seq,kind,x,y,code,flags with --seat.
+Proof container: test_shell_bridge.py PASS=151 FAIL=0
+(131 + 20 frame legs); real loopback stub seat e2e (svc82
+arm + svc86 markers/focus + svc87 frame deposit 64x48
+nonzero=3072, bridge --frame-surfaces bound source=seat,
+--frame-input queued=1, env drift rc=2 armed-record-drift);
+neighbours FAIL=0: plasma-shell 43, weston-nest 17,
+launch-split 29, profile-overlay 33, app-catalog 29.
+Limits exact: membrane, established=false always; surface
+records are presenter metadata (geometry/nonzero/checksum),
+pixels stay in the seat presenter -- no pixel pull verb, no
+Wayland/KWin/dwm_top pixel paint yet; sink/click paths still
+gate on env copy (no snapshot fetch there yet), stub seat is
+not a guest, no PC/VM/guest run, not driver-ready, not fully
+built. Next seam: sink-side seat fetch, dwm_top pixel paint
+of svc87 surfaces (needs pixel pull/IVSHMEM-shaped path);
+guest agent originates markers/frames live (Mikal exact yes).
