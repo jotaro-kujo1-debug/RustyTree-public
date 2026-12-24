@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Muse
+Comment=Open Muse as an app-style Brave window
+Exec=brave --app=https://muse.ai
+TryExec=brave
+Icon=web-browser
+Terminal=false
+Categories=Network;Chat;

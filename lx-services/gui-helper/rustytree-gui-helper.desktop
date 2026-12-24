@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RustyTree Helper
+Comment=Install Windows programs and open Windows stuff with buttons, no terminal
+Exec=python3 /home/mikal/RustyTree/lx-services/gui-helper/gui_helper.py
+Icon=computer
+Terminal=false
+Categories=Utility;System;
