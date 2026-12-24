@@ -166,6 +166,7 @@ impl Host {
     //   only owned, geom "-" or x,y,w,h, grab 1 only
     //   popup, min 0|1 (svc86 grammar exact); verbs
     //   grab|id|0|1 dismiss|id minimize|id restore|id
+    //   task-minimize|id task-close|id (host menu intents)
     // tray-add|id|tip tray-update|id|tip tray-remove|id win-remove|id
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
         let f: Vec<&str> = rec.split('|').collect();
@@ -276,7 +277,9 @@ impl Host {
                     Some(w) if w.side == "guest" => {
                         self.pending.retain(|(k, i)|
                             !((*k == "focus" || *k == "dismiss"
-                               || *k == "restore") && i == id));
+                               || *k == "restore"
+                               || *k == "minimize"
+                               || *k == "close") && i == id));
                         let mut detail =
                             format!("win-removed {id}");
                         if let Some(owner) = focus_return {
@@ -348,6 +351,66 @@ impl Host {
                 Ok(format!("dismiss {id} \
                     route=guest-dismiss grab=1 \
                     dismiss-pending={n}"))
+            }
+            ["task-minimize", id] | ["task-close", id] => {
+                // Classic task menu host intents (svc86
+                // mirror exact): top only, already-
+                // minimized / modal-open refuse whole,
+                // guest truth never faked host-side.
+                let verb = f[0];
+                if !self.wins.contains_key(*id) {
+                    self.refused += 1;
+                    return Err(format!("stale-window {id}"));
+                }
+                if self.wins[*id].kind != "top" {
+                    self.refused += 1;
+                    return Err(format!(
+                        "not-task-window {id}"));
+                }
+                if verb == "task-minimize"
+                    && self.wins[*id].minimized {
+                    self.refused += 1;
+                    return Err(format!(
+                        "already-minimized {id}"));
+                }
+                if verb == "task-close" {
+                    // Modal descendant, smallest id
+                    // first (BTree order), cycle refuses.
+                    let mut cur = id.to_string();
+                    let mut seen = vec![cur.clone()];
+                    loop {
+                        let child = self.wins.values()
+                            .find(|w| w.modal
+                                && w.owner == cur)
+                            .map(|w| w.id.clone());
+                        match child {
+                            None => break,
+                            Some(cid) => {
+                                if seen.contains(&cid) {
+                                    self.refused += 1;
+                                    return Err(
+                                        "modal-cycle".into());
+                                }
+                                seen.push(cid.clone());
+                                cur = cid;
+                            }
+                        }
+                    }
+                    if cur != *id {
+                        self.refused += 1;
+                        return Err(format!(
+                            "modal-open modal={cur}"));
+                    }
+                }
+                let (kind, route) =
+                    if verb == "task-minimize" {
+                        ("minimize", "guest-minimize")
+                    } else {
+                        ("close", "guest-close")
+                    };
+                let n = self.queue_intent(kind, id)?;
+                Ok(format!("{verb} {id} route={route} \
+                    {kind}-pending={n}"))
             }
             ["minimize", id] | ["restore", id] => {
                 let verb = f[0];
@@ -961,6 +1024,43 @@ fn main() {
             && h6.taskbar().contains(
                 "ids=[dismiss:hwnd:102,restore:hwnd:100,focus:hwnd:101]"),
             format!("{c} | {}", h6.taskbar()));
+    }
+    // Classic task menu host intents (2026-12-24):
+    // task-minimize/task-close queue minimize/close,
+    // top only, already-minimized/modal-open refuse,
+    // guest min truth never faked, purge on remove.
+    {
+        let mut h7 = Host::new();
+        for rec in [
+            "win|hwnd:500|notepad|notes|1|500|-|top|0|-|0|0",
+            "win|hwnd:501|notepad|Save|0|501|hwnd:500|owned|1|-|0|0",
+            "win|hwnd:503|wordpad|doc|0|503|-|top|0|-|0|1",
+        ] { h7.apply_guest(rec).unwrap(); }
+        let e1 = h7.apply_guest("task-close|hwnd:500")
+            .unwrap_err();
+        let e2 = h7.apply_guest("task-minimize|hwnd:503")
+            .unwrap_err();
+        let e3 = h7.apply_guest("task-close|hwnd:501")
+            .unwrap_err();
+        let tm = h7.apply_guest("task-minimize|hwnd:500")
+            .unwrap();
+        let min_faked = h7.wins["hwnd:500"].minimized;
+        h7.apply_guest("win-remove|hwnd:501").unwrap();
+        let tc = h7.apply_guest("task-close|hwnd:500")
+            .unwrap();
+        let pend = h7.taskbar();
+        h7.apply_guest("win-remove|hwnd:500").unwrap();
+        check("task_menu_intents",
+            e1 == "modal-open modal=hwnd:501"
+            && e2 == "already-minimized hwnd:503"
+            && e3 == "not-task-window hwnd:501"
+            && tm.contains("route=guest-minimize")
+            && !min_faked
+            && tc.contains("route=guest-close")
+            && pend.contains(
+                "ids=[minimize:hwnd:500,focus:hwnd:500,close:hwnd:500]")
+            && h7.pending.is_empty(),
+            format!("{tm} | {tc} | {pend}"));
     }
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);

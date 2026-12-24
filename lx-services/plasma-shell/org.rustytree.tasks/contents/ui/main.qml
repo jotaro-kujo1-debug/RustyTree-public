@@ -1,7 +1,9 @@
 // RustyTree task list widget: replaces KDE task manager.
 // Merged Linux + guest buttons paged from seat state; click
-// routes linux:* kwin-raise, hwnd:* guest-focus. Membrane,
-// established=false, no PC proof.
+// routes linux:* kwin-raise, hwnd:* guest-focus; right-click
+// paints the classic Restore/Minimize/Close menu
+// (Seat.taskMenu truth) and emits Seat.taskMenuRoute.
+// Membrane, established=false, no PC proof.
 import QtQuick
 import QtQuick.Layouts
 import org.kde.plasma.plasmoid
@@ -20,6 +22,11 @@ PlasmoidItem {
     property string statePath: "~/.local/share/rustytree/shell-state.txt"
     property string clickSink: "rustytree-shell-click"
     property var seatState: ({windows: [], tray: [], guestAwake: false})
+    // Right-click menu truth: window id + Seat.taskMenu
+    // entries; empty id = menu closed. Widget-local paint
+    // only, seat state re-read on every route emit.
+    property string menuFor: ""
+    property var menuEntries: []
     preferredRepresentation: compactRepresentation
     function emitClick(record) {
         exec.run(root.clickSink + " '" + record + "' 2>/dev/null || " +
@@ -70,8 +77,72 @@ PlasmoidItem {
                 }
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: root.emitClick(
-                        Seat.clickRoute(root.seatState, modelData.id))
+                    acceptedButtons: Qt.LeftButton
+                        | Qt.RightButton
+                    onClicked: function(mouse) {
+                        if (mouse.button === Qt.RightButton) {
+                            var m = Seat.taskMenu(
+                                root.seatState, modelData.id);
+                            root.menuEntries =
+                                typeof m === "string" ? [] : m;
+                            root.menuFor =
+                                typeof m === "string"
+                                    ? "" : modelData.id;
+                            if (typeof m === "string")
+                                root.emitClick(m);
+                        } else {
+                            root.menuFor = "";
+                            root.emitClick(Seat.clickRoute(
+                                root.seatState, modelData.id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Classic task menu popup: Restore/Minimize/Close,
+    // disabled entries greyed from seat truth (minimized
+    // / modal), click emits the route record to the sink.
+    Rectangle {
+        visible: root.menuFor !== ""
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 40
+        anchors.left: parent.left
+        implicitWidth: 180
+        implicitHeight: root.menuEntries.length * 32 + 4
+        color: root.oliveLight
+        border.color: root.oliveDark
+        radius: 3
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 2
+            spacing: 0
+            Repeater {
+                model: root.menuEntries
+                delegate: Rectangle {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    implicitHeight: 32
+                    color: root.oliveLight
+                    PlasmaComponents.Label {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        verticalAlignment: Text.AlignVCenter
+                        text: modelData.label
+                        color: modelData.enabled
+                            ? root.inkText : root.oliveBar
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: modelData.enabled
+                        onClicked: {
+                            root.emitClick(Seat.taskMenuRoute(
+                                root.seatState, root.menuFor,
+                                modelData.action));
+                            root.menuFor = "";
+                        }
+                    }
                 }
             }
         }

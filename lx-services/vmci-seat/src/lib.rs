@@ -1097,6 +1097,17 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// then focus intent to the modal target, queue full
 /// refuses whole). Snapshot/win-added append
 /// grab=1 / min=1 / hidden=1 only when set.
+/// Classic task-button menu (2026-12-24): relevance
+/// plain -- Mikal confirmed classic right-click; the
+/// host Olive taskbar menu (Restore/Minimize/Close)
+/// must route through the seat ring like click, linux
+/// windows kwin-side, guest windows as intents the
+/// guest arm applies. task-minimize|id / task-close|id
+/// host-originated, queue minimize/close intents
+/// (top only: not-task-window; already-minimized and
+/// modal-open modal=<id> refuse whole, seat re-checks
+/// host paint); Restore rides click| restore coupling.
+/// minimize|/restore| stay guest truth, never faked.
 pub const SVC_SHELL: u32 = 86;
 pub const SHELL_VERSION: u32 = 1;
 pub const SHELL_MAX: usize = 4096;
@@ -1585,7 +1596,9 @@ impl ShellState {
                 if self.wins.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
                         !((*k == "focus" || *k == "dismiss"
-                           || *k == "restore") && i == id));
+                           || *k == "restore"
+                           || *k == "minimize"
+                           || *k == "close") && i == id));
                     let mut detail = format!("win-removed {id}");
                     if let Some(owner) = focus_return {
                         // Checked above: cannot be full.
@@ -1765,6 +1778,62 @@ impl ShellState {
                              dismiss-pending={n}");
                         (true, self.render(
                             "shell verb=dismiss", &detail))
+                    }
+                    Err(()) => self.refuse(
+                        "intent-queue-full".into()),
+                }
+            }
+            ["task-minimize", id] | ["task-close", id] => {
+                // Classic task-button menu (2026-12-24):
+                // host-originated Minimize/Close intents,
+                // dismiss shape. minimize|/restore| stay
+                // guest-originated truth; the host never
+                // fakes min state, it queues an intent
+                // the guest agent applies and re-originates
+                // as truth. Top windows only (owned/popup
+                // have no task button): not-task-window.
+                // Close under a modal child refuses
+                // modal-open (dialog blocks owner close);
+                // minimize already-minimized refuses
+                // exact. Restore rides click| coupling.
+                let verb = f[0];
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                if self.wins[*id].kind != "top" {
+                    return self.refuse(
+                        format!("not-task-window {id}"));
+                }
+                if verb == "task-minimize"
+                    && self.wins[*id].minimized
+                {
+                    return self.refuse(
+                        format!("already-minimized {id}"));
+                }
+                if verb == "task-close" {
+                    match self.modal_target(id) {
+                        Ok(Some(m)) => return self.refuse(
+                            format!("modal-open modal={m}")),
+                        Err(()) => return self.refuse(
+                            "modal-cycle".into()),
+                        Ok(None) => {}
+                    }
+                }
+                let (kind, route) = if verb == "task-minimize" {
+                    ("minimize", "guest-minimize")
+                } else {
+                    ("close", "guest-close")
+                };
+                match self.queue_intent(kind, id) {
+                    Ok(n) => {
+                        let detail = format!(
+                            "{verb} {id} route={route} \
+                             {kind}-pending={n}");
+                        (true, self.render(
+                            &format!("shell verb={verb}"),
+                            &detail))
                     }
                     Err(()) => self.refuse(
                         "intent-queue-full".into()),

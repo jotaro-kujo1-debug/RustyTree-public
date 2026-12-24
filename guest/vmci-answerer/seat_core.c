@@ -2590,7 +2590,12 @@ int seat_clipboard_host_stream_pull(
  * minimize|id/restore|id guest truth, owner min
  * hides owned/popup descendants (hidden=1 derived),
  * click on minimized owner queues restore chain +
- * focus to modal target; byte-exact Rust,
+ * focus to modal target; classic task menu
+ * 2026-12-24: task-minimize|id / task-close|id host
+ * intents queue minimize/close (top only
+ * not-task-window, already-minimized / modal-open
+ * refuse whole), Restore rides click coupling,
+ * guest min truth never faked; byte-exact Rust,
  * win-remove|id, tray-add|id|tip, tray-update|id|tip,
  * tray-remove|id) or seat verbs snapshot / click|id /
  * tray-click|id. Semantic refusals mirror shell-merge
@@ -2642,7 +2647,8 @@ static uint32_t shell_ntray;
  * which applies it and originates the real new focus on
  * its next poll. Focused flags are guest truth only. */
 struct shell_pending_rec {
-    uint32_t kind; /* 1 focus, 2 start, 3 dismiss, 4 restore */
+    uint32_t kind; /* 1 focus, 2 start, 3 dismiss,
+                     * 4 restore, 5 minimize, 6 close */
     char id[SEAT_SHELL_MAX_ID + 1];
 };
 static struct shell_pending_rec
@@ -3136,7 +3142,11 @@ static int32_t handle_shell(const uint8_t *payload,
                      shell_pending[i].kind == 1 ? "focus:"
                      : shell_pending[i].kind == 2 ? "start:"
                      : shell_pending[i].kind == 3
-                         ? "dismiss:" : "restore:") &&
+                         ? "dismiss:"
+                     : shell_pending[i].kind == 4
+                         ? "restore:"
+                     : shell_pending[i].kind == 5
+                         ? "minimize:" : "close:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3353,6 +3363,8 @@ static int32_t handle_shell(const uint8_t *payload,
             shell_purge_pending(1, f[1], fl[1]);
             shell_purge_pending(3, f[1], fl[1]);
             shell_purge_pending(4, f[1], fl[1]);
+            shell_purge_pending(5, f[1], fl[1]);
+            shell_purge_pending(6, f[1], fl[1]);
             if (focus_return[0])
                 npend = shell_queue_intent(1, focus_return,
                     strlen(focus_return));
@@ -3630,6 +3642,79 @@ static int32_t handle_shell(const uint8_t *payload,
                                 " dismiss-pending=") &&
                      text_append_u32(detail, sizeof(detail),
                          &dlen, (uint32_t)npend);
+            }
+        }
+    } else if (nf == 2 &&
+               (shell_field_eq(f[0], fl[0],
+                               "task-minimize") ||
+                shell_field_eq(f[0], fl[0],
+                               "task-close"))) {
+        /* Classic task menu host intents (2026-12-24,
+         * svc86 mirror exact): top only, already-
+         * minimized / modal-open refuse whole, guest
+         * min truth never faked host-side. */
+        const char *bad;
+        int is_min = shell_field_eq(f[0], fl[0],
+                                    "task-minimize");
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else if (shell_wins[pos].kind != 0) {
+            SHELL_REFUSE_ID("not-task-window ",
+                            f[1], fl[1]);
+        } else if (is_min && shell_wins[pos].minimized) {
+            SHELL_REFUSE_ID("already-minimized ",
+                            f[1], fl[1]);
+        } else if (!is_min &&
+                   shell_modal_target(pos) < 0) {
+            SHELL_REFUSE("modal-cycle");
+        } else if (!is_min &&
+                   shell_modal_target(pos) != (int)pos) {
+            shell_refused++;
+            hlen = 0;
+            ok = text_append_str(head, sizeof(head),
+                     &hlen,
+                     "shell refusal: modal-open modal=")
+                 && text_append_str(head, sizeof(head),
+                     &hlen,
+                     shell_wins[shell_modal_target(pos)]
+                         .id);
+            accepted = 0;
+            dlen = 0;
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     "shell unchanged");
+        } else {
+            int npend = shell_queue_intent(
+                is_min ? 5 : 6, f[1], fl[1]);
+            if (npend < 0) {
+                SHELL_REFUSE("intent-queue-full");
+            } else {
+                if (is_min) {
+                    SHELL_ACCEPT("task-minimize");
+                } else {
+                    SHELL_ACCEPT("task-close");
+                }
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         is_min ? "task-minimize "
+                                : "task-close ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[1], fl[1]) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         is_min
+                             ? " route=guest-minimize"
+                               " minimize-pending="
+                             : " route=guest-close"
+                               " close-pending=") &&
+                     text_append_u32(detail,
+                         sizeof(detail), &dlen,
+                         (uint32_t)npend);
             }
         }
     } else if (nf == 2 &&

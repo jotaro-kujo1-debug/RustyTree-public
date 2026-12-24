@@ -209,6 +209,79 @@ def click_route(state,record_id):
         return f"click {record_id} route=guest-focus-modal modal={target}{suffix}"
     return f"click {record_id} route=guest-focus{suffix}"
 
+TASK_ACTIONS=('restore','minimize','close')
+def task_menu(state,record_id):
+    """Classic task-button right-click menu model
+    (2026-12-24, Mikal confirmed classic right-click):
+    Restore/Minimize/Close only -- no Move/Size/Maximize
+    entries, seat carries no max truth to paint them
+    from. Guest minimized truth decides Restore vs
+    Minimize enabled; a modal child disables Close
+    (dialog blocks owner close, Windows semantics).
+    Linux records carry no minimized field (6-field
+    kwin record), so Restore/Minimize both stay enabled
+    host-side and the KWin script is idempotent -- no
+    invented truth. Owned/popup have no task button, so
+    no menu: refusal string, same shape as routes."""
+    by={w['id']:w for w in state['windows']}
+    w=by.get(record_id)
+    if not w: return f"refused stale-window {record_id}"
+    if w.get('kind','top')!='top':
+        return f"refused not-task-window {record_id}"
+    target=modal_target(state,record_id)
+    if target is None: return "refused modal-cycle"
+    linux=w['side']=='linux'
+    return [
+        {'action':'restore','label':'Restore',
+         'enabled':linux or bool(w.get('minimized'))},
+        {'action':'minimize','label':'Minimize',
+         'enabled':linux or not w.get('minimized')},
+        {'action':'close','label':'Close',
+         'enabled':target==record_id}]
+
+def task_menu_route(state,record_id,action):
+    """Task-menu click record, sink-consumed shape
+    'task <action> <id> route=...'. Fail closed exact:
+    bad action, stale, owned/popup target, guest
+    Restore when not minimized / Minimize when already
+    minimized, Close under a modal child (modal-open,
+    dialog must close first), modal cycle. Guest
+    Restore rides the click coupling (restore chain +
+    focus to modal target, svc86 click verb in sink);
+    guest Minimize/Close are host-originated intents
+    (svc86 task-minimize/task-close in sink) -- never
+    the guest-truth minimize|/restore| verbs, host
+    never fakes guest window state. Linux routes
+    kwin-side scripts, never to the guest."""
+    if action not in TASK_ACTIONS:
+        return f"refused bad-task-action {action}"
+    by={w['id']:w for w in state['windows']}
+    w=by.get(record_id)
+    if not w: return f"refused stale-window {record_id}"
+    if w.get('kind','top')!='top':
+        return f"refused not-task-window {record_id}"
+    if w['side']=='linux':
+        return f"task {action} {record_id} route=kwin-{action}"
+    target=modal_target(state,record_id)
+    if target is None: return "refused modal-cycle"
+    modal=f" modal={target}" if target!=record_id else ""
+    if action=='restore':
+        if not w.get('minimized'):
+            return f"refused not-minimized {record_id}"
+        restore=restore_chain(state,target)
+        suffix=(f" restore=[{','.join(restore)}]"
+                if restore else "")
+        return (f"task restore {record_id} "
+                f"route=guest-restore{modal}{suffix}")
+    if action=='minimize':
+        if w.get('minimized'):
+            return f"refused already-minimized {record_id}"
+        return (f"task minimize {record_id} "
+                f"route=guest-minimize{modal}")
+    if target!=record_id:
+        return f"refused modal-open modal={target}"
+    return f"task close {record_id} route=guest-close"
+
 def dismiss_route(state,record_id):
     """Host outside-click on grabbed popup routes
     dismiss intent to guest (svc86 dismiss mirror);
@@ -276,6 +349,16 @@ if __name__=='__main__':
     elif '--tray' in args:
         for t in tray_buttons(state):
             print(f"tray|{t['id']}|{t['title']}")
+    elif '--task-menu' in args:
+        m=task_menu(state,args[args.index('--task-menu')+1])
+        if isinstance(m,str): print(m)
+        else:
+            for e in m:
+                print(f"task-menu|{e['action']}|{e['label']}|"
+                      f"{1 if e['enabled'] else 0}")
+    elif '--task' in args:
+        i=args.index('--task')
+        print(task_menu_route(state,args[i+1],args[i+2]))
     elif '--launch' in args:
         i=args.index('--launch')
         print(menu_click_route(state,args[i+1],

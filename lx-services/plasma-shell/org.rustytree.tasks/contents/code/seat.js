@@ -113,6 +113,60 @@ function clickRoute(state, recordId) {
     }
     return "refused stale-window " + recordId;
 }
+// Classic task-button right-click menu (plasma_shell.py
+// task_menu/task_menu_route mirror exact): Restore/
+// Minimize/Close, guest minimized truth decides enabled,
+// modal child disables Close, linux records carry no
+// minimized field so both stay enabled kwin-side.
+function taskMenu(state, recordId) {
+    var w = winById(state, recordId);
+    if (!w) return "refused stale-window " + recordId;
+    if (w.kind !== "top")
+        return "refused not-task-window " + recordId;
+    var target = modalTarget(state, recordId);
+    if (target === null) return "refused modal-cycle";
+    var linux = w.side === "linux";
+    return [
+        {action: "restore", label: "Restore",
+         enabled: linux || !!w.minimized},
+        {action: "minimize", label: "Minimize",
+         enabled: linux || !w.minimized},
+        {action: "close", label: "Close",
+         enabled: target === recordId}];
+}
+function taskMenuRoute(state, recordId, action) {
+    if (action !== "restore" && action !== "minimize"
+            && action !== "close")
+        return "refused bad-task-action " + action;
+    var w = winById(state, recordId);
+    if (!w) return "refused stale-window " + recordId;
+    if (w.kind !== "top")
+        return "refused not-task-window " + recordId;
+    if (w.side === "linux")
+        return "task " + action + " " + recordId
+            + " route=kwin-" + action;
+    var target = modalTarget(state, recordId);
+    if (target === null) return "refused modal-cycle";
+    var modal = target !== recordId ? " modal=" + target : "";
+    if (action === "restore") {
+        if (!w.minimized)
+            return "refused not-minimized " + recordId;
+        var restore = restoreChain(state, target);
+        var suffix = restore.length
+            ? " restore=[" + restore.join(",") + "]" : "";
+        return "task restore " + recordId
+            + " route=guest-restore" + modal + suffix;
+    }
+    if (action === "minimize") {
+        if (w.minimized)
+            return "refused already-minimized " + recordId;
+        return "task minimize " + recordId
+            + " route=guest-minimize" + modal;
+    }
+    if (target !== recordId)
+        return "refused modal-open modal=" + target;
+    return "task close " + recordId + " route=guest-close";
+}
 function startRoute(state) {
     return state.guestAwake
         ? "start route=host-menu+guest-intent tray-click|tray:start"

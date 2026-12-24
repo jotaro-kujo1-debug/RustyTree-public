@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, hidden, dismiss_route, start_menu, menu_click_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -335,6 +335,99 @@ check('tray-qml-paints-buttons-route',
       'Seat.trayButtons(root.seatState)' in tray_qml
       and 'Seat.trayClick(' in tray_qml
       and 'root.seatState.tray' not in tray_qml)
+
+# Classic task-button right-click menu (2026-12-24):
+# Restore/Minimize/Close model + route, guest minimized
+# truth decides enabled, modal disables/refuses Close,
+# owned/popup/stale/bad-action refuse, linux kwin-side
+# with no invented minimized truth.
+s8 = parse_state("""guest|awake
+win|linux:d1|dolphin|Home|0|none
+win|hwnd:500|notepad|notes|1|500|-|top|0|-|0|0|-
+win|hwnd:501|notepad|Save As|0|501|hwnd:500|owned|1|-|0|0|-
+win|hwnd:502|notepad|File menu|0|502|hwnd:500|popup|0|-|1|0|-
+win|hwnd:503|wordpad|doc|0|503|-|top|0|-|0|1|-
+established=false
+""")
+check('task-menu-guest-visible',
+      task_menu(s8, 'hwnd:503') == [
+          {'action': 'restore', 'label': 'Restore',
+           'enabled': True},
+          {'action': 'minimize', 'label': 'Minimize',
+           'enabled': False},
+          {'action': 'close', 'label': 'Close',
+           'enabled': True}])
+check('task-menu-modal-close-disabled',
+      [e['enabled'] for e in task_menu(s8, 'hwnd:500')]
+      == [False, True, False])
+check('task-menu-linux-no-invented-min',
+      [e['enabled'] for e in task_menu(s8, 'linux:d1')]
+      == [True, True, True])
+check('task-menu-refusals',
+      task_menu(s8, 'hwnd:999')
+          == 'refused stale-window hwnd:999'
+      and task_menu(s8, 'hwnd:501')
+          == 'refused not-task-window hwnd:501'
+      and task_menu(s8, 'hwnd:502')
+          == 'refused not-task-window hwnd:502')
+check('task-route-guest-minimize-modal',
+      task_menu_route(s8, 'hwnd:500', 'minimize')
+      == 'task minimize hwnd:500 route=guest-minimize '
+         'modal=hwnd:501')
+check('task-route-guest-close',
+      task_menu_route(s8, 'hwnd:503', 'close')
+      == 'task close hwnd:503 route=guest-close')
+check('task-route-guest-restore-min',
+      task_menu_route(s8, 'hwnd:503', 'restore')
+      == 'task restore hwnd:503 route=guest-restore '
+         'restore=[hwnd:503]')
+check('task-route-refusals',
+      task_menu_route(s8, 'hwnd:500', 'close')
+          == 'refused modal-open modal=hwnd:501'
+      and task_menu_route(s8, 'hwnd:500', 'restore')
+          == 'refused not-minimized hwnd:500'
+      and task_menu_route(s8, 'hwnd:503', 'minimize')
+          == 'refused already-minimized hwnd:503'
+      and task_menu_route(s8, 'hwnd:501', 'close')
+          == 'refused not-task-window hwnd:501'
+      and task_menu_route(s8, 'hwnd:999', 'close')
+          == 'refused stale-window hwnd:999'
+      and task_menu_route(s8, 'hwnd:500', 'maximize')
+          == 'refused bad-task-action maximize')
+check('task-route-linux-kwin',
+      task_menu_route(s8, 'linux:d1', 'minimize')
+          == 'task minimize linux:d1 route=kwin-minimize'
+      and task_menu_route(s8, 'linux:d1', 'restore')
+          == 'task restore linux:d1 route=kwin-restore'
+      and task_menu_route(s8, 'linux:d1', 'close')
+          == 'task close linux:d1 route=kwin-close')
+s8b = parse_state("""win|hwnd:600|notepad|notes|0|600|-|top|0|-|0|1|-
+win|hwnd:601|notepad|Save As|1|601|hwnd:600|owned|1|-|0|0|-
+established=false
+""")
+check('task-route-restore-min-modal',
+      task_menu_route(s8b, 'hwnd:600', 'restore')
+      == 'task restore hwnd:600 route=guest-restore '
+         'modal=hwnd:601 restore=[hwnd:600]')
+check('task-route-modal-cycle',
+      task_menu_route(scyc, 'hwnd:1', 'close')
+          == 'refused not-task-window hwnd:1')
+tasks_js = open(f'{base}/org.rustytree.tasks/contents/code/seat.js').read()
+tasks_qml = open(f'{base}/org.rustytree.tasks/contents/ui/main.qml').read()
+check('tasks-js-menu-mirror',
+      'function taskMenu(state, recordId)' in tasks_js
+      and 'function taskMenuRoute(state, recordId, action)'
+          in tasks_js
+      and 'refused modal-open modal=' in tasks_js
+      and 'refused not-task-window' in tasks_js
+      and 'route=guest-minimize' in tasks_js
+      and 'route=kwin-' in tasks_js)
+check('tasks-qml-right-click-menu',
+      'Qt.RightButton' in tasks_qml
+      and 'Seat.taskMenu(' in tasks_qml
+      and 'Seat.taskMenuRoute(' in tasks_qml
+      and 'modelData.enabled' in tasks_qml
+      and 'root.menuFor' in tasks_qml)
 
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

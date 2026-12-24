@@ -137,7 +137,7 @@ def _marker_line(markers, binding='unbound'):
 def sink(state_text, click_record, session=None, armed=None):
     """Widget click record -> action lines for owning side.
     Shapes widgets emit: 'click <id> route=...', 'start route=...',
-    'tray-click|<id>'. Re-validated against current state: stale
+    'tray-click|<id>', 'task <restore|minimize|close> <id> route=...'. Re-validated against current state: stale
     refused, route recomputed here, widget claim never trusted.
     Every accepted record carries the svc86 session marker line
     (SID/session/profile/Start, established=false) sourced from
@@ -178,6 +178,40 @@ def sink(state_text, click_record, session=None, armed=None):
         target = plasma_shell.modal_target(state, rid)
         if target is None: return ['refused modal-cycle']
         return [route, mline, f'svc86-click|{target}']
+    if rec.startswith('task '):
+        # Classic task-button menu (Restore/Minimize/
+        # Close): route recomputed from state exact,
+        # widget claim never trusted. Linux actions emit
+        # the KWin script for the owning side; guest
+        # Restore rides svc86 click (restore chain +
+        # focus to modal target, seat re-derives);
+        # guest Minimize/Close emit host-originated
+        # svc86 intent verbs task-minimize/task-close
+        # (seat queues minimize/close intents, guest
+        # truth min state never faked host-side).
+        parts = rec.split()
+        action = parts[1] if len(parts) > 1 else ''
+        rid = parts[2] if len(parts) > 2 else ''
+        route = plasma_shell.task_menu_route(state, rid,
+                                             action)
+        if route.startswith('refused'): return [route]
+        if rid.startswith('linux:'):
+            internal = rid[len('linux:'):]
+            script = {'minimize':
+                          weston_nest.KWIN_MINIMIZE_SCRIPT,
+                      'restore':
+                          weston_nest.KWIN_RESTORE_SCRIPT,
+                      'close':
+                          weston_nest.KWIN_CLOSE_SCRIPT}[action]
+            return [route, mline,
+                    'kwin-%s-script' % action,
+                    script % internal]
+        if action == 'restore':
+            target = plasma_shell.modal_target(state, rid)
+            if target is None: return ['refused modal-cycle']
+            return [route, mline, f'svc86-click|{target}']
+        return [route, mline,
+                f'svc86 task-{action}|{rid}']
     if rec.startswith('dismiss '):
         rid = rec.split()[1] if len(rec.split()) > 1 else ''
         route = plasma_shell.dismiss_route(state, rid)
@@ -751,7 +785,8 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     click sent), route via sink() under that tuple (stale/
     broken/state-marker mismatch refuse, no click sent),
     then send the svc86 intent it emitted (click|<id> /
-    tray-click|<id>) over the seat. Accepted output carries
+    tray-click|<id> / task-minimize|<id> / task-close|<id>)
+    over the seat. Accepted output carries
     a binding-source line (seat|seat-unarmed|env-fallback|
     legacy-unbound) before the seat line. Seat refusal/
     transport failure on the click returns refusal + marker
@@ -776,6 +811,14 @@ def sink_to_seat(state_text, click_record, sock, session=None,
         elif line.startswith('svc86 tray-click|'):
             records.append('tray-click|'
                            + line[len('svc86 tray-click|'):])
+        elif line.startswith('svc86 task-minimize|'):
+            records.append(
+                'task-minimize|'
+                + line[len('svc86 task-minimize|'):])
+        elif line.startswith('svc86 task-close|'):
+            records.append(
+                'task-close|'
+                + line[len('svc86 task-close|'):])
     sline = 'binding-source|%s established=false' % source
     if not records:
         return out + [sline, 'seat|none established=false']

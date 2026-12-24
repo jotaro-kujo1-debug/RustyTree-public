@@ -1091,5 +1091,88 @@ with tempfile.TemporaryDirectory() as d:
     ck('sink cli env drift rc2 no click', r.returncode==2
        and r.stdout.strip()=='refused armed-record-drift'
        and got==['snapshot'])
+# Classic task-button menu sink (2026-12-24): route
+# recomputed from state, linux kwin scripts, guest
+# Restore rides svc86 click to modal target, guest
+# Minimize/Close emit svc86 task-* intent lines and
+# sink_to_seat forwards them under the bound session
+# gate exact as click (armed mismatch sends nothing).
+GT=['win|hwnd:500|notepad|notes|0|500|-|top|0|-|0|0|-',
+    'win|hwnd:501|notepad|Save As|0|501|hwnd:500|owned|1|-|0|0|-',
+    'win|hwnd:503|wordpad|doc|0|503|-|top|0|-|0|1|-',
+    'win|hwnd:600|notepad|old|0|600|-|top|0|-|0|1|-',
+    'win|hwnd:601|notepad|Save|0|601|hwnd:600|owned|1|-|0|0|-',
+    'tray-add|tray:identity|sid=%s session=1' % SID,
+    'tray-add|tray:profile|C:\\Users\\mikal',
+    'tray-add|tray:start|Start']
+tt=b.build_state(GT,KW,True)
+ck('task sink guest minimize intent',
+   b.sink(tt,'task minimize hwnd:500 route=guest-minimize modal=hwnd:501')
+   == ['task minimize hwnd:500 route=guest-minimize modal=hwnd:501',
+       ML, 'svc86 task-minimize|hwnd:500'])
+ck('task sink guest close intent',
+   b.sink(tt,'task close hwnd:503 route=guest-close')[-1]
+   == 'svc86 task-close|hwnd:503')
+ck('task sink restore rides click modal',
+   b.sink(tt,'task restore hwnd:600 route=guest-restore modal=hwnd:601 restore=[hwnd:600]')
+   == ['task restore hwnd:600 route=guest-restore modal=hwnd:601 restore=[hwnd:600]',
+       ML, 'svc86-click|hwnd:601'])
+ck('task sink route not trusted',
+   b.sink(tt,'task close hwnd:500 route=guest-close')
+   == ['refused modal-open modal=hwnd:501']
+   and b.sink(tt,'task minimize hwnd:503 route=guest-minimize')
+   == ['refused already-minimized hwnd:503']
+   and b.sink(tt,'task restore hwnd:500 route=guest-restore')
+   == ['refused not-minimized hwnd:500']
+   and b.sink(tt,'task close hwnd:501 route=guest-close')
+   == ['refused not-task-window hwnd:501']
+   and b.sink(tt,'task close hwnd:999 route=guest-close')
+   == ['refused stale-window hwnd:999']
+   and b.sink(tt,'task maximize hwnd:500 route=x')
+   == ['refused bad-task-action maximize'])
+ck('task sink linux kwin scripts',
+   b.sink(tt,'task minimize linux:-a1- route=kwin-minimize')[2]
+       == 'kwin-minimize-script'
+   and 'w.minimized = true'
+       in b.sink(tt,'task minimize linux:-a1- route=kwin-minimize')[3]
+   and 'closeWindow()'
+       in b.sink(tt,'task close linux:-a1- route=kwin-close')[3]
+   and 'workspace.activeWindow = w'
+       in b.sink(tt,'task restore linux:-a1- route=kwin-restore')[3])
+TASK_MIN_OK=render('shell verb=task-minimize',
+  'task-minimize hwnd:500 route=guest-minimize minimize-pending=1',5,3)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,5,3,TASK_MIN_OK)])
+out=b.sink_to_seat(tt,'task minimize hwnd:500 route=guest-minimize modal=hwnd:501',fs)
+ck('task seat minimize sent bound',
+   fs.sent_records()==['snapshot','task-minimize|hwnd:500']
+   and 'binding-source|seat established=false' in out
+   and out[-1].startswith('seat|svc86|accepted=1'))
+TASK_CLOSE_OK=render('shell verb=task-close',
+  'task-close hwnd:503 route=guest-close close-pending=1',5,3)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,5,3,TASK_CLOSE_OK)])
+out=b.sink_to_seat(tt,'task close hwnd:503 route=guest-close',fs,armed=ARMED)
+ck('task seat close sent bound',
+   fs.sent_records()==['snapshot','task-close|hwnd:503']
+   and out[-1].startswith('seat|svc86|accepted=1'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tt,'task close hwnd:503 route=guest-close',fs,
+                   armed=('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'))
+ck('task seat armed drift sends nothing',
+   out==['refused armed-record-drift']
+   and fs.sent_records()==['snapshot'])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tt,'task close hwnd:500 route=guest-close',fs)
+ck('task seat modal-open sends nothing',
+   out==['refused modal-open modal=hwnd:501']
+   and fs.sent_records()==['snapshot'])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tt,'task close linux:-a1- route=kwin-close',fs)
+ck('task seat linux close seat none',
+   fs.sent_records()==['snapshot']
+   and 'seat|none established=false' in out
+   and 'kwin-close-script' in out)
+
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

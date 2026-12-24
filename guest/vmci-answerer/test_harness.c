@@ -4673,6 +4673,61 @@ int main(void)
         SHELL_CHECK("restore|hwnd:9201", 1, 25, 4,
                     "restore hwnd:9201 min=0 coupled=1\n",
                     "shell 86 owner restore coupled");
+        /* Classic task menu host intents (2026-12-24):
+         * task-minimize/task-close queue minimize/close,
+         * top only, already-minimized/modal-open refuse,
+         * guest min truth never faked, purge on remove. */
+        SHELL_CHECK("task-close|hwnd:9205", 0, 25, 4,
+                    "shell refusal: not-task-window "
+                    "hwnd:9205\n",
+                    "shell 86 task close popup refused");
+        SHELL_CHECK("task-minimize|hwnd:9201", 1, 25, 4,
+                    "task-minimize hwnd:9201 "
+                    "route=guest-minimize "
+                    "minimize-pending=4\n",
+                    "shell 86 task minimize intent");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "ids=[focus:hwnd:9201,"
+                    "dismiss:hwnd:9205,restore:hwnd:9201,"
+                    "minimize:hwnd:9201]",
+                    "shell 86 minimize intent queued");
+        SHELL_CHECK("minimize|hwnd:9201", 1, 25, 4,
+                    "minimize hwnd:9201 min=1 coupled=1\n",
+                    "shell 86 guest minimize truth again");
+        SHELL_CHECK("task-minimize|hwnd:9201", 0, 25, 4,
+                    "shell refusal: already-minimized "
+                    "hwnd:9201\n",
+                    "shell 86 task minimize min refused");
+        SHELL_CHECK("restore|hwnd:9201", 1, 25, 4,
+                    "restore hwnd:9201 min=0 coupled=1\n",
+                    "shell 86 guest restore truth again");
+        SHELL_CHECK("win|hwnd:9207|notepad|Save|0|9207|"
+                    "hwnd:9201|owned|1|-|0|0",
+                    1, 26, 4, "kind=owned modal=1",
+                    "shell 86 modal for task close");
+        SHELL_CHECK("task-close|hwnd:9201", 0, 26, 4,
+                    "shell refusal: modal-open "
+                    "modal=hwnd:9207\n",
+                    "shell 86 task close modal refused");
+        SHELL_CHECK("win-remove|hwnd:9207", 1, 25, 4,
+                    "win-removed hwnd:9207",
+                    "shell 86 modal removed for close");
+        SHELL_CHECK("task-close|hwnd:9201", 1, 25, 4,
+                    "task-close hwnd:9201 "
+                    "route=guest-close close-pending=5\n",
+                    "shell 86 task close intent");
+        SHELL_CHECK("win-remove|hwnd:9201", 1, 24, 4,
+                    "win-removed hwnd:9201",
+                    "shell 86 task window removed");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "ids=[dismiss:hwnd:9205]",
+                    "shell 86 menu intents purged");
+        /* Restore wins count for downstream svc87 legs
+         * (public harness order differs from private). */
+        SHELL_CHECK("win|hwnd:9201|notepad|notes|0|9201|"
+                    "-|top|0|100,50,800,600",
+                    1, 25, 4, "win-added hwnd:9201",
+                    "shell 86 task window re-added");
         {
             static struct shell_agent ag6;
             static struct fake_shell_source fs6;

@@ -2376,3 +2376,85 @@ fn svc86_popup_grab_dismiss_minimize_coupling() {
     assert!(!r.text.contains("dismiss:hwnd:1003"),
         "{}", r.text);
 }
+
+#[test]
+fn svc86_task_menu_minimize_close_intents() {
+    // Classic task-button menu (2026-12-24):
+    // task-minimize|id / task-close|id host intents
+    // queue minimize/close for the guest agent; top
+    // only, already-minimized / modal-open refuse
+    // whole, guest min truth never faked, win-remove
+    // purges queued menu intents.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:5001|notepad|notes|1|7|-|top|0|-|0|0",
+        "win|hwnd:5002|notepad|Save|0|8|hwnd:5001|owned|1|-|0|0",
+        "win|hwnd:5003|wordpad|doc|0|9|-|top|0|-|0|1",
+        "win|hwnd:5004|notepad|File|0|10|hwnd:5001|popup|0|-|1|0",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted && !r.established,
+            "{rec}: {}", r.text);
+    }
+    for (rec, reason) in [
+        ("task-minimize|hwnd:5002",
+         "not-task-window hwnd:5002"),
+        ("task-close|hwnd:5004",
+         "not-task-window hwnd:5004"),
+        ("task-close|hwnd:9999", "stale-window hwnd:9999"),
+        ("task-minimize|hwnd:5003",
+         "already-minimized hwnd:5003"),
+        ("task-close|hwnd:5001",
+         "modal-open modal=hwnd:5002"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            &format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 4, "{rec} changed state");
+    }
+    // Minimize with modal open queues intent for the
+    // owner unit; min truth stays guest-side (no min=1
+    // faked in snapshot until guest originates it).
+    let r = call(&mut st, "task-minimize|hwnd:5001");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "task-minimize hwnd:5001 route=guest-minimize \
+         minimize-pending=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "ids=[minimize:hwnd:5001]"), "{}", r.text);
+    assert!(!r.text.contains(
+        "win hwnd:5001 group=notepad title=notes \
+         focused=1 surface=7 min=1"), "{}", r.text);
+    // Deduped exact on repeat.
+    let r = call(&mut st, "task-minimize|hwnd:5001");
+    assert!(r.text.contains("minimize-pending=1"),
+        "{}", r.text);
+    // Close queues after modal gone.
+    let r = call(&mut st, "win-remove|hwnd:5002");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "task-close|hwnd:5001");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "task-close hwnd:5001 route=guest-close \
+         close-pending=3"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "ids=[minimize:hwnd:5001,focus:hwnd:5001,\
+         close:hwnd:5001]"), "{}", r.text);
+    // Removing the window purges its menu intents.
+    let r = call(&mut st, "win-remove|hwnd:5001");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("hwnd:5001]"), "{}", r.text);
+    assert!(r.text.contains(
+        "focus-pending count=0 ids=[]"), "{}", r.text);
+}

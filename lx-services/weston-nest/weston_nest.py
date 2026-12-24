@@ -152,6 +152,38 @@ for (const w of workspace.windowList()) {
 }
 """
 
+# Classic task-menu KWin scripts (2026-12-24): linux:*
+# Restore/Minimize/Close stay host-side, same internalId
+# match as RAISE. minimized is read/write in KWin 6
+# scripting; closeWindow() is the Window close call.
+# Idempotent: linux records carry no minimized field, so
+# Restore on a visible window just raises it. Membrane,
+# not run on PC here.
+KWIN_MINIMIZE_SCRIPT = """// Minimize one Linux window by internalId.
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === '%s') {
+    w.minimized = true;
+  }
+}
+"""
+
+KWIN_RESTORE_SCRIPT = """// Restore one Linux window by internalId.
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === '%s') {
+    if (w.minimized) w.minimized = false;
+    workspace.activeWindow = w;
+  }
+}
+"""
+
+KWIN_CLOSE_SCRIPT = """// Close one Linux window by internalId.
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === '%s') {
+    w.closeWindow();
+  }
+}
+"""
+
 if __name__ == '__main__':
     data = json.load(sys.stdin)
     for r in kwin_to_records(data):

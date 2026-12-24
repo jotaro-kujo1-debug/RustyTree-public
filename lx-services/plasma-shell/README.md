@@ -485,3 +485,51 @@ test_shell_bridge PASS=234 FAIL=0. Limits exact: membrane,
 established=false; QML not compiled/rendered, expanded is
 local not seat-synced across sides, no PC/VM/guest run,
 not driver-ready, not fully built.
+
+2026-12-24 classic task-button right-click menu
+(membrane): relevance plain -- Mikal confirmed classic
+right-click; the one Olive taskbar both sides paint into
+needs the classic Restore/Minimize/Close menu routed
+through the seat ring, linux windows kwin-side, guest
+windows as intents the guest arm applies, no second
+KDE menu. plasma_shell.task_menu/task_menu_route:
+Restore/Minimize/Close only (no Move/Size/Maximize --
+seat carries no max truth to paint them from); guest
+minimized truth decides Restore vs Minimize enabled, a
+modal child disables Close (dialog blocks owner close)
+and route refuses modal-open modal=<id>; owned/popup
+(not-task-window), stale, bad action, not-minimized,
+already-minimized, modal-cycle refuse fail-closed.
+Linux records carry no minimized field (6-field kwin
+record), so Restore/Minimize both stay enabled and the
+KWin scripts (weston_nest KWIN_MINIMIZE/RESTORE/CLOSE_
+SCRIPT, internalId match as RAISE) are idempotent --
+no invented truth. Guest Restore rides the click
+coupling (svc86 click| to modal target, restore chain
++ focus); guest Minimize/Close are new host-originated
+svc86 intent verbs task-minimize|id / task-close|id
+(vmci-seat Rust + shell-merge + guest C seat_core
+byte-exact, queue minimize/close intents, seat
+re-checks top/min/modal, win-remove purges) --
+minimize|/restore| stay guest-originated truth, host
+never fakes min state. shell_bridge sink consumes
+'task <action> <id> route=...' recomputed from state
+under the same bound-session gate as click;
+sink_to_seat forwards task-minimize/task-close over
+svc86, linux actions emit kwin-<action>-script and
+send nothing to the seat. Tasks seat.js mirrors
+taskMenu/taskMenuRoute exact; tasks QML right-click
+paints the menu (disabled greyed from seat truth),
+entry click emits the route record. Proof container:
+plasma-shell PASS=107 FAIL=0 (was 94), shell_bridge
+PASS=206 FAIL=0 (was 196 public), tasks seat.js under bun
+menu JSON + routes match Python exactly (35 lines),
+vmci-seat cargo test 39+12+3 PASS, shell-merge
+PASS=24 FAIL=0, guest C harness 418 PASS RESULT PASS
+all. Limits exact: membrane, established=false; QML
+not compiled/rendered, KWin scripts not run on KWin,
+guest agent does not yet apply minimize/close intents
+live (drain kinds staged in seat only), dismiss svc86
+line still not forwarded by sink_to_seat (pre-existing
+gap, next seam candidate), no PC/VM/guest run, not
+driver-ready, not fully built.
