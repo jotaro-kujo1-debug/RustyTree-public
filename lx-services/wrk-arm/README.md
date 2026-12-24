@@ -14,10 +14,51 @@ Closed cm verbs, in order: parse/query, create/set-value,
 enumerate/delete, query/flush, value set/query (all classes),
 registry callbacks (CmRegisterCallbackEx arm), rename, notify
 (CmNotifyChangeKey), key security, load/unload key, save/
-restore key (CmSaveKey/CmRestoreKey/CmDumpKey), and now
-save-merged-keys.
+restore key (CmSaveKey/CmRestoreKey/CmDumpKey),
+save-merged-keys, and now query-multiple-value.
 
-## Save-merged-keys closure (this lane)
+## Query-multiple-value closure (this lane)
+
+Relevance, plain words: registry truth is core to one
+root/session/shell/profile — UE-V profile hive reads
+need exact multi-value query semantics answered by the
+NK/WRK arm, not faked, so Windows apps see one coherent
+registry on Linux.
+
+Real `CmQueryMultipleValueKey` (cmapi.o, linked by the
+value lanes but never exercised), own
+NtQueryMultipleValueKey-shaped wrapper in
+`cm-multi-shims.c`, proof in `cm-multi-test.c`,
+build/run `build-cm-multi.sh`.
+
+Proven (container Wine, SYSTEM hive copy only): mixed
+types/sizes exact incl. default value, zero-length,
+unaligned lengths with ULONG-aligned DataOffsets and
+untouched padding, duplicate + case-insensitive names,
+custom type, 20000 B big-data value checksum; exact-fit
+success; buffer-too-small `STATUS_BUFFER_OVERFLOW` with
+exact used/required lengths, entries at/after the
+overflow point untouched (even ones that would fit);
+NULL-buffer zero-length sizing; NULL RequiredLength
+both ways; missing value `STATUS_OBJECT_NAME_NOT_FOUND`
+with both lengths untouched and earlier entries filled;
+zero entries (incl. NULL arrays); deleted key
+`STATUS_KEY_DELETED`. Wrapper negatives: UserMode
+`STATUS_ACCESS_DENIED`, NULL/wrong-type body, NULL
+entries/length/name, NULL buffer with nonzero length
+`STATUS_INVALID_PARAMETER`, entry count over the donor
+Nt cap `STATUS_INSUFFICIENT_RESOURCES`. Create 145
+checks, verify (fresh process, reopen) 119 checks, both
+PASS. Regression: merged 189+131, save/restore 157+58,
+load/unload 65+26 PASS.
+
+Not proven: registry callbacks
+(RegNtPre/PostQueryMultipleValueKey not fired by the
+wrapper, same as the value lane), real token/access
+checks (KernelMode membrane stand-in), PC/NK guest
+behaviour, UE-V itself.
+
+## Save-merged-keys closure (previous lane)
 
 Real `CmSaveMergedKeys` (cmsavres.o, linked by the save/restore
 lane but never exercised) + real `CmpMergeKeyValues`/
@@ -46,8 +87,11 @@ stand-in), PC/NK guest behaviour, UE-V itself.
 
 ## Next seam
 
-`CmQueryMultipleValueKey` (real body in already-linked
-cmapi.o, unexercised). Note: `CmReplaceKey` and
+`CmSetLastWriteTimeKey` + `CmSetKeyUserFlags` (the
+NtSetInformationKey classes; real bodies in
+already-linked cmapi.o, unexercised; `CmMoveKey` and
+`CmCompressKey` also remain in cmapi.o after them).
+Note: `CmReplaceKey` and
 `CmRenameValueKey` are declaration-only in the WRK donor
 (cmp.h + ntapi.c caller, no body), so they cannot be closed
 by linking a real object; they would need own implementation
