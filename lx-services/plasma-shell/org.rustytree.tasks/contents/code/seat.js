@@ -9,7 +9,8 @@ function parseState(text) {
         if (!line || line === "established=false") continue;
         var p = line.split("|");
         if (p[0] === "win" && (p.length === 6 || p.length === 8
-                || p.length === 10 || p.length === 12)
+                || p.length === 10 || p.length === 12
+                || p.length === 13)
                 && !seen[p[1]]) {
             seen[p[1]] = true;
             wins.push({id: p[1], group: p[2], title: p[3],
@@ -18,9 +19,11 @@ function parseState(text) {
                        kind: p.length >= 8 ? p[7] : "top",
                        modal: p.length >= 10 && p[8] === "1",
                        geom: p.length >= 10 ? p[9] : "-",
-                       grab: p.length === 12 && p[10] === "1",
-                       minimized: p.length === 12
+                       grab: p.length >= 12 && p[10] === "1",
+                       minimized: p.length >= 12
                            && p[11] === "1",
+                       icon: p.length === 13 && p[12] !== "-"
+                           ? p[12] : "-",
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
         } else if (p[0] === "tray-add" && p.length === 3) {
             tray.push({id: p[1], title: p[2]});
@@ -130,6 +133,7 @@ function taskButtons(state) {
         w = state.windows[i];
         if (w.kind !== "top") continue;
         out.push({id: w.id, title: w.title, group: w.group,
+                  icon: w.icon || "-",
                   pressed: (w.focused || !!pressedOwner[w.id])
                       && !w.minimized,
                   side: w.side});

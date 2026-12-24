@@ -427,3 +427,16 @@ emits svc86 dismiss|id. seat.js mirrors plasma.
 Proof: plasma PASS=67, shell_bridge PASS=195.
 established=false, no PC/VM/guest/KWin run, not
 driver-ready, not fully built.
+
+2026-12-24 icon reference in seat/task records (membrane):
+win record optional field 13 icon-ref ('-' = none), seat
+snapshot suffix icon=<ref> carries through shell_bridge
+with full prefix padding; task_buttons/taskButtons expose
+icon = explicit ref, else catalog app icon_ref by group,
+else '-'; tasks QML paints Kirigami.Icon from it (fallback
+'window'). Bad icon refuses state/snapshot whole. Proof
+container: plasma-shell PASS=72, shell_bridge PASS=196
+(public) FAIL=0. Limits exact: membrane, established=
+false; no guest agent originating icon= live yet, no icon
+file/hash transport, no PC/VM/guest run, not driver-ready,
+not fully built.

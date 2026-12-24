@@ -352,7 +352,8 @@ _WIN_SNAP = re.compile(
     r'^win (\S+) group=(.*) title=(.*) focused=([01]) '
     r'surface=(\d+)(?: owner=(\S+) kind=(owned|popup))?'
     r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?'
-    r'( grab=1)?( min=1)?( hidden=1)?$')
+    r'( grab=1)?( min=1)?( hidden=1)?'
+    r'(?: icon=(\S+))?$')
 _TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
 
 def _parse_binding_line(line):
@@ -438,7 +439,8 @@ def snapshot_records(text):
         m = _WIN_SNAP.match(line)  # owner/kind/modal/geom/grab/min/hidden
         if m:
             (wid, group, title, focused, surface, owner,
-             kind, modal, geom, grab, minf, hiddenf) = \
+             kind, modal, geom, grab, minf, hiddenf,
+             icon) = \
                 m.groups()
             # group/title split is first ' title=' by regex
             # backtracking; a group containing that token or a
@@ -457,7 +459,9 @@ def snapshot_records(text):
                         and plasma_shell.parse_geom(geom)
                         in (None, False))
                     or (grab is not None and kind != 'popup')
-                    or (hiddenf is not None and owner is None)):
+                    or (hiddenf is not None and owner is None)
+                    or (icon is not None and (len(icon) > 256
+                        or '|' in icon))):
                 raise ValueError('refused seat-bad-snapshot')
             win_ids.add(wid)
             rec = ('win|%s|%s|%s|%s|%s'
@@ -472,6 +476,16 @@ def snapshot_records(text):
             if grab or minf:
                 rec += '|%s|%s' % ('1' if grab else '0',
                                    '1' if minf else '0')
+            if icon:
+                # full prefix so icon lands in field 13 exact
+                if not (owner is not None or modal or geom
+                        or grab or minf):
+                    rec += '|-|top|0|-|0|0'
+                elif not (modal or geom or grab or minf):
+                    rec += '|0|-|0|0'
+                elif not (grab or minf):
+                    rec += '|0|0'
+                rec += '|%s' % icon
             hidden_claims[wid] = hiddenf is not None
             records.append(rec)
             continue

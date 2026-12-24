@@ -7,6 +7,7 @@ import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.plasma5support as Plasma5Support
+import org.kde.kirigami as Kirigami
 import "../code/seat.js" as Seat
 
 PlasmoidItem {
@@ -52,8 +53,16 @@ PlasmoidItem {
                 implicitWidth: 160; implicitHeight: 36; radius: 3
                 color: modelData.pressed ? root.oliveDark : root.oliveBar
                 border.color: root.oliveDark
+                Kirigami.Icon {
+                    anchors.left: parent.left; anchors.leftMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 24; height: 24
+                    source: modelData.icon && modelData.icon !== "-"
+                        ? modelData.icon : "window"
+                }
                 PlasmaComponents.Label {
                     anchors.fill: parent; anchors.margins: 6
+                    anchors.leftMargin: 36
                     verticalAlignment: Text.AlignVCenter
                     elide: Text.ElideRight
                     text: modelData.title

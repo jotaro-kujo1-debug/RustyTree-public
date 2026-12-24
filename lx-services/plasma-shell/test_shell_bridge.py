@@ -102,6 +102,9 @@ SNAP_DETAIL=('taskbar groups=explorer:[hwnd:100] '
   'tray tray:start tip=Start\n'
   'focus-pending count=0 ids=[]' % SID)
 SNAP=render('shell verb=snapshot',SNAP_DETAIL,1,4)
+ck('snapshot icon records exact',
+   b.snapshot_records(SNAP.replace('surface=1','surface=1 icon=win-explorer'))[0]
+   .endswith('|-|top|0|-|0|0|win-explorer'))
 class FakeSock:
     def __init__(self,replies): self.replies=list(replies); self.sent=[]; self.buf=b''
     def sendall(self,data): self.sent.append(data)

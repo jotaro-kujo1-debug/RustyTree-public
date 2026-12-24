@@ -9,7 +9,9 @@ record to owning side. No PC/VM run; guest run only exact yes.
 State file shape (one record per line, svc86 grammar):
   win|<linux:id|hwnd:id>|<group>|<title>|<focused 0/1>|<surface>
       [|<owner>|<owned|popup>[|<modal 0/1>|<geom>
-      [|<grab 0/1>|<min 0/1>]]]]
+      [|<grab 0/1>|<min 0/1>[|<icon-ref|->]]]]]
+      (icon-ref: seat/task icon truth 2026-12-24, '-'
+      or absent = catalog app icon by group, else '-')
       (non-top: no taskbar button; modal=1 only owned,
       geom '-' or x,y,w,h seat truth 2026-12-24;
       grab=1 only popup, min=1 minimized, owned/popup
@@ -85,13 +87,13 @@ def parse_state(text):
         if line=='established=true': established=True; continue
         p=line.split('|')
         if p[0]=='win':
-            if len(p) not in (6,8,10,12) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
+            if len(p) not in (6,8,10,12,13) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
             owner,kind=('-','top') if len(p)==6 else (p[6],p[7])
             if kind not in ('top','owned','popup') or \
                (kind=='top') != (owner=='-') or owner==p[1] or \
                not owner or len(owner)>64:
                 raise ValueError('bad-win-owner '+line)
-            modal,geom,grab,minimized=False,None,False,False
+            modal,geom,grab,minimized,icon=False,None,False,False,None
             if len(p)>=10:
                 if p[8] not in ('0','1') or \
                    (p[8]=='1' and kind!='owned'):
@@ -100,13 +102,19 @@ def parse_state(text):
                 geom=parse_geom(p[9])
                 if geom is False:
                     raise ValueError('bad-win-geometry '+line)
-            if len(p)==12:
+            if len(p)>=12:
                 if p[10] not in ('0','1') or \
                    (p[10]=='1' and kind!='popup'):
                     raise ValueError('bad-win-grab '+line)
                 if p[11] not in ('0','1'):
                     raise ValueError('bad-win-minimized '+line)
                 grab=p[10]=='1'; minimized=p[11]=='1'
+            if len(p)==13:
+                if p[12]!='-' and (not p[12] or len(p[12])>256
+                        or p[12]!=p[12].strip()
+                        or any(ord(c)<32 for c in p[12])):
+                    raise ValueError('bad-win-icon '+line)
+                icon=None if p[12]=='-' else p[12]
             if p[1] in seen: raise ValueError('duplicate-window '+p[1])
             if not (p[1].startswith('linux:') or p[1].startswith('hwnd:')):
                 raise ValueError('unknown-window-side '+p[1])
@@ -115,7 +123,7 @@ def parse_state(text):
                          'focused':p[4]=='1','surface':p[5],
                          'owner':owner,'kind':kind,
                          'modal':modal,'geom':geom,
-                         'grab':grab,'minimized':minimized,
+                         'grab':grab,'minimized':minimized,'icon_ref':icon,
                          'side':'linux' if p[1].startswith('linux:') else 'guest'})
         elif p[0]=='app':
             a=_catalog.parse_line(line)
@@ -144,7 +152,9 @@ def task_buttons(state):
     focused_owner={w['owner'] for w in state['windows']
                    if w['focused'] and w.get('kind','top')!='top'
                    and not hidden(state,w['id'])}
+    icons={a['id']:a['icon_ref'] for a in state.get('apps',[])}
     return [{'id':w['id'],'label':w['title'],'group':w['group'],
+             'icon':w.get('icon_ref') or icons.get(w['group'],'-'),
              'pressed':(w['focused'] or w['id'] in focused_owner)
                        and not w.get('minimized'),
              'side':w['side']} for w in state['windows']
@@ -194,5 +204,5 @@ if __name__=='__main__':
     elif '--start' in args: print(start_route(state))
     elif '--buttons' in args:
         for b in task_buttons(state):
-            print(f"button|{b['id']}|{b['label']}|{1 if b['pressed'] else 0}|{b['side']}")
+            print(f"button|{b['id']}|{b['label']}|{1 if b['pressed'] else 0}|{b['side']}|{b['icon']}")
     print('established=false',file=sys.stderr)

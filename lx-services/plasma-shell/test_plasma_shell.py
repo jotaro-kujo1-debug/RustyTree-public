@@ -185,5 +185,27 @@ for bad in ('win|hwnd:1|g|T|0|1|-|top|0|-|1|0\n',
     except ValueError:
         check('bad-grab-min refused', True)
 
+# icon reference in seat/task records (2026-12-24): explicit
+# win field 13 wins, '-' / absent falls back to catalog app
+# icon by group, no app = '-'; bad icon refuses whole.
+s5 = parse_state("""app|notepad|Notepad|accessories-text-editor|-|guest|guest|profile|save|1
+win|hwnd:200|notepad|notes|1|200|-|top|0|-|0|0|win-notepad
+win|hwnd:201|notepad|other|0|201|-|top|0|-|0|0|-
+win|linux:d1|dolphin|Home|0|none
+established=false
+""")
+b5 = {x['id']: x for x in task_buttons(s5)}
+check('icon-explicit-wins', b5['hwnd:200']['icon'] == 'win-notepad'
+      and b5['hwnd:200']['pressed'] is True)
+check('icon-catalog-fallback',
+      b5['hwnd:201']['icon'] == 'accessories-text-editor')
+check('icon-none-dash', b5['linux:d1']['icon'] == '-')
+for bad in ('win|hwnd:1|g|T|0|1|-|top|0|-|0|0|\n',
+            'win|hwnd:1|g|T|0|1|-|top|0|-|0|0| padded\n'):
+    try:
+        parse_state(bad); check('bad-icon refused', False)
+    except ValueError:
+        check('bad-icon refused', True)
+
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)
