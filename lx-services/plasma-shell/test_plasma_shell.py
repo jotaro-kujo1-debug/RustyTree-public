@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, tray_click, hidden, dismiss_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, tray_click, hidden, dismiss_route, start_menu, menu_click_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -206,6 +206,60 @@ for bad in ('win|hwnd:1|g|T|0|1|-|top|0|-|0|0|\n',
         parse_state(bad); check('bad-icon refused', False)
     except ValueError:
         check('bad-icon refused', True)
+
+# Start menu consumption (2026-12-24): catalog start entries
+# paint with same icon-ref task buttons fall back to, plus
+# running/pressed from win groups; click emits the sink
+# 'launch <id> [side=]' record (svc89 decides in sink).
+s6 = parse_state("""guest|awake
+app|wordpad|WordPad|accessories-text-editor|-|host+guest|guest|profile|save|1
+app|notepad|Notepad|win-notepad|-|guest|guest|profile|save|1
+app|hidden-tool|Hidden Tool|tool|-|host|host|profile|save|0
+win|hwnd:300|notepad|notes|0|300|-|top|0|-|0|0|-
+win|hwnd:301|notepad|Save As|1|301|hwnd:300|owned|1|-|0|0|-
+win|linux:w1|wordpad|doc|0|none|-|top|0|-|0|1|-
+established=false
+""")
+m6 = start_menu(s6)
+check('menu-start-only-name-order',
+      [e['id'] for e in m6] == ['notepad', 'wordpad'])
+check('menu-icon-same-ref',
+      m6[0]['icon'] == 'win-notepad'
+      and m6[1]['icon'] == 'accessories-text-editor'
+      and {x['id']: x for x in task_buttons(s6)}['hwnd:300']['icon']
+          == m6[0]['icon'])
+check('menu-running-pressed-modal-owner',
+      m6[0]['running'] is True and m6[0]['pressed'] is True)
+check('menu-running-minimized-unpressed',
+      m6[1]['running'] is True and m6[1]['pressed'] is False)
+check('menu-sides-preferred-carried',
+      m6[1]['sides'] == ['host', 'guest']
+      and m6[1]['preferred'] == 'guest')
+check('menu-click-launch-record',
+      menu_click_route(s6, 'notepad') == 'launch notepad'
+      and menu_click_route(s6, 'wordpad', 'host')
+          == 'launch wordpad side=host')
+check('menu-click-refusals',
+      menu_click_route(s6, 'nope') == 'refused stale-app nope'
+      and menu_click_route(s6, 'hidden-tool')
+          == 'refused stale-app hidden-tool'
+      and menu_click_route(s6, 'notepad', 'host')
+          == 'refused side-unavailable notepad host')
+check('menu-empty-no-apps', start_menu(s) == [])
+start_js = open(f'{base}/org.rustytree.start/contents/code/seat.js').read()
+start_qml = open(f'{base}/org.rustytree.start/contents/ui/main.qml').read()
+check('start-js-menu-mirror',
+      'function menuEntries(state)' in start_js
+      and 'function menuClickRoute(state, appId, side)' in start_js
+      and '"launch " + e.id' in start_js
+      and 'refused stale-app' in start_js
+      and 'refused side-unavailable' in start_js)
+check('start-qml-menu-paints',
+      'Seat.menuEntries(root.seatState)' in start_qml
+      and 'Seat.menuClickRoute(' in start_qml
+      and 'Kirigami.Icon' in start_qml
+      and 'modelData.pressed' in start_qml
+      and 'Qt.RightButton' in start_qml)
 
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

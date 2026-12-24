@@ -440,3 +440,28 @@ container: plasma-shell PASS=72, shell_bridge PASS=196
 false; no guest agent originating icon= live yet, no icon
 file/hash transport, no PC/VM/guest run, not driver-ready,
 not fully built.
+
+2026-12-24 Start-menu consumption of catalog/icon/task
+records (membrane): relevance plain -- Start is where Windows
+apps launch from the Linux shell; menu and task buttons must
+paint one icon/pressed truth from the seat, not two lists.
+plasma_shell.start_menu = catalog.menu_entries (start apps,
+name order, same icon-ref task buttons fall back to) +
+running (top win group = app id) + pressed (that group's
+task button pressed, focused modal presses owner, minimized
+unpressed); menu_click_route emits the 'launch <id>
+[side=host|guest]' record shell_bridge.sink already consumes
+(svc89 launch split decides there, widget claim never
+trusted), unknown/non-Start app and unavailable side refuse
+fail-closed. Start seat.js mirrors parse (app + extended
+win) / menuEntries / menuClickRoute, taskButtons/hidden
+glued from tasks seat.js as-is; Start QML fullRepresentation
+paints entries (Kirigami.Icon, pressed highlight, running
+marker), click = launch, right-click = other side. Proof
+container: plasma-shell PASS=82 FAIL=0 (was 72); seat.js run
+under bun on the test state, menu JSON + routes match Python
+exactly. Limits exact: membrane, established=false; QML not
+compiled/rendered (no qmllint/plasmawindowed), sink not run
+here (container python has no json module), no guest agent
+originating catalog live, no PC/VM/guest run, not
+driver-ready, not fully built.

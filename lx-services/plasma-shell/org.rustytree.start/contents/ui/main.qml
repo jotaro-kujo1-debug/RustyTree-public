@@ -7,6 +7,7 @@ import QtQuick.Layouts
 import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.plasma5support as Plasma5Support
+import org.kde.kirigami as Kirigami
 import "../code/seat.js" as Seat
 
 PlasmoidItem {
@@ -18,7 +19,7 @@ PlasmoidItem {
     readonly property color inkText: "#101408"
     property string statePath: "~/.local/share/rustytree/shell-state.txt"
     property string clickSink: "rustytree-shell-click"
-    property var seatState: ({windows: [], tray: [], guestAwake: false})
+    property var seatState: ({windows: [], tray: [], apps: [], guestAwake: false})
     preferredRepresentation: compactRepresentation
     function emitClick(record) {
         exec.run(root.clickSink + " '" + record + "' 2>/dev/null || " +
@@ -60,13 +61,68 @@ PlasmoidItem {
             }
         }
     }
+    // Start menu: svc88 catalog entries (Seat.menuEntries),
+    // same icon-ref + pressed truth as the task buttons.
+    // Click emits sink 'launch <id>' (svc89 decides side);
+    // right-click chooses the other side when both exist.
     fullRepresentation: Rectangle {
         implicitWidth: 380; implicitHeight: 520
         color: root.oliveLight
-        PlasmaComponents.Label {
-            anchors.centerIn: parent; color: root.inkText
-            text: root.seatState.guestAwake
-                ? "Windows awake" : "Power on Windows"
+        ColumnLayout {
+            anchors.fill: parent; anchors.margins: 6; spacing: 2
+            PlasmaComponents.Label {
+                color: root.inkText; font.bold: true
+                text: root.seatState.guestAwake
+                    ? "Windows awake" : "Power on Windows"
+            }
+            Repeater {
+                model: Seat.menuEntries(root.seatState)
+                delegate: Rectangle {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    implicitHeight: 40; radius: 3
+                    color: modelData.pressed
+                        ? root.oliveDark : root.oliveBar
+                    border.color: root.oliveDark
+                    Kirigami.Icon {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 24; height: 24
+                        source: modelData.icon
+                            && modelData.icon !== "-"
+                            ? modelData.icon : "window"
+                    }
+                    PlasmaComponents.Label {
+                        anchors.fill: parent; anchors.margins: 6
+                        anchors.leftMargin: 36
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        text: modelData.label
+                            + (modelData.running ? " •" : "")
+                        color: modelData.pressed
+                            ? "white" : root.inkText
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.LeftButton
+                            | Qt.RightButton
+                        onClicked: function(mouse) {
+                            var side = null;
+                            if (mouse.button === Qt.RightButton
+                                    && modelData.sides.length > 1)
+                                side = modelData.sides[0]
+                                    === modelData.preferred
+                                    ? modelData.sides[1]
+                                    : modelData.sides[0];
+                            root.emitClick(Seat.menuClickRoute(
+                                root.seatState, modelData.id, side));
+                            root.expanded = false;
+                        }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true }
         }
     }
 }

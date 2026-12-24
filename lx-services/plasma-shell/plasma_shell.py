@@ -16,6 +16,11 @@ State file shape (one record per line, svc86 grammar):
       geom '-' or x,y,w,h seat truth 2026-12-24;
       grab=1 only popup, min=1 minimized, owned/popup
       hidden under minimized owner 2026-12-24)
+  app|<id>|<name>|<icon-ref>|...  (svc88 catalog record,
+      catalog.parse_line shape; Start menu paints start=1
+      entries with this icon-ref + running/pressed truth
+      from win groups, click emits sink 'launch <id>
+      [side=host|guest]' for svc89 launch split)
   tray-add|<id>|<title>   tray-remove|<id>
   guest|awake|asleep      established=false
 """
@@ -160,6 +165,35 @@ def task_buttons(state):
              'side':w['side']} for w in state['windows']
             if w.get('kind','top')=='top']
 
+def start_menu(state):
+    """Start-menu model: catalog menu_entries (start apps,
+    name order, same icon-ref the task buttons fall back to)
+    plus running/pressed truth from the same seat windows:
+    running = a top window whose group is the app id,
+    pressed = that group's task button is pressed (focused,
+    not minimized). One icon/pressed truth, both faces."""
+    pressed={b['group'] for b in task_buttons(state) if b['pressed']}
+    running={w['group'] for w in state['windows']
+             if w.get('kind','top')=='top'}
+    return [dict(e,icon=e['icon_ref'],
+                 running=e['id'] in running,
+                 pressed=e['id'] in pressed)
+            for e in _catalog.menu_entries(state.get('apps',[]))]
+
+def menu_click_route(state,app_id,side=None):
+    """Start-menu click record in the shape shell_bridge.sink
+    already consumes ('launch <id> [side=host|guest]', svc89
+    launch split decides there; widget claim never trusted).
+    Unknown or non-Start app and unavailable explicit side
+    refuse here, fail closed, catalog refusal names."""
+    entry={e['id']:e for e in start_menu(state)}.get(
+        (app_id or '').lower())
+    if entry is None: return f"refused stale-app {app_id}"
+    if side is None: return f"launch {entry['id']}"
+    if side not in entry['sides']:
+        return f"refused side-unavailable {entry['id']} {side}"
+    return f"launch {entry['id']} side={side}"
+
 def click_route(state,record_id):
     """Mirror weston_nest.click_route exactly. Modal owner
     cannot take focus: route redirects to the modal
@@ -205,4 +239,13 @@ if __name__=='__main__':
     elif '--buttons' in args:
         for b in task_buttons(state):
             print(f"button|{b['id']}|{b['label']}|{1 if b['pressed'] else 0}|{b['side']}|{b['icon']}")
+    elif '--menu' in args:
+        for e in start_menu(state):
+            print(f"menu|{e['id']}|{e['label']}|{e['icon']}|"
+                  f"{'+'.join(e['sides'])}|{e['preferred']}|"
+                  f"{1 if e['running'] else 0}|{1 if e['pressed'] else 0}")
+    elif '--launch' in args:
+        i=args.index('--launch')
+        print(menu_click_route(state,args[i+1],
+              args[i+2] if len(args)>i+2 else None))
     print('established=false',file=sys.stderr)
