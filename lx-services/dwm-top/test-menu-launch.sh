@@ -5211,13 +5211,13 @@ start_nkseat
 out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
 echo "$out"
 [ $rc = 0 ] && [ "$out" = "pending|0|-
-menu-launch status=shell-taskbar-listed groups=0 wins=0 tray=0 markers=0 pending=0 established=false spawned=0" ]
+menu-launch status=shell-taskbar-listed groups=0 wins=0 tray=0 markers=0 pending=0 binding=unbound established=false spawned=0" ]
 ok $? "shell-taskbar empty snapshot listed groups=0 wins=0 tray=0 established=false"
 
 # 325 empty snapshot renders bare taskbar/tray diff=0,
 # selects/routes nothing
 shellleg 0 0
-[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=0 wins=0 tray=0 rendered=0 overflow=0 tray_rendered=0 tray_overflow=0 clipped=0 blocked=0 reason=none .*shell_diff_px=0 shell_text_px=0 shell_restored_diff_px=0 selected_group='none' selected_id='none' tray_selected='none' pressed_group='none' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' established=false" \
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=0 wins=0 tray=0 rendered=0 overflow=0 tray_rendered=0 tray_overflow=0 clipped=0 blocked=0 reason=none .*shell_diff_px=0 shell_text_px=0 shell_restored_diff_px=0 selected_group='none' selected_id='none' tray_selected='none' pressed_group='none' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' binding=unbound established=false" \
   && echo "$out" | grep -q 'shell_launch_skipped reason=shell-empty spawned=0' \
   && echo "$out" | grep -q 'shell_tray_launch_skipped reason=shell-tray-empty spawned=0' \
   && echo "$out" | grep -q 'intent_count=0' && echo "$out" | grep -q 'torn=0'
@@ -5240,7 +5240,7 @@ group|notepad|2|1|hwnd:1001|hwnd:1001
 tray|tray:net|Network
 tray|tray:volume|Volume 40%
 pending|0|-
-menu-launch status=shell-taskbar-listed groups=2 wins=3 tray=2 markers=0 pending=0 established=false spawned=0" ]
+menu-launch status=shell-taskbar-listed groups=2 wins=3 tray=2 markers=0 pending=0 binding=unbound established=false spawned=0" ]
 ok $? "shell-taskbar snapshot grouped notepad wins=2 focused hwnd:1001 tray exact established=false"
 
 # 327 presenter renders grouped buttons + tray tiles,
@@ -5254,7 +5254,7 @@ out=$(RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=1 \
       RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'shelltaskbar|shell-|trayclock|menu-launch|presenter|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' pressed_group='notepad' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' established=false" \
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' pressed_group='notepad' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' binding=unbound established=false" \
   && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus rail_surface=7 focus_pending=1 established=false spawned=0" \
   && echo "$out" | grep -q "status=shell-tray-clicked id='tray:volume' route=guest-tray pending=1 established=false spawned=0" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=2 clock_px=2608 clock_diff_px=2608 clock_text_px=216" \
@@ -5378,10 +5378,10 @@ echo "$out"
   && echo "$out" | grep -qxF 'start|1' \
   && echo "$out" | grep -qxF 'pending|3|focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001' \
   && ! echo "$out" | grep -qE '^tray\|tray:(start|identity|profile)\|' \
-  && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=8 tray=6 markers=3 pending=3 established=false'
+  && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=8 tray=6 markers=3 pending=3 binding=unbound established=false'
 ok $? "shell markers lifted identity/profile/start pending=3 no marker tray tiles"
 shellleg 1 0
-[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 .*shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net' pressed_group='explorer' guest_start=1 identity='S-1-5-21-111-222-333-1001' session=1 profile='C:\\\\Users\\\\mikal' pending=3 pending_ids='focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001' established=false" \
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 .*shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net' pressed_group='explorer' guest_start=1 identity='S-1-5-21-111-222-333-1001' session=1 profile='C:\\\\Users\\\\mikal' pending=3 pending_ids='focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001' binding=unbound established=false" \
   && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9 focus_pending=3" \
   && echo "$out" | grep -q "status=shell-tray-clicked id='tray:start' route=guest-tray pending=4" \
   && echo "$out" | grep -q "shell_start='tray:start'" \
@@ -5395,8 +5395,72 @@ echo "$out" | grep -qF 'win hwnd:1001 group=notepad title=Untitled - Notepad foc
   && echo "$out" | grep -qF 'win hwnd:2001 group=explorer title=Documents focused=0'
 ok $? "shell guest focus truth unflipped by queued intents"
 
+# 334c one-user session binding gate in presenters:
+# armed record (RT_ARMED_* = svc82 record copy) matching
+# svc86 markers lists binding=bound and presenter paints
+# + clicks route; mismatch refuses whole (no records,
+# presenter REFUSED + exact reason, click unsent pending
+# unchanged); partial armed = armed-record-incomplete.
+ARM_SID='S-1-5-21-111-222-333-1001'
+out=$(RT_ARMED_SID="$ARM_SID" RT_ARMED_SESSION=1 \
+      RT_ARMED_PROFILE='C:\Users\mikal' \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+echo "$out" | grep -E 'identity|profile|status='
+[ $rc = 0 ] && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=8 tray=6 markers=3 pending=4 binding=bound established=false'
+ok $? "shell binding bound matching armed record listed binding=bound"
+out=$(RT_ARMED_SID="$ARM_SID" RT_ARMED_SESSION=1 \
+      RT_ARMED_PROFILE='C:\Users\mikal' \
+      RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=0 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shelltaskbar|shell-|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 .*binding=bound established=false" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus" \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "shell binding bound presenter paints clicks route torn=0"
+for spec in 'S-1-5-21-111-222-333-1002 1 C:\Users\mikal sid-mismatch' \
+            'S-1-5-21-111-222-333-1001 2 C:\Users\mikal session-mismatch' \
+            'S-1-5-21-111-222-333-1001 1 C:\Users\other profile-mismatch'; do
+  set -- $spec
+  out=$(RT_ARMED_SID="$1" RT_ARMED_SESSION="$2" RT_ARMED_PROFILE="$3" \
+        RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+  [ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=$4 spawned=0" ]
+  ok $? "shell binding $4 refused whole no records rc=2"
+done
+out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1002' RT_ARMED_SESSION=1 \
+      RT_ARMED_PROFILE='C:\Users\mikal' \
+      RT_SHELL_TASKBAR=1 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shelltaskbar|shell_|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=refused .*reason=sid-mismatch .*selected_group='none'" \
+  && echo "$out" | grep -q 'shell_launch_skipped reason=shell-refused spawned=0' \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "shell binding mismatch presenter REFUSED sid-mismatch no paint/route torn=0"
+out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1002' RT_ARMED_SESSION=1 \
+      RT_ARMED_PROFILE='C:\Users\mikal' \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'hwnd:2001' 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-click-refused reason=sid-mismatch id='hwnd:2001' spawned=0" ]
+ok $? "shell binding mismatch click refused sid-mismatch unsent rc=2"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1)
+echo "$out" | grep -qxF 'pending|4|focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001,start:tray:start'
+ok $? "shell binding refused click left pending=4 unchanged"
+out=$(RT_ARMED_SID="$ARM_SID" RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=armed-record-incomplete spawned=0" ]
+ok $? "shell binding partial armed refused armed-record-incomplete rc=2"
+
 stop_seat
 rm -rf "$PIN"; mv "$PIN.shellbak" "$PIN"
+stop_nkseat
+start_nkseat
+out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1001' RT_ARMED_SESSION=1 \
+      RT_ARMED_PROFILE='C:\Users\mikal' \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=missing-identity-marker spawned=0" ]
+ok $? "shell binding armed empty snapshot refused missing-identity-marker rc=2"
 stop_nkseat
 
 # 335 shell mode without helper / bad flag refuses

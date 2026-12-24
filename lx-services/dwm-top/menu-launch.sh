@@ -1094,6 +1094,23 @@
 # control char, '|' or quote) = shell-click-refused
 # reason=bad-id exit 2, nothing sent; no seat = status=
 # no-seat ... spawned=0 exit 6, like logoff/shutdown.
+# One-user session binding gate (2026-12-23): relevance
+# plain -- seat ring owns shared truth both sides paint
+# into; presenter must not paint another user/session's
+# windows. Host orchestrator copies the svc82-armed
+# record (shell-merge taskbar_bound armed tuple shape)
+# into RT_ARMED_SID / RT_ARMED_SESSION / RT_ARMED_PROFILE.
+# None set = binding=unbound honest label on the listed
+# status, established=false, paint as before (not bound
+# truth, never faked). Any set: all three exact-shaped or
+# armed-record-incomplete; identity/profile markers must
+# match exact or refuse whole, no records, reason=
+# missing-identity-marker|sid-mismatch|session-mismatch|
+# missing-profile-marker|profile-mismatch (vmci-seat
+# shell_session_binding tokens), rc=2. Match =
+# binding=bound. Clicks consult the same gate first
+# (self --list-shell-taskbar) when any RT_ARMED_* is set:
+# refused gate = click refused same reason, unsent.
 # Membrane exact: stub/recorded svc86 agent, established=
 # false always, no real ManagedShell agent or guest window
 # touched, spawns nothing in every outcome.
@@ -2353,8 +2370,44 @@ if [ "$MODE" = list-shell-taskbar ]; then
   fi
   COUNTS=$(printf '%s\n' "$RECORDS" | tail -1)
   BODY=$(printf '%s\n' "$RECORDS" | sed '$d')
+  # Session binding gate (header): armed record from env,
+  # markers from the validated snapshot body exact.
+  BINDING=unbound
+  if [ -n "${RT_ARMED_SID:-}${RT_ARMED_SESSION:-}${RT_ARMED_PROFILE:-}" ]; then
+    bind_refuse() {
+      echo "menu-launch status=shell-taskbar-refused reason=$1 spawned=0"
+      exit 2
+    }
+    [ -n "${RT_ARMED_SID:-}" ] && [ -n "${RT_ARMED_SESSION:-}" ] \
+      && [ -n "${RT_ARMED_PROFILE:-}" ] \
+      || bind_refuse armed-record-incomplete
+    case "$RT_ARMED_SID" in
+      S-1-*[!0-9-]*|S-1-|S-1--*|*-) bind_refuse armed-record-incomplete ;;
+      S-1-*-*) ;;
+      *) bind_refuse armed-record-incomplete ;;
+    esac
+    case "$RT_ARMED_SESSION" in
+      *[!0-9]*|0|0*) bind_refuse armed-record-incomplete ;;
+    esac
+    case "$RT_ARMED_PROFILE" in
+      *'|'*|' '*|*' ') bind_refuse armed-record-incomplete ;;
+    esac
+    [ "$(blen "$RT_ARMED_PROFILE")" -le 128 ] \
+      || bind_refuse armed-record-incomplete
+    has_control "$RT_ARMED_PROFILE" \
+      && bind_refuse armed-record-incomplete
+    IDENT=$(printf '%s\n' "$BODY" | sed -n 's/^identity|//p' | head -1)
+    [ -n "$IDENT" ] || bind_refuse missing-identity-marker
+    [ "${IDENT%|*}" = "$RT_ARMED_SID" ] || bind_refuse sid-mismatch
+    [ "${IDENT##*|}" = "$RT_ARMED_SESSION" ] \
+      || bind_refuse session-mismatch
+    PROF=$(printf '%s\n' "$BODY" | sed -n 's/^profile|//p' | head -1)
+    [ -n "$PROF" ] || bind_refuse missing-profile-marker
+    [ "$PROF" = "$RT_ARMED_PROFILE" ] || bind_refuse profile-mismatch
+    BINDING=bound
+  fi
   if [ -n "$BODY" ]; then printf '%s\n' "$BODY"; fi
-  echo "menu-launch status=shell-taskbar-listed $COUNTS established=false spawned=0"
+  echo "menu-launch status=shell-taskbar-listed $COUNTS binding=$BINDING established=false spawned=0"
   exit 0
 fi
 if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
@@ -2368,6 +2421,19 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
     SHELL_VERB=click; SHELL_ROUTE=guest-focus
   else
     SHELL_VERB=tray-click; SHELL_ROUTE=guest-tray
+  fi
+  # Binding gate before routing a click (header): armed
+  # record set = snapshot markers must bind first, else
+  # refuse whole unsent with the gate's exact reason.
+  if [ -n "${RT_ARMED_SID:-}${RT_ARMED_SESSION:-}${RT_ARMED_PROFILE:-}" ]; then
+    GATE=$(sh "$0" --list-shell-taskbar 2>&1); grc=$?
+    if [ $grc -ne 0 ]; then
+      greason=$(printf '%s\n' "$GATE" | tail -1 \
+        | sed -n 's/.*status=shell-taskbar-refused reason=\([a-z-]*\).*/\1/p')
+      [ -n "$greason" ] || greason=malformed-snapshot
+      echo "menu-launch status=shell-click-refused reason=$greason id='$SHELL_ID' spawned=0"
+      exit 2
+    fi
   fi
   SEAT_SESSION=$(find_seat_session)
   if [ -z "$SEAT_SESSION" ] || [ -z "${RT_NK_SEAT_TCP:-}" ]; then

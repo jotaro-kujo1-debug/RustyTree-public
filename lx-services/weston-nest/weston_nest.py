@@ -121,3 +121,93 @@ def host_retrobar_argv(exe='RetroBar.exe', prefix=None):
     records between twins; one shell, no layered half menus."""
     argv = ['wine', exe]
     return argv
+
+
+# One-user session binding gate (2026-12-23): relevance
+# plain -- seat ring owns shared truth both sides paint
+# into; this presenter must not merge/raise/route another
+# user/session's guest windows. Armed record shape is the
+# shell-merge taskbar_bound tuple (sid, session, profile)
+# copied from the svc82-armed record; guest markers are
+# the svc86 tray:identity / tray:profile records.
+# armed=None = unbound honest label, established=false,
+# merge/route as before (not bound truth, never faked).
+# Armed set: markers must match exact or refuse whole
+# with vmci-seat shell_session_binding reason tokens,
+# nothing merged/routed, caller keeps old state.
+SID_RE = re.compile(r'^S-1-[0-9]+(-[0-9]+)+$')
+
+def _markers(guest_records):
+    ident = profile = None
+    for r in guest_records:
+        parts = r.split('|', 2)
+        if len(parts) == 3 and parts[0] in ('tray-add', 'tray-update'):
+            if parts[1] == 'tray:identity':
+                ident = parts[2]
+            elif parts[1] == 'tray:profile':
+                profile = parts[2]
+    return ident, profile
+
+def session_binding(guest_records, armed):
+    """-> 'unbound' | 'bound'; ValueError exact refusal."""
+    if armed is None:
+        return 'unbound'
+    refuse = lambda r: ValueError(f'session-binding refused: {r}')
+    try:
+        armed_sid, armed_session, armed_profile = armed
+    except (TypeError, ValueError):
+        raise refuse('armed-record-incomplete')
+    if (not isinstance(armed_sid, str) or not SID_RE.match(armed_sid)
+            or not isinstance(armed_session, int)
+            or isinstance(armed_session, bool) or armed_session < 1
+            or not isinstance(armed_profile, str)
+            or not armed_profile or len(armed_profile) > 128
+            or '|' in armed_profile
+            or armed_profile.strip() != armed_profile
+            or any(not 32 <= ord(c) < 127 for c in armed_profile)):
+        raise refuse('armed-record-incomplete')
+    ident, profile = _markers(guest_records)
+    if ident is None:
+        raise refuse('missing-identity-marker')
+    m = re.match(r'^sid=(\S+) session=([0-9]+)$', ident)
+    if not m or not SID_RE.match(m.group(1)) \
+            or (len(m.group(2)) > 1 and m.group(2).startswith('0')):
+        raise refuse('malformed-identity-marker')
+    if m.group(1) != armed_sid:
+        raise refuse('sid-mismatch')
+    if int(m.group(2)) != armed_session:
+        raise refuse('session-mismatch')
+    if profile is None:
+        raise refuse('missing-profile-marker')
+    if (not profile or len(profile) > 128 or '|' in profile
+            or profile.strip() != profile
+            or any(not 32 <= ord(c) < 127 for c in profile)):
+        raise refuse('malformed-profile-marker')
+    if profile != armed_profile:
+        raise refuse('profile-mismatch')
+    return 'bound'
+
+def merge_records_bound(guest_records, linux_records, armed):
+    """Gate first, then merge as before. Returns
+    (merged, binding); refusal raises, nothing merged."""
+    binding = session_binding(guest_records, armed)
+    return merge_records(guest_records, linux_records), binding
+
+def click_route_bound(record_id, guest_records, merged_records, armed):
+    """Gate first: mismatched guest truth routes nothing,
+    exact refusal record; linux raise also held so the
+    bar never acts on a wrong-session merged list."""
+    try:
+        binding = session_binding(guest_records, armed)
+    except ValueError as e:
+        return f'refused {e} established=false'
+    return f"{click_route(record_id, merged_records)} binding={binding} established=false"
+
+def start_route_bound(guest_awake, guest_records, armed):
+    """Start: gate first; refused guest truth queues no
+    guest Start intent, host menu still opens instant."""
+    try:
+        binding = session_binding(guest_records, armed)
+    except ValueError as e:
+        return f'start route=host-menu refused {e} established=false'
+    return f'{start_route(guest_awake)} binding={binding} established=false'

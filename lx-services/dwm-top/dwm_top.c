@@ -852,6 +852,13 @@ static int shell_blocked = 0; /* menu-open group clicks blocked */
 static char shell_sid[65] = "";
 static int shell_session = 0;
 static char shell_profile[129] = "";
+/* One-user session binding label from the helper gate:
+ * "bound" (svc86 markers matched the svc82-armed record
+ * in RT_ARMED_*) or "unbound" (no armed record wired,
+ * honest label, established=false either way). A
+ * mismatched armed record never reaches paint: helper
+ * refuses whole and this presenter renders REFUSED. */
+static char shell_binding[8] = "unbound";
 static int shell_guest_start = 0;
 static int shell_pending_count = 0;
 static char shell_pending_ids[1089] = "-";
@@ -2865,11 +2872,12 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
             if (shell_sid[0] || shell_profile[0]) {
                 char strip[320];
                 snprintf(strip, sizeof strip,
-                         "SID %s SESSION %d PROFILE %s",
+                         "SID %s SESSION %d PROFILE %s %s",
                          shell_sid[0] ? shell_sid : "-",
                          shell_session,
                          shell_profile[0]
-                             ? shell_profile : "-");
+                             ? shell_profile : "-",
+                         shell_binding);
                 rect(fb, PIN_X0, H - 56, PIN_MAX * PIN_STEP - 4,
                      14, 0x2e3a1e);
                 rect(fb, PIN_X0, H - 56, PIN_MAX * PIN_STEP - 4,
@@ -4071,7 +4079,12 @@ static void load_shutdown(const char *helper)
  *   tray|<id>|<tip>  pending|<count>|<kind:id,... or ->
  *   menu-launch status=shell-taskbar-listed groups=G
  *     wins=N tray=M markers=K pending=P
- *     established=false spawned=0
+ *     binding=bound|unbound established=false spawned=0
+ * Binding gate (helper, RT_ARMED_* armed record): bound
+ * only when identity/session/profile markers matched;
+ * mismatch refuses whole before any record, rendered
+ * REFUSED + exact reason, old paint never replaced by
+ * another session's windows. Unbound paints labelled.
  * Counts cross-checked (group wins sum, focused <= wins,
  * focused id present iff focused > 0, no duplicate
  * group/tray id, markers each at most once and before
@@ -4186,13 +4199,18 @@ static void load_shell(const char *helper)
     {
         int groups = -1, wins = -1, tray = -1, consumed = 0;
         int markers = -1, pending = -1;
+        char binding[8] = "";
         const char *last = lines[nlines - 1];
         if (sscanf(last,
                    "menu-launch status=shell-taskbar-listed "
                    "groups=%d wins=%d tray=%d markers=%d "
-                   "pending=%d established=false spawned=0%n",
+                   "pending=%d binding=%7s "
+                   "established=false spawned=0%n",
                    &groups, &wins, &tray, &markers, &pending,
-                   &consumed) != 5 ||
+                   binding, &consumed) != 6 ||
+            (strcmp(binding, "bound") != 0 &&
+             strcmp(binding, "unbound") != 0) ||
+            (strcmp(binding, "bound") == 0 && markers < 2) ||
             consumed != (int)strlen(last) ||
             groups < 0 || groups > SHELL_GROUP_MAX ||
             wins < 0 || wins > SHELL_GROUP_MAX ||
@@ -4316,6 +4334,7 @@ static void load_shell(const char *helper)
         if (gi != groups || ti != tray || mi != markers ||
             !seen_pending || win_sum != wins)
             return;
+        strcpy(shell_binding, binding);
         shell_group_count = groups;
         shell_win_count = wins;
         shell_tray_count = tray;
@@ -5498,7 +5517,7 @@ int main(int argc, char **argv)
                "selected_id='%s' tray_selected='%s' "
                "pressed_group='%s' guest_start=%d "
                "identity='%s' session=%d profile='%s' "
-               "pending=%d pending_ids='%s' "
+               "pending=%d pending_ids='%s' binding=%s "
                "established=false\n",
                shell_state ? "refused" : "listed",
                shell_group_count, shell_win_count,
@@ -5520,7 +5539,8 @@ int main(int argc, char **argv)
                shell_sid[0] ? shell_sid : "none",
                shell_session,
                shell_profile[0] ? shell_profile : "none",
-               shell_pending_count, shell_pending_ids);
+               shell_pending_count, shell_pending_ids,
+               shell_binding);
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "

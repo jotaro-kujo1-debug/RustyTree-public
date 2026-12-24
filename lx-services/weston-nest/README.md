@@ -61,3 +61,27 @@ RetroBar patched aware of VM outside, seat records between,
 nested Weston surface compositor-owned, bar owns both calls,
 Start focus + already-open raise first. One shell, VM-positive
 shell for KDE, no two half-functional Start menus layered.
+
+Presenter binding gate wired 2026-12-23 (membrane):
+relevance plain — seat ring owns shared truth both
+sides paint into; this presenter must not merge/raise/
+route another user/session's guest windows.
+session_binding(guest_records, armed) takes the
+shell-merge taskbar_bound armed tuple (sid, session,
+profile) copied from the svc82-armed record and checks
+svc86 tray:identity/tray:profile markers exact:
+armed=None = unbound honest label, established=false,
+merge/route as before; match = bound;
+merge_records_bound / click_route_bound /
+start_route_bound gate first, mismatch/missing/
+malformed/partial refuses whole with vmci-seat
+shell_session_binding reason tokens, nothing merged
+or routed, Start queues no guest intent on refusal
+(host menu still instant). test_weston_nest.py
+PASS=17 FAIL=0 (10 + 7 binding). Limits: core only,
+no KWin/Weston run, armed record supplied by caller
+(no seat fetch yet), unbound still merges labelled,
+established=false always, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: caller wires
+armed record from seat svc82 state + KWin raise/Start
+focus on his PC only with Mikal exact yes.

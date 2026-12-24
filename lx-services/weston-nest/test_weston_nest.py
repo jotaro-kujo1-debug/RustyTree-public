@@ -3,7 +3,9 @@ import sys
 sys.path.insert(0, '.')
 from weston_nest import (kwin_to_records, merge_records, click_route,
                          nested_weston_argv, KWIN_LIST_SCRIPT,
-                         KWIN_RAISE_SCRIPT)
+                         KWIN_RAISE_SCRIPT, session_binding,
+                         merge_records_bound, click_route_bound,
+                         start_route_bound)
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -51,5 +53,56 @@ check('weston_nested_argv', argv[:2] == ['weston', '--backend=wayland']
       and '--fullscreen' not in argv)
 check('kwin_scripts_shape', 'workspace.windowList()' in KWIN_LIST_SCRIPT
       and 'workspace.activeWindow = w' in KWIN_RAISE_SCRIPT)
+# One-user session binding gate: armed tuple = svc82
+# record shape; markers ride svc86 tray records.
+SID = 'S-1-5-21-111-222-333-1001'
+PROF = 'C:\\Users\\mikal'
+bound_guest = guest + [
+  f'tray-add|tray:identity|sid={SID} session=1',
+  f'tray-add|tray:profile|{PROF}']
+armed = (SID, 1, PROF)
+check('binding_unbound_label',
+      session_binding(guest, None) == 'unbound'
+      and merge_records_bound(guest, recs, None)[1] == 'unbound')
+merged_b, binding_b = merge_records_bound(bound_guest, recs, armed)
+check('binding_bound_merge',
+      binding_b == 'bound' and len(merged_b) == 6)
+check('binding_bound_click',
+      click_route_bound('hwnd:1001', bound_guest, merged_b, armed)
+      == 'click hwnd:1001 route=guest-focus binding=bound established=false')
+check('binding_mismatch_click_refused',
+      click_route_bound('hwnd:1001', bound_guest, merged_b,
+                        ('S-1-5-21-111-222-333-1002', 1, PROF))
+      == 'refused session-binding refused: sid-mismatch established=false')
+refusals = []
+for bad_armed, bg in [
+    (('', 1, ''), bound_guest),
+    ((SID, 2, PROF), bound_guest),
+    ((SID, 1, 'C:\\Users\\other'), bound_guest),
+    (armed, guest),
+    (armed, [f'tray-add|tray:identity|sid={SID} session=1']),
+    (armed, ['tray-add|tray:identity|bogus',
+             f'tray-add|tray:profile|{PROF}'])]:
+    try:
+        session_binding(bg, bad_armed); refusals.append('no-refusal')
+    except ValueError as e:
+        refusals.append(str(e))
+check('binding_refusals_exact', refusals == [
+  'session-binding refused: armed-record-incomplete',
+  'session-binding refused: session-mismatch',
+  'session-binding refused: profile-mismatch',
+  'session-binding refused: missing-identity-marker',
+  'session-binding refused: missing-profile-marker',
+  'session-binding refused: malformed-identity-marker'])
+try:
+    merge_records_bound(bound_guest, recs, (SID, 2, PROF))
+    check('binding_mismatch_merge_refused', False)
+except ValueError:
+    check('binding_mismatch_merge_refused', True)
+check('binding_start_bound_and_refused',
+      start_route_bound(True, bound_guest, armed)
+      == 'start route=host-menu+guest-intent tray-click|tray:start binding=bound established=false'
+      and start_route_bound(True, bound_guest, (SID, 2, PROF))
+      == 'start route=host-menu refused session-binding refused: session-mismatch established=false')
 print(f'weston-nest PASS={passed} FAIL={failed} established=false')
 sys.exit(1 if failed else 0)
