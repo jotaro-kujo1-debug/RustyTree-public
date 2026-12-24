@@ -1,0 +1,32 @@
+# lx-services/nested-wsl-bridge — nested WSL socket bridge
+
+Membrane only, container-tested, established=false. No PC/guest touch.
+
+Relevance plain: host Fedora owns nested WSL Ubuntu kernel; interop
+calls become host calls. RustyTree stays pattern archive; this is
+starting point (Mikal 2026-12-24).
+
+Chain: WSL Ubuntu (L2, paravirtualized, NAT + sockets already
+offered) --AF_VSOCK CID 2 port 40001--> guest Windows forwarder
+(AF_HYPERV, service GUID 00009c41-facb-11e6-bd58-64006a7986d3,
+registry GuestCommunicationServices entry needed guest-side)
+--IVSHMEM ring record--> host Fedora ring reader. Socket is
+doorbell/control; payload record rides shared ring pages guest
+grants once. No direct WSL->Fedora kernel call exists; search
+2026-12-24 found pieces only (virtio-fs, Kata vsock+virtio-fs,
+WSL interop vsock 50000s, SMC ivshmem, DVH research, KVM relay
+RFC), no shipped nested-kernel-to-outer-host project.
+
+Built: `nested_wsl_bridge.py` — bounded record codec (magic RTNW,
+kind interop-call/result/seat, session, seq, FNV checksum,
+64KiB cap, torn/drift/checksum refuse whole), `WslVsockClient`
+(real AF_VSOCK when present, injected stub in tests),
+`GuestForwarder` shape model (validate, ring write, result),
+`HostRingReader` (established=false).
+Test: `test_nested_wsl_bridge.py` loopback socketpair stub e2e.
+
+Limits: stub transport, python forwarder model not guest service,
+ring is bytearray not IVSHMEM BAR2, no custom WSL kernel, no
+interop handler, no live guest/WSL/Fedora run.
+Next: guest forwarder service + WSL client run between guest and
+WSL (allowed 2026-12-24), then host ring reader on real IVSHMEM.
