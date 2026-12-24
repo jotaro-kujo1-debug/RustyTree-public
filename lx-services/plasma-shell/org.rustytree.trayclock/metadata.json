@@ -1,0 +1,1 @@
+{"KPlugin":{"Id":"org.rustytree.trayclock","Name":"RustyTree Tray Clock","Description":"Guest tray paged from seat beside host clock","Icon":"clock","Category":"Application Launchers","Version":"0.1","Authors":[{"Name":"RustyTree"}]},"KPackageStructure":"Plasma/Applet","X-Plasma-API-Minimum-Version":"6.0","X-Plasma-MainScript":"ui/main.qml"}

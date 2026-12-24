@@ -1,0 +1,70 @@
+# plasma-shell — Plasma widget shell pieces (membrane)
+
+Relevance: Windows apps natively on Linux as one shell. End goal
+Mikal 2026-12-23 ~20:17 PST: no KDE task manager; existing bar
+becomes widgets; Start menu button paged into a KDE/Plasma
+widget. KDE panel stays, task manager goes, thin widgets page
+seat state in. RetroBar/Open-Shell become state/behavior behind
+the widgets, not a foreign bar layered on the desktop.
+
+`established=false`. Container only, no PC/VM/guest run, no
+plasmoid loaded in Plasma, not driver-ready, not fully built.
+PC install/run only with Mikal exact yes that message.
+
+## Pieces
+
+- `plasma_shell.py` — testable core. Parses merged svc86/
+  weston-nest state file, task-button model (pressed = focused),
+  click routing mirroring `weston_nest.click_route` /
+  `start_route` exactly: `linux:*` → `route=kwin-raise`,
+  `hwnd:*` → `route=guest-focus`, stale refused, Start awake →
+  host menu + `tray-click|tray:start`, asleep → power-on-available.
+  Fail closed: duplicate id, unknown side/record, two focused,
+  >128 windows refused whole.
+- `org.rustytree.start/` — Start button plasmoid, Olive green,
+  click emits start routing record, popup shows guest awake /
+  "Power on Windows".
+- `org.rustytree.tasks/` — merged Linux + guest task buttons,
+  replaces KDE task manager, pressed state from seat focus.
+- `org.rustytree.trayclock/` — guest tray paged from seat state
+  beside host clock.
+- Each plasmoid: `metadata.json` + `contents/ui/main.qml`
+  (PlasmoidItem, compact representation) + `contents/code/seat.js`
+  (JS mirror of core parse/routing). QML polls state file
+  `~/.local/share/rustytree/shell-state.txt` via plasma5support
+  executable DataSource, clicks go to `rustytree-shell-click`
+  sink (seat side, not built here). Olive Luna palette,
+  black-safe, no white flash, windowed panel widgets.
+
+State file shape: svc86 grammar lines `win|...`, `tray-add|...`,
+`tray-remove|...`, `guest|awake|asleep`, `established=false`.
+Writer side is seat/weston-nest merge; not in this lane.
+
+Install shape (not run): copy each `org.rustytree.*` dir to
+`~/.local/share/plasma/plasmoids/`, add widgets to panel,
+remove KDE task manager widget.
+
+## Sources (Plasma 6 plasmoid structure, searched 2026-12-23)
+
+- https://medium.com/@dhruv8sh_34505/write-an-applet-for-plasma-6-0b8fd3a0334f
+  (medium confidence, tutorial: metadata.json + contents/ui/main.qml,
+  PlasmoidItem root, compact/full representation, install path)
+- https://sonicde.org/docs/developer/plasma/widget/setup
+  (medium: package layout, Id = install folder name)
+- https://ithy.com/article/kde-plasma-6-gemini-widget-hof1c4wz
+  (low-medium, secondary)
+
+Unresolved: plasma5support DataSource availability in Plasma 6.4+
+on Fedora 45 (deprecated path), click-sink seat wiring, state
+file writer, thumbnail previews, grouping. Verify on PC only
+with exact yes.
+
+## Tests
+
+`python3 test_plasma_shell.py` — core parse/routing/refusals,
+metadata/QML/JS shape, routing-string parity with weston-nest
+source text. Note: container python stdlib `json` module is
+missing, so weston_nest cannot be imported here for live parity;
+parity checked against its source strings, labelled exact.
+No node/qmllint/plasmawindowed in container; QML not compiled
+or rendered.

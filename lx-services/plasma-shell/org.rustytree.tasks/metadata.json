@@ -1,0 +1,1 @@
+{"KPlugin":{"Id":"org.rustytree.tasks","Name":"RustyTree Tasks","Description":"Merged Linux and Windows task buttons, replaces KDE task manager","Icon":"window","Category":"Application Launchers","Version":"0.1","Authors":[{"Name":"RustyTree"}]},"KPackageStructure":"Plasma/Applet","X-Plasma-API-Minimum-Version":"6.0","X-Plasma-MainScript":"ui/main.qml"}
