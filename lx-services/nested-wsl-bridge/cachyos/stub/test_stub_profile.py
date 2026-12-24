@@ -12,14 +12,15 @@ def read(f): return open(os.path.join(HERE, f)).read()
 
 # --- config completeness: keep present =y, cut absent, all justified ---
 frag = read("stub-kernel.config")
-keep = ["HYPERV","HYPERV_GUEST","HYPERV_UTILS","HYPERV_BALLOON",
+keep = ["HYPERV","HYPERVISOR_GUEST","SCSI","HYPERV_UTILS","HYPERV_BALLOON",
         "HYPERV_STORAGE","HYPERV_NET","PCI","ACPI","VSOCKETS",
         "HYPERV_VSOCKETS","VIRTIO","VIRTIO_FS","FUSE_FS","NET_9P",
         "9P_FS","DXGKRNL","BINFMT_MISC","EXT4_FS","OVERLAY_FS",
         "PROC_FS","SYSFS","DEVTMPFS","TMPFS","UNIX","NET","INET",
         "CGROUPS","NAMESPACES","SERIAL_8250_CONSOLE"]
 cut = ["SOUND","SND","DRM","USB_SUPPORT","BLUETOOTH","WLAN",
-       "MEDIA_SUPPORT","INPUT","ATA","BLK_DEV_NVME","SCSI","XFS_FS",
+       "MEDIA_SUPPORT","INPUT","HYPERV_KEYBOARD","INPUT_KEYBOARD",
+       "INPUT_MOUSE","INPUT_MISC","ATA","BLK_DEV_NVME","XFS_FS",
        "BTRFS_FS","F2FS_FS","NFS_FS","CIFS","TUN","BRIDGE",
        "VLAN_8021Q","KVM","VIRTUALIZATION","WIREGUARD"]
 import re
