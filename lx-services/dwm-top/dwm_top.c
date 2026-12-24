@@ -628,6 +628,36 @@ static atomic_int writer_done;
  * reopens it for the Shut Down click -- opens/closes +1
  * exactly per such reopen).
  *
+ * Shell taskbar guest truth (RT_SHELL_TASKBAR=1, helper
+ * required): relevance -- one Olive taskbar both sides
+ * use; guest window/tray truth already crosses the seat
+ * as svc86 shell-merge records, and the host presenter
+ * must render that merged truth (grouped windows + tray)
+ * instead of paint boxes carrying no truth, so the shell
+ * is one root/session/shell/profile. The presenter
+ * queries helper --list-shell-taskbar (fork/exec argv, no
+ * shell) before the present loop; the helper reads the
+ * svc86 snapshot over the seat and prints grouped/tray
+ * presenter records (malformed/refused = REFUSED +
+ * reason, never partial/guessed). Grouped buttons render
+ * on the Olive taskbar after any pinned buttons (five
+ * button slots total, overflow counted exact, focused
+ * group highlighted, window count badge, labels over 9
+ * chars clip with '>' counted); tray icons render as
+ * tiles in the tray panel above the clock label (five
+ * fit, overflow counted). Scripted RT_SHELL_INDEX /
+ * RT_SHELL_TRAY_INDEX clicks (menu closed) route back
+ * over svc86 via helper --shell-window-click '<focused
+ * or first window id>' / --shell-tray-click '<tray id>'
+ * after the loop; menu-open group click blocked counted,
+ * empty/refused/out-of-range selects/routes nothing.
+ * Taskbar region pixel-checked against a shell-suppressed
+ * compose of the final seq, restored exact outside the
+ * shell regions, torn=0. Membrane exact: stub/recorded
+ * svc86 agent, established=false always, no real
+ * ManagedShell agent or guest window touched, scripted
+ * input only, no Wayland input, not PC, not fully built.
+ *
  * Taskbar tray clock (always drawn): relevance -- UE-V +
  * NK arms + Wine Mono + fences, one root/session/shell/
  * profile; a real Windows taskbar shows the clock in the
@@ -775,6 +805,34 @@ static char pin_reason[64] = "";
 static int script_pin_index = 0;
 static int intent_pin = -1;
 static int pin_blocked = 0; /* menu-open pinned clicks blocked */
+
+/* Shell taskbar state: filled from helper
+ * --list-shell-taskbar (svc86 snapshot guest truth)
+ * before the writer thread starts, read-only afterwards.
+ * Grouped buttons share the pinned button row (after any
+ * pinned buttons, five slots total); tray tiles share
+ * the tray panel above the clock label. */
+#define SHELL_GROUP_MAX 128
+#define SHELL_TRAY_MAX 64
+#define SHELL_CLIP 9 /* rendered group label chars, '>' clips */
+#define SHELL_TRAY_TILE_W 14
+#define SHELL_TRAY_TILE_H 12
+#define SHELL_TRAY_TILE_STEP 18
+#define SHELL_TRAY_TILE_MAX 5 /* 4 + 4*18 + 14 = 90 <= 92 panel */
+static int shell_mode = 0;
+static int shell_state = 0; /* 0 listed, 1 refused */
+static char shell_reason[64] = "";
+static struct {
+    char group[33];
+    int wins, focused;
+    char first_id[65], focus_id[65];
+} shell_groups[SHELL_GROUP_MAX];
+static int shell_group_count = 0, shell_win_count = 0;
+static struct { char id[65], tip[129]; } shell_tray[SHELL_TRAY_MAX];
+static int shell_tray_count = 0;
+static int script_shell_index = 0, script_shell_tray_index = 0;
+static int intent_shell = -1, intent_shell_tray = -1;
+static int shell_blocked = 0; /* menu-open group clicks blocked */
 
 /* Start Menu pinned state: filled from helper
  * --list-start-pinned before the writer thread starts,
@@ -1359,6 +1417,58 @@ static int pin_clipped(void)
     return n;
 }
 
+/* Shell grouped buttons start after the rendered pinned
+ * buttons; a refused pinned list owns the whole row, so
+ * shell groups overflow exact instead of painting over
+ * the pinned REFUSED panel. */
+static int shell_slot_offset(void)
+{
+    if (!pin_mode)
+        return 0;
+    return pin_state == 0 ? pin_rendered() : PIN_MAX;
+}
+static int shell_rendered(void)
+{
+    int slots;
+    if (shell_state != 0)
+        return 0;
+    slots = PIN_MAX - shell_slot_offset();
+    if (slots < 0)
+        slots = 0;
+    return shell_group_count > slots ? slots : shell_group_count;
+}
+static int shell_overflow(void)
+{
+    return shell_state == 0
+               ? shell_group_count - shell_rendered() : 0;
+}
+static int shell_clipped(void)
+{
+    int n = 0;
+    for (int i = 0; i < shell_rendered(); i++)
+        if ((int)strlen(shell_groups[i].group) > SHELL_CLIP)
+            n++;
+    return n;
+}
+static int shell_tray_rendered(void)
+{
+    if (shell_state != 0)
+        return 0;
+    return shell_tray_count > SHELL_TRAY_TILE_MAX
+               ? SHELL_TRAY_TILE_MAX : shell_tray_count;
+}
+static int shell_tray_overflow(void)
+{
+    return shell_state == 0
+               ? shell_tray_count - shell_tray_rendered() : 0;
+}
+static const char *shell_click_id(int idx)
+{
+    return shell_groups[idx].focused > 0
+               ? shell_groups[idx].focus_id
+               : shell_groups[idx].first_id;
+}
+
 static int in_rect(int x, int y, int rx, int ry, int rw, int rh)
 {
     return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
@@ -1416,6 +1526,32 @@ static int pinned_at(int x, int y)
         return -1;
     return idx < pin_rendered() ? idx : -1;
 }
+static int shell_at(int x, int y)
+{
+    int slot, idx;
+    if (!shell_mode || shell_state != 0 || x < PIN_X0 ||
+        !in_rect(x, y, PIN_X0, PIN_Y, PIN_MAX * PIN_STEP, PIN_H))
+        return -1;
+    if ((x - PIN_X0) % PIN_STEP >= PIN_W)
+        return -1;
+    slot = (x - PIN_X0) / PIN_STEP;
+    idx = slot - shell_slot_offset();
+    return idx >= 0 && idx < shell_rendered() ? idx : -1;
+}
+static int shell_tray_at(int x, int y)
+{
+    int idx;
+    if (!shell_mode || shell_state != 0 ||
+        !in_rect(x, y, TRAY_X + 4, TRAY_PANEL_Y + 3,
+                 SHELL_TRAY_TILE_MAX * SHELL_TRAY_TILE_STEP,
+                 SHELL_TRAY_TILE_H))
+        return -1;
+    if ((x - TRAY_X - 4) % SHELL_TRAY_TILE_STEP >=
+        SHELL_TRAY_TILE_W)
+        return -1;
+    idx = (x - TRAY_X - 4) / SHELL_TRAY_TILE_STEP;
+    return idx < shell_tray_rendered() ? idx : -1;
+}
 /* returns: -1 rejected OOB, 0 no-op/close-outside, 1 toggled,
  * 2 intent, 3 submenu opened */
 static int shell_pointer(int x, int y)
@@ -1436,6 +1572,7 @@ static int shell_pointer(int x, int y)
          * click -- counted, selects/spawns nothing, menu
          * stays open. Start button above still toggles. */
         if (pinned_at(x, y) >= 0) { pin_blocked++; return 0; }
+        if (shell_at(x, y) >= 0) { shell_blocked++; return 0; }
         if (sp_mode && in_rect(x, y, SP_X0, SP_Y, SP_W, SP_H) &&
             (sp_state != 0 || sp_count > 0)) {
             /* Rendered pinned row selects that exact entry;
@@ -1889,6 +2026,19 @@ static int shell_pointer(int x, int y)
         intent_pin = pn; intent_count++;
         return 2;
     }
+    /* Shell grouped-button / tray-tile click, menu closed
+     * only: records the exact guest window/tray id the
+     * svc86 click routes to after the loop. */
+    int sh = shell_at(x, y);
+    if (sh >= 0) {
+        intent_shell = sh; intent_count++;
+        return 2;
+    }
+    int st = shell_tray_at(x, y);
+    if (st >= 0) {
+        intent_shell_tray = st; intent_count++;
+        return 2;
+    }
     return 0;
 }
 static int shell_key(int key) /* Esc closes */
@@ -2009,6 +2159,7 @@ static void draw_label_clip(unsigned *fb, int x, int y, const char *t,
 #define SUPPRESS_PIN 2
 #define SUPPRESS_SP 4
 #define SUPPRESS_REC 8
+#define SUPPRESS_SHELL 16
 static void compose(unsigned *fb, unsigned s, int menu, int submenu,
                     int docsubmenu, int picsubmenu, int mussubmenu,
                     int vidsubmenu, int dwnsubmenu,
@@ -2575,7 +2726,69 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
         rect(fb, TRAY_X, TRAY_PANEL_Y + TRAY_PANEL_H - 2,
              TRAY_PANEL_W, 2, 0x8a9a5b);
         draw_label(fb, TRAY_X + (TRAY_PANEL_W - lw) / 2,
-                   H - 25, clock_label, 0xd8e6c0);
+                   (shell_mode && !(suppress & SUPPRESS_SHELL) &&
+                    shell_tray_rendered() > 0) ? H - 16 : H - 25,
+                   clock_label, 0xd8e6c0);
+    }
+    if (shell_mode && !(suppress & SUPPRESS_SHELL)) {
+        /* Guest grouped windows + tray from the svc86
+         * snapshot, after pinned buttons / clock panel so
+         * existing geometry never moves. Empty = bare
+         * taskbar/tray, refused = REFUSED + reason in the
+         * remaining button row (status exact even when
+         * pinned buttons leave no row width). */
+        if (shell_state != 0) {
+            int rx = PIN_X0 + shell_slot_offset() * PIN_STEP;
+            int rw = PIN_X0 + PIN_MAX * PIN_STEP - 4 - rx;
+            if (rw >= 40) {
+                char buf[80];
+                rect(fb, rx, PIN_Y, rw, PIN_H, 0x2e3a1e);
+                rect(fb, rx, PIN_Y, rw, 2, 0xd8e6c0);
+                snprintf(buf, sizeof buf, "REFUSED %s",
+                         shell_reason);
+                draw_label_clip(fb, rx + 8, PIN_Y + 11, buf,
+                                (rw - 16) / 8, 0xd8e6c0);
+            }
+        } else {
+            for (int i = 0; i < shell_rendered(); i++) {
+                int bx = PIN_X0 +
+                         (shell_slot_offset() + i) * PIN_STEP;
+                int foc = shell_groups[i].focused > 0;
+                rect(fb, bx, PIN_Y, PIN_W, PIN_H,
+                     foc ? 0x7a8f4a : 0x4c5e33);
+                rect(fb, bx, PIN_Y, PIN_W, 2, 0xd8e6c0);
+                rect(fb, bx, PIN_Y + PIN_H - 2, PIN_W, 2,
+                     0x2e3a1e);
+                rect(fb, bx + 6, PIN_Y + 4, 12, 12,
+                     foc ? 0xd8e6c0 : 0x3a6ea5);
+                if (shell_groups[i].wins > 1) {
+                    char badge[16];
+                    snprintf(badge, sizeof badge, "%d",
+                             shell_groups[i].wins);
+                    draw_label(fb,
+                               bx + PIN_W - 4 -
+                                   (int)strlen(badge) * 8,
+                               PIN_Y + 4, badge, 0xd8e6c0);
+                }
+                draw_label_clip(fb, bx + 4, PIN_Y + 19,
+                                shell_groups[i].group,
+                                SHELL_CLIP, 0xd8e6c0);
+            }
+            for (int i = 0; i < shell_tray_rendered(); i++) {
+                int tx = TRAY_X + 4 +
+                         i * SHELL_TRAY_TILE_STEP;
+                char initial[2] = { shell_tray[i].tip[0]
+                                        ? shell_tray[i].tip[0]
+                                        : '?', 0 };
+                rect(fb, tx, TRAY_PANEL_Y + 3,
+                     SHELL_TRAY_TILE_W, SHELL_TRAY_TILE_H,
+                     0x3a6ea5);
+                rect(fb, tx, TRAY_PANEL_Y + 3,
+                     SHELL_TRAY_TILE_W, 2, 0xd8e6c0);
+                draw_label(fb, tx + 4, TRAY_PANEL_Y + 4,
+                           initial, 0xd8e6c0);
+            }
+        }
     }
 }
 
@@ -2609,6 +2822,12 @@ static void *writer(void *arg)
         case 205: if (pin_mode && pin_rendered() > 0)
                       /* menu open: pinned click blocked exact */
                       shell_pointer(PIN_X0 + PIN_W / 2, H - 20);
+                  if (shell_mode && shell_rendered() > 0)
+                      /* menu open: shell group click blocked */
+                      shell_pointer(PIN_X0 +
+                                        shell_slot_offset() *
+                                            PIN_STEP +
+                                        PIN_W / 2, H - 20);
                   break;
         case 210: if (prog_mode) /* PROGRAMS item opens submenu */
                       shell_pointer(MENU_X + 40, MENU_Y + 40 + 10);
@@ -2632,7 +2851,8 @@ static void *writer(void *arg)
                   } else if (desk_mode || pin_mode || sp_mode || rec_mode ||
                            doc_mode || pic_mode || mus_mode ||
                            vid_mode || dwn_mode || cfg_mode || srch_mode ||
-                           hlp_mode || run_mode || loff_mode || shut_mode)
+                           hlp_mode || run_mode || loff_mode || shut_mode ||
+                           shell_mode)
                       shell_pointer(630, 200); /* close: desktop/pinned next, outside RECENT panel */
                   else
                       shell_pointer(
@@ -2681,6 +2901,52 @@ static void *writer(void *arg)
                       else
                           shell_pointer(PIN_X0 + PIN_W / 2,
                                         H - 20);
+                  }
+                  break;
+        case 223: if (shell_mode) {
+                      /* Click the rendered grouped button for
+                       * the scripted index (menu closed by
+                       * now); empty/refused click the first
+                       * shell slot, out-of-range/overflowed
+                       * click the tray clock area below the
+                       * tiles: neither selects nor routes. */
+                      if (shell_state == 0 &&
+                          shell_group_count > 0 &&
+                          script_shell_index < shell_rendered())
+                          shell_pointer(PIN_X0 +
+                                            (shell_slot_offset() +
+                                             script_shell_index) *
+                                                PIN_STEP +
+                                            PIN_W / 2,
+                                        H - 20);
+                      else if (shell_state == 0 &&
+                               shell_group_count > 0)
+                          shell_pointer(600, H - 20);
+                      else
+                          shell_pointer(PIN_X0 +
+                                            shell_slot_offset() *
+                                                PIN_STEP +
+                                            PIN_W / 2,
+                                        H - 20);
+                  }
+                  break;
+        case 224: if (shell_mode) {
+                      /* Click the rendered tray tile for the
+                       * scripted index; empty/refused/
+                       * out-of-range click the tray clock
+                       * area below the tiles: no select. */
+                      if (shell_state == 0 &&
+                          shell_tray_count > 0 &&
+                          script_shell_tray_index <
+                              shell_tray_rendered())
+                          shell_pointer(TRAY_X + 4 +
+                                            script_shell_tray_index *
+                                                SHELL_TRAY_TILE_STEP +
+                                            SHELL_TRAY_TILE_W / 2,
+                                        TRAY_PANEL_Y + 3 +
+                                            SHELL_TRAY_TILE_H / 2);
+                      else
+                          shell_pointer(600, H - 20);
                   }
                   break;
         case 225: shell_pointer(45, H - 20); break;
@@ -3704,6 +3970,199 @@ static void load_shutdown(const char *helper)
     }
 }
 
+/* Query svc86 shell-merge guest truth: fork/exec helper
+ * --list-shell-taskbar (argv, no shell), parse presenter
+ * records exact:
+ *   group|<group>|<wins>|<focused>|<first id>|<focused id or ->
+ *   tray|<id>|<tip>
+ *   menu-launch status=shell-taskbar-listed groups=G
+ *     wins=N tray=M established=false spawned=0
+ * Counts cross-checked (group wins sum, focused <= wins,
+ * focused id present iff focused > 0, no duplicate
+ * group/tray id, bounds group<=32 id<=64 tip<=128,
+ * printable, no '|' inside fields); refused shape is one
+ * status=shell-taskbar-refused reason=<exact> line rc=2.
+ * Any malformation = REFUSED malformed-list, never a
+ * guessed or partial taskbar. */
+static int shell_field_ok(const char *f, size_t max, int nonempty)
+{
+    size_t n = strlen(f);
+    if (n > max || (nonempty && n == 0))
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)f[i];
+        if (ch < 32 || ch == 127 || ch == '|' || ch == '\'')
+            return 0;
+    }
+    return 1;
+}
+static int shell_num_ok(const char *f, int *out)
+{
+    long v = 0;
+    if (!*f)
+        return 0;
+    for (const char *p = f; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        v = v * 10 + (*p - '0');
+        if (v > 100000)
+            return 0;
+    }
+    *out = (int)v;
+    return 1;
+}
+static void load_shell(const char *helper)
+{
+    static char buf[65536];
+    char *lines[SHELL_GROUP_MAX + SHELL_TRAY_MAX + 2];
+    int nlines = 0, overflow = 0, status = 0;
+    size_t used = 0;
+    int fds[2];
+    pid_t pid;
+
+    shell_state = 1;
+    snprintf(shell_reason, sizeof shell_reason, "malformed-list");
+    if (pipe(fds) != 0)
+        return;
+    pid = fork();
+    if (pid == 0) {
+        dup2(fds[1], 1);
+        close(fds[0]);
+        close(fds[1]);
+        execl(helper, helper, "--list-shell-taskbar", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) { close(fds[0]); return; }
+    for (;;) {
+        char chunk[4096];
+        ssize_t r = read(fds[0], chunk, sizeof chunk);
+        if (r < 0) { overflow = 1; break; }
+        if (r == 0) break;
+        if (used + (size_t)r < sizeof buf) {
+            memcpy(buf + used, chunk, (size_t)r);
+            used += (size_t)r;
+        } else
+            overflow = 1; /* keep draining, refuse whole */
+    }
+    close(fds[0]);
+    if (waitpid(pid, &status, 0) < 0 || overflow ||
+        !WIFEXITED(status))
+        return;
+    buf[used] = 0;
+    if (used == 0 || buf[used - 1] != '\n')
+        return;
+    for (char *q = buf; *q; ) {
+        char *nl = strchr(q, '\n');
+        if (!nl || nlines > SHELL_GROUP_MAX + SHELL_TRAY_MAX)
+            return;
+        *nl = 0;
+        lines[nlines++] = q;
+        q = nl + 1;
+    }
+    if (nlines < 1)
+        return;
+    {
+        const char *pre =
+            "menu-launch status=shell-taskbar-refused reason=";
+        size_t plen = strlen(pre);
+        const char *last = lines[nlines - 1];
+        if (nlines == 1 && WEXITSTATUS(status) == 2 &&
+            strncmp(last, pre, plen) == 0) {
+            const char *r = last + plen;
+            size_t n = strcspn(r, " ");
+            int ok = n > 0 && n < 64 &&
+                     strcmp(r + n, " spawned=0") == 0;
+            for (size_t i = 0; ok && i < n; i++)
+                if (!((r[i] >= 'a' && r[i] <= 'z') ||
+                      (r[i] >= '0' && r[i] <= '9') || r[i] == '-'))
+                    ok = 0;
+            if (ok) {
+                memcpy(shell_reason, r, n);
+                shell_reason[n] = 0;
+            }
+            return;
+        }
+    }
+    if (WEXITSTATUS(status) != 0)
+        return;
+    {
+        int groups = -1, wins = -1, tray = -1, consumed = 0;
+        const char *last = lines[nlines - 1];
+        if (sscanf(last,
+                   "menu-launch status=shell-taskbar-listed "
+                   "groups=%d wins=%d tray=%d "
+                   "established=false spawned=0%n",
+                   &groups, &wins, &tray, &consumed) != 3 ||
+            consumed != (int)strlen(last) ||
+            groups < 0 || groups > SHELL_GROUP_MAX ||
+            wins < 0 || wins > SHELL_GROUP_MAX ||
+            tray < 0 || tray > SHELL_TRAY_MAX ||
+            groups + tray != nlines - 1)
+            return;
+        int gi = 0, ti = 0, win_sum = 0, seen_tray = 0;
+        for (int i = 0; i < nlines - 1; i++) {
+            char *f[7];
+            int nf = 0;
+            char *q = lines[i];
+            for (;;) {
+                if (nf > 6)
+                    return;
+                f[nf++] = q;
+                char *bar = strchr(q, '|');
+                if (!bar)
+                    break;
+                *bar = 0;
+                q = bar + 1;
+            }
+            if (strcmp(f[0], "group") == 0) {
+                int gw, gf;
+                if (seen_tray || nf != 6 || gi >= groups ||
+                    !shell_field_ok(f[1], 32, 1) ||
+                    !shell_num_ok(f[2], &gw) ||
+                    !shell_num_ok(f[3], &gf) ||
+                    gw < 1 || gf < 0 || gf > gw ||
+                    !shell_field_ok(f[4], 64, 1) ||
+                    (gf > 0
+                         ? !shell_field_ok(f[5], 64, 1)
+                         : strcmp(f[5], "-") != 0))
+                    return;
+                for (int j = 0; j < gi; j++)
+                    if (strcmp(shell_groups[j].group, f[1]) == 0)
+                        return;
+                strcpy(shell_groups[gi].group, f[1]);
+                shell_groups[gi].wins = gw;
+                shell_groups[gi].focused = gf;
+                strcpy(shell_groups[gi].first_id, f[4]);
+                strcpy(shell_groups[gi].focus_id,
+                       gf > 0 ? f[5] : "-");
+                win_sum += gw;
+                gi++;
+            } else if (strcmp(f[0], "tray") == 0) {
+                seen_tray = 1;
+                if (nf != 3 || ti >= tray ||
+                    !shell_field_ok(f[1], 64, 1) ||
+                    !shell_field_ok(f[2], 128, 0))
+                    return;
+                for (int j = 0; j < ti; j++)
+                    if (strcmp(shell_tray[j].id, f[1]) == 0)
+                        return;
+                strcpy(shell_tray[ti].id, f[1]);
+                strcpy(shell_tray[ti].tip, f[2]);
+                ti++;
+            } else
+                return;
+        }
+        if (gi != groups || ti != tray || win_sum != wins)
+            return;
+        shell_group_count = groups;
+        shell_win_count = wins;
+        shell_tray_count = tray;
+        shell_state = 0;
+        shell_reason[0] = 0;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *out = argc > 1 ? argv[1] : "dwm-top.ppm";
@@ -4194,6 +4653,42 @@ int main(int argc, char **argv)
         load_shutdown(helper);
     }
 
+    const char *eshell = getenv("RT_SHELL_TASKBAR");
+    if (eshell) {
+        if (strcmp(eshell, "1") != 0) {
+            fprintf(stderr, "RT_SHELL_TASKBAR %s not 1\n", eshell);
+            return 1;
+        }
+        if (!helper || !*helper) {
+            fprintf(stderr, "RT_SHELL_TASKBAR=1 but "
+                            "RT_MENU_LAUNCH_HELPER unset; refusing\n");
+            return 1;
+        }
+        shell_mode = 1;
+        const char *eidx = getenv("RT_SHELL_INDEX");
+        if (eidx) {
+            char *end = NULL;
+            long v = strtol(eidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_SHELL_INDEX %s bad\n", eidx);
+                return 1;
+            }
+            script_shell_index = (int)v;
+        }
+        const char *etidx = getenv("RT_SHELL_TRAY_INDEX");
+        if (etidx) {
+            char *end = NULL;
+            long v = strtol(etidx, &end, 10);
+            if (!end || *end || v < 0 || v > 9999) {
+                fprintf(stderr, "RT_SHELL_TRAY_INDEX %s bad\n",
+                        etidx);
+                return 1;
+            }
+            script_shell_tray_index = (int)v;
+        }
+        load_shell(helper);
+    }
+
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
         perror("pthread_create");
@@ -4222,6 +4717,8 @@ int main(int argc, char **argv)
     long shut_px = -1, shut_diff_px = -1, shut_text_px = -1;
     long rec_restored_diff_px = -1;
     long clock_px = -1, clock_diff_px = -1, clock_text_px = -1;
+    long shell_px = -1, shell_diff_px = -1, shell_text_px = -1;
+    long shell_restored_diff_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
     int64_t max_late = 0;
@@ -4276,10 +4773,52 @@ int main(int argc, char **argv)
                         clock_diff_px++;
                         if (front[j * W + i])
                             clock_px++;
-                        if (j >= H - 25 && j < H - 15 &&
+                        if (j >= ((shell_mode &&
+                                   shell_tray_rendered() > 0)
+                                      ? H - 16 : H - 25) &&
+                            j < ((shell_mode &&
+                                  shell_tray_rendered() > 0)
+                                     ? H - 6 : H - 15) &&
                             front[j * W + i] == 0xd8e6c0)
                             clock_text_px++;
                     }
+                }
+        }
+        if (shell_mode && gen == NFRAMES && shell_px < 0) {
+            /* grouped buttons + tray tiles (or REFUSED
+             * panel) distinct from the same final seq with
+             * shell suppressed; empty snapshot must diff
+             * exactly 0; outside the button row + tray
+             * panel the suppressed compose is restored
+             * exact. Clock label row moves with tiles in
+             * both composes, so it cancels here. */
+            static unsigned noshell[W * H];
+            compose(noshell, gen, gen_menu[gen],
+                    gen_submenu[gen], gen_doc[gen], gen_pic[gen],
+                    gen_mus[gen], gen_vid[gen], gen_dwn[gen],
+                    gen_cfg[gen], gen_srch[gen], gen_hlp[gen],
+                    gen_run[gen], gen_loff[gen], gen_shut[gen],
+                    SUPPRESS_SHELL, gen_clock[gen]);
+            shell_px = shell_diff_px = shell_text_px = 0;
+            shell_restored_diff_px = 0;
+            for (int j = 0; j < H; j++)
+                for (int i = 0; i < W; i++) {
+                    int in_shell =
+                        (j >= H - 40 && i >= 90 && i < TRAY_X) ||
+                        (j >= TRAY_PANEL_Y &&
+                         j < TRAY_PANEL_Y + TRAY_PANEL_H &&
+                         i >= TRAY_X && i < TRAY_X + TRAY_PANEL_W);
+                    if (front[j * W + i] == noshell[j * W + i])
+                        continue;
+                    if (!in_shell) {
+                        shell_restored_diff_px++;
+                        continue;
+                    }
+                    shell_diff_px++;
+                    if (front[j * W + i])
+                        shell_px++;
+                    if (front[j * W + i] == 0xd8e6c0)
+                        shell_text_px++;
                 }
         }
         if (gen_submenu[gen] && submenu_px < 0) {
@@ -4788,6 +5327,31 @@ int main(int argc, char **argv)
                pin_clipped(), pin_blocked, pinned_px,
                pinned_diff_px, pinned_text_px,
                intent_pin >= 0 ? pin_entries[intent_pin] : "none");
+    if (shell_mode)
+        printf("shelltaskbar state=%s groups=%d wins=%d tray=%d "
+               "rendered=%d overflow=%d tray_rendered=%d "
+               "tray_overflow=%d clipped=%d blocked=%d reason=%s "
+               "index=%d tray_index=%d shell_px=%ld "
+               "shell_diff_px=%ld shell_text_px=%ld "
+               "shell_restored_diff_px=%ld selected_group='%s' "
+               "selected_id='%s' tray_selected='%s' "
+               "established=false\n",
+               shell_state ? "refused" : "listed",
+               shell_group_count, shell_win_count,
+               shell_tray_count, shell_rendered(),
+               shell_overflow(), shell_tray_rendered(),
+               shell_tray_overflow(), shell_clipped(),
+               shell_blocked,
+               shell_state ? shell_reason : "none",
+               script_shell_index, script_shell_tray_index,
+               shell_px, shell_diff_px, shell_text_px,
+               shell_restored_diff_px,
+               intent_shell >= 0
+                   ? shell_groups[intent_shell].group : "none",
+               intent_shell >= 0
+                   ? shell_click_id(intent_shell) : "none",
+               intent_shell_tray >= 0
+                   ? shell_tray[intent_shell_tray].id : "none");
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "
@@ -4940,7 +5504,8 @@ int main(int argc, char **argv)
     if (prog_mode || desk_mode || pin_mode || sp_mode ||
         rec_mode || doc_mode || pic_mode || mus_mode ||
         vid_mode || dwn_mode || cfg_mode || srch_mode ||
-        hlp_mode || run_mode || loff_mode || shut_mode) {
+        hlp_mode || run_mode || loff_mode || shut_mode ||
+        shell_mode) {
         int want_prog = prog_mode && prog_state == 0 &&
                         prog_count > 0 &&
                         script_prog_index < prog_count;
@@ -4986,6 +5551,13 @@ int main(int argc, char **argv)
                         loff_count > 0;
         int want_shut = shut_mode && shut_state == 0 &&
                         shut_count > 0;
+        int want_shell = shell_mode && shell_state == 0 &&
+                         shell_group_count > 0 &&
+                         script_shell_index < shell_rendered();
+        int want_shell_tray = shell_mode && shell_state == 0 &&
+                              shell_tray_count > 0 &&
+                              script_shell_tray_index <
+                                  shell_tray_rendered();
         /* A selection closes the menu and the next scripted
          * menu-open click reopens it: +1 open/close exactly
          * per such reopen -- a selection counts once iff
@@ -5047,7 +5619,9 @@ int main(int argc, char **argv)
                                       (want_hlp ? 1 : 0) +
                                       (want_run ? 1 : 0) +
                                       (want_loff ? 1 : 0) +
-                                      (want_shut ? 1 : 0) &&
+                                      (want_shut ? 1 : 0) +
+                                      (want_shell ? 1 : 0) +
+                                      (want_shell_tray ? 1 : 0) &&
                   intent_prog == (want_prog ? script_prog_index : -1) &&
                   intent_desk == (want_desk ? script_desk_index : -1) &&
                   intent_pin == (want_pin ? script_pin_index : -1) &&
@@ -5064,6 +5638,13 @@ int main(int argc, char **argv)
                   intent_run == (want_run ? 0 : -1) &&
                   intent_loff == (want_loff ? 0 : -1) &&
                   intent_shut == (want_shut ? 0 : -1) &&
+                  intent_shell ==
+                      (want_shell ? script_shell_index : -1) &&
+                  intent_shell_tray ==
+                      (want_shell_tray ? script_shell_tray_index
+                                       : -1) &&
+                  shell_blocked ==
+                      (shell_mode && shell_rendered() > 0 ? 1 : 0) &&
                   pin_blocked ==
                       (pin_mode && pin_rendered() > 0 ? 1 : 0);
         if (prog_mode)
@@ -5188,6 +5769,25 @@ int main(int argc, char **argv)
                 menu_ok = menu_ok && pinned_px > 0 &&
                           pinned_diff_px > 0 &&
                           pinned_text_px > 0;
+        }
+        if (shell_mode) {
+            menu_ok = menu_ok && shell_restored_diff_px == 0;
+            if (shell_state != 0) {
+                /* REFUSED panel needs row width; pinned
+                 * buttons owning the whole row leave the
+                 * status line as the exact record. */
+                if (shell_slot_offset() < PIN_MAX)
+                    menu_ok = menu_ok && shell_diff_px > 0 &&
+                              shell_text_px > 0;
+            } else if (shell_group_count == 0 &&
+                       shell_tray_count == 0)
+                menu_ok = menu_ok && shell_diff_px == 0 &&
+                          shell_text_px == 0;
+            else if (shell_rendered() > 0 ||
+                     shell_tray_rendered() > 0)
+                menu_ok = menu_ok && shell_px > 0 &&
+                          shell_diff_px > 0 &&
+                          shell_text_px > 0;
         }
     } else {
         menu_ok = opens == 4 && closes == 4 &&
@@ -5680,10 +6280,77 @@ int main(int argc, char **argv)
             launch_ok = launch_ok && helper_rc == expect;
         }
     }
+    if (shell_mode && intent_shell < 0) {
+        printf("menu-launch shell_launch_skipped reason=%s "
+               "spawned=0\n",
+               shell_state ? "shell-refused"
+                           : (shell_group_count == 0
+                                  ? "shell-empty"
+                                  : "index-out-of-range"));
+    } else if (shell_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--shell-window-click",
+                      shell_click_id(intent_shell), (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "shell_group='%s' shell_id='%s'\n",
+                   helper_rc, expect,
+                   shell_groups[intent_shell].group,
+                   shell_click_id(intent_shell));
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
+    if (shell_mode && intent_shell_tray < 0) {
+        printf("menu-launch shell_tray_launch_skipped reason=%s "
+               "spawned=0\n",
+               shell_state ? "shell-refused"
+                           : (shell_tray_count == 0
+                                  ? "shell-tray-empty"
+                                  : "index-out-of-range"));
+    } else if (shell_mode) {
+        const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
+        if (!eexpect) {
+            printf("menu-launch helper set but "
+                   "RT_MENU_LAUNCH_EXPECT_RC unset; refusing\n");
+            launch_ok = 0;
+        } else {
+            pid_t pid = fork();
+            int status = 0, helper_rc = -1;
+            if (pid == 0) {
+                execl(helper, helper, "--shell-tray-click",
+                      shell_tray[intent_shell_tray].id,
+                      (char *)NULL);
+                _exit(127);
+            }
+            if (pid > 0 && waitpid(pid, &status, 0) > 0 &&
+                WIFEXITED(status))
+                helper_rc = WEXITSTATUS(status);
+            int expect = atoi(eexpect);
+            printf("menu-launch helper_rc=%d expect_rc=%d "
+                   "shell_tray='%s'\n",
+                   helper_rc, expect,
+                   shell_tray[intent_shell_tray].id);
+            launch_ok = launch_ok && helper_rc == expect;
+        }
+    }
     if (!prog_mode && !desk_mode && !pin_mode && !sp_mode &&
         !rec_mode && !doc_mode && !pic_mode && !mus_mode &&
         !vid_mode && !dwn_mode && !cfg_mode && !srch_mode &&
         !hlp_mode && !run_mode && !loff_mode && !shut_mode &&
+        !shell_mode &&
         helper && *helper) {
         const char *eexpect = getenv("RT_MENU_LAUNCH_EXPECT_RC");
         if (!eexpect || intent_item < 0) {
@@ -5713,8 +6380,18 @@ int main(int argc, char **argv)
               * suppressed, label text present, scripted tray
               * click counted, time source never failed */
              !atomic_load(&clock_failed) &&
-             clock_px == TRAY_PANEL_W * TRAY_PANEL_H &&
-             clock_diff_px == TRAY_PANEL_W * TRAY_PANEL_H &&
+             clock_px == TRAY_PANEL_W * TRAY_PANEL_H -
+                             (shell_mode
+                                  ? shell_tray_rendered() *
+                                        SHELL_TRAY_TILE_W *
+                                        SHELL_TRAY_TILE_H
+                                  : 0) &&
+             clock_diff_px == TRAY_PANEL_W * TRAY_PANEL_H -
+                                  (shell_mode
+                                       ? shell_tray_rendered() *
+                                             SHELL_TRAY_TILE_W *
+                                             SHELL_TRAY_TILE_H
+                                       : 0) &&
              clock_text_px > 0 && tray_clicks >= 1;
     printf("%s\n", ok ? "PASS tear-free paced present" : "FAIL");
     return ok ? 0 : 1;

@@ -32,3 +32,21 @@ ManagedShell agent or guest window touched. Next seam: real
 ManagedShell agent in guest originates the records over svc86;
 host snapshot/click then cross to the guest. Guest run only Mikal
 exact yes.
+
+2026-12-23 presenter leg (membrane): the dwm-top Olive
+taskbar presenter now consumes this svc86 truth --
+menu-launch.sh --list-shell-taskbar reads the snapshot
+verb over the seat, validates + reconstruction-checks it
+exact, and dwm_top RT_SHELL_TASKBAR=1 renders grouped
+window buttons + tray tiles from it (after pinned
+buttons, overflow/clip/blocked counted exact, pixel-
+checked vs shell-suppressed compose, restored exact,
+torn=0); grouped/tray clicks route back over svc86
+(guest-focus rail_surface / guest-tray, stale refused).
+test-menu-launch.sh 640 legs. Stub/recorded records
+labelled exact, established=false always, no real
+ManagedShell agent or guest window touched, not PC, not
+fully built, no driver-ready claim. Next seam unchanged:
+real ManagedShell agent in guest originates the records
+over svc86; presenter/snapshot/click then cross to the
+guest. Guest run only Mikal exact yes.

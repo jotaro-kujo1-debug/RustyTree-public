@@ -5193,6 +5193,188 @@ ok $? "lifecycle: logoff after shutdown refused no-session-armed rc=2 no spawn"
 
 stop_nkseat
 
+# 324+ shell taskbar guest truth: svc86 shell-merge
+# snapshot over the stub seat (recorded records, labelled
+# exact, established=false) rendered as grouped buttons +
+# tray tiles on the Olive taskbar; clicks route back over
+# svc86. Membrane only, no real guest/ManagedShell agent.
+shellleg() { # $1 group index, $2 tray index
+  out=$(RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=$1 \
+        RT_SHELL_TRAY_INDEX=$2 \
+        RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+        RT_MENU_LAUNCH_EXPECT_RC=0 \
+        RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'shelltaskbar|shell-|trayclock|menu-launch|presenter|PASS|FAIL'
+}
+start_nkseat
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "menu-launch status=shell-taskbar-listed groups=0 wins=0 tray=0 established=false spawned=0" ]
+ok $? "shell-taskbar empty snapshot listed groups=0 wins=0 tray=0 established=false"
+
+# 325 empty snapshot renders bare taskbar/tray diff=0,
+# selects/routes nothing
+shellleg 0 0
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=0 wins=0 tray=0 rendered=0 overflow=0 tray_rendered=0 tray_overflow=0 clipped=0 blocked=0 reason=none .*shell_diff_px=0 shell_text_px=0 shell_restored_diff_px=0 selected_group='none' selected_id='none' tray_selected='none' established=false" \
+  && echo "$out" | grep -q 'shell_launch_skipped reason=shell-empty spawned=0' \
+  && echo "$out" | grep -q 'shell_tray_launch_skipped reason=shell-tray-empty spawned=0' \
+  && echo "$out" | grep -q 'intent_count=0' && echo "$out" | grep -q 'torn=0'
+ok $? "shell empty snapshot bare taskbar diff=0 restored exact no select/route torn=0"
+
+# 326 recorded guest records over svc86 -> grouped list
+# exact (group sort, focused id, tray tip after update)
+for rec in 'win|hwnd:1001|notepad|Untitled - Notepad|1|7' \
+           'win|hwnd:1002|notepad|notes.txt - Notepad|0|8' \
+           'win|hwnd:2001|explorer|Documents|0|9' \
+           'tray-add|tray:volume|Volume' \
+           'tray-update|tray:volume|Volume 40%' \
+           'tray-add|tray:net|Network'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && [ "$out" = "group|explorer|1|0|hwnd:2001|-
+group|notepad|2|1|hwnd:1001|hwnd:1001
+tray|tray:net|Network
+tray|tray:volume|Volume 40%
+menu-launch status=shell-taskbar-listed groups=2 wins=3 tray=2 established=false spawned=0" ]
+ok $? "shell-taskbar snapshot grouped notepad wins=2 focused hwnd:1001 tray exact established=false"
+
+# 327 presenter renders grouped buttons + tray tiles,
+# menu-open group click blocked=1, menu-closed clicks
+# route guest-focus (focused id, rail_surface=7) and
+# guest-tray over svc86, clock label exact below tiles
+out=$(RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=1 \
+      RT_TRAY_CLOCK=23:59 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shelltaskbar|shell-|trayclock|menu-launch|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' established=false" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus rail_surface=7 established=false spawned=0" \
+  && echo "$out" | grep -q "status=shell-tray-clicked id='tray:volume' route=guest-tray established=false spawned=0" \
+  && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=2 clock_px=2608 clock_diff_px=2608 clock_text_px=216" \
+  && echo "$out" | grep -q 'intent_count=2' \
+  && echo "$out" | grep -q 'opens=4 closes=4' \
+  && echo "$out" | grep -q 'torn=0' \
+  && echo "$out" | grep -q 'PASS start-menu scripted input'
+ok $? "shell grouped+tray rendered blocked=1 clicks guest-focus/guest-tray clock exact torn=0 restored exact"
+
+# 328 stale / bad-id / no-seat click+list refusals exact
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'hwnd:9999' 2>&1); rc=$?
+echo "$out" | grep -E 'shell-click'
+[ $rc = 2 ] && echo "$out" | grep -q "status=shell-click-refused reason=stale-window id='hwnd:9999' spawned=0"
+ok $? "shell stale window click refused stale-window rc=2"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-tray-click 'tray:ghost' 2>&1); rc=$?
+[ $rc = 2 ] && echo "$out" | grep -q "status=shell-click-refused reason=stale-tray id='tray:ghost' spawned=0"
+ok $? "shell stale tray click refused stale-tray rc=2"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'bad|id' 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-click-refused reason=bad-id spawned=0" ]
+ok $? "shell bad-id click refused nothing sent rc=2"
+out=$(env -u RT_NK_SEAT_TCP ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=no-seat spawned=0" ]
+ok $? "shell list no-seat refused rc=2 no records"
+
+# 329 refused (no seat) renders REFUSED + reason,
+# selects/routes nothing
+out=$(env -u RT_NK_SEAT_TCP RT_SHELL_TASKBAR=1 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shelltaskbar|shell_|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=refused groups=0 wins=0 tray=0 .*blocked=0 reason=no-seat .*shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='none' .*tray_selected='none'" \
+  && echo "$out" | grep -q 'shell_launch_skipped reason=shell-refused spawned=0' \
+  && echo "$out" | grep -q 'shell_tray_launch_skipped reason=shell-refused spawned=0' \
+  && echo "$out" | grep -q 'intent_count=0' && echo "$out" | grep -q 'torn=0'
+ok $? "shell no-seat rendered REFUSED no-seat, no select/route torn=0"
+
+# 330 malformed helper output renders REFUSED, no route
+out=$(RT_SHELL_TASKBAR=1 RT_MENU_LAUNCH_HELPER="$TMP/bad-helper.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'shelltaskbar|shell_|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=refused .*reason=malformed-list .*selected_group='none'" \
+  && echo "$out" | grep -q 'shell_launch_skipped reason=shell-refused spawned=0'
+ok $? "shell malformed list rendered REFUSED malformed-list, no route"
+
+# 331 out-of-range indices select/route nothing
+shellleg 99 99
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 .*index=99 tray_index=99 .*selected_group='none' selected_id='none' tray_selected='none'" \
+  && echo "$out" | grep -q 'shell_launch_skipped reason=index-out-of-range spawned=0' \
+  && echo "$out" | grep -q 'shell_tray_launch_skipped reason=index-out-of-range spawned=0' \
+  && echo "$out" | grep -q 'intent_count=0'
+ok $? "shell indices 99 out-of-range rendered truth, no select/route"
+
+# 332 overflow exact: 6 groups / 6 tray, 5 buttons and
+# 5 tiles fit, overflow counted never silently dropped
+for rec in 'win|hwnd:3001|g3|G3|0|11' 'win|hwnd:3002|g4|G4|0|12' \
+           'win|hwnd:3003|g5|G5|0|13' 'win|hwnd:3004|g6|G6|0|14' \
+           'tray-add|tray:t3|T3' 'tray-add|tray:t4|T4' \
+           'tray-add|tray:t5|T5' 'tray-add|tray:t6|T6'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+shellleg 0 0
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=6 wins=7 tray=6 rendered=5 overflow=1 tray_rendered=5 tray_overflow=1 clipped=0 blocked=1 .*selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net'" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9" \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "shell overflow=1 tray_overflow=1 rendered=5/5 counted, first group/tray routed torn=0"
+
+# 333 long group label clips on the button (counted)
+# but the click still routes the exact window id
+"$SEAT_SESSION" shell "$NKSEAT_ADDR" \
+  --record 'win|hwnd:4001|averylonggroupname|Long|0|15' > /dev/null 2>&1
+shellleg 0 0
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 rendered=5 overflow=2 .*clipped=1 .*selected_group='averylonggroupname' selected_id='hwnd:4001'" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:4001' route=guest-focus rail_surface=15"
+ok $? "shell long group clipped=1 rendered, exact id routed"
+
+# 334 combined pinned button + shell groups/tray: pinned
+# launches through the fenced path, shell buttons render
+# after it (overflow grows exact), clicks route svc86
+mv "$PIN" "$PIN.shellbak"; mkdir -p "$PIN"
+write_lnk "$PIN/ShellPin.lnk" \
+  'C:\Windows\System32\rt-settings.exe' '/shell-pin' __NONE__ 1
+"$NK" --state-dir "$STATE" launch-plan rt-settings.exe > /dev/null 2>&1
+start_seat "rt-settings.exe"
+rm -f "$MARKER"
+out=$(RT_TASKBAR_PINNED=1 RT_PINNED_INDEX=0 \
+      RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=0 \
+      RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" \
+      RT_MENU_LAUNCH_EXPECT_RC=0 \
+      RT_PROFILE_USER=mikal \
+      RT_MENU_APPS="$TMP/no-such-menu-apps.conf" \
+      RT_STATE_DIR="$STATE" RT_SEAT_SHM="$SHM" \
+      RT_LX_CREATE_ROOT="$ROOT" \
+      NK_STACK_BIN="$NK" LX_DIRECT_BIN="$LX" \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'pinned|shelltaskbar|shell-|menu-launch|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q "pinned state=listed count=1 .*rendered=1 .*selected='ShellPin'" \
+  && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 rendered=4 overflow=3 .*selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net'" \
+  && echo "$out" | grep -q 'intent_count=3' \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "combined pinned+shell rendered after pinned overflow=3 intent_count=3 torn=0"
+grep -q '^argv1=/shell-pin$' "$MARKER"
+ok $? "combined pinned ShellPin launched exact (marker)"
+stop_seat
+rm -rf "$PIN"; mv "$PIN.shellbak" "$PIN"
+stop_nkseat
+
+# 335 shell mode without helper / bad flag refuses
+out=$(RT_SHELL_TASKBAR=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out"
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_MENU_LAUNCH_HELPER unset; refusing'
+ok $? "RT_SHELL_TASKBAR=1 without helper refuses rc=1"
+out=$(RT_SHELL_TASKBAR=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_SHELL_TASKBAR 2 not 1'
+ok $? "RT_SHELL_TASKBAR=2 refuses rc=1"
+
+# 336 regression after shell legs: baseline intent-only
+out=$("$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'startmenu|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'intent=SETTINGS' && echo "$out" | grep -q 'torn=0'
+ok $? "baseline intent-only after shell legs, torn=0"
 
 stop_seat
 

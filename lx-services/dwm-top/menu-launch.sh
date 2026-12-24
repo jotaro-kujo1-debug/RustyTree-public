@@ -38,6 +38,9 @@
 #        menu-launch.sh --logoff
 #        menu-launch.sh --list-shutdown
 #        menu-launch.sh --shutdown
+#        menu-launch.sh --list-shell-taskbar
+#        menu-launch.sh --shell-window-click '<window id>'
+#        menu-launch.sh --shell-tray-click '<tray id>'
 #   (Programs/Desktop/Pinned/Start-pinned/Recent/Documents/Pictures/Music/Videos/Downloads/Settings/Help/Search/Run/Logoff/Shutdown
 #   discovery,
 #   below;
@@ -1040,6 +1043,46 @@
 # status=denied-not-allowlisted exit 5, exactly as every
 # other fenced launch; the fence actually decides.
 #
+# Shell taskbar (RT_SHELL_TASKBAR=1 in the presenter, helper
+# required): relevance -- one Olive taskbar both sides use;
+# guest window/tray truth already crosses the seat as svc86
+# shell-merge records, and the host presenter must render
+# that merged truth (grouped windows + tray) instead of
+# paint boxes carrying no truth, so the shell is one
+# root/session/shell/profile. --list-shell-taskbar asks the
+# seat for the svc86 snapshot verb via the seat-session
+# client ($SEAT_SESSION_BIN, else
+# ../vmci-seat/target/{release,debug}/seat-session, else
+# PATH) at $RT_NK_SEAT_TCP, strictly validates the summary
+# plus every svc86 line (taskbar grouped line, win/tray
+# records, counts, established=false membrane label) and
+# cross-checks the grouped/tray reconstruction against the
+# taskbar line exact -- any mismatch refuses whole, never a
+# partial or guessed taskbar. It prints one presenter
+# record per group/tray icon, in snapshot order:
+#   group|<group>|<wins>|<focused wins>|<first id>|<focused id or ->
+#   tray|<id>|<tip>
+# then status=shell-taskbar-listed groups=G wins=N tray=M
+# established=false spawned=0, exit 0. No seat-session
+# client or no $RT_NK_SEAT_TCP, a refused snapshot, or a
+# malformed/lying reply = status=shell-taskbar-refused
+# reason=no-seat|seat-refused|malformed-snapshot spawned=0
+# exit 2, no records printed. --shell-window-click '<id>' /
+# --shell-tray-click '<id>' route one grouped-button / tray
+# click back over svc86 (click|<id> / tray-click|<id>):
+# accepted = status=shell-window-clicked id='<id>'
+# route=guest-focus rail_surface=N established=false
+# spawned=0 (tray: shell-tray-clicked route=guest-tray),
+# exit 0; semantic refusal (stale-window/stale-tray/...) =
+# status=shell-click-refused reason=<exact> id='<id>'
+# spawned=0 exit 2; bad id shape (empty, over 64 bytes,
+# control char, '|' or quote) = shell-click-refused
+# reason=bad-id exit 2, nothing sent; no seat = status=
+# no-seat ... spawned=0 exit 6, like logoff/shutdown.
+# Membrane exact: stub/recorded svc86 agent, established=
+# false always, no real ManagedShell agent or guest window
+# touched, spawns nothing in every outcome.
+#
 # Log Off (RT_LOGOFF=1 in the presenter, helper required):
 # relevance -- UE-V + NK arms + Wine Mono + fences, one
 # root/session/shell/profile; a real Windows Start Menu Log
@@ -1809,6 +1852,21 @@ $EXE"
   # Remaining "$@" are child args, appended after the
   # command arguments by the shared launch path below.
   ;;
+--list-shell-taskbar)
+  if [ $# -gt 1 ]; then
+    echo "menu-launch status=shell-taskbar-refused reason=unexpected-args spawned=0"; exit 2
+  fi
+  MODE=list-shell-taskbar
+  set --
+  ;;
+--shell-window-click|--shell-tray-click)
+  if [ $# -ne 2 ]; then
+    echo "menu-launch status=shell-click-refused reason=missing-id spawned=0"; exit 2
+  fi
+  if [ "$1" = --shell-window-click ]; then MODE=shell-window-click; else MODE=shell-tray-click; fi
+  SHELL_ID=$2
+  set --
+  ;;
 --list-logoff)
   if [ $# -gt 1 ]; then
     echo "menu-launch status=logoff-refused reason=unexpected-args spawned=0"; exit 2
@@ -2099,6 +2157,188 @@ find_seat_session() {
   done
   command -v seat-session 2>/dev/null || true
 }
+if [ "$MODE" = list-shell-taskbar ]; then
+  SEAT_SESSION=$(find_seat_session)
+  if [ -z "$SEAT_SESSION" ] || [ -z "${RT_NK_SEAT_TCP:-}" ]; then
+    echo "menu-launch status=shell-taskbar-refused reason=no-seat spawned=0"
+    exit 2
+  fi
+  OUT=$("$SEAT_SESSION" shell "$RT_NK_SEAT_TCP" --record snapshot 2>&1); rc=$?
+  SUMMARY=$(printf '%s\n' "$OUT" | head -1)
+  case "$SUMMARY" in
+    "seat-session svc86 verb=snapshot accepted=1 established=0 wins="*" tray="*" reason=none")
+      [ $rc = 0 ] || { echo "menu-launch status=shell-taskbar-refused reason=malformed-snapshot spawned=0"; exit 2; } ;;
+    "seat-session svc86 verb=snapshot accepted=0 established=0 "*)
+      echo "menu-launch status=shell-taskbar-refused reason=seat-refused spawned=0"; exit 2 ;;
+    *)
+      echo "menu-launch status=shell-taskbar-refused reason=malformed-snapshot spawned=0"; exit 2 ;;
+  esac
+  SWINS=$(printf '%s' "$SUMMARY" | sed -n 's/.* wins=\([0-9][0-9]*\) tray=.*/\1/p')
+  STRAY=$(printf '%s' "$SUMMARY" | sed -n 's/.* tray=\([0-9][0-9]*\) reason=none/\1/p')
+  # Strict transform + reconstruction cross-check (header):
+  # every svc86 line shape exact, win/tray counts match the
+  # summary and the counts line, grouped/tray reconstruction
+  # equals the taskbar line byte-exact, established=false
+  # membrane label present. Any failure prints nothing.
+  RECORDS=$(printf '%s\n' "$OUT" | LC_ALL=C awk -v swins="$SWINS" -v stray="$STRAY" '
+    function bad() { exit 1 }
+    NR == 1 { next }
+    {
+      if (substr($0, 1, 7) != "svc86: ") bad()
+      line = substr($0, 8)
+      if (line == "shell verb=snapshot") { if (stage != 0) bad(); stage = 1; next }
+      if (substr(line, 1, 15) == "taskbar groups=") {
+        if (stage != 1) bad(); stage = 2
+        rest = substr(line, 16)
+        ti = index(rest, " tray=[")
+        if (ti == 0) bad()
+        groups_seg = substr(rest, 1, ti - 1)
+        rest2 = substr(rest, ti + 7)
+        wi = index(rest2, "] wins=")
+        if (wi == 0) bad()
+        tray_seg = substr(rest2, 1, wi - 1)
+        wins_seg = substr(rest2, wi + 7)
+        if (wins_seg !~ /^[0-9]+$/) bad()
+        if (wins_seg + 0 != swins) bad()
+        next
+      }
+      if (substr(line, 1, 4) == "win ") {
+        if (stage != 2) bad()
+        rest = substr(line, 5)
+        sp = index(rest, " group=")
+        if (sp == 0) bad()
+        id = substr(rest, 1, sp - 1)
+        rest = substr(rest, sp + 7)
+        if (!match(rest, / focused=[01] surface=[0-9]+$/)) bad()
+        foc = substr(rest, RSTART + 9, 1)
+        rest = substr(rest, 1, RSTART - 1)
+        ti = index(rest, " title=")
+        if (ti == 0) bad()
+        grp = substr(rest, 1, ti - 1)
+        if (id == "" || length(id) > 64 || grp == "" || length(grp) > 32) bad()
+        if (id ~ /[|]/ || grp ~ /[|]/) bad()
+        if (id in seenwin) bad()
+        seenwin[id] = 1
+        nw++
+        if (!(grp in gcount)) { ng++; gorder[ng] = grp; gfirst[grp] = id; gfocus[grp] = "-"; gfoc[grp] = 0 }
+        gcount[grp]++
+        gids[grp] = gids[grp] (gcount[grp] > 1 ? "," : "") id
+        if (foc == "1") { gfoc[grp]++; gfocus[grp] = id }
+        next
+      }
+      if (substr(line, 1, 5) == "tray ") {
+        if (stage != 2) bad()
+        rest = substr(line, 6)
+        sp = index(rest, " tip=")
+        if (sp == 0) bad()
+        id = substr(rest, 1, sp - 1)
+        tip = substr(rest, sp + 5)
+        if (id == "" || length(id) > 64 || length(tip) > 128) bad()
+        if (id ~ /[|]/ || tip ~ /[|]/) bad()
+        if (id in seentray) bad()
+        seentray[id] = 1
+        nt++
+        torder[nt] = id; ttip[id] = tip
+        next
+      }
+      if (substr(line, 1, 11) == "shell wins=") {
+        if (stage != 2) bad(); stage = 3
+        if (!match(line, /^shell wins=[0-9]+ tray=[0-9]+ refused=[0-9]+ gen=[0-9]+$/)) bad()
+        split(line, parts, " ")
+        sub(/^wins=/, "", parts[2]); sub(/^tray=/, "", parts[3])
+        if (parts[2] + 0 != swins || parts[3] + 0 != stray) bad()
+        next
+      }
+      if (line == "shell established=false (membrane records only; no real ManagedShell agent or guest window touched, no guest agent, no PC/VM)") {
+        if (stage != 3) bad(); stage = 4; next
+      }
+      bad()
+    }
+    END {
+      if (stage != 4) exit 1
+      if (nw != swins || nt != stray) exit 1
+      if (nw > 128 || nt > 64) exit 1
+      # Reconstruction must equal the taskbar line exact:
+      # groups in first-seen (id-sorted win line) order is
+      # NOT the taskbar order, so rebuild sorted by group
+      # name byte order like the answerer BTreeMap.
+      for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
+        if (gorder[j] < gorder[i]) { t = gorder[i]; gorder[i] = gorder[j]; gorder[j] = t }
+      recon = ""
+      for (i = 1; i <= ng; i++)
+        recon = recon (i > 1 ? " " : "") gorder[i] ":[" gids[gorder[i]] "]"
+      if (recon != groups_seg) exit 1
+      trecon = ""
+      for (i = 1; i <= nt; i++) trecon = trecon (i > 1 ? "," : "") torder[i]
+      if (trecon != tray_seg) exit 1
+      for (i = 1; i <= ng; i++) {
+        g = gorder[i]
+        printf "group|%s|%d|%d|%s|%s\n", g, gcount[g], gfoc[g], gfirst[g], gfocus[g]
+      }
+      for (i = 1; i <= nt; i++) printf "tray|%s|%s\n", torder[i], ttip[torder[i]]
+      printf "groups=%d wins=%d tray=%d\n", ng, nw, nt
+    }'); arc=$?
+  if [ $arc -ne 0 ]; then
+    echo "menu-launch status=shell-taskbar-refused reason=malformed-snapshot spawned=0"
+    exit 2
+  fi
+  COUNTS=$(printf '%s\n' "$RECORDS" | tail -1)
+  BODY=$(printf '%s\n' "$RECORDS" | sed '$d')
+  if [ -n "$BODY" ]; then printf '%s\n' "$BODY"; fi
+  echo "menu-launch status=shell-taskbar-listed $COUNTS established=false spawned=0"
+  exit 0
+fi
+if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
+  if [ -z "$SHELL_ID" ] || [ "$(blen "$SHELL_ID")" -gt 64 ] || has_control "$SHELL_ID"; then
+    echo "menu-launch status=shell-click-refused reason=bad-id spawned=0"; exit 2
+  fi
+  case "$SHELL_ID" in *'|'*|*"'"*)
+    echo "menu-launch status=shell-click-refused reason=bad-id spawned=0"; exit 2 ;;
+  esac
+  if [ "$MODE" = shell-window-click ]; then
+    SHELL_VERB=click; SHELL_ROUTE=guest-focus
+  else
+    SHELL_VERB=tray-click; SHELL_ROUTE=guest-tray
+  fi
+  SEAT_SESSION=$(find_seat_session)
+  if [ -z "$SEAT_SESSION" ] || [ -z "${RT_NK_SEAT_TCP:-}" ]; then
+    echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"
+    exit 6
+  fi
+  OUT=$("$SEAT_SESSION" shell "$RT_NK_SEAT_TCP" --record "$SHELL_VERB|$SHELL_ID" 2>&1); rc=$?
+  printf '%s\n' "$OUT" | sed 's/^/  /'
+  SUMMARY=$(printf '%s\n' "$OUT" | head -1)
+  case "$SUMMARY" in
+    "seat-session svc86 verb=$SHELL_VERB accepted=1 established=0 wins="*" tray="*" reason=none")
+      [ $rc = 0 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
+      if [ "$MODE" = shell-window-click ]; then
+        SURF=$(printf '%s\n' "$OUT" | RT_SHELL_ID="$SHELL_ID" LC_ALL=C awk '
+          BEGIN { pre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-focus group=" }
+          substr($0, 1, length(pre)) == pre {
+            if (match($0, / rail_surface=[0-9]+$/)) print substr($0, RSTART + 14)
+          }' | head -1)
+        [ -n "$SURF" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
+        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=guest-focus rail_surface=$SURF established=false spawned=0"
+      else
+        printf '%s\n' "$OUT" | grep -qxF "svc86: tray-click $SHELL_ID route=guest-tray" \
+          || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
+        echo "menu-launch status=shell-tray-clicked id='$SHELL_ID' route=guest-tray established=false spawned=0"
+      fi
+      exit 0 ;;
+    "seat-session svc86 verb=$SHELL_VERB accepted=0 established=0 wins="*" tray="*" reason="*)
+      [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
+      reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
+      case "$reason" in
+        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|seat-refused) ;;
+        *) reason=seat-refused ;;
+      esac
+      echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"
+      exit 2 ;;
+    *)
+      echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"
+      exit 6 ;;
+  esac
+fi
 if [ "$MODE" = list-logoff ]; then
   if validate_logoff_config; then
     echo "menu-launch status=logoff-listed count=1 skipped=0 spawned=0"
