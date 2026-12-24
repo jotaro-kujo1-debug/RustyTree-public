@@ -80,3 +80,65 @@ Pull, create dedicated prefix, install Open-Shell StartMenu-only
 into it, run `wine StartMenu.exe`, click Plasma Start, see real
 two-column Olive menu or exact Wine error. Rollback: delete
 prefix dir, widget stub face unchanged.
+
+## Start hook: RetroBar start -> Open-Shell (2026-12-23 PC evidence)
+
+Our breakage, plain: we pushed stub widget then Wine face shape
+without the start hook. Mikal installed legit RetroBar + legit
+Open-Shell into Wine prefix himself; Olive bar runs, start click
+does nothing, generic button is Wine desktop shell window
+(closing kills desktop icons), tearing present. Not his install.
+
+Windows chain, no questions there: RetroBar has no Start menu;
+its start button simulates a WinKey keystroke. Open-Shell
+StartMenu.exe finds Progman -> explorer -> Shell_TrayWnd,
+SetWindowsHookEx WH_GETMESSAGE injects StartMenuDLL into
+explorer taskbar thread; DLL hooks WinKey / SC_TASKLIST and
+opens classic menu. Recommended RetroBar pairing: Open-Shell
+Controls > Windows Key opens > Open-Shell Menu, Menu Look >
+Align start menu to working area.
+
+Why Wine breaks it in our setup: Wine explorer Shell_TrayWnd /
+Progman desktop exists only in virtual-desktop EnableShell
+shape; no real explorer start button/tray thread for Open-Shell
+hook to land on, simulated WinKey goes to KDE Super / nowhere,
+menu never opens. Generic button = Wine desktop shell window
+in ManagedShell TasksService list with no title/icon.
+
+Glue (`start_hook_intent`): bypass WinKey entirely. Ensure
+StartMenu.exe resident in same prefix, then second instance
+`wine StartMenu.exe -toggle` (single-instance mutex,
+MSG_TOGGLE; `-open` also exists). `filter_task_windows` drops
+Progman/Shell_TrayWnd/WorkerW/explorer-empty-title from task
+buttons, never closes shell window. Tearing workaround in our
+setup: RetroBar Advanced > Use software rendering,
+`UseSoftwareRendering: true` in
+`%LOCALAPPDATA%\RetroBar\settings.json`, restart RetroBar.
+
+Sources searched 2026-12-23:
+- https://github.com/dremin/RetroBar (high: no own menu,
+  Open-Shell pairing settings)
+- https://github.com/dremin/RetroBar/issues/910 (medium:
+  start shows menu by simulating WinKey, user quoting author)
+- https://git.goclaw.org/roelfdiedericks/win711/src/branch/master/docs/openshell-eval.md
+  (medium: StartMenu.exe mutex, Progman->Shell_TrayWnd,
+  WH_GETMESSAGE injection, -toggle CLI, ToggleStartMenu export)
+- https://androidexperto.com/how-to-use-open-shell-in-windows-11/
+  (low-medium: -toggle/-open command table)
+- https://gitlab.winehq.org/wine/wine/-/merge_requests/6367/diffs?diff_id=128635
+  (high: Wine EnableShell taskbar only virtual desktop shape)
+- https://retrobar.dev/settings/ (medium: settings.json path,
+  UseSoftwareRendering key)
+
+Unresolved: -toggle under Wine without injected DLL in a real
+Shell_TrayWnd thread, menu placement over RetroBar bar, filter
+wired into actual RetroBar/ManagedShell build. Membrane,
+established=false until Mikal PC retest.
+
+Next PC box, his exact yes only (Fedora Konsole, prefix = the
+one he installed into; find it first):
+`find ~/.local/share/rustytree ~/.wine -name StartMenu.exe 2>/dev/null`
+then with that prefix:
+`WINEPREFIX=<prefix> wine <prefix>/drive_c/Program\ Files/Open-Shell/StartMenu.exe -toggle`
+Real classic menu or exact error. Rollback: nothing installed,
+toggle only; close menu with same -toggle.

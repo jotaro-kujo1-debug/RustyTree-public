@@ -113,6 +113,67 @@ def click_intent(state_text, click_record):
     return ["menu-open host-wine", "power-on-available",
             "power-entry Power on Windows"]
 
+def start_hook_argv(exe_path, prefix=PREFIX, action="toggle"):
+    """RetroBar start intent -> Open-Shell menu in SAME prefix.
+    Windows chain: RetroBar start simulates WinKey; Open-Shell
+    DLL injected in explorer Shell_TrayWnd thread hooks WinKey
+    (Controls>Windows Key opens Open-Shell). Wine chain breaks:
+    no real explorer tray/start button for hook to land on, KDE
+    owns Super. Glue bypasses WinKey: second StartMenu.exe
+    instance -toggle/-open via single-instance mutex."""
+    if action not in ("toggle", "open"):
+        raise ValueError("refused start action %r" % action)
+    base = launcher_argv("openshell", exe_path, prefix)
+    base["argv"] = base["argv"] + ["-" + action]
+    return base
+
+def start_hook_intent(record, exe_path, prefix=PREFIX, resident=False):
+    """retrobar-start record -> ordered steps. Resident first:
+    plain StartMenu.exe launch installs hook/mutex, then toggle.
+    Unknown record refused whole, never WinKey simulation."""
+    rec = (record or "").strip()
+    if rec not in ("retrobar-start", "start", "tray-click|tray:start"):
+        return ["refused unknown-start-record %s" % rec]
+    steps = []
+    if not resident:
+        steps.append({"step": "ensure-resident",
+                      **launcher_argv("openshell", exe_path, prefix)})
+    steps.append({"step": "toggle-menu",
+                  **start_hook_argv(exe_path, prefix, "toggle")})
+    steps.append("established=false")
+    return steps
+
+SHELL_CLASSES = ("Progman", "Shell_TrayWnd", "WorkerW",
+                 "Shell_SecondaryTrayWnd")
+
+def is_wine_desktop_shell(win):
+    """Weird generic button = Wine desktop/explorer shell window.
+    Closing it kills desktop icons (Mikal PC 2026-12-23). Filter
+    from RetroBar task list, NEVER close/hide the window itself."""
+    cls = (win.get("class") or "").strip()
+    title = (win.get("title") or "").strip()
+    proc = os.path.basename(win.get("process") or "").lower()
+    if cls in SHELL_CLASSES:
+        return True
+    return proc == "explorer.exe" and title == ""
+
+def filter_task_windows(windows):
+    """Drop shell windows from task buttons, keep real apps.
+    Returns (kept, filtered) so caller logs, never closes."""
+    kept, filtered = [], []
+    for w in windows:
+        (filtered if is_wine_desktop_shell(w) else kept).append(w)
+    return kept, filtered
+
+def retrobar_no_tear_settings():
+    """Tearing in our Wine face setup: RetroBar Advanced >
+    Use software rendering, settings.json UseSoftwareRendering
+    true in %LOCALAPPDATA%\\RetroBar\\settings.json, restart
+    RetroBar (WPF init). Workaround in our setup, labelled."""
+    return {"UseSoftwareRendering": True,
+            "settings_path": "%LOCALAPPDATA%\\RetroBar\\settings.json",
+            "restart_required": True}
+
 def face_verdict():
     """Evidence verdict, see README sources. Open-Shell native C++
     Win32/COM, StartMenu-only install, Wine explorer startmenu
@@ -122,8 +183,8 @@ def face_verdict():
     Open-Shell wins. Bar face: RetroBar guest truth, host twin
     only if WPF-in-prefix proves on PC."""
     return {"menu_face": "openshell-wine",
-            "bar_face": "plasma-widgets+guest-retrobar-truth",
-            "retrobar_host_twin": "candidate-unproven-wpf"}
+            "bar_face": "retrobar-wine-pc-running-start-hook-pending",
+            "retrobar_host_twin": "pc-running-2026-12-23-start-dead-tearing"}
 
 if __name__ == "__main__":
     import sys

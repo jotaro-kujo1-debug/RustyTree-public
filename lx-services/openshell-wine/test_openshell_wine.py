@@ -48,6 +48,27 @@ ck("click-unknown-refused",
    ow.click_intent("guest|awake\n", "click linux:1")[0].startswith("refused"))
 v = ow.face_verdict()
 ck("verdict", v["menu_face"] == "openshell-wine"
-   and "unproven" in v["retrobar_host_twin"])
+   and "pc-running" in v["retrobar_host_twin"])
+h = ow.start_hook_argv("C:/Program Files/Open-Shell/StartMenu.exe")
+ck("hook-toggle", h["argv"][-1] == "-toggle" and h["argv"][0] == "wine")
+ck("hook-open", ow.start_hook_argv("x/StartMenu.exe", action="open")["argv"][-1] == "-open")
+ck("hook-bad-action", raises(lambda: ow.start_hook_argv("x/StartMenu.exe", action="kill")))
+ck("hook-wrong-exe", raises(lambda: ow.start_hook_argv("x/RetroBar.exe")))
+st = ow.start_hook_intent("retrobar-start", "x/StartMenu.exe")
+ck("hook-resident-first", st[0]["step"] == "ensure-resident"
+   and st[1]["step"] == "toggle-menu" and st[1]["argv"][-1] == "-toggle")
+st2 = ow.start_hook_intent("retrobar-start", "x/StartMenu.exe", resident=True)
+ck("hook-resident-skip", st2[0]["step"] == "toggle-menu")
+ck("hook-unknown-refused",
+   ow.start_hook_intent("click linux:1", "x/StartMenu.exe")[0].startswith("refused"))
+wins = [{"class": "Progman", "title": "", "process": "explorer.exe"},
+        {"class": "Shell_TrayWnd", "title": "", "process": "explorer.exe"},
+        {"class": "", "title": "", "process": "explorer.exe"},
+        {"class": "Notepad", "title": "Untitled", "process": "notepad.exe"}]
+kept, filt = ow.filter_task_windows(wins)
+ck("shell-filtered", len(filt) == 3 and kept[0]["title"] == "Untitled")
+ck("shell-never-close", ow.is_wine_desktop_shell(wins[0]) is True)
+nt = ow.retrobar_no_tear_settings()
+ck("no-tear", nt["UseSoftwareRendering"] is True and nt["restart_required"])
 print("openshell-wine PASS=%d FAIL=%d" % (P, F))
 sys.exit(1 if F else 0)
