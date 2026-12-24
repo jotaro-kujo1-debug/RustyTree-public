@@ -499,9 +499,17 @@ the header. vsock/VMCI port **27351**.
   ring-between-rings plan. svc86 click|id queues a
   pending focus intent, tray-click|tray:start a start
   intent and tray-click|<icon> a kind-7 tray intent
-  (identity/profile markers refuse marker-tray; Win32
-  tray apply fails closed until origination carries
-  owner hwnd/callback) in seat state (deduped, cap 16,
+  (identity/profile markers refuse marker-tray; tray
+  origination carries Shell_NotifyIcon owner suffix
+  |hwnd:<n>|uid:<n>|cb:<n>|ver:<0|3|4> on tray-add/
+  update, bad-tray-owner refused, kind-7 pending
+  snapshots the owner and Win32 apply posts the real
+  callback -- classic wParam=uid/lParam=WM_LBUTTONUP,
+  VERSION_4 lParam low=event high=uid; legacy icons
+  without owner fail closed, never faked; explorer
+  tray enumeration is the next seam, Wine owner-window
+  proof in test_shell_agent.sh) in seat state
+  (deduped, cap 16,
   intent-queue-full refused whole, snapshot
   focus-pending line exact, win/tray-remove purge
   pending; focused flags stay guest-originated, a queued

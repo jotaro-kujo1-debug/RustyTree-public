@@ -40,7 +40,12 @@
  * min=1 minimized truth; seat hides owned/popup
  * under a minimized owner, host dismiss routes
  * back as intent kind 3, click restore kind 4),
- * win-remove|id, tray-add/update/remove|id|tip. Identity
+ * win-remove|id, tray-add/update/remove|id|tip plus
+ * optional owner suffix |hwnd:<n>|uid:<n>|cb:<n>|ver:<n>
+ * on tray-add/update (2026-12-24 tray owner: real icon
+ * origination carries Shell_NotifyIcon owner so a host
+ * tray click posts the real callback guest-side).
+ * Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
  * already validates keeps passing unchanged:
@@ -90,6 +95,7 @@
 #include <stdint.h>
 
 #define SHELL_AGENT_MAX_WINS 128u /* svc86 SEAT_SHELL_MAX_WINS */
+#define SHELL_AGENT_MAX_TRAY 61u /* svc86 tray cap 64 - 3 markers */
 #define SHELL_AGENT_MAX_ID 64u
 #define SHELL_AGENT_MAX_GROUP 32u
 #define SHELL_AGENT_MAX_TITLE 128u
@@ -120,6 +126,22 @@ struct shell_agent_window {
     uint32_t gw, gh;
 };
 
+/* One real guest tray icon (Shell_NotifyIcon truth):
+ * id is "tray:<icon>", owner hwnd + uID + callback
+ * message + uVersion (0/3 classic packing, 4 =
+ * NOTIFYICON_VERSION_4 packing; Microsoft
+ * NOTIFYICONDATA). Origination carries all four or
+ * the icon does not originate: a click that cannot
+ * post the real callback is never faked. */
+struct shell_agent_tray {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char tip[SHELL_AGENT_MAX_TITLE + 1];
+    uint64_t owner_hwnd;
+    uint32_t uid;
+    uint32_t callback;
+    uint32_t version; /* 0, 3, or 4 */
+};
+
 /* Source read: fill identity + up to cap windows.
  * Returns 0 ok, -1 error (whole poll refused). Setting
  * *nwins > cap is also a whole-poll refusal (overflow
@@ -127,7 +149,9 @@ struct shell_agent_window {
 typedef int (*shell_agent_read_fn)(
     void *ctx, struct shell_agent_identity *identity,
     struct shell_agent_window *wins, uint32_t cap,
-    uint32_t *nwins);
+    uint32_t *nwins,
+    struct shell_agent_tray *tray, uint32_t tray_cap,
+    uint32_t *ntray);
 
 /* Sink: one svc86 record, no version prefix.
  * Returns 1 accepted, 0 refused by svc86 state,
@@ -170,6 +194,9 @@ struct shell_agent {
     int identity_present;
     char profile_tip[SHELL_AGENT_MAX_TITLE + 1];
     int profile_present;
+    /* Real tray icons, last accepted set. */
+    struct shell_agent_tray prev_tray[SHELL_AGENT_MAX_TRAY];
+    uint32_t nprev_tray;
     uint64_t polls;
     uint64_t originated_total;
     uint64_t refused_total;
@@ -198,11 +225,12 @@ void shell_agent_init(struct shell_agent *a);
  * poll originates min truth / win-remove, never faked
  * seat-side (app may refuse close; that truth stands).
  * Kind 7 tray: id "tray:<icon>" (never start/identity/
- * profile markers); tray origination carries no owner
- * hwnd/callback yet, so the Win32 apply fails closed
- * -1 exact until it does -- the click reaches the guest
- * agent and is logged, never silently dropped seat-side
- * and never faked as delivered.
+ * profile markers) plus the owner hwnd/uID/callback/
+ * version originated with the icon; apply posts the
+ * real Shell_NotifyIcon callback (classic: wParam=uID,
+ * lParam=WM_LBUTTONUP; VERSION_4: lParam low=event,
+ * high=uID). Missing/invalid owner fields refuse
+ * whole, apply fn never called, never faked.
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
@@ -214,10 +242,20 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_CLOSE 6
 #define SHELL_AGENT_INTENT_TRAY 7
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
-                                    uint64_t hwnd);
+                                    uint64_t hwnd,
+                                    uint32_t uid,
+                                    uint32_t callback,
+                                    uint32_t version);
 int shell_agent_apply_intent(int kind, const char *id,
                              shell_agent_apply_fn apply_fn,
                              void *apply_ctx);
+/* Kind 7 with originated owner fields (hwnd = owner). */
+int shell_agent_apply_intent_ex(int kind, const char *id,
+                                uint64_t hwnd, uint32_t uid,
+                                uint32_t callback,
+                                uint32_t version,
+                                shell_agent_apply_fn apply_fn,
+                                void *apply_ctx);
 
 int shell_agent_poll(struct shell_agent *a,
                      shell_agent_read_fn read_fn,

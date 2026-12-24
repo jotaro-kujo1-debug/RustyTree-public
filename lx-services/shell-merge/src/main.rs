@@ -78,7 +78,31 @@ struct Win { id: String, group: String, title: String, side: &'static str,
              // under a minimized owner.
              grab: bool, minimized: bool }
 #[derive(Clone, Debug)]
-struct Tray { id: String, tip: String, gen: u64 }
+struct Tray { id: String, tip: String, gen: u64,
+    // Shell_NotifyIcon owner (hwnd, uid, cb, ver)
+    // originated with the icon; None legacy/marker.
+    owner: Option<(u64, u32, u32, u32)> }
+
+// Tray owner suffix, mirror exact guest C / vmci-seat.
+fn parse_tray_owner(f: &[&str]) -> Option<(u64, u32, u32, u32)> {
+    fn num(s: &str, prefix: &str) -> Option<u64> {
+        let v = s.strip_prefix(prefix)?;
+        if v.is_empty() || (v.len() > 1 && v.starts_with('0'))
+            || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse().ok()
+    }
+    let hwnd = num(f[3], "hwnd:")?;
+    let uid = num(f[4], "uid:")?;
+    let cb = num(f[5], "cb:")?;
+    let ver = num(f[6], "ver:")?;
+    if hwnd == 0 || cb == 0 || uid > 0xffff_ffff
+        || cb > 0xffff_ffff
+        || !(ver == 0 || ver == 3 || ver == 4)
+        || (ver == 4 && uid > 0xffff) { return None; }
+    Some((hwnd, uid as u32, cb as u32, ver as u32))
+}
 
 struct Host {
     wins: BTreeMap<String, Win>,
@@ -296,14 +320,36 @@ impl Host {
                     None => { self.refused += 1; Err(format!("stale-window {id}")) }
                 }
             }
-            ["tray-add", id, tip] => {
+            ["tray-add", id, tip] | ["tray-add", id, tip, _, _, _, _] => {
+                let owner = if f.len() == 7 {
+                    match parse_tray_owner(&f) {
+                        Some(o) => Some(o),
+                        None => { self.refused += 1;
+                            return Err("bad-tray-owner".into()); }
+                    }
+                } else { None };
                 if self.tray.contains_key(*id) { self.refused += 1; return Err(format!("duplicate-tray {id}")); }
-                self.tray.insert(id.to_string(), Tray { id: id.to_string(), tip: tip.to_string(), gen: g });
-                Ok(format!("tray-added {id}"))
+                self.tray.insert(id.to_string(), Tray { id: id.to_string(), tip: tip.to_string(), gen: g, owner });
+                let mut d = format!("tray-added {id}");
+                if let Some((h, u, c, v)) = owner {
+                    d.push_str(&format!(
+                        " owner=hwnd:{h} uid={u} cb={c} ver={v}"));
+                }
+                Ok(d)
             }
-            ["tray-update", id, tip] => {
+            ["tray-update", id, tip]
+            | ["tray-update", id, tip, _, _, _, _] => {
+                let owner = if f.len() == 7 {
+                    match parse_tray_owner(&f) {
+                        Some(o) => Some(o),
+                        None => { self.refused += 1;
+                            return Err("bad-tray-owner".into()); }
+                    }
+                } else { None };
                 match self.tray.get_mut(*id) {
-                    Some(t) => { t.tip = tip.to_string(); t.gen = g; Ok(format!("tray-updated {id} tip={tip}")) }
+                    Some(t) => { t.tip = tip.to_string(); t.gen = g;
+                        if owner.is_some() { t.owner = owner; }
+                        Ok(format!("tray-updated {id} tip={tip}")) }
                     None => { self.refused += 1; Err(format!("stale-tray {id}")) }
                 }
             }
@@ -535,7 +581,13 @@ impl Host {
             let pending = if id == "tray:start" {
                 self.queue_intent("start", id)?
             } else { self.queue_intent("tray", id)? };
-            Ok(format!("tray-click {id} route=guest-tray pending={pending}"))
+            let mut d = format!("tray-click {id} route=guest-tray pending={pending}");
+            if id != "tray:start" {
+                if let Some((h, _, _, _)) = self.tray[id].owner {
+                    d.push_str(&format!(" owner=hwnd:{h}"));
+                }
+            }
+            Ok(d)
         }
         else { self.refused += 1; Err(format!("stale-tray {id}")) }
     }
@@ -626,6 +678,8 @@ fn main() {
         "tray-update|tray:ghost|nope",                  // stale refused
         "bogus|record",                                  // unknown refused
         "win|hwnd:3001|bad|ZeroSurface|0|0",             // RAIL surface 0 refused
+        "tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4",
+        "tray-add|tray:bad|Bad|hwnd:0|uid:1|cb:32769|ver:0", // bad-tray-owner
         "tray-remove|tray:simplewall",
         "tray-remove|tray:simplewall",                   // stale refused
         "win-remove|hwnd:2001",
@@ -655,10 +709,11 @@ fn main() {
     check("guest_records", results.len() == n, format!("records={} results={}", n, results.len()));
     check("grouped_windows", host.wins.len() == 2 && host.wins.values().all(|w| w.group == "notepad"),
         host.taskbar());
-    check("tray_lifecycle", host.tray.len() == 1 && host.tray["tray:volume"].tip == "Volume 40%",
+    check("tray_lifecycle", host.tray.len() == 2 && host.tray["tray:volume"].tip == "Volume 40%"
+        && host.tray["tray:probe"].owner == Some((9301, 7, 32769, 4)),
         format!("tray={:?}", host.tray.keys().collect::<Vec<_>>()));
     let refused = results.iter().filter(|r| r.starts_with("refused")).count();
-    check("fail_closed", refused == 6, format!("refused={refused} {:?}", results.iter().filter(|r| r.starts_with("refused")).collect::<Vec<_>>()));
+    check("fail_closed", refused == 7, format!("refused={refused} {:?}", results.iter().filter(|r| r.starts_with("refused")).collect::<Vec<_>>()));
     // host merge: Linux windows same taskbar
     let l1 = host.add_linux("wayland:dolphin", "dolphin", "Home - Dolphin").unwrap();
     let l2 = host.add_linux("wayland:konsole", "konsole", "Konsole").unwrap();
@@ -668,17 +723,19 @@ fn main() {
     let c1 = host.click_route("hwnd:1001").unwrap();
     let c2 = host.click_route("wayland:dolphin").unwrap();
     let c3 = host.tray_click("tray:volume").unwrap();
+    let c3b = host.tray_click("tray:probe").unwrap();
     let c4 = host.click_route("hwnd:2001").unwrap_err();
     let c5 = host.tray_click("tray:simplewall").unwrap_err();
     check("click_routes", c1.contains("route=guest-focus") && c1.contains("rail_surface=7")
         && c2.contains("route=linux-focus") && c3.contains("route=guest-tray")
+        && c3b.contains("owner=hwnd:9301")
         && c4.contains("stale") && c5.contains("stale"),
         format!("{c1} | {c2} | {c3} | {c4} | {c5}"));
     let focused: Vec<&str> = host.wins.values().filter(|w| w.focused).map(|w| w.id.as_str()).collect();
     // Host clicks above flipped pressed paint: last
     // click was the Linux window, so it holds focus.
     check("focus_truth", focused == vec!["wayland:dolphin"], format!("focused={focused:?}"));
-    check("counters", host.refused == 9, format!("refused_total={} gen={}", host.refused, host.gen));
+    check("counters", host.refused == 10, format!("refused_total={} gen={}", host.refused, host.gen));
     // svc86 seat leg: same recorded records (stub agent
     // payload, labelled exact) over the real seat channel
     // into the stub answerer state; host reads merged
@@ -704,13 +761,18 @@ fn main() {
     let snap = seat.shell("snapshot").unwrap();
     check("seat_snapshot",
         snap.accepted && !snap.established
-            && snap.wins == 2 && snap.tray == 1
+            && snap.wins == 2 && snap.tray == 2
             && snap.text.contains(
-                "taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=2")
+                "taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:probe,tray:volume] wins=2")
             && snap.text.contains("tray tray:volume tip=Volume 40%"),
         format!("svc86 wins={} tray={} established=false", snap.wins, snap.tray));
     let sc1 = seat.shell("click|hwnd:1001").unwrap();
     let sc2 = seat.shell("tray-click|tray:volume").unwrap();
+    let sc2b = seat.shell("tray-click|tray:probe").unwrap();
+    check("seat_tray_owner_click",
+        sc2b.accepted && sc2b.text.contains(
+            "tray-click tray:probe route=guest-tray pending=3 owner=hwnd:9301"),
+        "svc86 tray owner click exact established=false".into());
     let sc3 = seat.shell("click|hwnd:2001").unwrap();
     check("seat_click_routes",
         sc1.accepted && sc1.text.contains("route=guest-focus")

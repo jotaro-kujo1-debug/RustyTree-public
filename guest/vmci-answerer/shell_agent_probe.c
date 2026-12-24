@@ -19,12 +19,16 @@
 static struct shell_agent_identity ident;
 static struct shell_agent_window wins[SHELL_AGENT_MAX_WINS];
 static uint32_t nwins;
+static struct shell_agent_tray tray[SHELL_AGENT_MAX_TRAY];
+static uint32_t ntray;
 static int have_identity;
 
 static int probe_read(void *ctx,
                       struct shell_agent_identity *out_ident,
                       struct shell_agent_window *out_wins,
-                      uint32_t cap, uint32_t *out_n)
+                      uint32_t cap, uint32_t *out_n,
+                      struct shell_agent_tray *out_tray,
+                      uint32_t tray_cap, uint32_t *out_ntray)
 {
     uint32_t i;
     (void)ctx;
@@ -34,6 +38,9 @@ static int probe_read(void *ctx,
     for (i = 0; i < nwins && i < cap; i++)
         out_wins[i] = wins[i];
     *out_n = nwins;
+    for (i = 0; i < ntray && i < tray_cap; i++)
+        out_tray[i] = tray[i];
+    *out_ntray = ntray;
     return 0;
 }
 
@@ -68,7 +75,7 @@ int main(void)
     struct shell_agent_result res;
     int rc;
     while (fgets(line, sizeof(line), stdin)) {
-        char *f[7];
+        char *f[8];
         int n;
         size_t len = strlen(line);
         while (len && (line[len - 1] == '\n' ||
@@ -76,7 +83,7 @@ int main(void)
             line[--len] = '\0';
         if (!len)
             continue;
-        n = split(line, f, 7);
+        n = split(line, f, 8);
         if (n == 5 && strcmp(f[0], "identity") == 0) {
             memset(&ident, 0, sizeof(ident));
             snprintf(ident.sid, sizeof(ident.sid), "%s",
@@ -99,6 +106,19 @@ int main(void)
             snprintf(w->group, sizeof(w->group), "%s", f[3]);
             snprintf(w->title, sizeof(w->title), "%s", f[4]);
             w->focused = strcmp(f[5], "1") == 0;
+        } else if (n == 7 && strcmp(f[0], "tray") == 0) {
+            /* tray|<icon>|<tip>|<hwnd>|<uid>|<cb>|<ver> */
+            struct shell_agent_tray *t;
+            if (ntray >= SHELL_AGENT_MAX_TRAY)
+                return 2;
+            t = &tray[ntray++];
+            memset(t, 0, sizeof(*t));
+            snprintf(t->id, sizeof(t->id), "tray:%s", f[1]);
+            snprintf(t->tip, sizeof(t->tip), "%s", f[2]);
+            t->owner_hwnd = strtoull(f[3], NULL, 10);
+            t->uid = (uint32_t)strtoul(f[4], NULL, 10);
+            t->callback = (uint32_t)strtoul(f[5], NULL, 10);
+            t->version = (uint32_t)strtoul(f[6], NULL, 10);
         } else {
             fprintf(stderr, "probe: bad fixture line\n");
             return 2;

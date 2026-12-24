@@ -461,11 +461,15 @@ static void shell_agent_drain_intents(void)
 {
     char id[65];
     int kind;
+    uint64_t ohwnd = 0;
+    uint32_t ouid = 0, ocb = 0, over = 0;
     if (!shell_ag_on)
         return;
-    while ((kind = seat_shell_drain_intent(id,
-                        sizeof(id))) > 0) {
-        int arc = shell_agent_apply_intent(kind, id,
+    while ((kind = seat_shell_drain_intent_ex(id,
+                        sizeof(id), &ohwnd, &ouid,
+                        &ocb, &over)) > 0) {
+        int arc = shell_agent_apply_intent_ex(kind, id,
+                      ohwnd, ouid, ocb, over,
                       shell_agent_win_apply, NULL);
         printf("shell agent intent kind=%d id=%s "
                "applied=%d established=false\n",

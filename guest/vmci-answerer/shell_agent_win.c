@@ -184,11 +184,20 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
-                         uint32_t cap, uint32_t *nwins)
+                         uint32_t cap, uint32_t *nwins,
+                         struct shell_agent_tray *tray,
+                         uint32_t tray_cap, uint32_t *ntray)
 {
     struct shell_agent_win *w = ctx;
     struct enum_ctx c;
+    (void)tray; (void)tray_cap;
     *nwins = 0;
+    /* Real tray enumeration (explorer toolbar truth)
+     * is the next seam, labelled exact: zero icons
+     * originated here, never invented owner fields.
+     * Icons originated with owner fields (agent core /
+     * seat record) already click through kind 7. */
+    *ntray = 0;
     if (read_identity(w, identity) != 0)
         return -1;
     c.wins = wins;
@@ -213,15 +222,35 @@ int shell_agent_win_read(void *ctx,
  * PostMessage WM_CLOSE only -- the app may prompt or
  * refuse, so 0 means posted, never closed; next poll
  * originates win-remove or the still-open truth. */
-int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
+int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
+                          uint32_t uid, uint32_t callback,
+                          uint32_t version)
 {
     (void)ctx;
-    if (kind == SHELL_AGENT_INTENT_TRAY)
-        /* No owner hwnd/uID/callback originated with the
-         * tray record yet: cannot post the Shell_NotifyIcon
-         * callback, fail closed exact, never fake delivery.
-         * Next seam: tray origination carries owner. */
-        return -1;
+    if (kind == SHELL_AGENT_INTENT_TRAY) {
+        /* Post the real Shell_NotifyIcon callback to the
+         * originated owner (Microsoft NOTIFYICONDATA):
+         * classic ver 0/3 wParam=uID lParam=mouse msg;
+         * VERSION_4 lParam low=event high=uID, wParam
+         * anchor coords (0,0: no icon rect originated,
+         * labelled exact). Left click = WM_LBUTTONUP;
+         * right-click verb is a later seam. Posted only:
+         * 0 never means the app acted. */
+        HWND owner = (HWND)(uintptr_t)hwnd;
+        if (hwnd == 0 || callback == 0 || !IsWindow(owner))
+            return -1;
+        if (version == 4)
+            return PostMessageA(owner, callback, 0,
+                (LPARAM)MAKELONG(WM_LBUTTONUP,
+                                 (WORD)uid))
+                ? 0 : -1;
+        if (version != 0 && version != 3)
+            return -1;
+        return PostMessageA(owner, callback,
+                            (WPARAM)uid,
+                            (LPARAM)WM_LBUTTONUP)
+            ? 0 : -1;
+    }
     if (kind == SHELL_AGENT_INTENT_START) {
         if (!FindWindowA("Shell_TrayWnd", NULL))
             return -1;

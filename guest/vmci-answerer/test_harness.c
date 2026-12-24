@@ -91,13 +91,17 @@ struct fake_shell_source {
     struct shell_agent_identity ident;
     struct shell_agent_window wins[8];
     uint32_t nwins;
+    struct shell_agent_tray tray[4];
+    uint32_t ntray;
     int read_error;
     int overflow; /* report nwins > cap */
 };
 static int fake_shell_read(void *ctx,
                            struct shell_agent_identity *ident,
                            struct shell_agent_window *wins,
-                           uint32_t cap, uint32_t *nwins)
+                           uint32_t cap, uint32_t *nwins,
+                           struct shell_agent_tray *tray,
+                           uint32_t tray_cap, uint32_t *ntray)
 {
     struct fake_shell_source *f = ctx;
     uint32_t i, n = f->nwins < cap ? f->nwins : cap;
@@ -107,6 +111,9 @@ static int fake_shell_read(void *ctx,
     for (i = 0; i < n; i++)
         wins[i] = f->wins[i];
     *nwins = f->overflow ? cap + 1 : f->nwins;
+    for (i = 0; i < f->ntray && i < tray_cap; i++)
+        tray[i] = f->tray[i];
+    *ntray = f->ntray;
     return 0;
 }
 static int seat_sink(void *ctx, const char *record)
@@ -164,15 +171,20 @@ struct fake_shell_apply {
     int calls;
     int last_kind;
     uint64_t last_hwnd;
+    uint32_t last_uid, last_cb, last_ver;
 };
 static int fake_shell_apply_fn(void *ctx, int kind,
-                               uint64_t hwnd)
+                               uint64_t hwnd, uint32_t uid,
+                               uint32_t cb, uint32_t ver)
 {
     struct fake_shell_apply *a = ctx;
     uint32_t i;
     a->calls++;
     a->last_kind = kind;
     a->last_hwnd = hwnd;
+    a->last_uid = uid;
+    a->last_cb = cb;
+    a->last_ver = ver;
     if (kind == SHELL_AGENT_INTENT_START)
         return a->fs->ident.start_present ? 0 : -1;
     if (kind == SHELL_AGENT_INTENT_TRAY)
@@ -4330,12 +4342,15 @@ int main(void)
                       "shell drain bad args queue untouched");
                 kind = seat_shell_drain_intent(intent_id,
                                                sizeof(intent_id));
+                /* Legacy icon, no owner originated: kind 7
+                 * drains exact but apply refuses whole,
+                 * apply fn never called, no fake callback. */
                 CHECK(kind == SHELL_AGENT_INTENT_TRAY &&
                       strcmp(intent_id, "tray:volume") == 0 &&
                       shell_agent_apply_intent(kind,
                           intent_id, fake_shell_apply_fn,
-                          &fa) == 0 && fa.last_kind == 7,
-                      "shell drain tray intent kind 7 exact");
+                          &fa) == -1 && fa.calls == 0,
+                      "shell legacy tray no owner fails closed");
                 kind = seat_shell_drain_intent(intent_id,
                                                sizeof(intent_id));
                 CHECK(kind == 1 &&
@@ -4357,7 +4372,7 @@ int main(void)
                           fake_shell_apply_fn, &fa) == -1 &&
                       shell_agent_apply_intent(7, "tray:",
                           fake_shell_apply_fn, &fa) == -1 &&
-                      fa.calls == 1,
+                      fa.calls == 0,
                       "shell apply bad intent never calls");
                 /* fs back to ag prev identity; focus is
                  * 7002, host clicks 7001. */
@@ -4835,6 +4850,122 @@ int main(void)
         SHELL_CHECK("snapshot", 1, 25, 4,
                     "focus-pending count=0 ids=[]\n",
                     "shell 86 intents drained exact");
+        /* Tray owner (2026-12-24): icon originated with
+         * Shell_NotifyIcon owner fields, host click
+         * queues kind 7 with owner snapshot, drain_ex +
+         * apply_ex carry hwnd/uid/cb/ver exact; bad
+         * owner suffixes refuse whole. */
+        SHELL_CHECK("tray-add|tray:probe|Probe|hwnd:9301"
+                    "|uid:7|cb:32769|ver:0",
+                    1, 24, 5,
+                    "tray-added tray:probe owner=hwnd:9301 "
+                    "uid=7 cb=32769 ver=0\n",
+                    "shell 86 tray owner originated");
+        SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:0|uid:1"
+                    "|cb:32769|ver:0",
+                    0, 24, 5, "bad-tray-owner",
+                    "shell 86 tray owner hwnd 0 refused");
+        SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:9302"
+                    "|uid:70000|cb:32769|ver:4",
+                    0, 24, 5, "bad-tray-owner",
+                    "shell 86 tray ver4 uid 16-bit refused");
+        SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:09302"
+                    "|uid:1|cb:32769|ver:0",
+                    0, 24, 5, "bad-tray-owner",
+                    "shell 86 tray owner non-canonical refused");
+        SHELL_CHECK("tray-click|tray:probe", 1, 24, 5,
+                    "tray-click tray:probe route=guest-tray "
+                    "pending=1 owner=hwnd:9301\n",
+                    "shell 86 tray click owner exact");
+        {
+            static struct fake_shell_source fs7;
+            struct fake_shell_apply fa7;
+            char iid[65];
+            uint64_t oh = 0;
+            uint32_t ou = 0, oc = 0, ov = 0;
+            int k7;
+            memset(&fs7, 0, sizeof(fs7));
+            memset(&fa7, 0, sizeof(fa7));
+            fa7.fs = &fs7;
+            k7 = seat_shell_drain_intent_ex(iid, sizeof(iid),
+                     &oh, &ou, &oc, &ov);
+            CHECK(k7 == 7 && oh == 9301 && ou == 7 &&
+                  oc == 32769 && ov == 0 &&
+                  shell_agent_apply_intent_ex(k7, iid, oh,
+                      ou, oc, ov, fake_shell_apply_fn,
+                      &fa7) == 0 && fa7.last_hwnd == 9301 &&
+                  fa7.last_uid == 7 && fa7.last_cb == 32769,
+                  "shell tray owner drain+apply exact");
+            CHECK(shell_agent_apply_intent_ex(7,
+                      "tray:probe", 9301, 70000, 32769, 4,
+                      fake_shell_apply_fn, &fa7) == -1 &&
+                  fa7.calls == 1,
+                  "shell tray ver4 bad uid never calls");
+        }
+        SHELL_CHECK("tray-remove|tray:probe", 1, 24, 4,
+                    "tray-removed tray:probe",
+                    "shell 86 tray owner icon removed");
+        /* Agent tray origination diff: fake source icon
+         * with owner originates tray-add suffix exact,
+         * tip change tray-update, gone tray-remove;
+         * marker-shaped source icon refuses whole. */
+        {
+            static struct shell_agent ag7;
+            static struct fake_shell_source fs8;
+            static struct capture_sink cap8;
+            struct shell_agent_result res8;
+            shell_agent_init(&ag7);
+            memset(&fs8, 0, sizeof(fs8));
+            memset(&cap8, 0, sizeof(cap8));
+            snprintf(fs8.ident.sid, sizeof(fs8.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fs8.ident.session = 1;
+            snprintf(fs8.ident.profile,
+                     sizeof(fs8.ident.profile),
+                     "C:\\Users\\mikal");
+            fs8.ntray = 1;
+            snprintf(fs8.tray[0].id,
+                     sizeof(fs8.tray[0].id), "tray:probe");
+            snprintf(fs8.tray[0].tip,
+                     sizeof(fs8.tray[0].tip), "Probe");
+            fs8.tray[0].owner_hwnd = 9301;
+            fs8.tray[0].uid = 7;
+            fs8.tray[0].callback = 32769;
+            fs8.tray[0].version = 4;
+            CHECK(shell_agent_poll(&ag7, fake_shell_read,
+                      &fs8, capture_sink_fn, &cap8,
+                      &res8) == 0 &&
+                  strstr(cap8.text,
+                      "tray-add|tray:probe|Probe|hwnd:9301"
+                      "|uid:7|cb:32769|ver:4\n") != NULL,
+                  "shell agent originates tray owner exact");
+            cap8.text[0] = '\0'; cap8.calls = 0;
+            snprintf(fs8.tray[0].tip,
+                     sizeof(fs8.tray[0].tip), "Probe 2");
+            CHECK(shell_agent_poll(&ag7, fake_shell_read,
+                      &fs8, capture_sink_fn, &cap8,
+                      &res8) == 0 && cap8.calls == 1 &&
+                  strstr(cap8.text, "tray-update|tray:probe|"
+                      "Probe 2|hwnd:9301") != NULL,
+                  "shell agent tray update owner exact");
+            cap8.text[0] = '\0'; cap8.calls = 0;
+            fs8.ntray = 0;
+            CHECK(shell_agent_poll(&ag7, fake_shell_read,
+                      &fs8, capture_sink_fn, &cap8,
+                      &res8) == 0 && cap8.calls == 1 &&
+                  strstr(cap8.text,
+                      "tray-remove|tray:probe\n") != NULL,
+                  "shell agent tray remove exact");
+            fs8.ntray = 1;
+            snprintf(fs8.tray[0].id,
+                     sizeof(fs8.tray[0].id),
+                     "tray:identity");
+            cap8.text[0] = '\0'; cap8.calls = 0;
+            CHECK(shell_agent_poll(&ag7, fake_shell_read,
+                      &fs8, capture_sink_fn, &cap8,
+                      &res8) == 1 && cap8.calls == 0,
+                  "shell agent marker tray refuses whole");
+        }
         {
             static struct shell_agent ag6;
             static struct fake_shell_source fs6;
@@ -4881,13 +5012,13 @@ int main(void)
             CHECK(shell_agent_apply_intent(
                       SHELL_AGENT_INTENT_MINIMIZE,
                       "hwnd:9401", fake_shell_apply_fn,
-                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      &(struct fake_shell_apply){&fs6,0,0,0,0,0,0})
                       == 0 &&
                   fs6.wins[0].minimized == 1 &&
                   shell_agent_apply_intent(
                       SHELL_AGENT_INTENT_CLOSE,
                       "hwnd:9402", fake_shell_apply_fn,
-                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      &(struct fake_shell_apply){&fs6,0,0,0,0,0,0})
                       == 0 &&
                   fs6.nwins == 1 &&
                   fs6.wins[0].hwnd == 9401,
@@ -4895,12 +5026,12 @@ int main(void)
             CHECK(shell_agent_apply_intent(
                       SHELL_AGENT_INTENT_DISMISS,
                       "hwnd:9402", fake_shell_apply_fn,
-                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      &(struct fake_shell_apply){&fs6,0,0,0,0,0,0})
                       == 0 &&
                   shell_agent_apply_intent(
                       SHELL_AGENT_INTENT_RESTORE,
                       "hwnd:9401", fake_shell_apply_fn,
-                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      &(struct fake_shell_apply){&fs6,0,0,0,0,0,0})
                       == 0,
                   "shell agent dismiss restore intents");
         }

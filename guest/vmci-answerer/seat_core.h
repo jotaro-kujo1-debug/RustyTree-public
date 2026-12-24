@@ -370,8 +370,12 @@
  *                      shell-merge record verbatim (<=4096
  *                      total, printable ASCII):
  *                      win|id|group|title|focused|surface,
- *                      win-remove|id, tray-add|id|tip,
- *                      tray-update|id|tip, tray-remove|id,
+ *                      win-remove|id, tray-add|id|tip
+ *                      (optional owner suffix
+ *                      |hwnd:<n>|uid:<n>|cb:<n>|ver:<0|3|4>,
+ *                      bad-tray-owner refused),
+ *                      tray-update|id|tip (same suffix),
+ *                      tray-remove|id,
  *                      or seat verbs snapshot (read merged
  *                      guest truth back), click|id,
  *                      tray-click|id (guest-focus /
@@ -907,6 +911,13 @@ int seat_shell_apply(const char *record);
  * only, never on the wire: the host cannot drain its own
  * intent back. established=false always, membrane. */
 int seat_shell_drain_intent(char *id_out, size_t cap);
+/* Kind 7 owner snapshot (0s when icon originated
+ * without owner suffix; apply then fails closed). */
+int seat_shell_drain_intent_ex(char *id_out, size_t cap,
+                               uint64_t *owner_hwnd,
+                               uint32_t *uid,
+                               uint32_t *callback,
+                               uint32_t *version);
 
 /* Drain one queued svc87 verb-2 input record FIFO for
  * in-process application by the guest agent (main_win.c

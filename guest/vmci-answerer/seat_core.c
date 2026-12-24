@@ -2631,6 +2631,13 @@ struct shell_win_rec {
 struct shell_tray_rec {
     char id[SEAT_SHELL_MAX_ID + 1];
     char tip[SEAT_SHELL_MAX_TITLE + 1];
+    /* Shell_NotifyIcon owner originated with the icon
+     * (tray-add suffix); has_owner=0 = legacy/marker
+     * record, kind-7 click then fails closed guest
+     * side, never a faked callback. */
+    uint64_t owner_hwnd;
+    uint32_t uid, callback, version;
+    uint32_t has_owner;
 };
 /* Id-sorted (strcmp order, same as Rust BTreeMap<String>
  * byte order for printable ASCII), persistent across
@@ -2651,6 +2658,9 @@ struct shell_pending_rec {
                      * 4 restore, 5 minimize, 6 close,
                      * 7 tray icon click */
     char id[SEAT_SHELL_MAX_ID + 1];
+    /* Kind 7 owner snapshot at click time. */
+    uint64_t owner_hwnd;
+    uint32_t uid, callback, version;
 };
 static struct shell_pending_rec
     shell_pending[SEAT_SHELL_MAX_PENDING];
@@ -2673,8 +2683,60 @@ static int shell_queue_intent(uint32_t kind, const char *id,
     shell_pending[shell_npending].kind = kind;
     memcpy(shell_pending[shell_npending].id, id, idn);
     shell_pending[shell_npending].id[idn] = '\0';
+    shell_pending[shell_npending].owner_hwnd = 0;
+    shell_pending[shell_npending].uid = 0;
+    shell_pending[shell_npending].callback = 0;
+    shell_pending[shell_npending].version = 0;
     shell_npending++;
     return (int)shell_npending;
+}
+
+/* Parse tray owner suffix fields f[3..6]:
+ * hwnd:<n>|uid:<n>|cb:<n>|ver:<0|3|4>, canonical
+ * decimal (no leading zeros), hwnd/cb nonzero, ver4
+ * uid 16-bit (Microsoft NOTIFYICONDATA). 1 ok. */
+static int shell_parse_u64(const char *f, size_t n,
+                           const char *prefix,
+                           uint64_t *out)
+{
+    size_t plen = strlen(prefix), i;
+    uint64_t v = 0;
+    if (n <= plen || memcmp(f, prefix, plen) != 0)
+        return 0;
+    if (n - plen > 1 && f[plen] == '0')
+        return 0;
+    for (i = plen; i < n; i++) {
+        if (f[i] < '0' || f[i] > '9')
+            return 0;
+        if (v > (UINT64_MAX - 9) / 10)
+            return 0;
+        v = v * 10 + (uint64_t)(f[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+static int shell_parse_tray_owner(const char **f,
+                                  const size_t *fl,
+                                  uint64_t *hwnd,
+                                  uint32_t *uid,
+                                  uint32_t *cb,
+                                  uint32_t *ver)
+{
+    uint64_t u, c, v;
+    if (!shell_parse_u64(f[3], fl[3], "hwnd:", hwnd) ||
+        !shell_parse_u64(f[4], fl[4], "uid:", &u) ||
+        !shell_parse_u64(f[5], fl[5], "cb:", &c) ||
+        !shell_parse_u64(f[6], fl[6], "ver:", &v))
+        return 0;
+    if (*hwnd == 0 || c == 0 || u > 0xffffffffu ||
+        c > 0xffffffffu ||
+        (v != 0 && v != 3 && v != 4) ||
+        (v == 4 && u > 0xffffu))
+        return 0;
+    *uid = (uint32_t)u;
+    *cb = (uint32_t)c;
+    *ver = (uint32_t)v;
+    return 1;
 }
 
 static void shell_purge_pending(uint32_t kind, const char *id,
@@ -3390,15 +3452,21 @@ static int32_t handle_shell(const uint8_t *payload,
         } else {
             SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
         }
-    } else if (nf == 3 &&
+    } else if ((nf == 3 || nf == 7) &&
                shell_field_eq(f[0], fl[0], "tray-add")) {
         const char *bad;
+        uint64_t ohwnd = 0;
+        uint32_t ouid = 0, ocb = 0, over = 0;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
             SHELL_REFUSE("field-too-long");
+        } else if (nf == 7 &&
+                   !shell_parse_tray_owner(f, fl, &ohwnd,
+                       &ouid, &ocb, &over)) {
+            SHELL_REFUSE("bad-tray-owner");
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
             SHELL_REFUSE_ID("duplicate-tray ", f[1], fl[1]);
         } else if (shell_ntray >= SEAT_SHELL_MAX_TRAY) {
@@ -3408,25 +3476,60 @@ static int32_t handle_shell(const uint8_t *payload,
                 (shell_ntray - pos) * sizeof(shell_tray[0]));
             shell_copy(shell_tray[pos].id, f[1], fl[1]);
             shell_copy(shell_tray[pos].tip, f[2], fl[2]);
+            shell_tray[pos].owner_hwnd = ohwnd;
+            shell_tray[pos].uid = ouid;
+            shell_tray[pos].callback = ocb;
+            shell_tray[pos].version = over;
+            shell_tray[pos].has_owner = nf == 7;
             shell_ntray++;
             SHELL_ACCEPT("tray-add");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
                      &dlen, "tray-added ") &&
                  text_append(detail, sizeof(detail), &dlen,
-                     f[1], fl[1]);
+                     f[1], fl[1]) &&
+                 (nf != 7 ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " owner=hwnd:") &&
+                   text_append_u64(detail, sizeof(detail),
+                       &dlen, ohwnd) &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, " uid=") &&
+                   text_append_u32(detail, sizeof(detail),
+                       &dlen, ouid) &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, " cb=") &&
+                   text_append_u32(detail, sizeof(detail),
+                       &dlen, ocb) &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, " ver=") &&
+                   text_append_u32(detail, sizeof(detail),
+                       &dlen, over)));
         }
-    } else if (nf == 3 &&
+    } else if ((nf == 3 || nf == 7) &&
                shell_field_eq(f[0], fl[0], "tray-update")) {
         const char *bad;
+        uint64_t ohwnd = 0;
+        uint32_t ouid = 0, ocb = 0, over = 0;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
             SHELL_REFUSE("field-too-long");
+        } else if (nf == 7 &&
+                   !shell_parse_tray_owner(f, fl, &ohwnd,
+                       &ouid, &ocb, &over)) {
+            SHELL_REFUSE("bad-tray-owner");
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
             shell_copy(shell_tray[pos].tip, f[2], fl[2]);
+            if (nf == 7) {
+                shell_tray[pos].owner_hwnd = ohwnd;
+                shell_tray[pos].uid = ouid;
+                shell_tray[pos].callback = ocb;
+                shell_tray[pos].version = over;
+                shell_tray[pos].has_owner = 1;
+            }
             SHELL_ACCEPT("tray-update");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -3774,6 +3877,26 @@ static int32_t handle_shell(const uint8_t *payload,
                             "tray:start")
                 ? shell_queue_intent(2, f[1], fl[1])
                 : shell_queue_intent(7, f[1], fl[1]);
+            if (npend >= 0 &&
+                !shell_field_eq(f[1], fl[1], "tray:start") &&
+                shell_tray[pos].has_owner) {
+                uint32_t qi;
+                for (qi = 0; qi < shell_npending; qi++)
+                    if (shell_pending[qi].kind == 7 &&
+                        strlen(shell_pending[qi].id) ==
+                            fl[1] &&
+                        memcmp(shell_pending[qi].id, f[1],
+                               fl[1]) == 0) {
+                        shell_pending[qi].owner_hwnd =
+                            shell_tray[pos].owner_hwnd;
+                        shell_pending[qi].uid =
+                            shell_tray[pos].uid;
+                        shell_pending[qi].callback =
+                            shell_tray[pos].callback;
+                        shell_pending[qi].version =
+                            shell_tray[pos].version;
+                    }
+            }
             if (npend < 0) {
                 SHELL_REFUSE("intent-queue-full");
             } else {
@@ -3786,7 +3909,14 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail), &dlen,
                      " route=guest-tray pending=") &&
                  text_append_u32(detail, sizeof(detail), &dlen,
-                     (uint32_t)npend);
+                     (uint32_t)npend) &&
+                 (!shell_tray[pos].has_owner ||
+                  shell_field_eq(f[1], fl[1], "tray:start") ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " owner=hwnd:") &&
+                   text_append_u64(detail, sizeof(detail),
+                       &dlen,
+                       shell_tray[pos].owner_hwnd)));
             }
         } else {
             SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
@@ -3857,6 +3987,16 @@ int seat_shell_apply(const char *record)
  * Bad args leave the queue untouched, fail closed. */
 int seat_shell_drain_intent(char *id_out, size_t cap)
 {
+    return seat_shell_drain_intent_ex(id_out, cap, NULL,
+                                      NULL, NULL, NULL);
+}
+
+int seat_shell_drain_intent_ex(char *id_out, size_t cap,
+                               uint64_t *owner_hwnd,
+                               uint32_t *uid,
+                               uint32_t *callback,
+                               uint32_t *version)
+{
     uint32_t kind;
     size_t idn;
     if (!id_out || cap == 0)
@@ -3867,6 +4007,14 @@ int seat_shell_drain_intent(char *id_out, size_t cap)
     if (cap <= idn)
         return -1;
     kind = shell_pending[0].kind;
+    if (owner_hwnd)
+        *owner_hwnd = shell_pending[0].owner_hwnd;
+    if (uid)
+        *uid = shell_pending[0].uid;
+    if (callback)
+        *callback = shell_pending[0].callback;
+    if (version)
+        *version = shell_pending[0].version;
     memcpy(id_out, shell_pending[0].id, idn + 1);
     memmove(&shell_pending[0], &shell_pending[1],
         (shell_npending - 1) * sizeof(shell_pending[0]));

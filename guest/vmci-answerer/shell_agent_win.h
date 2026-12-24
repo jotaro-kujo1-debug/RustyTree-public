@@ -32,16 +32,22 @@ void shell_agent_win_init(struct shell_agent_win *w,
  * dismiss/restore, minimize (SW_MINIMIZE verified
  * IsIconic), close (WM_CLOSE posted only, app may
  * refuse; next poll originates the truth) and tray
- * icon click (kind 7: fails closed -1 until tray
- * origination carries owner hwnd/callback).
+ * icon click (kind 7: posts the originated
+ * Shell_NotifyIcon callback to the owner window;
+ * missing owner/callback fails closed -1).
  * Unproven in a real guest, membrane exact. */
 int shell_agent_win_apply(void *ctx, int kind,
-                          uint64_t hwnd);
+                          uint64_t hwnd, uint32_t uid,
+                          uint32_t callback,
+                          uint32_t version);
 
 /* shell_agent_read_fn shape. */
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
-                         uint32_t cap, uint32_t *nwins);
+                         uint32_t cap, uint32_t *nwins,
+                         struct shell_agent_tray *tray,
+                         uint32_t tray_cap,
+                         uint32_t *ntray);
 
 #endif

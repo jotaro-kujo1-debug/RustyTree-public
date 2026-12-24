@@ -84,11 +84,13 @@ identity|S-1-5-21-111-222-333-1001|1|C:\Users\mikal|1
 win|7001|4242|notepad.exe|agent notes - Notepad|1
 win|7002|4243|explorer.exe|Documents|0
 win|7003|4244|brave.exe|RustyTree - Brave|0
+tray|probe|Probe|9301|7|32769|4
 EOF
 cat > "$TMP/expected-records.txt" <<'EOF'
 win|hwnd:7001|notepad|agent notes - Notepad|1|7001
 win|hwnd:7002|explorer|Documents|0|7002
 win|hwnd:7003|brave|RustyTree - Brave|0|7003
+tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4
 tray-add|tray:start|Start
 tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1
 tray-add|tray:profile|C:\Users\mikal
@@ -97,8 +99,8 @@ EOF
     > "$TMP/records.txt" 2> "$TMP/probe.log"; rc=$?
 [ $rc = 0 ] && cmp -s "$TMP/records.txt" \
     "$TMP/expected-records.txt" && \
-    has "$TMP/probe.log" "originated=6"
-leg "probe originates exact 6 records" $?
+    has "$TMP/probe.log" "originated=7"
+leg "probe originates exact 7 records" $?
 
 sed 's/|1|C:/|0|C:/' "$TMP/fixture.txt" | \
     "$TMP/shell_agent_probe" > "$TMP/rec0.txt" 2>/dev/null
@@ -131,7 +133,7 @@ done < "$TMP/records.txt"
 
 out="$("$SESSION" shell "$ADDR" --record snapshot 2>&1)"
 printf '%s' "$out" | grep -qF \
-  "svc86: taskbar groups=brave:[hwnd:7003] explorer:[hwnd:7002] notepad:[hwnd:7001] tray=[tray:identity,tray:profile,tray:start] wins=3"
+  "svc86: taskbar groups=brave:[hwnd:7003] explorer:[hwnd:7002] notepad:[hwnd:7001] tray=[tray:identity,tray:probe,tray:profile,tray:start] wins=3"
 leg "snapshot taskbar reconstruction exact" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
@@ -144,9 +146,10 @@ printf '%s\n' "$out" > "$TMP/list.txt"
       "identity|S-1-5-21-111-222-333-1001|1" && \
     has "$TMP/list.txt" 'profile|C:\Users\mikal' && \
     has "$TMP/list.txt" "pending|0|-" && \
-    ! grep -q "^tray|tray:" "$TMP/list.txt" && \
+    grep -q "^tray|tray:probe|" "$TMP/list.txt" && \
+    ! grep -q "^tray|tray:start|" "$TMP/list.txt" && \
     has "$TMP/list.txt" \
-      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=0 markers=3 pending=0 binding=unbound established=false spawned=0"
+      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=1 markers=3 pending=0 binding=unbound established=false spawned=0"
 leg "presenter lifts markers out of tray exact" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
@@ -189,7 +192,7 @@ leg "stale window click refused exact" $?
 out="$("$SESSION" shell "$ADDR" --record \
   "win|hwnd:7001|notepad|dup|0|7001" 2>&1)"; rc=$?
 [ $rc = 2 ] && printf '%s' "$out" | grep -q \
-  "accepted=0 established=0 wins=3 tray=3 reason=duplicate-window"
+  "accepted=0 established=0 wins=3 tray=4 reason=duplicate-window"
 leg "duplicate agent record refused exact" $?
 
 echo "== guest exe cross-compile (mingw) =="
@@ -331,6 +334,78 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
       "accepted=0" && printf '%s' "$out" | grep -q \
       "marker-tray"
     leg "wine identity marker click refused" $?
+
+    # Tray owner callback, real Wine owner window:
+    # tray_owner_probe registers real Shell_NotifyIcon
+    # icons (uid 7 classic, uid 8 VERSION_4); records
+    # carrying its hwnd/uid/cb/ver originate into the
+    # answerer svc86, host tray-click queues kind 7,
+    # agent drains between connections and posts the
+    # real callback; owner log is the proof. Membrane:
+    # Wine container only, enumeration of explorer tray
+    # truth is still the next seam, established=false.
+    # shellcheck disable=SC2086
+    "$MINGW" $MINGW_FLAGS -O2 -Wall -Wextra -std=c11 \
+        -o "$TMP/tray-owner-probe.exe" \
+        "$HERE/tray_owner_probe.c" -luser32 -lshell32 \
+        2> "$TMP/mingw-tray.log"
+    leg "tray owner probe cross-compiles" $?
+    env -u TMPDIR WINEARCH=win64 \
+        WINEPREFIX="$TMP/wineprefix" WINEDEBUG=-all \
+        timeout 90 xvfb-run -a wine \
+        "$TMP/tray-owner-probe.exe" \
+        > "$TMP/tray-owner.log" 2>&1 &
+    PIDS="$PIDS $!"
+    for i in $(seq 1 200); do
+        grep -q "tray-owner hwnd=" "$TMP/tray-owner.log" \
+            2>/dev/null && break
+        sleep 0.1
+    done
+    OHWND="$(grep -oE 'tray-owner hwnd=[0-9]+' \
+        "$TMP/tray-owner.log" | head -1 | cut -d= -f2)"
+    OCB="$(grep -oE 'cb=[0-9]+' "$TMP/tray-owner.log" \
+        | head -1 | cut -d= -f2)"
+    OCB4="$(grep -oE 'cbv4=[0-9]+' "$TMP/tray-owner.log" \
+        | head -1 | cut -d= -f2)"
+    out="$("$SESSION" shell "$WADDR" --record \
+        "tray-add|tray:probe|Probe|hwnd:$OHWND|uid:7|cb:$OCB|ver:0" 2>&1)"
+    printf '%s' "$out" | grep -q \
+      "tray-added tray:probe owner=hwnd:$OHWND uid=7"
+    leg "wine tray owner record originated" $?
+    out="$("$SESSION" shell "$WADDR" --record \
+        "tray-add|tray:probe4|ProbeV4|hwnd:$OHWND|uid:8|cb:$OCB4|ver:4" 2>&1)"
+    printf '%s' "$out" | grep -q "accepted=1"
+    leg "wine tray v4 owner record originated" $?
+    out="$("$SESSION" shell "$WADDR" --record \
+        "tray-click|tray:probe" 2>&1)"
+    printf '%s' "$out" | grep -q \
+      "route=guest-tray pending=1 owner=hwnd:$OHWND"
+    leg "wine tray click queues owner intent" $?
+    for i in $(seq 1 40); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        grep -q "tray-callback classic uid=7 event=514" \
+            "$TMP/tray-owner.log" && break
+        sleep 0.5
+    done
+    grep -q "tray-callback classic uid=7 event=514" \
+        "$TMP/tray-owner.log" && \
+        grep -q "shell agent intent kind=7 id=tray:probe applied=1" \
+            "$TMP/answerer.log"
+    leg "wine tray classic callback posted exact" $?
+    out="$("$SESSION" shell "$WADDR" --record \
+        "tray-click|tray:probe4" 2>&1)"
+    for i in $(seq 1 40); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        grep -q "tray-callback v4 uid=8 event=514" \
+            "$TMP/tray-owner.log" && break
+        sleep 0.5
+    done
+    grep -q "tray-callback v4 uid=8 event=514" \
+        "$TMP/tray-owner.log" && \
+        grep -q "shell agent intent kind=7 id=tray:probe4 applied=1" \
+            "$TMP/answerer.log"
+    leg "wine tray v4 callback posted exact" $?
+    cat "$TMP/tray-owner.log"
 
     # Classic task menu apply, real Wine window: host
     # task-minimize/task-close queue kinds 5/6, agent

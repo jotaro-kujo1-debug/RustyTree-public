@@ -166,6 +166,9 @@ int shell_agent_poll(struct shell_agent *a,
 {
     static struct shell_agent_window raw[SHELL_AGENT_MAX_WINS];
     static struct cur_win cur[SHELL_AGENT_MAX_WINS];
+    static struct shell_agent_tray raw_tray[SHELL_AGENT_MAX_TRAY];
+    static struct shell_agent_tray cur_tray[SHELL_AGENT_MAX_TRAY];
+    uint32_t nraw_tray = 0, ncur_tray = 0;
     struct shell_agent_identity ident;
     struct shell_agent_result res;
     uint32_t nraw = 0, ncur = 0, i, j;
@@ -185,9 +188,11 @@ int shell_agent_poll(struct shell_agent *a,
 
     memset(&ident, 0, sizeof(ident));
     if (read_fn(read_ctx, &ident, raw, SHELL_AGENT_MAX_WINS,
-                &nraw) != 0)
+                &nraw, raw_tray, SHELL_AGENT_MAX_TRAY,
+                &nraw_tray) != 0)
         return 1;
-    if (nraw > SHELL_AGENT_MAX_WINS)
+    if (nraw > SHELL_AGENT_MAX_WINS ||
+        nraw_tray > SHELL_AGENT_MAX_TRAY)
         return 1;
     /* Identity first, established session or nothing:
      * session 0, bad SID, empty profile refuse whole. */
@@ -276,6 +281,42 @@ int shell_agent_poll(struct shell_agent *a,
              c->gh < 1 || c->gh > 16384))
             return 1;
         ncur++;
+    }
+
+    /* Tray set exact: real icons only, never markers,
+     * owner fields complete or whole poll refuses. */
+    for (i = 0; i < nraw_tray; i++) {
+        struct shell_agent_tray *t = &cur_tray[ncur_tray];
+        const char *s;
+        if (strncmp(raw_tray[i].id, "tray:", 5) != 0 ||
+            !raw_tray[i].id[5] ||
+            strcmp(raw_tray[i].id, "tray:start") == 0 ||
+            strcmp(raw_tray[i].id, "tray:identity") == 0 ||
+            strcmp(raw_tray[i].id, "tray:profile") == 0)
+            return 1;
+        for (s = raw_tray[i].id + 5; *s; s++)
+            if (!((*s >= 'a' && *s <= 'z') ||
+                  (*s >= 'A' && *s <= 'Z') ||
+                  (*s >= '0' && *s <= '9') ||
+                  *s == '.' || *s == '_' || *s == '-'))
+                return 1;
+        for (j = 0; j < i; j++)
+            if (strcmp(raw_tray[j].id, raw_tray[i].id) == 0)
+                return 1;
+        if (raw_tray[i].owner_hwnd == 0 ||
+            raw_tray[i].callback == 0 ||
+            (raw_tray[i].version != 0 &&
+             raw_tray[i].version != 3 &&
+             raw_tray[i].version != 4) ||
+            (raw_tray[i].version == 4 &&
+             raw_tray[i].uid > 0xffffu))
+            return 1;
+        *t = raw_tray[i];
+        if (sanitize(t->tip, sizeof(t->tip),
+                     raw_tray[i].tip,
+                     SHELL_AGENT_MAX_TITLE))
+            res.clipped++;
+        ncur_tray++;
     }
 
     /* win-remove: gone or changed (no win-update verb). */
@@ -410,6 +451,71 @@ int shell_agent_poll(struct shell_agent *a,
         a->nprev++;
     }
 
+    /* Real tray icons: remove gone, add new, update
+     * changed tip/owner (owner suffix always carried). */
+    i = 0;
+    while (i < a->nprev_tray) {
+        int keep = 0;
+        for (j = 0; j < ncur_tray; j++)
+            if (strcmp(cur_tray[j].id,
+                       a->prev_tray[i].id) == 0) {
+                keep = 1;
+                break;
+            }
+        if (keep) { i++; continue; }
+        snprintf(rec, sizeof(rec), "tray-remove|%.64s",
+                 a->prev_tray[i].id);
+        {
+            int rc = send_rec(a, sink_fn, sink_ctx, rec,
+                              &res);
+            if (rc != 1) {
+                if (result) *result = res;
+                return rc == 0 ? 2 : -1;
+            }
+        }
+        if (i + 1 < a->nprev_tray)
+            memmove(&a->prev_tray[i], &a->prev_tray[i + 1],
+                (a->nprev_tray - i - 1) *
+                    sizeof(a->prev_tray[0]));
+        a->nprev_tray--;
+    }
+    for (j = 0; j < ncur_tray; j++) {
+        int at = -1, rc;
+        for (i = 0; i < a->nprev_tray; i++)
+            if (strcmp(a->prev_tray[i].id,
+                       cur_tray[j].id) == 0)
+                at = (int)i;
+        if (at >= 0 &&
+            strcmp(a->prev_tray[at].tip,
+                   cur_tray[j].tip) == 0 &&
+            a->prev_tray[at].owner_hwnd ==
+                cur_tray[j].owner_hwnd &&
+            a->prev_tray[at].uid == cur_tray[j].uid &&
+            a->prev_tray[at].callback ==
+                cur_tray[j].callback &&
+            a->prev_tray[at].version ==
+                cur_tray[j].version)
+            continue;
+        snprintf(rec, sizeof(rec),
+                 "%s|%.64s|%.128s|hwnd:%llu|uid:%u|cb:%u"
+                 "|ver:%u",
+                 at >= 0 ? "tray-update" : "tray-add",
+                 cur_tray[j].id, cur_tray[j].tip,
+                 (unsigned long long)
+                     cur_tray[j].owner_hwnd,
+                 cur_tray[j].uid, cur_tray[j].callback,
+                 cur_tray[j].version);
+        rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+        if (rc != 1) {
+            if (result) *result = res;
+            return rc == 0 ? 2 : -1;
+        }
+        if (at >= 0)
+            a->prev_tray[at] = cur_tray[j];
+        else
+            a->prev_tray[a->nprev_tray++] = cur_tray[j];
+    }
+
     /* Reserved tray markers: start / identity / profile. */
     {
         struct marker {
@@ -472,6 +578,19 @@ int shell_agent_apply_intent(int kind, const char *id,
                              shell_agent_apply_fn apply_fn,
                              void *apply_ctx)
 {
+    return shell_agent_apply_intent_ex(kind, id, 0, 0, 0,
+                                       0, apply_fn,
+                                       apply_ctx);
+}
+
+int shell_agent_apply_intent_ex(int kind, const char *id,
+                                uint64_t tray_hwnd,
+                                uint32_t uid,
+                                uint32_t callback,
+                                uint32_t version,
+                                shell_agent_apply_fn apply_fn,
+                                void *apply_ctx)
+{
     uint64_t hwnd = 0;
     const char *p;
     if (!id || !apply_fn)
@@ -479,7 +598,7 @@ int shell_agent_apply_intent(int kind, const char *id,
     if (kind == SHELL_AGENT_INTENT_START) {
         if (strcmp(id, "tray:start") != 0)
             return -1;
-        return apply_fn(apply_ctx, kind, 0);
+        return apply_fn(apply_ctx, kind, 0, 0, 0, 0);
     }
     if (kind == SHELL_AGENT_INTENT_TRAY) {
         if (strncmp(id, "tray:", 5) != 0 || !id[5] ||
@@ -493,7 +612,15 @@ int shell_agent_apply_intent(int kind, const char *id,
                   (*p >= '0' && *p <= '9') ||
                   *p == '.' || *p == '_' || *p == '-'))
                 return -1;
-        return apply_fn(apply_ctx, kind, 0);
+        /* Owner fields originated with the icon or the
+         * click refuses whole: no fake callback. */
+        if (tray_hwnd == 0 || callback == 0 ||
+            (version != 0 && version != 3 &&
+             version != 4) ||
+            (version == 4 && uid > 0xffffu))
+            return -1;
+        return apply_fn(apply_ctx, kind, tray_hwnd, uid,
+                        callback, version);
     }
     if (kind != SHELL_AGENT_INTENT_FOCUS &&
         kind != SHELL_AGENT_INTENT_DISMISS &&
@@ -512,5 +639,5 @@ int shell_agent_apply_intent(int kind, const char *id,
     }
     if (hwnd == 0)
         return -1;
-    return apply_fn(apply_ctx, kind, hwnd);
+    return apply_fn(apply_ctx, kind, hwnd, 0, 0, 0);
 }
