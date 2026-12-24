@@ -68,3 +68,15 @@ missing, so weston_nest cannot be imported here for live parity;
 parity checked against its source strings, labelled exact.
 No node/qmllint/plasmawindowed in container; QML not compiled
 or rendered.
+
+## shell_bridge.py — state writer + click sink (membrane)
+Writer merges guest svc86 records + KWin window-list JSON into
+`shell-state.txt` atomically (tmp+fsync+rename, refusal keeps old
+file, duplicate/two-focused/unknown fail closed). Sink consumes
+widget click records, re-validates against current state (widget
+route claim never trusted, stale refused): `linux:*` → KWin raise
+script shape, `hwnd:*` → `svc86-click`, `tray:start` → host menu +
+guest intent awake / power-on-available asleep, tray → svc86
+tray-click. Tests: test_shell_bridge.py PASS=18 FAIL=0.
+Limits: no seat transport run, no KWin script loaded, no widget
+loaded in Plasma, established=false. PC install exact yes only.

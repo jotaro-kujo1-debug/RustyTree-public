@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+import os, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import shell_bridge as b
+P=F=0
+def ck(name,cond):
+    global P,F
+    if cond: P+=1
+    else: F+=1; print('FAIL',name)
+KW=[{'internalId':'{a1}','caption':'Dolphin','resourceClass':'dolphin','active':True},
+    {'internalId':'{b2}','caption':'Brave','resourceClass':'brave','active':False},
+    {'internalId':'{c3}','caption':'Panel','resourceClass':'plasmashell','dock':True}]
+G=['win|hwnd:100|explorer|Home - File Explorer|0|rail:1','tray-add|tray:net|Network']
+t=b.build_state(G,KW,True)
+ck('merged linux+guest', 'linux:-a1-' in t and 'hwnd:100' in t)
+ck('dock skipped', 'plasmashell' not in t)
+ck('awake+established', 'guest|awake' in t and 'established=false' in t)
+try: b.build_state(G+G[:1],KW,True); ck('dup refused',False)
+except ValueError: ck('dup refused',True)
+try: b.build_state(['win|hwnd:1|a|A|1|none'],KW,True); ck('two-focused refused',False)
+except ValueError: ck('two-focused refused',True)
+try: b.build_state(['bogus|x'],KW,True); ck('unknown refused',False)
+except ValueError: ck('unknown refused',True)
+with tempfile.TemporaryDirectory() as d:
+    p=os.path.join(d,'sub','shell-state.txt')
+    b.write_state(p,G,KW,False)
+    ck('atomic write', open(p).read().count('guest|asleep')==1)
+    ck('no tmp left', os.listdir(os.path.dirname(p))==['shell-state.txt'])
+    old=open(p).read()
+    try: b.write_state(p,G+G[:1],KW,True)
+    except ValueError: pass
+    ck('refusal keeps old', open(p).read()==old)
+ck('linux click kwin script', any('activeWindow' in l for l in b.sink(t,'click linux:-a1- route=kwin-raise')))
+ck('guest click svc86', b.sink(t,'click hwnd:100 route=guest-focus')[-1]=='svc86-click|hwnd:100')
+ck('stale refused', b.sink(t,'click hwnd:999 route=guest-focus')[0].startswith('refused stale'))
+ck('route not trusted', 'kwin-raise' in b.sink(t,'click linux:-a1- route=guest-focus')[0])
+ck('start awake', 'svc86 tray-click|tray:start' in b.sink(t,'start route=host-menu+guest-intent tray-click|tray:start'))
+ta=b.build_state(G,KW,False)
+ck('start asleep power-on', 'power-on-available' in b.sink(ta,'start route=host-menu guest-asleep power-on-available'))
+ck('tray click', b.sink(t,'tray-click|tray:net')[-1]=='svc86 tray-click|tray:net')
+ck('stale tray refused', b.sink(t,'tray-click|tray:nope')[0].startswith('refused stale-tray'))
+ck('unknown click refused', b.sink(t,'rm -rf')[0].startswith('refused unknown-click'))
+print(f'PASS={P} FAIL={F}')
+sys.exit(1 if F else 0)
