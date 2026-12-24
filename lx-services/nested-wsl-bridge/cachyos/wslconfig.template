@@ -1,0 +1,8 @@
+# %USERPROFILE%\.wslconfig — GLOBAL for all WSL2 distros (CachyOS+Ubuntu).
+# Replace <USER>. Doubled backslashes required. Apply only on exact yes.
+# Rollback: rollback-wslconfig.ps1 (strips kernel lines) + wsl --shutdown.
+[wsl2]
+kernel=C:\\Users\\<USER>\\rustytree\\bzImage-rustytree
+kernelModules=C:\\Users\\<USER>\\rustytree\\modules.vhdx
+nestedVirtualization=true
+localhostForwarding=true

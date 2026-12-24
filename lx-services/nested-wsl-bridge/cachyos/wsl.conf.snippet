@@ -1,0 +1,7 @@
+# /etc/wsl.conf inside CachyOS distro (per-distro, unlike .wslconfig).
+[boot]
+systemd=true
+# Fallback if systemd off: command=/usr/bin/python3 /opt/rustytree/nested-wsl-bridge/cachyos/bridge-client.py
+[interop]
+enabled=true
+appendWindowsPath=true

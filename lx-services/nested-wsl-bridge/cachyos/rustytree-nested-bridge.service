@@ -1,0 +1,11 @@
+[Unit]
+Description=RustyTree nested WSL bridge client (established=false)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/rustytree/nested-wsl-bridge/cachyos/bridge-client.py
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
