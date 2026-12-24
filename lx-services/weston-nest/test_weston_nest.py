@@ -35,6 +35,16 @@ check('click_linux_kwin_raise',
 check('click_guest_focus',
       click_route('hwnd:1001', merged) ==
       'click hwnd:1001 route=guest-focus')
+modal_merged = merge_records(
+    guest + ['win|hwnd:1002|notepad|Save As|1|8|hwnd:1001|owned|1|300,200,400,300'],
+    recs)
+check('click_modal_redirect',
+      click_route('hwnd:1001', modal_merged) ==
+      'click hwnd:1001 route=guest-focus-modal modal=hwnd:1002')
+cyc = ['win|hwnd:1|g|A|0|1|hwnd:2|owned|1|-',
+       'win|hwnd:2|g|B|0|2|hwnd:1|owned|1|-']
+check('click_modal_cycle_refused',
+      click_route('hwnd:1', cyc) == 'refused modal-cycle')
 check('click_stale_refused',
       click_route('linux:ghost', merged) ==
       'refused stale-window linux:ghost')

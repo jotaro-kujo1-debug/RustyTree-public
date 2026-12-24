@@ -40,7 +40,8 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          check_seat_snapshot seat-malformed-reply \
          seat-unreachable xdg_surface_get_popup \
          xdg_toplevel_set_parent xdg_positioner_set_size \
-         popup-deferred kind-change owner-removed; do
+         popup-deferred kind-change owner-removed \
+         geometry-absent geometry-change modal=1; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -226,7 +227,7 @@ PYEOF
     RT_FRAME_RELOAD_INTERVAL_MS=50 \
     timeout 15 ./build/wl_client 7000 > "$RT2/client.log" 2>&1 &
   CPID=$!
-  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 kind=top owner=0 parented=0 binding=bound" "$RT2/client.log"
+  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 kind=top owner=0 parented=0 modal=0 geom=none binding=bound" "$RT2/client.log"
   ok $? "registry creates hwnd=7001 toplevel from seat truth"
   wait_grep "registry-window created hwnd=7002 .*title=Explorer focused=0 windows=2" "$RT2/client.log"
   ok $? "registry creates hwnd=7002 second toplevel"
@@ -282,18 +283,24 @@ PYEOF
 import os,sys
 d,mode=sys.argv[1],sys.argv[2]
 SID='S-1-5-21-100-200-300-1001'
-wins={'p1':[(7001,'Notepad',1,''),
-            (7004,'Save As',0,' owner=hwnd:7001 kind=owned'),
-            (7005,'File menu',0,' owner=hwnd:7001 kind=popup'),
-            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup')],
-      'p2':[(7001,'Notepad',1,''),
-            (7004,'Save As',0,' owner=hwnd:7001 kind=owned'),
-            (7005,'File menu',0,' owner=hwnd:7004 kind=popup'),
-            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup'),
-            (7999,'Calc',0,'')],
-      'p3':[(7004,'Save As',0,' owner=hwnd:7001 kind=owned'),
-            (7005,'File menu',0,' owner=hwnd:7004 kind=popup'),
-            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup')]}[mode]
+wins={'p1':[(7001,'Notepad',1,' geom=100,50,800,600'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup geom=10,10,200,200')],
+      'p2':[(7001,'Notepad',1,' geom=100,50,800,600'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup geom=120,80,220,300'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup geom=10,10,200,200'),
+            (7999,'Calc',0,' geom=0,0,400,300')],
+      'p3':[(7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup geom=120,80,220,300'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup geom=10,10,200,200')],
+      'p4':[(7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup geom=130,90,220,300'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup geom=10,10,200,200'),
+            (7007,'NoGeom menu',0,' owner=hwnd:7004 kind=popup')],
+      'p5':[(7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup geom=130,90,0,300')]}[mode]
 lines=['shell verb=snapshot','taskbar groups=x tray=[] wins=%d'%len(wins)]
 for hwnd,title,foc,suffix in wins:
   lines.append('win hwnd:%d group=app title=%s focused=%d surface=%d%s'%(hwnd,title,foc,hwnd,suffix))
@@ -312,10 +319,10 @@ PYEOF
     RT_FRAME_RELOAD_INTERVAL_MS=50 \
     timeout 15 ./build/wl_client 7000 > "$RT3/client.log" 2>&1 &
   CPID=$!
-  wait_grep "registry-window created hwnd=7004 .*kind=owned owner=7001 parented=1" "$RT3/client.log"
-  ok $? "owned dialog created set_parent owner=7001"
-  wait_grep "registry-window created hwnd=7005 .*kind=popup owner=7001 parented=1" "$RT3/client.log"
-  ok $? "popup menu created xdg_popup owner=7001"
+  wait_grep "registry-window created hwnd=7004 .*kind=owned owner=7001 parented=1 modal=1 geom=300,200,400,300" "$RT3/client.log"
+  ok $? "modal owned dialog created set_parent owner=7001 geom seat truth"
+  wait_grep "registry-window created hwnd=7005 .*kind=popup owner=7001 parented=1 modal=0 geom=120,80,220,300" "$RT3/client.log"
+  ok $? "popup menu created xdg_popup owner=7001 geom seat truth"
   wait_grep "registry-window popup deferred hwnd=7006 owner=7999 reason=owner-absent popup-deferred=1" "$RT3/client.log"
   ok $? "dangling-owner popup deferred no stray toplevel"
   wait_grep "registry-snapshot accepted wins=4 windows=3" "$RT3/client.log"
@@ -332,10 +339,20 @@ PYEOF
   ok $? "owner removal destroys popup child first"
   wait_grep "registry-window unparented hwnd=7004 owner=7001 kind=owned" "$RT3/client.log"
   ok $? "owner removal unparents owned dialog stays"
+  gen_pop p4
+  wait_grep "registry-window destroyed hwnd=7005 why=geometry-change" "$RT3/client.log"
+  ok $? "popup geometry drift destroys for recreate"
+  wait_grep "registry-window created hwnd=7005 .*kind=popup owner=7004 parented=1 modal=0 geom=130,90,220,300" "$RT3/client.log"
+  ok $? "popup recreated at new seat geometry"
+  wait_grep "registry-window popup deferred hwnd=7007 owner=7004 reason=geometry-absent" "$RT3/client.log"
+  ok $? "popup without geometry deferred never fake placement"
+  gen_pop p5
+  wait_grep "registry-snapshot refused reason=seat-bad-snapshot windows=2" "$RT3/client.log"
+  ok $? "malformed geometry snapshot refused whole windows kept"
   wait $CPID; rc=$?
   grep -E 'registry-' "$RT3/client.log"
-  [ $rc = 0 ] && grep -q "registry-mode done checks=3 windows=2 created=6 destroyed=4 retitled=0 focus-changes=0 snapshot-refused=0 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=2 reparented=2 established=false" "$RT3/client.log"
-  ok $? "popup/owned summary exact created/destroyed/deferred/reparented"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=5 windows=2 created=7 destroyed=5 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=4 reparented=2 established=false" "$RT3/client.log"
+  ok $? "popup/owned/modal/geometry summary exact created/destroyed/deferred/reparented"
 
   # live seat fetch leg: loopback stub seat speaks svc86
   # wire exact (frame 86+len, payload ver1+record, reply

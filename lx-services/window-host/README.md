@@ -280,3 +280,24 @@ commit -> screenshot of the real compositor window + histogram.
   shape.
 - PC proof pending: real guest CreateWindowEx -> seat HWND ->
   host Wayland window with non-black frame + click back.
+
+- Modal/geometry registry surfaces (2026-12-24):
+  snapshot suffixes modal=1 (owned only) + geom=
+  x,y,w,h parsed exact, malformed refuses whole
+  snapshot last-good kept. Popup positioner now seat
+  truth: size = popup rect, anchor = popup origin
+  relative to owner rect; popup/owner geometry absent
+  defers exact reason=geometry-absent (old fake
+  320x240 at 0,0 gone), geometry/anchor drift
+  destroy+recreate why=geometry-change, modal flag
+  tracked/logged on owned surfaces. Proof:
+  test-window-host.sh PASS=108 FAIL=0 (Weston
+  headless modal owned geom, popup geom, geometry
+  drift recreate, geometry-absent defer, malformed
+  geom refused windows kept, summary checks=5
+  created=7 destroyed=5 snapshot-refused=1
+  popup-deferred=4). Limits exact: membrane,
+  established=false, Weston headless not KWin/PC,
+  popup grab/dismiss + real focus unproven, not
+  driver-ready, not fully built. Next seam: popup
+  grab/dismiss sync to seat.

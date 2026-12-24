@@ -8,13 +8,15 @@ function parseState(text) {
         var line = lines[i].trim();
         if (!line || line === "established=false") continue;
         var p = line.split("|");
-        if (p[0] === "win" && (p.length === 6 || p.length === 8)
-                && !seen[p[1]]) {
+        if (p[0] === "win" && (p.length === 6 || p.length === 8
+                || p.length === 10) && !seen[p[1]]) {
             seen[p[1]] = true;
             wins.push({id: p[1], group: p[2], title: p[3],
                        focused: p[4] === "1", surface: p[5],
-                       owner: p.length === 8 ? p[6] : "-",
-                       kind: p.length === 8 ? p[7] : "top",
+                       owner: p.length >= 8 ? p[6] : "-",
+                       kind: p.length >= 8 ? p[7] : "top",
+                       modal: p.length === 10 && p[8] === "1",
+                       geom: p.length === 10 ? p[9] : "-",
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
         } else if (p[0] === "tray-add" && p.length === 3) {
             tray.push({id: p[1], title: p[2]});
@@ -24,11 +26,35 @@ function parseState(text) {
     }
     return {windows: wins, tray: tray, guestAwake: guestAwake};
 }
+function modalTarget(state, recordId) {
+    // Modal descendant, recordId itself when no modal
+    // child, null on owner cycle (plasma_shell mirror).
+    var cur = recordId, seen = {}, i, child;
+    seen[cur] = true;
+    for (;;) {
+        child = null;
+        for (i = 0; i < state.windows.length; i++) {
+            var w = state.windows[i];
+            if (w.modal && w.owner === cur
+                    && (child === null || w.id < child))
+                child = w.id;
+        }
+        if (child === null) return cur;
+        if (seen[child]) return null;
+        seen[child] = true;
+        cur = child;
+    }
+}
 function clickRoute(state, recordId) {
     for (var i = 0; i < state.windows.length; i++) {
         if (state.windows[i].id === recordId) {
-            return recordId.indexOf("linux:") === 0
-                ? "click " + recordId + " route=kwin-raise"
+            if (recordId.indexOf("linux:") === 0)
+                return "click " + recordId + " route=kwin-raise";
+            var target = modalTarget(state, recordId);
+            if (target === null) return "refused modal-cycle";
+            return target !== recordId
+                ? "click " + recordId
+                    + " route=guest-focus-modal modal=" + target
                 : "click " + recordId + " route=guest-focus";
         }
     }

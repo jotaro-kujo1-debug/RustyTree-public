@@ -1061,6 +1061,21 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// appends " owner=<id> kind=<kind>" only for non-top;
 /// taskbar groups list top windows only (wins count is
 /// all windows). bad-kind/bad-owner refuse whole.
+/// Modal + geometry (2026-12-24): relevance plain --
+/// modal dialogs/popup placement are Windows semantics
+/// the seat must own so host focus/taskbar and host
+/// surfaces match guest truth, no KDE flash/marker
+/// fallback. Optional trailing |modal|geom after
+/// |owner|kind (10-field): modal 0|1, 1 only for owned
+/// (bad-modal otherwise); geom "-" or x,y,w,h exact
+/// (x/y -100000..100000, w/h 1..16384, bad-geometry
+/// refuses whole, never fake placement). Snapshot /
+/// win-added append " modal=1" / " geom=x,y,w,h" only
+/// when set. Click on a window with a modal owned
+/// child redirects focus intent to the modal (chain
+/// descended, cycle refused modal-cycle, route=
+/// guest-focus-modal modal=<id>); removing a modal
+/// queues focus-return to its owner when present.
 pub const SVC_SHELL: u32 = 86;
 pub const SHELL_VERSION: u32 = 1;
 pub const SHELL_MAX: usize = 4096;
@@ -1138,6 +1153,44 @@ struct ShellWin {
     owner: String,
     /// "top" | "owned" | "popup".
     kind: &'static str,
+    /// Modal owned dialog: owner cannot take focus.
+    modal: bool,
+    /// Guest window rect x,y,w,h; None = unknown exact.
+    geom: Option<(i32, i32, u32, u32)>,
+}
+
+/// Parse svc86 geom field: "-" = unknown, else
+/// x,y,w,h canonical decimal (optional leading - on
+/// x/y only, no +, no leading zeros but "0" itself).
+/// None outer = bad-geometry.
+pub fn parse_shell_geom(s: &str)
+    -> Option<Option<(i32, i32, u32, u32)>>
+{
+    if s == "-" { return Some(None); }
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 { return None; }
+    let num = |t: &str, neg: bool| -> Option<i64> {
+        let (sign, digits) = match t.strip_prefix('-') {
+            Some(d) if neg => (-1i64, d),
+            _ => (1i64, t),
+        };
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || (sign < 0 && digits == "0")
+        { return None; }
+        digits.parse::<i64>().ok().map(|v| sign * v)
+    };
+    let x = num(parts[0], true)?;
+    let y = num(parts[1], true)?;
+    let w = num(parts[2], false)?;
+    let h = num(parts[3], false)?;
+    if !(-100000..=100000).contains(&x)
+        || !(-100000..=100000).contains(&y)
+        || !(1..=16384).contains(&w)
+        || !(1..=16384).contains(&h)
+    { return None; }
+    Some(Some((x as i32, y as i32, w as u32, h as u32)))
 }
 
 /// Answerer state for svc86: merged guest window/tray truth
@@ -1235,6 +1288,10 @@ impl ShellState {
                 out.push_str(&format!(
                     " owner={} kind={}", w.owner, w.kind));
             }
+            if w.modal { out.push_str(" modal=1"); }
+            if let Some((x, y, gw, gh)) = w.geom {
+                out.push_str(&format!(" geom={x},{y},{gw},{gh}"));
+            }
         }
         for (id, tip) in &self.tray {
             out.push_str(&format!("\ntray {id} tip={tip}"));
@@ -1275,6 +1332,33 @@ impl ShellState {
         self.pending.push_back((kind, id.to_string()));
         Ok(self.pending.len())
     }
+    /// Modal descendant of id: descend owned modal
+    /// children (smallest id first, BTree order) until
+    /// a window with no modal child. Ok(None) = no
+    /// modal child, focus id itself. Err = owner cycle.
+    fn modal_target(&self, id: &str)
+        -> Result<Option<String>, ()>
+    {
+        let mut cur = id.to_string();
+        let mut seen: Vec<String> = vec![cur.clone()];
+        loop {
+            let child = self.wins.iter()
+                .find(|(_, w)| w.modal && w.owner == cur)
+                .map(|(cid, _)| cid.clone());
+            match child {
+                None => return Ok(if cur == id {
+                    None
+                } else {
+                    Some(cur)
+                }),
+                Some(cid) => {
+                    if seen.contains(&cid) { return Err(()); }
+                    seen.push(cid.clone());
+                    cur = cid;
+                }
+            }
+        }
+    }
     /// Apply one record/verb; (accepted, render text).
     /// Caller validated printable ASCII + bounds of the
     /// whole record; field bounds refuse semantic here.
@@ -1294,25 +1378,30 @@ impl ShellState {
         // Normalize win 6-field (top) / 8-field
         // (|owner|kind) into one arm; other counts fall
         // to unknown-record exact as before.
-        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str)> =
+        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
             match f.as_slice() {
                 ["win", id, group, title, focused, surface] =>
                     Some((id, group, title, focused, surface,
-                          "-", "top")),
+                          "-", "top", "0", "-")),
                 ["win", id, group, title, focused, surface,
                  owner, kind] =>
                     Some((id, group, title, focused, surface,
-                          owner, kind)),
+                          owner, kind, "0", "-")),
+                ["win", id, group, title, focused, surface,
+                 owner, kind, modal, geom] =>
+                    Some((id, group, title, focused, surface,
+                          owner, kind, modal, geom)),
                 _ => None,
             };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
-                     owner, kind) = win_fields.unwrap();
+                     owner, kind, modal, geom) =
+                    win_fields.unwrap();
                 let (id, group, title, focused, surface,
-                     owner, kind) =
+                     owner, kind, modal, geom) =
                     (&id, &group, &title, &focused, &surface,
-                     &owner, &kind);
+                     &owner, &kind, &modal, &geom);
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if group.len() > SHELL_MAX_GROUP
                     || title.len() > SHELL_MAX_TITLE
@@ -1354,6 +1443,16 @@ impl ShellState {
                 {
                     return self.refuse("bad-owner".into());
                 }
+                let modal_flag = match *modal {
+                    "0" => false,
+                    "1" if kind_static == "owned" => true,
+                    _ => return self.refuse("bad-modal".into()),
+                };
+                let geom_val = match parse_shell_geom(geom) {
+                    Some(g) => g,
+                    None => return self.refuse(
+                        "bad-geometry".into()),
+                };
                 if self.wins.len() >= SHELL_MAX_WINS {
                     return self.refuse("too-many-windows".into());
                 }
@@ -1361,6 +1460,7 @@ impl ShellState {
                     group: group.to_string(), title: title.to_string(),
                     focused: *focused == "1", surface: surf,
                     owner: owner.to_string(), kind: kind_static,
+                    modal: modal_flag, geom: geom_val,
                 });
                 let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
@@ -1368,14 +1468,44 @@ impl ShellState {
                     detail.push_str(&format!(
                         " owner={owner} kind={kind_static}"));
                 }
+                if modal_flag { detail.push_str(" modal=1"); }
+                if let Some((x, y, gw, gh)) = geom_val {
+                    detail.push_str(&format!(
+                        " geom={x},{y},{gw},{gh}"));
+                }
                 (true, self.render("shell verb=win", &detail))
             }
             ["win-remove", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                // Modal close returns focus to its owner:
+                // queue before removing; queue full refuses
+                // whole, modal stays (never lose return).
+                let focus_return = self.wins.get(*id)
+                    .filter(|w| w.modal)
+                    .map(|w| w.owner.clone())
+                    .filter(|o| self.wins.contains_key(o));
+                if let Some(owner) = &focus_return {
+                    let queued = self.pending.iter()
+                        .any(|(k, i)| *k == "focus" && i == owner);
+                    if !queued
+                        && self.pending.len() >= SHELL_MAX_PENDING
+                    {
+                        return self.refuse(
+                            "intent-queue-full".into());
+                    }
+                }
                 if self.wins.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
                         !(*k == "focus" && i == id));
-                    let detail = format!("win-removed {id}");
+                    let mut detail = format!("win-removed {id}");
+                    if let Some(owner) = focus_return {
+                        // Checked above: cannot be full.
+                        let n = self.queue_intent("focus", &owner)
+                            .unwrap_or(self.pending.len());
+                        detail.push_str(&format!(
+                            " focus-return={owner} \
+                             focus-pending={n}"));
+                    }
                     (true, self.render("shell verb=win-remove", &detail))
                 } else {
                     self.refuse(format!("stale-window {id}"))
@@ -1423,24 +1553,42 @@ impl ShellState {
             }
             ["click", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
-                match self.wins.get(*id).map(|w|
-                    (w.group.clone(), w.surface)) {
-                    Some((group, surface)) => {
-                        match self.queue_intent("focus", id) {
-                            Ok(n) => {
-                                let detail = format!(
-                                    "click {id} route=guest-focus \
-                                     group={group} \
-                                     rail_surface={surface} \
-                                     focus-pending={n}");
-                                (true, self.render(
-                                    "shell verb=click", &detail))
-                            }
-                            Err(()) => self.refuse(
-                                "intent-queue-full".into()),
-                        }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                // Modal owner cannot take focus: redirect
+                // intent + pressed truth to the modal.
+                let target = match self.modal_target(id) {
+                    Ok(t) => t,
+                    Err(()) => return self.refuse(
+                        "modal-cycle".into()),
+                };
+                let focus_id = target.as_deref().unwrap_or(id);
+                let (group, surface) = {
+                    let w = &self.wins[focus_id];
+                    (w.group.clone(), w.surface)
+                };
+                match self.queue_intent("focus", focus_id) {
+                    Ok(n) => {
+                        let detail = match &target {
+                            Some(m) => format!(
+                                "click {id} \
+                                 route=guest-focus-modal \
+                                 modal={m} group={group} \
+                                 rail_surface={surface} \
+                                 focus-pending={n}"),
+                            None => format!(
+                                "click {id} route=guest-focus \
+                                 group={group} \
+                                 rail_surface={surface} \
+                                 focus-pending={n}"),
+                        };
+                        (true, self.render(
+                            "shell verb=click", &detail))
                     }
-                    None => self.refuse(format!("stale-window {id}")),
+                    Err(()) => self.refuse(
+                        "intent-queue-full".into()),
                 }
             }
             ["tray-click", id] => {

@@ -2148,3 +2148,119 @@ fn svc86_popup_owned_parenting_records() {
     assert!(r.text.contains(
         "surface=10 owner=hwnd:9999 kind=owned"), "{}", r.text);
 }
+
+#[test]
+fn svc86_modal_geometry_redirect_records() {
+    // Modal + geometry (2026-12-24): 10-field
+    // |modal|geom; click on modal owner redirects focus
+    // intent to the modal (chain descended), modal
+    // remove queues focus-return, bad-modal/bad-geometry
+    // and modal-cycle refuse whole. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "win|hwnd:1001|notepad|notes|0|7|-|top|0|100,50,800,600");
+    assert!(r.accepted && !r.established, "{}", r.text);
+    assert!(r.text.contains(
+        "win-added hwnd:1001 group=notepad rail_surface=7 \
+         geom=100,50,800,600"), "{}", r.text);
+    let r = call(&mut st,
+        "win|hwnd:1002|notepad|Save As|1|8|hwnd:1001|owned|1|300,200,400,300");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "owner=hwnd:1001 kind=owned modal=1 \
+         geom=300,200,400,300"), "{}", r.text);
+    // Nested modal: owned by the modal dialog.
+    let r = call(&mut st,
+        "win|hwnd:1003|notepad|Confirm|0|9|hwnd:1002|owned|1|-");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st,
+        "win|hwnd:1004|notepad|File menu|0|10|hwnd:1001|popup|0|120,80,220,300");
+    assert!(r.accepted, "{}", r.text);
+    for (rec, reason) in [
+        ("win|hwnd:2001|g|T|0|7|hwnd:1001|popup|1|-",
+         "bad-modal"),
+        ("win|hwnd:2002|g|T|0|7|-|top|1|-", "bad-modal"),
+        ("win|hwnd:2003|g|T|0|7|hwnd:1001|owned|2|-",
+         "bad-modal"),
+        ("win|hwnd:2004|g|T|0|7|hwnd:1001|popup|0|1,2,0,4",
+         "bad-geometry"),
+        ("win|hwnd:2005|g|T|0|7|hwnd:1001|popup|0|1,2,3",
+         "bad-geometry"),
+        ("win|hwnd:2006|g|T|0|7|hwnd:1001|popup|0|01,2,3,4",
+         "bad-geometry"),
+        ("win|hwnd:2007|g|T|0|7|hwnd:1001|popup|0|1,2,16385,4",
+         "bad-geometry"),
+        ("win|hwnd:2008|g|T|0|7|hwnd:1001|popup|0|-0,2,3,4",
+         "bad-geometry"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            &format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 4, "{rec} changed state");
+    }
+    // Owner click descends the modal chain to hwnd:1003;
+    // owner itself never queues focus.
+    let r = call(&mut st, "click|hwnd:1001");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "click hwnd:1001 route=guest-focus-modal \
+         modal=hwnd:1003 group=notepad rail_surface=9 \
+         focus-pending=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "win hwnd:1001 group=notepad title=notes focused=0 \
+         surface=7 geom=100,50,800,600"), "{}", r.text);
+    assert!(r.text.contains(
+        "surface=8 owner=hwnd:1001 kind=owned modal=1 \
+         geom=300,200,400,300"), "{}", r.text);
+    assert!(r.text.contains(
+        "focus-pending count=1 ids=[focus:hwnd:1003]"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "taskbar groups=notepad:[hwnd:1001] tray=[] wins=4"),
+        "{}", r.text);
+    // Closing nested modal returns focus to its owner.
+    let r = call(&mut st, "win-remove|hwnd:1003");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "win-removed hwnd:1003 focus-return=hwnd:1002 \
+         focus-pending=1"), "{}", r.text);
+    // Now owner click redirects one level to hwnd:1002.
+    let r = call(&mut st, "click|hwnd:1001");
+    assert!(r.text.contains(
+        "route=guest-focus-modal modal=hwnd:1002"),
+        "{}", r.text);
+    // Closing last modal returns focus to top owner;
+    // owner click is plain guest-focus again.
+    let r = call(&mut st, "win-remove|hwnd:1002");
+    assert!(r.text.contains(
+        "win-removed hwnd:1002 focus-return=hwnd:1001"),
+        "{}", r.text);
+    let r = call(&mut st, "click|hwnd:1001");
+    assert!(r.text.contains(
+        "click hwnd:1001 route=guest-focus group=notepad"),
+        "{}", r.text);
+    // Modal cycle refuses whole, nothing queues.
+    let mut st2 = ShellState::default();
+    for rec in [
+        "win|hwnd:3001|g|A|0|1|hwnd:3002|owned|1|-",
+        "win|hwnd:3002|g|B|0|2|hwnd:3001|owned|1|-",
+    ] {
+        assert!(call(&mut st2, rec).accepted, "{rec}");
+    }
+    let r = call(&mut st2, "click|hwnd:3001");
+    assert!(!r.accepted, "{}", r.text);
+    assert!(r.text.contains("shell refusal: modal-cycle"),
+        "{}", r.text);
+    let r = call(&mut st2, "snapshot");
+    assert!(r.text.contains("focus-pending count=0 ids=[]"),
+        "{}", r.text);
+}

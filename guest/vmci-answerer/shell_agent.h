@@ -29,7 +29,12 @@
  * |hwnd:<owner>|owned|popup for owned dialogs/menus
  * (2026-12-24 popup/owned parenting: seat ring owns
  * shared truth; dialogs/menus paint under their owner
- * host surface, no own taskbar button),
+ * host surface, no own taskbar button), plus
+ * |modal|geom when modal or geometry is known
+ * (2026-12-24 modal/geometry: modal=1 only owned,
+ * geom x,y,w,h guest rect; host redirects owner
+ * focus to the modal and places popups from geom,
+ * never fake placement),
  * win-remove|id, tray-add/update/remove|id|tip. Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -102,6 +107,10 @@ struct shell_agent_window {
     int focused;
     uint64_t owner_hwnd; /* 0 iff kind top */
     int kind; /* SHELL_AGENT_KIND_* */
+    int modal; /* 1 only when kind owned */
+    int has_geom; /* rect below is real guest truth */
+    int32_t gx, gy;
+    uint32_t gw, gh;
 };
 
 /* Source read: fill identity + up to cap windows.
@@ -136,6 +145,10 @@ struct shell_agent_win_prev {
     uint32_t surface;
     char owner[SHELL_AGENT_MAX_ID + 1]; /* "-" for top */
     uint32_t kind; /* SHELL_AGENT_KIND_* */
+    uint32_t modal;
+    uint32_t has_geom;
+    int32_t gx, gy;
+    uint32_t gw, gh;
 };
 
 struct shell_agent {

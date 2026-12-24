@@ -67,7 +67,11 @@ struct Win { id: String, group: String, title: String, side: &'static str,
              // Popup/owned parenting (2026-12-24): owner
              // "-" + kind "top" default; owned/popup paint
              // under owner, no taskbar button.
-             owner: String, kind: &'static str }
+             owner: String, kind: &'static str,
+             // Modal + geometry (2026-12-24): modal owned
+             // dialog redirects owner focus; geom is the
+             // guest rect seat truth for popup placement.
+             modal: bool, geom: Option<(i32,i32,u32,u32)> }
 #[derive(Clone, Debug)]
 struct Tray { id: String, tip: String, gen: u64 }
 
@@ -117,7 +121,9 @@ impl Host {
         self.pending.push((kind, id.to_string()));
         Ok(self.pending.len())
     }
-    // guest record: win|id|group|title|focused|surface[|owner|kind]
+    // guest record: win|id|group|title|focused|surface
+    //   [|owner|kind[|modal|geom]] modal 1 only owned,
+    //   geom "-" or x,y,w,h (svc86 grammar exact)
     // tray-add|id|tip tray-update|id|tip tray-remove|id win-remove|id
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
         let f: Vec<&str> = rec.split('|').collect();
@@ -126,17 +132,22 @@ impl Host {
         let win_fields = match f.as_slice() {
             ["win", id, group, title, focused, surface] =>
                 Some((*id, *group, *title, *focused, *surface,
-                      "-", "top")),
+                      "-", "top", "0", "-")),
             ["win", id, group, title, focused, surface,
              owner, kind] =>
                 Some((*id, *group, *title, *focused, *surface,
-                      *owner, *kind)),
+                      *owner, *kind, "0", "-")),
+            ["win", id, group, title, focused, surface,
+             owner, kind, modal, geom] =>
+                Some((*id, *group, *title, *focused, *surface,
+                      *owner, *kind, *modal, *geom)),
             _ => None,
         };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
-                     owner, kind) = win_fields.unwrap();
+                     owner, kind, modal, geom) =
+                    win_fields.unwrap();
                 if self.wins.contains_key(id) { self.refused += 1; return Err(format!("duplicate-window {id}")); }
                 let surf: u32 = surface.parse().map_err(|_| "bad-surface".to_string())?;
                 if surf == 0 { self.refused += 1; return Err("rail-surface-zero".into()); }
@@ -152,24 +163,65 @@ impl Host {
                     self.refused += 1;
                     return Err("bad-owner".into());
                 }
+                let modal_flag = match modal {
+                    "0" => false,
+                    "1" if kind_static == "owned" => true,
+                    _ => { self.refused += 1;
+                           return Err("bad-modal".into()); }
+                };
+                let geom_val =
+                    match rt_vmci_seat::parse_shell_geom(geom) {
+                        Some(g) => g,
+                        None => { self.refused += 1;
+                            return Err("bad-geometry".into()); }
+                    };
                 self.wins.insert(id.to_string(), Win { id: id.to_string(), group: group.to_string(),
                     title: title.to_string(), side: "guest", focused: focused == "1",
                     surface: Some(surf), gen: g,
-                    owner: owner.to_string(), kind: kind_static });
+                    owner: owner.to_string(), kind: kind_static,
+                    modal: modal_flag, geom: geom_val });
                 let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
                 if kind_static != "top" {
                     detail.push_str(&format!(
                         " owner={owner} kind={kind_static}"));
                 }
+                if modal_flag { detail.push_str(" modal=1"); }
+                if let Some((x, y, gw, gh)) = geom_val {
+                    detail.push_str(&format!(
+                        " geom={x},{y},{gw},{gh}"));
+                }
                 Ok(detail)
             }
             ["win-remove", id] => {
+                // Modal close: focus returns to owner.
+                let focus_return = self.wins.get(*id)
+                    .filter(|w| w.modal && w.side == "guest")
+                    .map(|w| w.owner.clone())
+                    .filter(|o| self.wins.contains_key(o));
+                if let Some(owner) = &focus_return {
+                    let queued = self.pending.iter()
+                        .any(|(k, i)| *k == "focus" && i == owner);
+                    if !queued && self.pending.len() >= 16 {
+                        self.refused += 1;
+                        return Err("intent-queue-full".into());
+                    }
+                }
                 match self.wins.remove(*id) {
                     Some(w) if w.side == "guest" => {
                         self.pending.retain(|(k, i)|
                             !(*k == "focus" && i == id));
-                        Ok(format!("win-removed {id}"))
+                        let mut detail =
+                            format!("win-removed {id}");
+                        if let Some(owner) = focus_return {
+                            let n = self.queue_intent(
+                                "focus", &owner)
+                                .unwrap_or(self.pending.len());
+                            detail.push_str(&format!(
+                                " focus-return={owner} \
+                                 focus-pending={n}"));
+                        }
+                        Ok(detail)
                     }
                     Some(w) => { self.wins.insert(w.id.clone(), w); self.refused += 1; Err(format!("wrong-side {id}")) }
                     None => { self.refused += 1; Err(format!("stale-window {id}")) }
@@ -202,29 +254,57 @@ impl Host {
         self.gen += 1;
         self.wins.insert(id.into(), Win { id: id.into(), group: group.into(), title: title.into(),
             side: "linux", focused: false, surface: None, gen: self.gen,
-            owner: "-".into(), kind: "top" });
+            owner: "-".into(), kind: "top",
+            modal: false, geom: None });
         Ok(format!("linux-win-added {id}"))
     }
     fn click_route(&mut self, id: &str) -> Result<String, String> {
-        match self.wins.get(id).map(|w|
-            (w.side, w.group.clone(), w.surface)) {
-            Some((side, group, surface)) => {
-                // Pressed/focused paint flips host-side at
-                // click; guest intent queues to cross back
-                // through svc86 (guest confirms by
-                // originating real focus). Queue full
-                // refuses whole, paint unchanged.
-                let pending = if side == "guest" {
-                    self.queue_intent("focus", id)?
-                } else { self.pending.len() };
-                for w in self.wins.values_mut() {
-                    w.focused = w.id == id;
+        if !self.wins.contains_key(id) {
+            self.refused += 1;
+            return Err(format!("stale-window {id}"));
+        }
+        // Modal owner cannot take focus (2026-12-24):
+        // descend modal owned children (smallest id
+        // first), cycle refuses whole, paint unchanged.
+        let mut target = id.to_string();
+        let mut seen = vec![target.clone()];
+        loop {
+            let child = self.wins.values()
+                .find(|w| w.modal && w.owner == target)
+                .map(|w| w.id.clone());
+            match child {
+                None => break,
+                Some(cid) => {
+                    if seen.contains(&cid) {
+                        self.refused += 1;
+                        return Err("modal-cycle".into());
+                    }
+                    seen.push(cid.clone());
+                    target = cid;
                 }
-                let route = if side == "guest" { "guest-focus" } else { "linux-focus" };
-                let surf = surface.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
-                Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}"))
             }
-            None => { self.refused += 1; Err(format!("stale-window {id}")) }
+        }
+        let (side, group, surface) = {
+            let w = &self.wins[&target];
+            (w.side, w.group.clone(), w.surface)
+        };
+        // Pressed/focused paint flips host-side at
+        // click; guest intent queues to cross back
+        // through svc86 (guest confirms by
+        // originating real focus). Queue full
+        // refuses whole, paint unchanged.
+        let pending = if side == "guest" {
+            self.queue_intent("focus", &target)?
+        } else { self.pending.len() };
+        for w in self.wins.values_mut() {
+            w.focused = w.id == target;
+        }
+        let surf = surface.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
+        if target != id {
+            Ok(format!("click {id} route=guest-focus-modal modal={target} group={group} rail_surface={surf} focus-pending={pending}"))
+        } else {
+            let route = if side == "guest" { "guest-focus" } else { "linux-focus" };
+            Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}"))
         }
     }
     fn tray_click(&mut self, id: &str) -> Result<String, String> {
@@ -643,6 +723,51 @@ fn main() {
                 "groups=notepad:[hwnd:100]")
             && h3.taskbar().contains("wins=3"),
             h3.taskbar());
+    }
+    // Modal + geometry (2026-12-24): owner click
+    // redirects paint+intent to modal, modal close
+    // queues focus-return, bad-modal/bad-geometry and
+    // modal-cycle refuse whole.
+    {
+        let mut h4 = Host::new();
+        h4.apply_guest(
+            "win|hwnd:100|notepad|notes|1|100|-|top|0|100,50,800,600")
+            .unwrap();
+        let d = h4.apply_guest(
+            "win|hwnd:101|notepad|Save As|0|101|hwnd:100|owned|1|300,200,400,300")
+            .unwrap();
+        let c = h4.click_route("hwnd:100").unwrap();
+        let e1 = h4.apply_guest(
+            "win|hwnd:102|g|T|0|7|hwnd:100|popup|1|-")
+            .unwrap_err();
+        let e2 = h4.apply_guest(
+            "win|hwnd:103|g|T|0|7|hwnd:100|popup|0|1,2,0,4")
+            .unwrap_err();
+        let focused: Vec<String> = h4.wins.values()
+            .filter(|w| w.focused)
+            .map(|w| w.id.clone()).collect();
+        let rm = h4.apply_guest("win-remove|hwnd:101")
+            .unwrap();
+        let c2 = h4.click_route("hwnd:100").unwrap();
+        check("modal_geometry_redirect",
+            d.contains("kind=owned modal=1 geom=300,200,400,300")
+            && c.contains("route=guest-focus-modal modal=hwnd:101")
+            && focused == vec!["hwnd:101".to_string()]
+            && e1 == "bad-modal" && e2 == "bad-geometry"
+            && rm.contains("focus-return=hwnd:100")
+            && c2.contains("route=guest-focus group=notepad")
+            && h4.taskbar().contains(
+                "focus-pending count=1 ids=[focus:hwnd:100]"),
+            format!("{c} | {rm} | {}", h4.taskbar()));
+        let mut h5 = Host::new();
+        h5.apply_guest(
+            "win|hwnd:201|g|A|0|1|hwnd:202|owned|1|-").unwrap();
+        h5.apply_guest(
+            "win|hwnd:202|g|B|0|2|hwnd:201|owned|1|-").unwrap();
+        let e3 = h5.click_route("hwnd:201").unwrap_err();
+        check("modal_cycle_refused",
+            e3 == "modal-cycle" && h5.pending.is_empty(),
+            format!("err={e3} pending={}", h5.pending.len()));
     }
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);

@@ -455,7 +455,19 @@ check_shell() {
         shell "$ADDR" --record "snapshot"
     session_leg 0 "svc86: win hwnd:1005 group=notepad title=Save As focused=0 surface=1005 owner=hwnd:1001 kind=owned" \
         shell "$ADDR" --record "snapshot"
-    echo "PASS shell svc86 records->snapshot->click focus-pending popup/owned established=false ($tag)"
+    session_leg 0 "svc86: win-added hwnd:1009 group=notepad rail_surface=1009 owner=hwnd:1001 kind=owned modal=1 geom=300,200,400,300" \
+        shell "$ADDR" --record "win|hwnd:1009|notepad|Confirm|1|1009|hwnd:1001|owned|1|300,200,400,300"
+    session_leg 2 "reason=bad-modal" \
+        shell "$ADDR" --record "win|hwnd:1010|notepad|T|0|7|hwnd:1001|popup|1|-"
+    session_leg 2 "reason=bad-geometry" \
+        shell "$ADDR" --record "win|hwnd:1011|notepad|T|0|7|hwnd:1001|popup|0|1,2,0,4"
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus-modal modal=hwnd:1009 group=notepad rail_surface=1009 focus-pending=3" \
+        shell "$ADDR" --record "click|hwnd:1001"
+    session_leg 0 "svc86: win hwnd:1009 group=notepad title=Confirm focused=1 surface=1009 owner=hwnd:1001 kind=owned modal=1 geom=300,200,400,300" \
+        shell "$ADDR" --record "snapshot"
+    session_leg 0 "svc86: win-removed hwnd:1009 focus-return=hwnd:1001 focus-pending=2" \
+        shell "$ADDR" --record "win-remove|hwnd:1009"
+    echo "PASS shell svc86 records->snapshot->click focus-pending popup/owned modal/geometry established=false ($tag)"
 }
 
 start_server "$TMP/srv-rope.log"

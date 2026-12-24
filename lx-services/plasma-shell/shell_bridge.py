@@ -173,7 +173,11 @@ def sink(state_text, click_record, session=None, armed=None):
             internal = rid[len('linux:'):]
             return [route, mline, 'kwin-raise-script',
                     weston_nest.KWIN_RAISE_SCRIPT % internal]
-        return [route, mline, f'svc86-click|{rid}']
+        # Modal redirect: intent targets the modal, the
+        # owner never receives focus (seat re-checks).
+        target = plasma_shell.modal_target(state, rid)
+        if target is None: return ['refused modal-cycle']
+        return [route, mline, f'svc86-click|{target}']
     if rec.startswith('start'):
         route = plasma_shell.start_route(state)
         out = [route, mline, 'host-menu']
@@ -341,7 +345,8 @@ def connect_seat(addr, timeout=2.0):
 
 _WIN_SNAP = re.compile(
     r'^win (\S+) group=(.*) title=(.*) focused=([01]) '
-    r'surface=(\d+)(?: owner=(\S+) kind=(owned|popup))?$')
+    r'surface=(\d+)(?: owner=(\S+) kind=(owned|popup))?'
+    r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?$')
 _TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
 
 def _parse_binding_line(line):
@@ -423,10 +428,10 @@ def snapshot_records(text):
             continue
         if line.startswith('shell established=false'):
             continue
-        m = _WIN_SNAP.match(line)  # owner/kind: non-top only
+        m = _WIN_SNAP.match(line)  # owner/kind/modal/geom
         if m:
-            wid, group, title, focused, surface, owner, kind = \
-                m.groups()
+            (wid, group, title, focused, surface, owner,
+             kind, modal, geom) = m.groups()
             # group/title split is first ' title=' by regex
             # backtracking; a group containing that token or a
             # title containing ' focused=' would misparse, so
@@ -438,13 +443,21 @@ def snapshot_records(text):
                     or int(surface) == 0 or wid in win_ids
                     or (owner is not None and
                         (not owner.startswith('hwnd:')
-                         or owner == wid or len(owner) > 64))):
+                         or owner == wid or len(owner) > 64))
+                    or (modal is not None and kind != 'owned')
+                    or (geom is not None
+                        and plasma_shell.parse_geom(geom)
+                        in (None, False))):
                 raise ValueError('refused seat-bad-snapshot')
             win_ids.add(wid)
             rec = ('win|%s|%s|%s|%s|%s'
                    % (wid, group, title, focused, surface))
-            if owner is not None:
-                rec += '|%s|%s' % (owner, kind)
+            if owner is not None or modal or geom:
+                rec += '|%s|%s' % (owner or '-',
+                                   kind or 'top')
+            if modal or geom:
+                rec += '|%s|%s' % ('1' if modal else '0',
+                                   geom or '-')
             records.append(rec)
             continue
         m = _TRAY_SNAP.match(line)

@@ -2252,17 +2252,37 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (sp == 0) bad()
         id = substr(rest, 1, sp - 1)
         rest = substr(rest, sp + 7)
-        # Optional owner/kind suffix (non-top only,
-        # 2026-12-24 popup/owned parenting).
-        wkind = "top"; wowner = "-"
+        # Optional suffixes (2026-12-24 popup/owned +
+        # modal/geometry): [ owner=<id> kind=owned|popup]
+        # [ modal=1] [ geom=x,y,w,h], exact order, modal
+        # only owned, geom bounds as svc86. Torn/malformed
+        # refuses whole snapshot, never fake placement.
+        wkind = "top"; wowner = "-"; wmodal = 0
+        if (match(rest, / geom=-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+$/)) {
+          suffix = substr(rest, RSTART + 6)
+          rest = substr(rest, 1, RSTART - 1)
+          ngeom = split(suffix, gparts, ",")
+          if (ngeom != 4) bad()
+          if (gparts[1] + 0 < -100000 || gparts[1] + 0 > 100000) bad()
+          if (gparts[2] + 0 < -100000 || gparts[2] + 0 > 100000) bad()
+          if (gparts[3] + 0 < 1 || gparts[3] + 0 > 16384) bad()
+          if (gparts[4] + 0 < 1 || gparts[4] + 0 > 16384) bad()
+        }
+        if (match(rest, / modal=1$/)) {
+          wmodal = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
         if (match(rest, / owner=[^ ]+ kind=(owned|popup)$/)) {
           suffix = substr(rest, RSTART)
           rest = substr(rest, 1, RSTART - 1)
+          # split " " is whitespace-run: no empty first
+          # field, sparts[1]=owner=.. sparts[2]=kind=..
           split(suffix, sparts, " ")
-          wowner = substr(sparts[2], 7)
-          wkind = substr(sparts[3], 6)
+          wowner = substr(sparts[1], 7)
+          wkind = substr(sparts[2], 6)
           if (wowner == "" || length(wowner) > 64) bad()
         }
+        if (wmodal && wkind != "owned") bad()
         if (!match(rest, / focused=[01] surface=[0-9]+$/)) bad()
         foc = substr(rest, RSTART + 9, 1)
         rest = substr(rest, 1, RSTART - 1)
@@ -2554,14 +2574,29 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 0 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       if [ "$MODE" = shell-window-click ]; then
         SURF=$(printf '%s\n' "$OUT" | RT_SHELL_ID="$SHELL_ID" LC_ALL=C awk '
-          BEGIN { pre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-focus group=" }
+          BEGIN { pre = "svc86: click " ENVIRON["RT_SHELL_ID"] " route=guest-focus" }
           substr($0, 1, length(pre)) == pre {
+            route = "guest-focus"; modal = "-"
+            rest = substr($0, length(pre) + 1)
+            if (substr(rest, 1, 7) == "-modal ") {
+              route = "guest-focus-modal"
+              rest = substr(rest, 8)
+              if (substr(rest, 1, 6) != "modal=") next
+              rest = substr(rest, 7)
+              sp = index(rest, " group=")
+              if (sp == 0) next
+              modal = substr(rest, 1, sp - 1)
+              rest = substr(rest, sp)
+            }
+            if (substr(rest, 1, 7) != " group=") next
             if (match($0, / rail_surface=[0-9]+ focus-pending=[0-9]+$/)) {
-              s = substr($0, RSTART + 14); sub(/ focus-pending=/, " ", s); print s
+              s = substr($0, RSTART + 14); sub(/ focus-pending=/, " ", s)
+              print route, modal, s
             }
           }' | head -1)
         [ -n "$SURF" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
-        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=guest-focus rail_surface=${SURF% *} focus_pending=${SURF#* } established=false spawned=0"
+        set -- $SURF
+        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=$1 modal=$2 rail_surface=$3 focus_pending=$4 established=false spawned=0"
       else
         PEND=$(printf '%s\n' "$OUT" | grep -xE "svc86: tray-click $SHELL_ID route=guest-tray pending=[0-9]+" | sed 's/.*pending=//' | head -1)
         [ -n "$PEND" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
@@ -2572,7 +2607,7 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
       case "$reason" in
-        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|seat-refused) ;;
+        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|seat-refused) ;;
         *) reason=seat-refused ;;
       esac
       echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"

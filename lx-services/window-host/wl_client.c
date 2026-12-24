@@ -74,7 +74,9 @@
  * Membrane, established=false always.
  *
  * Popup/owned parenting (2026-12-24): svc86 win lines
- * may carry owner=hwnd:<n> kind=owned|popup. Owned =
+ * may carry owner=hwnd:<n> kind=owned|popup, then
+ * modal=1 (owned only) and geom=x,y,w,h seat truth
+ * (2026-12-24 modal/geometry). Owned =
  * xdg_toplevel + set_parent(owner toplevel) (unparented
  * labelled until owner surface exists); popup =
  * xdg_popup on the owner xdg_surface via positioner
@@ -120,6 +122,9 @@ struct regwin {
     int focused, configured, closed, placeholder;
     int kind; /* 0 top, 1 owned, 2 popup */
     unsigned long long owner; /* 0 for top */
+    int modal; /* modal owned dialog */
+    int has_geom, gx, gy, gw, gh; /* seat rect truth */
+    int anchor_x, anchor_y; /* popup anchor applied */
     int parented; /* set_parent/popup parent applied */
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
@@ -795,6 +800,8 @@ struct snapwin {
     int focused;
     int kind; /* 0 top, 1 owned, 2 popup */
     unsigned long long owner; /* 0 for top */
+    int modal;
+    int has_geom, gx, gy, gw, gh;
 };
 
 static int valid_sid_str(const char *s) {
@@ -957,23 +964,45 @@ static const char *parse_snapshot(char *text,
                 strstr(group, " title=") ||
                 strlen(title) >= 256)
                 return "seat-bad-snapshot";
-            /* Optional owner/kind suffix, non-top only,
-             * exact consume; dangling owner allowed. */
-            int kind = 0;
+            /* Optional suffixes exact order: owner/kind
+             * (non-top), modal=1 (owned only), geom=
+             * x,y,w,h seat truth. Dangling owner allowed;
+             * malformed modal/geometry refuses whole
+             * snapshot, never fake placement. */
+            int kind = 0, modal = 0, has_geom = 0;
+            int gx = 0, gy = 0, gw = 0, gh = 0;
             unsigned long long owner = 0;
             const char *rest = tail + consumed;
-            if (*rest) {
+            if (strncmp(rest, " owner=", 7) == 0) {
                 char kindbuf[8];
                 int c2 = 0;
                 if (sscanf(rest, " owner=hwnd:%llu kind=%7s%n",
                            &owner, kindbuf, &c2) != 2 ||
-                    c2 != (int)strlen(rest) || owner < 1 ||
-                    owner == hwnd)
+                    owner < 1 || owner == hwnd)
                     return "seat-bad-snapshot";
                 if (strcmp(kindbuf, "owned") == 0) kind = 1;
                 else if (strcmp(kindbuf, "popup") == 0)
                     kind = 2;
                 else return "seat-bad-snapshot";
+                rest += c2;
+            }
+            if (strncmp(rest, " modal=1", 8) == 0 &&
+                (rest[8] == 0 || rest[8] == ' ')) {
+                if (kind != 1) return "seat-bad-snapshot";
+                modal = 1;
+                rest += 8;
+            }
+            if (*rest) {
+                int c2 = 0;
+                if (sscanf(rest, " geom=%d,%d,%d,%d%n",
+                           &gx, &gy, &gw, &gh, &c2) != 4 ||
+                    c2 != (int)strlen(rest) ||
+                    gx < -100000 || gx > 100000 ||
+                    gy < -100000 || gy > 100000 ||
+                    gw < 1 || gw > 16384 ||
+                    gh < 1 || gh > 16384)
+                    return "seat-bad-snapshot";
+                has_geom = 1;
             }
             for (int i = 0; i < *nwins; i++)
                 if (wins[i].hwnd == hwnd)
@@ -987,6 +1016,10 @@ static const char *parse_snapshot(char *text,
             sw->focused = focused;
             sw->kind = kind;
             sw->owner = owner;
+            sw->modal = modal;
+            sw->has_geom = has_geom;
+            sw->gx = gx; sw->gy = gy;
+            sw->gw = gw; sw->gh = gh;
             strcpy(sw->title, title);
             continue;
         }
@@ -1085,6 +1118,18 @@ static void reg_create(struct client *c, struct snapwin *sw) {
                sw->hwnd, sw->owner, c->r_popup_deferred);
         return;
     }
+    if (sw->kind == 2 &&
+        (!sw->has_geom || !owner->has_geom)) {
+        /* Placement is seat truth: no popup/owner geom,
+         * no surface -- never the old fake 320x240 at
+         * 0,0. Next snapshot with geom retries. */
+        c->r_popup_deferred++;
+        printf("window-host: registry-window popup deferred "
+               "hwnd=%llu owner=%llu reason=geometry-absent "
+               "popup-deferred=%d established=false\n",
+               sw->hwnd, sw->owner, c->r_popup_deferred);
+        return;
+    }
     struct regwin *w = NULL;
     for (int i = 0; i < WL_MAX; i++)
         if (!c->wins[i].in_use) { w = &c->wins[i]; break; }
@@ -1097,6 +1142,10 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     w->focused = sw->focused;
     w->kind = sw->kind;
     w->owner = sw->owner;
+    w->modal = sw->modal;
+    w->has_geom = sw->has_geom;
+    w->gx = sw->gx; w->gy = sw->gy;
+    w->gw = sw->gw; w->gh = sw->gh;
     strcpy(w->title, sw->title);
     w->surface = wl_compositor_create_surface(c->compositor);
     w->xdg_surface = xdg_wm_base_get_xdg_surface(c->wm_base,
@@ -1106,8 +1155,13 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     if (w->kind == 2) {
         struct xdg_positioner *pos =
             xdg_wm_base_create_positioner(c->wm_base);
-        xdg_positioner_set_size(pos, 320, 240);
-        xdg_positioner_set_anchor_rect(pos, 0, 0, 1, 1);
+        /* Seat geometry: size = popup rect, anchor =
+         * popup origin relative to owner rect origin. */
+        w->anchor_x = sw->gx - owner->gx;
+        w->anchor_y = sw->gy - owner->gy;
+        xdg_positioner_set_size(pos, sw->gw, sw->gh);
+        xdg_positioner_set_anchor_rect(pos, w->anchor_x,
+                                       w->anchor_y, 1, 1);
         xdg_positioner_set_anchor(pos,
             XDG_POSITIONER_ANCHOR_TOP_LEFT);
         xdg_positioner_set_gravity(pos,
@@ -1140,12 +1194,19 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     wl_surface_commit(w->surface);
     c->nwins++;
     c->r_created++;
+    char geombuf[48];
+    if (w->has_geom)
+        snprintf(geombuf, sizeof(geombuf), "%d,%d,%d,%d",
+                 w->gx, w->gy, w->gw, w->gh);
+    else
+        strcpy(geombuf, "none");
     printf("window-host: registry-window created hwnd=%llu "
            "surface=%llu title=%s focused=%d windows=%d "
-           "kind=%s owner=%llu parented=%d "
-           "binding=bound established=false\n", w->hwnd,
-           w->surface_id, w->title, w->focused, c->nwins,
-           kind_name(w->kind), w->owner, w->parented);
+           "kind=%s owner=%llu parented=%d modal=%d "
+           "geom=%s binding=bound established=false\n",
+           w->hwnd, w->surface_id, w->title, w->focused,
+           c->nwins, kind_name(w->kind), w->owner,
+           w->parented, w->modal, geombuf);
 }
 
 /* Apply one svc86 snapshot render (file handoff or live
@@ -1217,6 +1278,28 @@ static void apply_snapshot_text(struct client *c, char *text) {
                 reg_destroy(w, "kind-change");
                 w = NULL;
             }
+            if (w && !w->closed && w->kind == 2 &&
+                wins[j].kind == 2) {
+                /* Popup placement drift: geom gone/changed
+                 * or owner rect moved -> recreate from
+                 * seat truth (defer exact if geom gone). */
+                struct regwin *ow = reg_find(c, wins[j].owner);
+                int want_ax = 0, want_ay = 0, drift;
+                if (wins[j].has_geom && ow && ow->has_geom) {
+                    want_ax = wins[j].gx - ow->gx;
+                    want_ay = wins[j].gy - ow->gy;
+                }
+                drift = !wins[j].has_geom || !ow ||
+                    !ow->has_geom ||
+                    wins[j].gw != w->gw ||
+                    wins[j].gh != w->gh ||
+                    want_ax != w->anchor_x ||
+                    want_ay != w->anchor_y;
+                if (drift) {
+                    reg_destroy(w, "geometry-change");
+                    w = NULL;
+                }
+            }
             if (!w) {
                 reg_create(c, &wins[j]);
                 continue;
@@ -1253,6 +1336,16 @@ static void apply_snapshot_text(struct client *c, char *text) {
                        w->hwnd, w->focused);
             }
             w->surface_id = wins[j].surface_id;
+            if (w->modal != wins[j].modal) {
+                w->modal = wins[j].modal;
+                printf("window-host: registry-window modal "
+                       "hwnd=%llu modal=%d owner=%llu "
+                       "established=false\n",
+                       w->hwnd, w->modal, w->owner);
+            }
+            w->has_geom = wins[j].has_geom;
+            w->gx = wins[j].gx; w->gy = wins[j].gy;
+            w->gw = wins[j].gw; w->gh = wins[j].gh;
         }
     }
     printf("window-host: registry-snapshot accepted wins=%d "

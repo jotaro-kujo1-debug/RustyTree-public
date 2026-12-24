@@ -60,13 +60,30 @@ def merge_records(guest_records, linux_records):
 def click_route(record_id, merged_records):
     """Bar click -> owning side. linux:* raises via KWin scripting
     (workspace.activeWindow = w, host permission, no urgency flash);
-    hwnd:* activates in guest via svc86 focus intent."""
+    hwnd:* activates in guest via svc86 focus intent. Modal owner
+    cannot take focus (2026-12-24): 10-field modal=1 owned child
+    redirects route=guest-focus-modal, cycle refused whole."""
     known = {r.split('|')[1] for r in merged_records
              if r.startswith('win|')}
     if record_id not in known:
         return f"refused stale-window {record_id}"
     if record_id.startswith('linux:'):
         return f"click {record_id} route=kwin-raise"
+    modal_child = {}
+    for r in merged_records:
+        p = r.split('|')
+        if len(p) == 10 and p[0] == 'win' and p[8] == '1' \
+                and p[7] == 'owned':
+            modal_child.setdefault(p[6], []).append(p[1])
+    cur, seen = record_id, {record_id}
+    while cur in modal_child:
+        cur = sorted(modal_child[cur])[0]
+        if cur in seen:
+            return "refused modal-cycle"
+        seen.add(cur)
+    if cur != record_id:
+        return (f"click {record_id} route=guest-focus-modal "
+                f"modal={cur}")
     return f"click {record_id} route=guest-focus"
 
 def nested_weston_argv(socket='rustytree-weston', width=1920, height=1040):

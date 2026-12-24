@@ -109,6 +109,10 @@ struct cur_win {
     uint32_t surface;
     char owner[SHELL_AGENT_MAX_ID + 1]; /* "-" for top */
     uint32_t kind; /* SHELL_AGENT_KIND_* */
+    uint32_t modal;
+    uint32_t has_geom;
+    int32_t gx, gy;
+    uint32_t gw, gh;
 };
 
 static uint32_t surface_of(uint64_t hwnd)
@@ -248,6 +252,21 @@ int shell_agent_poll(struct shell_agent *a,
         } else {
             return 1;
         }
+        /* Modal/geometry exact: modal only on owned,
+         * geom bounds as svc86 or whole poll refuses
+         * (never originate fake placement). */
+        if (raw[i].modal && c->kind != SHELL_AGENT_KIND_OWNED)
+            return 1;
+        c->modal = raw[i].modal ? 1u : 0u;
+        c->has_geom = raw[i].has_geom ? 1u : 0u;
+        c->gx = raw[i].gx; c->gy = raw[i].gy;
+        c->gw = raw[i].gw; c->gh = raw[i].gh;
+        if (c->has_geom &&
+            (c->gx < -100000 || c->gx > 100000 ||
+             c->gy < -100000 || c->gy > 100000 ||
+             c->gw < 1 || c->gw > 16384 ||
+             c->gh < 1 || c->gh > 16384))
+            return 1;
         ncur++;
     }
 
@@ -262,7 +281,14 @@ int shell_agent_poll(struct shell_agent *a,
                 cur[j].focused == a->prev[i].focused &&
                 cur[j].surface == a->prev[i].surface &&
                 strcmp(cur[j].owner, a->prev[i].owner) == 0 &&
-                cur[j].kind == a->prev[i].kind) {
+                cur[j].kind == a->prev[i].kind &&
+                cur[j].modal == a->prev[i].modal &&
+                cur[j].has_geom == a->prev[i].has_geom &&
+                (!cur[j].has_geom ||
+                 (cur[j].gx == a->prev[i].gx &&
+                  cur[j].gy == a->prev[i].gy &&
+                  cur[j].gw == a->prev[i].gw &&
+                  cur[j].gh == a->prev[i].gh))) {
                 keep = 1;
                 break;
             }
@@ -289,12 +315,13 @@ int shell_agent_poll(struct shell_agent *a,
         int rc;
         if (prev_find(a, cur[j].id) >= 0)
             continue;
-        if (cur[j].kind == SHELL_AGENT_KIND_TOP)
+        if (cur[j].kind == SHELL_AGENT_KIND_TOP &&
+            !cur[j].has_geom)
             snprintf(rec, sizeof(rec),
                      "win|%.64s|%.32s|%.128s|%u|%u",
                      cur[j].id, cur[j].group, cur[j].title,
                      cur[j].focused, cur[j].surface);
-        else
+        else if (!cur[j].modal && !cur[j].has_geom)
             snprintf(rec, sizeof(rec),
                      "win|%.64s|%.32s|%.128s|%u|%u|%.64s|%s",
                      cur[j].id, cur[j].group, cur[j].title,
@@ -302,6 +329,30 @@ int shell_agent_poll(struct shell_agent *a,
                      cur[j].owner,
                      cur[j].kind == SHELL_AGENT_KIND_OWNED
                          ? "owned" : "popup");
+        else if (cur[j].has_geom)
+            snprintf(rec, sizeof(rec),
+                     "win|%.64s|%.32s|%.128s|%u|%u|%.64s|%s"
+                     "|%u|%d,%d,%u,%u",
+                     cur[j].id, cur[j].group, cur[j].title,
+                     cur[j].focused, cur[j].surface,
+                     cur[j].owner,
+                     cur[j].kind == SHELL_AGENT_KIND_OWNED
+                         ? "owned"
+                     : cur[j].kind == SHELL_AGENT_KIND_POPUP
+                         ? "popup" : "top",
+                     cur[j].modal,
+                     (int)cur[j].gx, (int)cur[j].gy,
+                     cur[j].gw, cur[j].gh);
+        else
+            snprintf(rec, sizeof(rec),
+                     "win|%.64s|%.32s|%.128s|%u|%u|%.64s|%s"
+                     "|%u|-",
+                     cur[j].id, cur[j].group, cur[j].title,
+                     cur[j].focused, cur[j].surface,
+                     cur[j].owner,
+                     cur[j].kind == SHELL_AGENT_KIND_OWNED
+                         ? "owned" : "popup",
+                     cur[j].modal);
         rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
         if (rc != 1) {
             if (result)
@@ -315,6 +366,12 @@ int shell_agent_poll(struct shell_agent *a,
         a->prev[a->nprev].surface = cur[j].surface;
         strcpy(a->prev[a->nprev].owner, cur[j].owner);
         a->prev[a->nprev].kind = cur[j].kind;
+        a->prev[a->nprev].modal = cur[j].modal;
+        a->prev[a->nprev].has_geom = cur[j].has_geom;
+        a->prev[a->nprev].gx = cur[j].gx;
+        a->prev[a->nprev].gy = cur[j].gy;
+        a->prev[a->nprev].gw = cur[j].gw;
+        a->prev[a->nprev].gh = cur[j].gh;
         a->nprev++;
     }
 

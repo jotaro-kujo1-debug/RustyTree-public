@@ -139,14 +139,14 @@ printf '%s\n' "$out" > "$TMP/list.txt"
     has "$TMP/list.txt" "pending|0|-" && \
     ! grep -q "^tray|tray:" "$TMP/list.txt" && \
     has "$TMP/list.txt" \
-      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=0 markers=3 pending=0 established=false spawned=0"
+      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=0 markers=3 pending=0 binding=unbound established=false spawned=0"
 leg "presenter lifts markers out of tray exact" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
     bash "$MENU" --shell-window-click hwnd:7002 2>&1)"
 rc=$?
 [ $rc = 0 ] && printf '%s' "$out" | grep -q \
-  "status=shell-window-clicked id='hwnd:7002' route=guest-focus rail_surface=7002 focus_pending=1"
+  "status=shell-window-clicked id='hwnd:7002' route=guest-focus modal=- rail_surface=7002 focus_pending=1"
 leg "presenter window click queues focus intent" $?
 
 out="$("$SESSION" shell "$ADDR" --record snapshot 2>&1)"
@@ -240,6 +240,11 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
             2>/dev/null && break
         sleep 0.1
     done
+    for i in $(seq 1 100); do
+        grep -Eq "shell agent poll start rc=0 originated=[2-9]" \
+            "$TMP/answerer.log" 2>/dev/null && break
+        sleep 0.1
+    done
     grep -q "shell agent: real guest source running" \
         "$TMP/answerer.log" && \
         grep -Eq "shell agent poll start rc=0 originated=[2-9]" \
@@ -247,7 +252,15 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
     leg "wine agent poll originates at start" $?
     cat "$TMP/answerer.log"
 
-    out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+    # Notepad/prefix startup can lag the answerer start
+    # poll; agent re-polls between connections, so retry
+    # snapshot bounded until the real window originates.
+    for i in $(seq 1 60); do
+        out="$("$SESSION" shell "$WADDR" --record snapshot 2>&1)"
+        printf '%s' "$out" | grep -Eq \
+            "win hwnd:[0-9]+ group=notepad" && break
+        sleep 0.5
+    done
     printf '%s\n' "$out" > "$TMP/wine-snap.txt"
     cat "$TMP/wine-snap.txt"
     grep -Eq "tray tray:identity tip=sid=S-1-5-21-[0-9-]+ session=1" \

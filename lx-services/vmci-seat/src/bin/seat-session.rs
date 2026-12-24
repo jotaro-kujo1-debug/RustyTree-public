@@ -508,6 +508,12 @@ fn shell_reason(text: &str) -> &'static str {
         "bad-kind"
     } else if text.contains("shell refusal: bad-owner") {
         "bad-owner"
+    } else if text.contains("shell refusal: bad-modal") {
+        "bad-modal"
+    } else if text.contains("shell refusal: bad-geometry") {
+        "bad-geometry"
+    } else if text.contains("shell refusal: modal-cycle") {
+        "modal-cycle"
     } else if text.contains("shell refusal: intent-queue-full") {
         "intent-queue-full"
     } else {

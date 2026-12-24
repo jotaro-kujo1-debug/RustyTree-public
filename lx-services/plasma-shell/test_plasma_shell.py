@@ -113,5 +113,40 @@ for bad in ('win|hwnd:1|g|T|0|1|-|owned\n',
     except ValueError:
         check('bad-owner-kind refused', True)
 
+# Modal + geometry (2026-12-24): owner click redirects
+# to modal, geom parsed exact, bad modal/geom refused.
+s3 = parse_state("""win|hwnd:100|notepad|notes|0|100|-|top|0|100,50,800,600
+win|hwnd:101|notepad|Save As|1|101|hwnd:100|owned|1|300,200,400,300
+win|hwnd:102|notepad|File menu|0|102|hwnd:100|popup|0|120,80,220,300
+established=false
+""")
+check('modal-geom-parsed', s3['windows'][1]['modal'] is True
+      and s3['windows'][1]['geom'] == (300, 200, 400, 300)
+      and s3['windows'][0]['geom'] == (100, 50, 800, 600)
+      and s3['windows'][2]['modal'] is False)
+check('modal-click-redirect',
+      click_route(s3, 'hwnd:100') ==
+      'click hwnd:100 route=guest-focus-modal modal=hwnd:101')
+check('modal-click-direct',
+      click_route(s3, 'hwnd:101') ==
+      'click hwnd:101 route=guest-focus')
+b3 = task_buttons(s3)
+check('modal-presses-owner-no-button',
+      [x['id'] for x in b3] == ['hwnd:100']
+      and b3[0]['pressed'] is True)
+for bad in ('win|hwnd:1|g|T|0|1|hwnd:2|popup|1|-\n',
+            'win|hwnd:1|g|T|0|1|-|top|1|-\n',
+            'win|hwnd:1|g|T|0|1|hwnd:2|popup|0|1,2,0,4\n',
+            'win|hwnd:1|g|T|0|1|hwnd:2|popup|0|01,2,3,4\n',
+            'win|hwnd:1|g|T|0|1|hwnd:2|popup|2|-\n'):
+    try:
+        parse_state(bad); check('bad-modal-geom refused', False)
+    except ValueError:
+        check('bad-modal-geom refused', True)
+scyc = parse_state('win|hwnd:1|g|A|0|1|hwnd:2|owned|1|-\n'
+                   'win|hwnd:2|g|B|0|2|hwnd:1|owned|1|-\n')
+check('modal-cycle-refused',
+      click_route(scyc, 'hwnd:1') == 'refused modal-cycle')
+
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

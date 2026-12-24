@@ -143,6 +143,35 @@ try:
         'owner=hwnd:100 kind=owned','owner=hwnd:101 kind=owned'))
     ck('snapshot self-owner refused',False)
 except ValueError: ck('snapshot self-owner refused',True)
+# Modal/geometry snapshot suffixes carry through exact;
+# modal on popup / torn geom refuse whole; sink owner
+# click targets the modal (2026-12-24).
+SNAP_MOD=SNAP.replace('shell wins=1','shell wins=3').replace(
+ 'win hwnd:100 group=explorer title=Home - File Explorer focused=0 surface=1',
+ 'win hwnd:100 group=explorer title=Home - File Explorer focused=0 surface=1 geom=100,50,800,600').replace(
+ 'tray tray:identity',
+ 'win hwnd:101 group=explorer title=Save As focused=1 surface=2 owner=hwnd:100 kind=owned modal=1 geom=300,200,400,300\n'
+ 'win hwnd:102 group=explorer title=File menu focused=0 surface=3 owner=hwnd:100 kind=popup geom=120,80,220,300\n'
+ 'tray tray:identity')
+ck('snapshot modal geom records exact',
+   b.snapshot_records(SNAP_MOD)[:3]==[
+   'win|hwnd:100|explorer|Home - File Explorer|0|1|-|top|0|100,50,800,600',
+   'win|hwnd:101|explorer|Save As|1|2|hwnd:100|owned|1|300,200,400,300',
+   'win|hwnd:102|explorer|File menu|0|3|hwnd:100|popup|0|120,80,220,300'])
+for name,bad in [
+    ('snapshot popup modal',
+     SNAP_MOD.replace('kind=popup geom','kind=popup modal=1 geom')),
+    ('snapshot torn geom',
+     SNAP_MOD.replace('geom=120,80,220,300','geom=120,80,0,300')),
+    ('snapshot geom leading zero',
+     SNAP_MOD.replace('geom=120,80,220,300','geom=0120,80,220,300'))]:
+    try: b.snapshot_records(bad); ck(name+' refused',False)
+    except ValueError: ck(name+' refused',True)
+tmod=b.build_state(b.snapshot_records(SNAP_MOD),[],True)
+out=b.sink(tmod,'click hwnd:100 route=guest-focus')
+ck('sink modal redirect targets modal',
+   out[0]=='click hwnd:100 route=guest-focus-modal modal=hwnd:101'
+   and out[-1]=='svc86-click|hwnd:101')
 ck('snapshot records exact', b.snapshot_records(SNAP)==[
    'win|hwnd:100|explorer|Home - File Explorer|0|1',
    'tray-add|tray:identity|sid=%s session=1' % SID,

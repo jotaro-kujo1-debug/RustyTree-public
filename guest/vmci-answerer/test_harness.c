@@ -4516,6 +4516,121 @@ int main(void)
             CHECK(arc4 == 1 && cap.calls == 0,
                   "shell agent owned no owner refuses whole");
         }
+        /* Modal + geometry (2026-12-24): 10-field
+         * |modal|geom, owner click redirects to modal,
+         * modal remove queues focus-return, bad-modal /
+         * bad-geometry refuse whole, agent originates. */
+        SHELL_CHECK("win|hwnd:9201|notepad|notes|0|9201|"
+                    "-|top|0|100,50,800,600", 1, 24, 4,
+                    "win-added hwnd:9201 group=notepad "
+                    "rail_surface=9201 geom=100,50,800,600\n",
+                    "shell 86 top geometry recorded");
+        SHELL_CHECK("win|hwnd:9202|notepad|Save As|1|9202|"
+                    "hwnd:9201|owned|1|300,200,400,300",
+                    1, 25, 4,
+                    "owner=hwnd:9201 kind=owned modal=1 "
+                    "geom=300,200,400,300\n",
+                    "shell 86 modal owned geometry recorded");
+        SHELL_CHECK("win|hwnd:9203|g|T|0|7|hwnd:9201|"
+                    "popup|1|-", 0, 25, 4,
+                    "shell refusal: bad-modal\n",
+                    "shell 86 popup modal refused");
+        SHELL_CHECK("win|hwnd:9204|g|T|0|7|hwnd:9201|"
+                    "popup|0|1,2,0,4", 0, 25, 4,
+                    "shell refusal: bad-geometry\n",
+                    "shell 86 bad geometry refused");
+        SHELL_CHECK("click|hwnd:9201", 1, 25, 4,
+                    "click hwnd:9201 "
+                    "route=guest-focus-modal "
+                    "modal=hwnd:9202 group=notepad "
+                    "rail_surface=9202 focus-pending=1\n",
+                    "shell 86 owner click redirects modal");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "surface=9202 owner=hwnd:9201 "
+                    "kind=owned modal=1 "
+                    "geom=300,200,400,300\n",
+                    "shell 86 snapshot modal geometry exact");
+        SHELL_CHECK("win-remove|hwnd:9202", 1, 24, 4,
+                    "win-removed hwnd:9202 "
+                    "focus-return=hwnd:9201 "
+                    "focus-pending=1\n",
+                    "shell 86 modal close focus return");
+        {
+            static struct shell_agent ag5;
+            static struct fake_shell_source fs5;
+            static struct capture_sink cap5;
+            struct shell_agent_result res5;
+            int arc5;
+            shell_agent_init(&ag5);
+            memset(&fs5, 0, sizeof(fs5));
+            memset(&cap5, 0, sizeof(cap5));
+            snprintf(fs5.ident.sid, sizeof(fs5.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fs5.ident.session = 1;
+            snprintf(fs5.ident.profile,
+                     sizeof(fs5.ident.profile),
+                     "C:\\Users\\mikal");
+            fs5.ident.start_present = 1;
+            fake_shell_win(&fs5, 9301, "notepad.exe",
+                           "notes - Notepad", 0);
+            fs5.wins[0].has_geom = 1;
+            fs5.wins[0].gx = 100; fs5.wins[0].gy = 50;
+            fs5.wins[0].gw = 800; fs5.wins[0].gh = 600;
+            fake_shell_win(&fs5, 9302, "notepad.exe",
+                           "Save As", 1);
+            fs5.wins[1].owner_hwnd = 9301;
+            fs5.wins[1].kind = SHELL_AGENT_KIND_OWNED;
+            fs5.wins[1].modal = 1;
+            fs5.wins[1].has_geom = 1;
+            fs5.wins[1].gx = 300; fs5.wins[1].gy = 200;
+            fs5.wins[1].gw = 400; fs5.wins[1].gh = 300;
+            fake_shell_win(&fs5, 9303, "notepad.exe",
+                           "File menu", 0);
+            fs5.wins[2].owner_hwnd = 9301;
+            fs5.wins[2].kind = SHELL_AGENT_KIND_POPUP;
+            fs5.wins[2].has_geom = 1;
+            fs5.wins[2].gx = 120; fs5.wins[2].gy = 80;
+            fs5.wins[2].gw = 220; fs5.wins[2].gh = 300;
+            arc5 = shell_agent_poll(&ag5, fake_shell_read,
+                                    &fs5, capture_sink_fn,
+                                    &cap5, &res5);
+            CHECK(arc5 == 0 && res5.originated == 6 &&
+                  strstr(cap5.text,
+                      "win|hwnd:9301|notepad|notes - "
+                      "Notepad|0|9301|-|top|0|"
+                      "100,50,800,600\n") &&
+                  strstr(cap5.text,
+                      "win|hwnd:9302|notepad|Save As|1|"
+                      "9302|hwnd:9301|owned|1|"
+                      "300,200,400,300\n") &&
+                  strstr(cap5.text,
+                      "win|hwnd:9303|notepad|File menu|0|"
+                      "9303|hwnd:9301|popup|0|"
+                      "120,80,220,300\n"),
+                  "shell agent originates modal geometry");
+            memset(&cap5, 0, sizeof(cap5));
+            arc5 = shell_agent_poll(&ag5, fake_shell_read,
+                                    &fs5, capture_sink_fn,
+                                    &cap5, &res5);
+            CHECK(arc5 == 0 && res5.originated == 0 &&
+                  cap5.calls == 0,
+                  "shell agent modal geometry silent");
+            fs5.wins[2].modal = 1;
+            memset(&cap5, 0, sizeof(cap5));
+            arc5 = shell_agent_poll(&ag5, fake_shell_read,
+                                    &fs5, capture_sink_fn,
+                                    &cap5, &res5);
+            CHECK(arc5 == 1 && cap5.calls == 0,
+                  "shell agent popup modal refuses whole");
+            fs5.wins[2].modal = 0;
+            fs5.wins[2].gw = 0;
+            memset(&cap5, 0, sizeof(cap5));
+            arc5 = shell_agent_poll(&ag5, fake_shell_read,
+                                    &fs5, capture_sink_fn,
+                                    &cap5, &res5);
+            CHECK(arc5 == 1 && cap5.calls == 0,
+                  "shell agent bad geometry refuses whole");
+        }
         #undef SHELL_CHECK
         #undef CLIP_CHECK
         #undef END_CHECK

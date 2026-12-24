@@ -145,9 +145,31 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
         win->kind = (style & WS_CAPTION) == WS_CAPTION
             ? SHELL_AGENT_KIND_OWNED
             : SHELL_AGENT_KIND_POPUP;
+        /* Modal truth (2026-12-24): a modal dialog
+         * disables its owner (DialogBox shape); owned
+         * + owner disabled originates modal=1 so the
+         * seat redirects owner focus. Heuristic
+         * labelled exact: owner disabled for another
+         * reason reads modal too, guest run unproven. */
+        win->modal = win->kind == SHELL_AGENT_KIND_OWNED &&
+            !IsWindowEnabled(owner);
     } else {
         win->owner_hwnd = 0;
         win->kind = SHELL_AGENT_KIND_TOP;
+        win->modal = 0;
+    }
+    /* Geometry truth: real guest rect or none exact
+     * (has_geom=0), never a guessed placement. */
+    {
+        RECT rc;
+        if (GetWindowRect(hwnd, &rc) &&
+            rc.right > rc.left && rc.bottom > rc.top) {
+            win->has_geom = 1;
+            win->gx = rc.left;
+            win->gy = rc.top;
+            win->gw = (uint32_t)(rc.right - rc.left);
+            win->gh = (uint32_t)(rc.bottom - rc.top);
+        }
     }
     return TRUE;
 }

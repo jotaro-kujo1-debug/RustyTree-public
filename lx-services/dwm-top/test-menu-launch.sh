@@ -5255,7 +5255,7 @@ out=$(RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=1 \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'shelltaskbar|shell-|trayclock|menu-launch|presenter|PASS|FAIL'
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' pressed_group='notepad' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' binding=unbound established=false" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus rail_surface=7 focus_pending=1 established=false spawned=0" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus modal=- rail_surface=7 focus_pending=1 established=false spawned=0" \
   && echo "$out" | grep -q "status=shell-tray-clicked id='tray:volume' route=guest-tray pending=1 established=false spawned=0" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=2 clock_px=2608 clock_diff_px=2608 clock_text_px=216" \
   && echo "$out" | grep -q 'intent_count=2' \
@@ -5318,7 +5318,7 @@ for rec in 'win|hwnd:3001|g3|G3|0|11' 'win|hwnd:3002|g4|G4|0|12' \
 done
 shellleg 0 0
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=6 wins=7 tray=6 rendered=5 overflow=1 tray_rendered=5 tray_overflow=1 clipped=0 blocked=1 .*selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net'" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9 focus_pending=2" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus modal=- rail_surface=9 focus_pending=2" \
   && echo "$out" | grep -q 'torn=0'
 ok $? "shell overflow=1 tray_overflow=1 rendered=5/5 counted, first group/tray routed torn=0"
 
@@ -5328,7 +5328,7 @@ ok $? "shell overflow=1 tray_overflow=1 rendered=5/5 counted, first group/tray r
   --record 'win|hwnd:4001|averylonggroupname|Long|0|15' > /dev/null 2>&1
 shellleg 0 0
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 rendered=5 overflow=2 .*clipped=1 .*selected_group='averylonggroupname' selected_id='hwnd:4001'" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:4001' route=guest-focus rail_surface=15 focus_pending=3"
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:4001' route=guest-focus modal=- rail_surface=15 focus_pending=3"
 ok $? "shell long group clipped=1 rendered, exact id routed"
 
 # 334 combined pinned button + shell groups/tray: pinned
@@ -5382,7 +5382,7 @@ echo "$out"
 ok $? "shell markers lifted identity/profile/start pending=3 no marker tray tiles"
 shellleg 1 0
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=7 wins=8 tray=6 .*shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='explorer' selected_id='hwnd:2001' tray_selected='tray:net' pressed_group='explorer' guest_start=1 identity='S-1-5-21-111-222-333-1001' session=1 profile='C:\\\\Users\\\\mikal' pending=3 pending_ids='focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001' binding=unbound established=false" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus rail_surface=9 focus_pending=3" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus modal=- rail_surface=9 focus_pending=3" \
   && echo "$out" | grep -q "status=shell-tray-clicked id='tray:start' route=guest-tray pending=4" \
   && echo "$out" | grep -q "shell_start='tray:start'" \
   && echo "$out" | grep -q 'torn=0'
@@ -5411,6 +5411,29 @@ ok $? "shell owned/popup no taskbar button groups=7 wins=10 notepad=2"
 for rec in 'win-remove|hwnd:1005' 'win-remove|hwnd:1006'; do
   "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
 done
+
+# 334b3 modal + geometry: modal owned + popup geom
+# records validate in awk reconstruction (groups stay
+# top-only), owner click redirects to modal exact,
+# modal close focus-return restores pending=4.
+for rec in 'win|hwnd:1007|notepad|Confirm|1|1007|hwnd:1001|owned|1|300,200,400,300' \
+           'win|hwnd:1008|notepad|File menu|0|1008|hwnd:1001|popup|0|120,80,220,300'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -qxF 'group|notepad|2|2|hwnd:1001|hwnd:1001' \
+  && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=10 tray=6 markers=3 pending=4 binding=unbound established=false'
+ok $? "shell modal/geometry snapshot validates groups=7 wins=10"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'hwnd:1001' 2>&1); rc=$?
+echo "$out" | grep -E 'status=shell-window-clicked|svc86: click'
+[ $rc = 0 ] && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus-modal modal=hwnd:1007 rail_surface=1007 focus_pending=5 established=false spawned=0"
+ok $? "shell owner click redirects to modal exact"
+for rec in 'win-remove|hwnd:1007' 'win-remove|hwnd:1008'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=8 tray=6 markers=3 pending=4 binding=unbound established=false'
+ok $? "shell modal close focus-return pending restored wins=8"
 
 # 334c one-user session binding gate in presenters, seat-
 # side armed-record fetch: snapshot binding line carries

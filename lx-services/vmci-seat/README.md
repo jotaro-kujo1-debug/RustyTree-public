@@ -514,3 +514,36 @@ shell_bridge PASS=185. established=false always, no
 PC/VM/guest run, not driver-ready, not fully built.
 Next seam: modal focus redirect + popup geometry in
 seat truth; guest run only Mikal exact yes.
+
+Modal focus redirect + popup geometry svc86
+(2026-12-24, membrane): relevance plain -- modal
+dialogs/popup placement are Windows semantics the seat
+must own so host focus/taskbar and host surfaces match
+guest truth, no KDE flash/marker fallback. Win record
+optional trailing |modal|geom after |owner|kind
+(10-field; modal 1 only owned else bad-modal; geom "-"
+or x,y,w,h exact, x/y -100000..100000, w/h 1..16384,
+else bad-geometry refuse whole, never fake placement).
+Snapshot/win-added append modal=1 / geom=x,y,w,h only
+when set. Click on a window with a modal owned child
+redirects focus intent to the modal (chain descended,
+smallest id first, cycle modal-cycle refused,
+route=guest-focus-modal modal=<id>); removing a modal
+queues focus-return to its owner (queue full refuses
+whole, modal stays). Rust + guest C byte-exact
+(cross_e2e portable PASS), guest shell agent originates
+modal (owned + owner disabled) + GetWindowRect geom,
+shell-merge/plasma/bridge/seat.js/weston-nest/dwm-top
+mirror redirect, wl_client popup positioner uses seat
+geom (size + anchor relative to owner rect; geometry
+absent defers exact, drift recreates, malformed refuses
+whole snapshot). Proof container: vmci-seat cargo
+37+12+3 PASS, guest harness 357 PASS, shell-merge
+PASS=22, plasma PASS=59, shell_bridge PASS=190,
+weston-nest PASS=19, window-host PASS=108 (Weston
+headless), dwm-top menu-launch PASS=683 FAIL=0,
+test_shell_agent.sh PASS=24 FAIL=0 (Wine notepad
+originates geom=0,0,972,729), mingw compile clean. established=false always, no PC/VM/guest/KWin
+run, not driver-ready, not fully built. Next seam:
+popup grab/dismiss sync to seat + owned
+minimize/restore coupling; guest run Mikal exact yes.
