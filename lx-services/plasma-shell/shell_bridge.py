@@ -244,6 +244,11 @@ def sink(state_text, click_record, session=None, armed=None):
         route = plasma_shell.tray_context(state, tid)
         if route.startswith('refused'): return [route]
         return [route, mline, f'svc86 tray-context|{tid}']
+    if rec.startswith('tray-dblclick|'):
+        tid = rec[len('tray-dblclick|'):].split()[0] if rec[len('tray-dblclick|'):] else ''
+        route = plasma_shell.tray_dblclick(state, tid)
+        if route.startswith('refused'): return [route]
+        return [route, mline, f'svc86 tray-dblclick|{tid}']
     if rec.startswith('launch '):
         # svc89 launch split: decision + would-run argv, never an
         # actual launch from the sink. Explicit side= is the
@@ -859,6 +864,9 @@ def sink_to_seat(state_text, click_record, sock, session=None,
         elif line.startswith('svc86 tray-context|'):
             records.append('tray-context|'
                            + line[len('svc86 tray-context|'):])
+        elif line.startswith('svc86 tray-dblclick|'):
+            records.append('tray-dblclick|'
+                           + line[len('svc86 tray-dblclick|'):])
         elif line.startswith('svc86 task-minimize|'):
             records.append(
                 'task-minimize|'

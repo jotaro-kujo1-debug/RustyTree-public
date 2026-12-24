@@ -381,7 +381,8 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
 {
     (void)ctx;
     if (kind == SHELL_AGENT_INTENT_TRAY ||
-        kind == SHELL_AGENT_INTENT_TRAY_CONTEXT) {
+        kind == SHELL_AGENT_INTENT_TRAY_CONTEXT ||
+        kind == SHELL_AGENT_INTENT_TRAY_DBLCLICK) {
         /* Post the real Shell_NotifyIcon callback to the
          * originated owner (Microsoft NOTIFYICONDATA):
          * classic ver 0/3 wParam=uID lParam=mouse msg;
@@ -391,7 +392,10 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
          * (kind 8) = WM_RBUTTONUP classic, VERSION_4
          * WM_CONTEXTMENU per Microsoft NOTIFYICONDATA
          * (shell sends WM_CONTEXTMENU, not RBUTTONUP,
-         * under VERSION_4). Posted only: 0 never means
+         * under VERSION_4). Double-click (kind 9) =
+         * WM_LBUTTONDBLCLK both shapes (mouse-message
+         * event in VERSION_4 low word). Posted only:
+         * 0 never means
          * the app acted / menu opened. */
         HWND owner = (HWND)(uintptr_t)hwnd;
         if (hwnd == 0 || callback == 0 || !IsWindow(owner))
@@ -400,7 +404,11 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
             return PostMessageA(owner, callback, 0,
                 (LPARAM)MAKELONG(
                     kind == SHELL_AGENT_INTENT_TRAY_CONTEXT
-                        ? WM_CONTEXTMENU : WM_LBUTTONUP,
+                        ? WM_CONTEXTMENU
+                    : kind ==
+                          SHELL_AGENT_INTENT_TRAY_DBLCLICK
+                        ? WM_LBUTTONDBLCLK
+                        : WM_LBUTTONUP,
                     (WORD)uid))
                 ? 0 : -1;
         if (version != 0 && version != 3)
@@ -410,6 +418,9 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
                             (LPARAM)(kind ==
                                 SHELL_AGENT_INTENT_TRAY_CONTEXT
                                 ? WM_RBUTTONUP
+                            : kind ==
+                                SHELL_AGENT_INTENT_TRAY_DBLCLICK
+                                ? WM_LBUTTONDBLCLK
                                 : WM_LBUTTONUP))
             ? 0 : -1;
     }

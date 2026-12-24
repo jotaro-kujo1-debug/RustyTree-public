@@ -674,3 +674,37 @@ Proof container: plasma PASS=134 FAIL=0, shell_bridge
 PASS=258 FAIL=0. Membrane, established=false, QML
 unrendered, no PC/VM/guest run, not driver-ready, not
 fully built.
+
+Tray double-click (2026-12-24 weave): relevance plain --
+one Olive tray both sides paint; left click (kind 7) and
+right-click context (kind 8) reached the guest, but the
+classic double-click default action (open/restore the
+app) had no verb at all, so a guest tray app could not
+be opened from the host bar the way its own shell opens
+it. Now tray-dblclick|id end to end: plasma_shell.
+tray_dblclick/tray_overflow_dblclick + trayclock seat.js/
+QML onDoubleClicked (main row + overflow popup; first
+click already queued kind 7, same sequence the guest
+shell sends), shell_bridge sink + sink_to_seat forwards
+under the same bound-session gate, vmci-seat +
+shell-merge + guest C seat_core queue a distinct
+pending kind (guest kind 9, click+context+dblclick all
+queue, dedup per kind, tray-remove purges all three,
+snapshot ids=[tray:...,tray-context:...,
+tray-dblclick:...]), guest agent drains/applies kind 9
+posting the real originated-owner callback
+WM_LBUTTONDBLCLK classic and VERSION_4 (mouse-message
+event in low word; Microsoft NOTIFYICONDATA,
+learn.microsoft.com/windows/win32/api/shellapi/
+ns-shellapi-notifyicondataa). Markers incl. tray:start
+refuse marker-tray whole everywhere; stale/visible-
+overflow refuse exact; no owner originated = apply
+fails closed -1, app-open never faked (posted only).
+Proof container: plasma PASS=137 FAIL=0 (was 134),
+shell_bridge PASS=263 FAIL=0 (was 258), vmci-seat cargo
+43+12+3 PASS, shell-merge PASS=31 FAIL=0 (was 29),
+guest C harness 454 PASS RESULT PASS all, cross_e2e
+Rust<->C PASS, mingw guest exe compiles, seat.js
+trayDblclick under bun matches Python exact. Membrane,
+established=false, QML unrendered, no PC/VM/guest run,
+not driver-ready, not fully built.

@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, tray_context, tray_overflow_context, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, tray_overflow, tray_overflow_click, tray_context, tray_overflow_context, tray_dblclick, tray_overflow_dblclick, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -612,6 +612,30 @@ check('tray-js-qml-context-mirror',
       and 'Seat.trayContext(' in tray_qml
       and 'Seat.trayOverflowContext(' in tray_qml
       and 'Qt.RightButton' in tray_qml)
+# Tray double-click (2026-12-24): main + overflow
+# route tray-dblclick, markers incl. start/stale/
+# visible refuse; JS+QML mirror exact.
+check('tray-dblclick-routes',
+      tray_dblclick(s7f, 'tray:net')
+      == 'tray-dblclick|tray:net route=guest-tray'
+      and tray_overflow_dblclick(s7f, 'tray:hid')
+      == 'tray-dblclick|tray:hid route=guest-tray')
+check('tray-dblclick-refusals',
+      tray_dblclick(s7f, 'tray:start')
+      == 'refused marker-tray tray:start'
+      and tray_dblclick(s7f, 'tray:profile')
+      == 'refused marker-tray tray:profile'
+      and tray_dblclick(s7f, 'tray:gone')
+      == 'refused stale-tray tray:gone'
+      and tray_overflow_dblclick(s7f, 'tray:net')
+      == 'refused not-hidden-tray tray:net')
+check('tray-js-qml-dblclick-mirror',
+      'function trayDblclick(state, trayId)' in tray_js
+      and 'function trayOverflowDblclick(state, trayId)'
+          in tray_js
+      and 'Seat.trayDblclick(' in tray_qml
+      and 'Seat.trayOverflowDblclick(' in tray_qml
+      and 'onDoubleClicked' in tray_qml)
 # Tray paint resolution end to end: catalog paintable icon
 # paints for win-<group>, identity-only catalog icon and
 # unknown group paint '-', non-win ref passes exact.

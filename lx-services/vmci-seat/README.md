@@ -660,3 +660,16 @@ Proof container: vmci-seat 43+12+3 PASS, shell-merge
 PASS=29, guest C harness 446 PASS, cross_e2e PASS.
 Membrane, established=false, no real guest run, not
 driver-ready, not fully built.
+
+Tray double-click (2026-12-24): svc86 tray-dblclick|id
+queues distinct pending kind tray-dblclick (guest kind
+9 WM_LBUTTONDBLCLK) beside tray (7) and tray-context
+(8); dedup per kind, owner suffix exact, markers incl.
+tray:start + stale refuse whole, tray-remove purges
+all three, snapshot ids carry tray-dblclick:. Guest C
+seat_core + shell-merge mirror exact. Proof container:
+vmci-seat cargo 43+12+3 PASS, shell-merge PASS=31,
+guest C harness 454 PASS, cross_e2e PASS, plasma
+PASS=137, shell_bridge PASS=263. Membrane,
+established=false, no real guest run, not
+driver-ready, not fully built.

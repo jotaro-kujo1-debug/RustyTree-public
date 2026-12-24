@@ -1823,7 +1823,8 @@ impl ShellState {
                 if self.tray.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
                         !((*k == "start" || *k == "tray"
-                            || *k == "tray-context")
+                            || *k == "tray-context"
+                            || *k == "tray-dblclick")
                           && i == id));
                     let detail = format!("tray-removed {id}");
                     (true, self.render("shell verb=tray-remove", &detail))
@@ -2073,18 +2074,23 @@ impl ShellState {
                 (true, self.render(
                     &format!("shell verb={verb}"), &detail))
             }
-            ["tray-click", id] | ["tray-context", id] => {
+            ["tray-click", id] | ["tray-context", id]
+            | ["tray-dblclick", id] => {
                 // tray-context = right-click (2026-12-24):
                 // distinct pending kind so left+right on
                 // one icon both queue; guest kind 8.
-                // tray:start context refuses marker: Start
-                // right-click is host taskbar menu truth,
+                // tray-dblclick = double-click, guest
+                // kind 9 WM_LBUTTONDBLCLK, distinct so
+                // click+context+dblclick all queue.
+                // tray:start context/dblclick refuses
+                // marker: Start is host menu truth,
                 // not a guest tray callback.
                 let verb = f[0];
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if *id == "tray:identity"
                     || *id == "tray:profile"
-                    || (verb == "tray-context"
+                    || ((verb == "tray-context"
+                         || verb == "tray-dblclick")
                         && *id == "tray:start") {
                     // Session markers are truth, not icons.
                     self.refuse(format!("marker-tray {id}"))
@@ -2097,6 +2103,8 @@ impl ShellState {
                         self.queue_intent("start", id)
                     } else if verb == "tray-context" {
                         self.queue_intent("tray-context", id)
+                    } else if verb == "tray-dblclick" {
+                        self.queue_intent("tray-dblclick", id)
                     } else {
                         self.queue_intent("tray", id)
                     };

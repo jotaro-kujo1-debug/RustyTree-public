@@ -81,6 +81,16 @@ PlasmoidItem {
                     root.emitClick(Seat.trayClick(
                         root.seatState, modelData.id));
                 }
+                // Double-click: classic tray default
+                // action, forward tray-dblclick (kind 9
+                // WM_LBUTTONDBLCLK guest-side); the
+                // first click already queued kind 7,
+                // same sequence the guest shell sends.
+                onDoubleClicked: {
+                    root.overflowOpen = false;
+                    root.emitClick(Seat.trayDblclick(
+                        root.seatState, modelData.id));
+                }
                 // Right-click: guest app owns its tray
                 // menu; forward tray-context (kind 8),
                 // left click stays ToolButton's.
@@ -149,6 +159,16 @@ PlasmoidItem {
                         anchors.fill: parent
                         acceptedButtons: Qt.LeftButton
                             | Qt.RightButton
+                        onDoubleClicked: function(mouse) {
+                            if (mouse.button
+                                    !== Qt.LeftButton)
+                                return;
+                            root.emitClick(
+                                Seat.trayOverflowDblclick(
+                                    root.seatState,
+                                    modelData.id));
+                            root.overflowOpen = false;
+                        }
                         onClicked: function(mouse) {
                             root.emitClick(
                                 mouse.button === Qt.RightButton

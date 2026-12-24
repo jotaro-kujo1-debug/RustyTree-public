@@ -202,3 +202,10 @@ focused top window queues guest minimize intent
 paint, pressed clears, modal/minimized paths unchanged.
 PASS=29 FAIL=0. Membrane, established=false, no
 PC/VM/guest run, not driver-ready, not fully built.
+
+Tray double-click (2026-12-24): tray_dblclick mirror of
+vmci-seat tray-dblclick, distinct pending kind (guest
+kind 9), markers incl. tray:start/stale refuse, owner
+exact, tray-remove purges. PASS=31 FAIL=0 (was 29).
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

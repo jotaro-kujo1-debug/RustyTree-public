@@ -5047,6 +5047,57 @@ int main(void)
         SHELL_CHECK("tray-context|tray:ghost", 0, 25, 5,
                     "stale-tray tray:ghost",
                     "shell 86 tray context stale refused");
+        /* Tray double-click (2026-12-24): kind 9
+         * distinct, dedup, snapshot ids, drain+apply
+         * exact, start marker never calls apply. */
+        SHELL_CHECK("tray-dblclick|tray:ctx", 1, 25, 5,
+                    "tray-dblclick tray:ctx "
+                    "route=guest-tray pending=1 "
+                    "owner=hwnd:9301\n",
+                    "shell 86 tray dblclick queues kind 9");
+        SHELL_CHECK("tray-dblclick|tray:ctx", 1, 25, 5,
+                    "pending=1",
+                    "shell 86 tray dblclick dedup exact");
+        SHELL_CHECK("snapshot", 1, 25, 5,
+                    "focus-pending count=1 "
+                    "ids=[tray-dblclick:tray:ctx]\n",
+                    "shell 86 snapshot dblclick ids exact");
+        {
+            static struct fake_shell_source fs10;
+            struct fake_shell_apply fa10;
+            char iid[65];
+            uint64_t oh = 0;
+            uint32_t ou = 0, oc = 0, ov = 0;
+            int k9;
+            memset(&fs10, 0, sizeof(fs10));
+            memset(&fa10, 0, sizeof(fa10));
+            fa10.fs = &fs10;
+            k9 = seat_shell_drain_intent_ex(iid,
+                     sizeof(iid), &oh, &ou, &oc, &ov);
+            CHECK(k9 == 9 && oh == 9301 && ou == 7 &&
+                  oc == 32769 && ov == 4 &&
+                  shell_agent_apply_intent_ex(k9, iid, oh,
+                      ou, oc, ov, fake_shell_apply_fn,
+                      &fa10) == 0 && fa10.last_kind == 9 &&
+                  fa10.last_hwnd == 9301,
+                  "shell tray dblclick drain+apply exact");
+            CHECK(shell_agent_apply_intent_ex(9,
+                      "tray:start", 9301, 7, 32769, 4,
+                      fake_shell_apply_fn, &fa10) == -1 &&
+                  fa10.calls == 1,
+                  "shell tray dblclick start never calls");
+            CHECK(shell_agent_apply_intent_ex(9,
+                      "tray:ctx", 0, 7, 32769, 4,
+                      fake_shell_apply_fn, &fa10) == -1 &&
+                  fa10.calls == 1,
+                  "shell tray dblclick no owner refuses");
+        }
+        SHELL_CHECK("tray-dblclick|tray:start", 0, 25, 5,
+                    "marker-tray tray:start",
+                    "shell 86 tray dblclick start refused");
+        SHELL_CHECK("tray-dblclick|tray:ghost", 0, 25, 5,
+                    "stale-tray tray:ghost",
+                    "shell 86 tray dblclick stale refused");
         SHELL_CHECK("tray-remove|tray:ctx", 1, 25, 4,
                     "tray-removed tray:ctx",
                     "shell 86 tray ctx icon removed");

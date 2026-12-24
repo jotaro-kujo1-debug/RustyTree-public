@@ -420,6 +420,34 @@ def tray_overflow_context(state,tray_id):
         return f"refused not-hidden-tray {tray_id}"
     return f"tray-context|{tray_id} route=guest-tray"
 
+def tray_dblclick(state,tray_id):
+    # Double-click (2026-12-24): classic tray default
+    # action -- guest app owns it, host forwards intent
+    # (svc86 tray-dblclick, guest kind 9 posts
+    # WM_LBUTTONDBLCLK to originated owner, Microsoft
+    # NOTIFYICONDATA mouse-message lParam). Markers
+    # incl. tray:start refuse: Start double-click is
+    # host menu truth, never a guest tray callback.
+    if tray_id in ('tray:identity','tray:profile',
+                   'tray:start'):
+        return f"refused marker-tray {tray_id}"
+    if tray_id not in {t['id'] for t in state['tray']}:
+        return f"refused stale-tray {tray_id}"
+    return f"tray-dblclick|{tray_id} route=guest-tray"
+
+def tray_overflow_dblclick(state,tray_id):
+    """Double-click from overflow popup: same
+    tray-dblclick record, visible/stale/marker refuse
+    exact as tray_overflow_context."""
+    if tray_id in ('tray:identity','tray:profile'):
+        return f"refused marker-tray {tray_id}"
+    t={x['id']:x for x in state['tray']}.get(tray_id)
+    if t is None or tray_id in TRAY_MARKERS:
+        return f"refused stale-tray {tray_id}"
+    if not t.get('hidden'):
+        return f"refused not-hidden-tray {tray_id}"
+    return f"tray-dblclick|{tray_id} route=guest-tray"
+
 def tray_click(state,tray_id):
     # Identity/profile markers are session truth, not
     # icons: click refuses whole, never forwards (seat
@@ -507,6 +535,13 @@ if __name__=='__main__':
     elif '--tray-overflow' in args:
         for t in tray_overflow(state):
             print(f"tray-overflow|{t['id']}|{t['title']}|{t['icon']}")
+    elif '--tray-dblclick' in args:
+        print(tray_dblclick(
+            state,args[args.index('--tray-dblclick')+1]))
+    elif '--tray-overflow-dblclick' in args:
+        print(tray_overflow_dblclick(
+            state,
+            args[args.index('--tray-overflow-dblclick')+1]))
     elif '--tray-context' in args:
         print(tray_context(
             state,args[args.index('--tray-context')+1]))
