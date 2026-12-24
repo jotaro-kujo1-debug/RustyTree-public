@@ -785,7 +785,8 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     click sent), route via sink() under that tuple (stale/
     broken/state-marker mismatch refuse, no click sent),
     then send the svc86 intent it emitted (click|<id> /
-    tray-click|<id> / task-minimize|<id> / task-close|<id>)
+    tray-click|<id> / task-minimize|<id> / task-close|<id> /
+    dismiss|<id>)
     over the seat. Accepted output carries
     a binding-source line (seat|seat-unarmed|env-fallback|
     legacy-unbound) before the seat line. Seat refusal/
@@ -819,6 +820,10 @@ def sink_to_seat(state_text, click_record, sock, session=None,
             records.append(
                 'task-close|'
                 + line[len('svc86 task-close|'):])
+        elif line.startswith('svc86 dismiss|'):
+            records.append(
+                'dismiss|'
+                + line[len('svc86 dismiss|'):])
     sline = 'binding-source|%s established=false' % source
     if not records:
         return out + [sline, 'seat|none established=false']

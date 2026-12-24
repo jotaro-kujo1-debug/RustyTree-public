@@ -966,6 +966,27 @@ ck('sink seat-fetched env equal tray sent',
    fs.sent_records()==['snapshot','tray-click|tray:start']
    and MLB in out
    and 'binding-source|seat established=false' in out)
+# popup dismiss intent reaches the seat (was seat|none:
+# sink emitted svc86 dismiss|id, forwarding loop dropped it)
+DISMISS_OK=render('shell verb=dismiss',
+    'dismiss hwnd:102 route=guest-dismiss grab=1 '
+    'dismiss-pending=1',3,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,3,4,DISMISS_OK)])
+out=b.sink_to_seat(tgm,'dismiss hwnd:102',fs,armed=ARMED)
+ck('sink seat dismiss sent',
+   fs.sent_records()==['snapshot','dismiss|hwnd:102']
+   and 'binding-source|seat established=false' in out
+   and out[-1]=='seat|svc86|accepted=1|wins=3|tray=4 '
+                 'established=false')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(0,3,4,render(
+                 'shell refusal: not-grabbed hwnd:102',
+                 'shell unchanged',3,4))])
+out=b.sink_to_seat(tgm,'dismiss hwnd:102',fs,armed=ARMED)
+ck('sink seat dismiss refusal honest',
+   fs.sent_records()==['snapshot','dismiss|hwnd:102']
+   and out[0]=='refused seat-not-grabbed hwnd:102')
 fs=FakeSock([shell_reply(1,1,4,SNAP_UNARMED),
              shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)

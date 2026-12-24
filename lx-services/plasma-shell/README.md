@@ -533,3 +533,11 @@ live (drain kinds staged in seat only), dismiss svc86
 line still not forwarded by sink_to_seat (pre-existing
 gap, next seam candidate), no PC/VM/guest run, not
 driver-ready, not fully built.
+
+Dismiss forwarding (2026-12-24 weave): sink_to_seat now
+forwards the svc86 dismiss|id line sink() emits for a
+grabbed popup, same bound-session gate and honest seat
+refusal shape as click/tray/task intents; guest agent
+already drains/applies kind 3. test_shell_bridge
+PASS=246 FAIL=0 (was 244), plasma-shell PASS=107.
+Membrane, established=false, no PC/VM/guest run.
