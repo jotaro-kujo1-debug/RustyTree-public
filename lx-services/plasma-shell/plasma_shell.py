@@ -11,11 +11,13 @@ State file shape (one record per line, svc86 grammar):
   tray-add|<id>|<title>   tray-remove|<id>
   guest|awake|asleep      established=false
 """
-import sys
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app-catalog'))
+import catalog as _catalog
 MAX_WINS=128
 
 def parse_state(text):
-    wins,tray,guest_awake,established=[],{},False,False
+    wins,tray,apps,guest_awake,established=[],{},[],False,False
     seen=set()
     for line in text.splitlines():
         line=line.strip()
@@ -32,6 +34,11 @@ def parse_state(text):
             wins.append({'id':p[1],'group':p[2],'title':p[3],
                          'focused':p[4]=='1','surface':p[5],
                          'side':'linux' if p[1].startswith('linux:') else 'guest'})
+        elif p[0]=='app':
+            a=_catalog.parse_line(line)
+            if a['id'] in {x['id'] for x in apps}:
+                raise ValueError('duplicate-app '+a['id'])
+            apps.append(a)
         elif p[0]=='tray-add':
             if len(p)!=3: raise ValueError('bad-tray '+line)
             tray[p[1]]=p[2]
@@ -43,7 +50,7 @@ def parse_state(text):
             raise ValueError('unknown-record '+line)
     if len(wins)>MAX_WINS: raise ValueError('too-many-windows')
     if sum(w['focused'] for w in wins)>1: raise ValueError('two-focused')
-    return {'windows':wins,'tray':[{'id':k,'title':v} for k,v in tray.items()],
+    return {'windows':wins,'apps':apps,'tray':[{'id':k,'title':v} for k,v in tray.items()],
             'guest_awake':guest_awake,'established':established}
 
 def task_buttons(state):

@@ -14,23 +14,30 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'weston-nest'))
 import plasma_shell, weston_nest
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                '..', 'app-catalog'))
+import catalog
 
-def build_state(guest_records, kwin_windows, guest_awake):
+def build_state(guest_records, kwin_windows, guest_awake, catalog_records=()):
     """Merged state text. Fail closed whole: duplicate/stale/bad
     refused by cores; two-focused refused by parse_state."""
     linux = weston_nest.kwin_to_records(kwin_windows)
     merged = weston_nest.merge_records(list(guest_records), linux)
     lines = [r for r in merged if not r.startswith('win-remove|')]
+    # svc88 catalog: validated + deduped whole, bad record refuses
+    # the whole state publish (old bar untouched).
+    lines += [catalog.to_line(a) for a in
+              catalog.merge(catalog.parse_records(catalog_records))]
     lines.append('guest|awake' if guest_awake else 'guest|asleep')
     lines.append('established=false')
     text = '\n'.join(lines) + '\n'
     plasma_shell.parse_state(text)  # validate before publishing
     return text
 
-def write_state(path, guest_records, kwin_windows, guest_awake):
+def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=()):
     """Atomic publish: tmp in same dir + os.replace. On refusal the
     old state file is untouched (fail closed, no partial bar)."""
-    text = build_state(guest_records, kwin_windows, guest_awake)
+    text = build_state(guest_records, kwin_windows, guest_awake, catalog_records)
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, prefix='.shell-state.', suffix='.tmp')
@@ -71,6 +78,12 @@ def sink(state_text, click_record):
         route = plasma_shell.tray_click(state, tid)
         if route.startswith('refused'): return [route]
         return [route, f'svc86 tray-click|{tid}']
+    if rec.startswith('launch '):
+        parts = rec.split()
+        side = next((x[5:] for x in parts[2:] if x.startswith('side=')), None)
+        route = catalog.launch_route(state['apps'], parts[1] if len(parts) > 1 else '',
+                                     side, state['guest_awake'])
+        return [route] if route.startswith('refused') else [route]
     return [f'refused unknown-click {rec}']
 
 if __name__ == '__main__':

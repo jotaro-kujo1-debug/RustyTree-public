@@ -147,6 +147,16 @@ speak svc87 yet, established=false. Next: guest agent
 originates real frames + applies drained input (Mikal
 exact yes), presenter paints svc87 in Olive shell.
 
+88 unified icons/catalog: implemented membrane 2026-12-23
+(app-catalog/): one app record (id/name/icon-ref+sha256/
+sides/preferred side/profile/save/Start marker) merging
+host .desktop + guest svc86 Start markers, dedupe with
+right-click side choice preserved, conflicts refuse whole;
+rides shell-state.txt, Plasma core parses, bridge sink
+routes launch intent stale/asleep refused. established=
+false, no svc88 transport/guest originator/PC face yet.
+Next: launch split consuming catalog, overlay watcher.
+
 ## avgpu DX12 split
 
 Guest thinks Linux owns GTX 1060. Guest stub driver presents
