@@ -17,6 +17,9 @@ import plasma_shell, weston_nest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'app-catalog'))
 import catalog
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                '..', 'launch-split'))
+import launch_split
 
 def build_state(guest_records, kwin_windows, guest_awake, catalog_records=()):
     """Merged state text. Fail closed whole: duplicate/stale/bad
@@ -51,7 +54,7 @@ def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=
         raise
     return text
 
-def sink(state_text, click_record):
+def sink(state_text, click_record, session=None):
     """Widget click record -> action lines for owning side.
     Shapes widgets emit: 'click <id> route=...', 'start route=...',
     'tray-click|<id>'. Re-validated against current state: stale
@@ -79,11 +82,18 @@ def sink(state_text, click_record):
         if route.startswith('refused'): return [route]
         return [route, f'svc86 tray-click|{tid}']
     if rec.startswith('launch '):
+        # svc89 launch split: decision + would-run argv, never an
+        # actual launch from the sink. Explicit side= is the
+        # right-click choice; absent side is auto/preferred.
         parts = rec.split()
-        side = next((x[5:] for x in parts[2:] if x.startswith('side=')), None)
-        route = catalog.launch_route(state['apps'], parts[1] if len(parts) > 1 else '',
-                                     side, state['guest_awake'])
-        return [route] if route.startswith('refused') else [route]
+        side = next((x[5:] for x in parts[2:] if x.startswith('side=')), 'auto')
+        d = launch_split.decide(state['apps'],
+                                parts[1] if len(parts) > 1 else '',
+                                side, state['guest_awake'], session)
+        if not d['ok']:
+            return [d['refused']]
+        return [launch_split.intent_line(d),
+                'argv ' + json.dumps(launch_split.argv_for(d))]
     return [f'refused unknown-click {rec}']
 
 if __name__ == '__main__':

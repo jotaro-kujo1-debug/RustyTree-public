@@ -84,10 +84,12 @@ state = b.build_state(G, KW, True, catalog_records=lines)
 ck('state carries catalog', 'app|notepad|' in state
    and 'established=false' in state)
 ck('plasma parses apps', len(plasma_shell.parse_state(state)['apps']) == 3)
-ck('bridge launch guest', b.sink(state, 'launch notepad')[-1]
-   .startswith('svc88 launch|notepad|guest|'))
-ck('bridge launch side choice', '|host|' in
-   b.sink(state, 'launch notepad side=host')[-1])
+ck('bridge launch guest svc89', b.sink(state, 'launch notepad')[0]
+   .startswith('svc89 launch|notepad|guest|warm-guest|'))
+ck('bridge launch argv would-run', b.sink(state, 'launch notepad')[-1]
+   .startswith('argv ["rt-seat-send", "svc89"'))
+ck('bridge launch side choice', '|host|instant-local|' in
+   b.sink(state, 'launch notepad side=host')[0])
 ck('bridge stale launch refused',
    b.sink(state, 'launch nope')[0].startswith('refused stale-app'))
 asleep = b.build_state(G, KW, False, catalog_records=lines)

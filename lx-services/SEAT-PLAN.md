@@ -157,6 +157,19 @@ routes launch intent stale/asleep refused. established=
 false, no svc88 transport/guest originator/PC face yet.
 Next: launch split consuming catalog, overlay watcher.
 
+89 launch split: implemented membrane 2026-12-23
+(launch-split/): catalog app + requested auto/local/guest
+(explicit = right-click choice, no silent fallback) + guest
+warm/asleep + session binding -> instant-local host or
+warm-guest intent, refused fail closed unknown/conflict/
+unavailable/guest-asleep/session-mismatch; auto preferred-
+guest-asleep with host side falls to instant host. Bridge
+sink emits intent + would-run argv, dispatch only via
+injected executor (fake in tests). established=false, no
+svc89 transport, no real launcher/guest executor, no launch
+executed. Next: overlay watcher/profile swap-back, session
+markers from svc86 state into sink.
+
 ## avgpu DX12 split
 
 Guest thinks Linux owns GTX 1060. Guest stub driver presents

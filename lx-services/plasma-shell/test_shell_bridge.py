@@ -40,5 +40,15 @@ ck('start asleep power-on', 'power-on-available' in b.sink(ta,'start route=host-
 ck('tray click', b.sink(t,'tray-click|tray:net')[-1]=='svc86 tray-click|tray:net')
 ck('stale tray refused', b.sink(t,'tray-click|tray:nope')[0].startswith('refused stale-tray'))
 ck('unknown click refused', b.sink(t,'rm -rf')[0].startswith('refused unknown-click'))
+CAT=['app|notepad|Notepad|notepad|-|host+guest|guest|profile:mikal|save:notepad|1',
+     'app|steam|Steam|steam|-|guest|guest|profile:mikal|save:steam|1']
+tc=b.build_state(G,KW,True,catalog_records=CAT)
+ck('launch svc89 warm guest', b.sink(tc,'launch notepad')[0].startswith('svc89 launch|notepad|guest|warm-guest|'))
+ck('launch right-click local', '|host|instant-local|' in b.sink(tc,'launch notepad side=local')[0])
+tca=b.build_state(G,KW,False,catalog_records=CAT)
+ck('launch auto asleep instant host', 'auto-host-guest-asleep' in b.sink(tca,'launch notepad')[0])
+ck('launch guest-only asleep refused', b.sink(tca,'launch steam')[0].startswith('refused guest-asleep'))
+ck('launch session mismatch refused', b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused session-mismatch'))
+ck('launch session bound intent', '|1|auto-preferred established=false' in b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0])
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)
