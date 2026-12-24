@@ -2264,3 +2264,115 @@ fn svc86_modal_geometry_redirect_records() {
     assert!(r.text.contains("focus-pending count=0 ids=[]"),
         "{}", r.text);
 }
+
+#[test]
+fn svc86_popup_grab_dismiss_minimize_coupling() {
+    // Popup grab/dismiss + owned minimize/restore
+    // (2026-12-24): 12-field |grab|min, grab/dismiss/
+    // minimize/restore verbs, hidden derived under a
+    // minimized owner, click queues restore+focus to
+    // the modal target, bad tokens refuse whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:1001|notepad|notes|1|7|-|top|0|100,50,800,600|0|0",
+        "win|hwnd:1002|notepad|Save|0|8|hwnd:1001|owned|1|-|0|0",
+        "win|hwnd:1003|notepad|File|0|9|hwnd:1001|popup|0|120,80,220,300|1|0",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted && !r.established, "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("kind=popup geom=120,80,220,300 grab=1"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "taskbar groups=notepad:[hwnd:1001] tray=[] wins=3"),
+        "{}", r.text);
+    for (rec, reason) in [
+        ("win|hwnd:2001|g|T|0|7|-|top|0|-|1|0", "bad-grab"),
+        ("win|hwnd:2002|g|T|0|7|hwnd:1001|owned|0|-|1|0",
+         "bad-grab"),
+        ("win|hwnd:2003|g|T|0|7|hwnd:1001|popup|0|-|2|0",
+         "bad-grab"),
+        ("win|hwnd:2004|g|T|0|7|-|top|0|-|0|2",
+         "bad-minimized"),
+        ("grab|hwnd:1001|1", "bad-grab"),
+        ("grab|hwnd:1003|2", "bad-grab"),
+        ("grab|hwnd:9999|1", "stale-window hwnd:9999"),
+        ("dismiss|hwnd:1002", "bad-dismiss"),
+        ("dismiss|hwnd:9999", "stale-window hwnd:9999"),
+        ("minimize|hwnd:9999", "stale-window hwnd:9999"),
+        ("restore|hwnd:9999", "stale-window hwnd:9999"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            &format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 3, "{rec} changed state");
+    }
+    // Host dismiss routes intent to guest; grab truth
+    // stays set until guest originates grab end.
+    let r = call(&mut st, "dismiss|hwnd:1003");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "dismiss hwnd:1003 route=guest-dismiss grab=1 \
+         dismiss-pending=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("grab=1"), "{}", r.text);
+    assert!(r.text.contains(
+        "focus-pending count=1 ids=[dismiss:hwnd:1003]"),
+        "{}", r.text);
+    let r = call(&mut st, "grab|hwnd:1003|0");
+    assert!(r.text.contains("grab hwnd:1003 grab=0"),
+        "{}", r.text);
+    let r = call(&mut st, "dismiss|hwnd:1003");
+    assert!(!r.accepted
+        && r.text.contains("shell refusal: not-grabbed"),
+        "{}", r.text);
+    // Owner minimize hides owned modal + popup derived;
+    // top keeps its taskbar button, min=1 exact.
+    let r = call(&mut st, "minimize|hwnd:1001");
+    assert!(r.text.contains(
+        "minimize hwnd:1001 min=1 coupled=2"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("surface=7 geom=100,50,800,600 min=1"),
+        "{}", r.text);
+    assert!(r.text.contains("kind=owned modal=1 hidden=1"),
+        "{}", r.text);
+    assert!(r.text.contains("kind=popup geom=120,80,220,300 hidden=1"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "taskbar groups=notepad:[hwnd:1001]"), "{}", r.text);
+    // Click minimized owner: restore intent for owner,
+    // focus intent redirected to modal, exact order.
+    let r = call(&mut st, "click|hwnd:1001");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "route=guest-focus-modal modal=hwnd:1002"),
+        "{}", r.text);
+    assert!(r.text.contains("restore=[hwnd:1001]"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "ids=[dismiss:hwnd:1003,restore:hwnd:1001,\
+         focus:hwnd:1002]"), "{}", r.text);
+    // Guest restore truth brings owned/popup back.
+    let r = call(&mut st, "restore|hwnd:1001");
+    assert!(r.text.contains(
+        "restore hwnd:1001 min=0 coupled=2"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("hidden=1")
+        && !r.text.contains("min=1"), "{}", r.text);
+    // Removing popup purges its dismiss intent.
+    let r = call(&mut st, "win-remove|hwnd:1003");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("dismiss:hwnd:1003"),
+        "{}", r.text);
+}

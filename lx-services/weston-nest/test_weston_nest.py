@@ -5,7 +5,7 @@ from weston_nest import (kwin_to_records, merge_records, click_route,
                          nested_weston_argv, KWIN_LIST_SCRIPT,
                          KWIN_RAISE_SCRIPT, session_binding,
                          merge_records_bound, click_route_bound,
-                         start_route_bound)
+                         start_route_bound, dismiss_route)
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -114,5 +114,21 @@ check('binding_start_bound_and_refused',
       == 'start route=host-menu+guest-intent tray-click|tray:start binding=bound established=false'
       and start_route_bound(True, bound_guest, (SID, 2, PROF))
       == 'start route=host-menu refused session-binding refused: session-mismatch established=false')
+# Popup grab/dismiss + minimize coupling (2026-12-24).
+gm = merge_records([
+  'win|hwnd:100|notepad|notes|0|100|-|top|0|-|0|1',
+  'win|hwnd:101|notepad|Save|1|101|hwnd:100|owned|1|-|0|0',
+  'win|hwnd:102|notepad|File|0|102|hwnd:100|popup|0|-|1|0'], [])
+check('click_min_modal_restore',
+      click_route('hwnd:100', gm) ==
+      'click hwnd:100 route=guest-focus-modal '
+      'modal=hwnd:101 restore=[hwnd:100]')
+check('dismiss_grabbed_popup',
+      dismiss_route('hwnd:102', gm) ==
+      'dismiss hwnd:102 route=guest-dismiss grab=1'
+      and dismiss_route('hwnd:101', gm) ==
+      'refused bad-dismiss'
+      and dismiss_route('hwnd:999', gm) ==
+      'refused stale-window hwnd:999')
 print(f'weston-nest PASS={passed} FAIL={failed} established=false')
 sys.exit(1 if failed else 0)

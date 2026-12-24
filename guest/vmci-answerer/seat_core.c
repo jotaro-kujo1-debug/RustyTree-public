@@ -2580,7 +2580,17 @@ int seat_clipboard_host_stream_pull(
  * x,y,w,h exact (bad-geometry), snapshot/win-added
  * append modal=1 / geom=... only when set, click on
  * modal owner redirects route=guest-focus-modal,
- * modal remove queues focus-return; byte-exact Rust,
+ * modal remove queues focus-return; popup
+ * grab/dismiss + owned minimize/restore 2026-12-24:
+ * optional |grab|min after |modal|geom (grab 1 only
+ * popup bad-grab, min 0|1 bad-minimized),
+ * grab|id|0|1 guest grab begin/end, dismiss|id host
+ * queues dismiss intent (bad-dismiss/not-grabbed
+ * refuse whole, grab stays guest truth),
+ * minimize|id/restore|id guest truth, owner min
+ * hides owned/popup descendants (hidden=1 derived),
+ * click on minimized owner queues restore chain +
+ * focus to modal target; byte-exact Rust,
  * win-remove|id, tray-add|id|tip, tray-update|id|tip,
  * tray-remove|id) or seat verbs snapshot / click|id /
  * tray-click|id. Semantic refusals mirror shell-merge
@@ -2610,6 +2620,8 @@ struct shell_win_rec {
     uint32_t has_geom;
     int32_t gx, gy;
     uint32_t gw, gh;
+    uint32_t grab; /* popup grab, guest truth */
+    uint32_t minimized; /* guest truth */
 };
 struct shell_tray_rec {
     char id[SEAT_SHELL_MAX_ID + 1];
@@ -2630,7 +2642,7 @@ static uint32_t shell_ntray;
  * which applies it and originates the real new focus on
  * its next poll. Focused flags are guest truth only. */
 struct shell_pending_rec {
-    uint32_t kind; /* 1 focus, 2 start */
+    uint32_t kind; /* 1 focus, 2 start, 3 dismiss, 4 restore */
     char id[SEAT_SHELL_MAX_ID + 1];
 };
 static struct shell_pending_rec
@@ -2834,6 +2846,75 @@ static int shell_modal_target(uint32_t pos)
     }
 }
 
+/* Hidden derived: non-top with minimized owner
+ * ancestor (cycle-safe), byte-exact Rust hidden(). */
+static int shell_hidden(uint32_t pos)
+{
+    uint32_t cur = pos, seen[SEAT_SHELL_MAX_WINS], nseen = 0;
+    seen[nseen++] = cur;
+    for (;;) {
+        uint32_t opos, i;
+        if (shell_wins[cur].kind == 0)
+            return 0;
+        if (!shell_win_find(shell_wins[cur].owner,
+                strlen(shell_wins[cur].owner), &opos))
+            return 0;
+        if (shell_wins[opos].minimized)
+            return 1;
+        for (i = 0; i < nseen; i++)
+            if (seen[i] == opos)
+                return 0;
+        seen[nseen++] = opos;
+        cur = opos;
+    }
+}
+/* Owned/popup descendants of wins[pos] (coupling). */
+static uint32_t shell_coupled_count(uint32_t pos)
+{
+    uint32_t i, n = 0;
+    for (i = 0; i < shell_nwins; i++) {
+        uint32_t cur = i, seen[SEAT_SHELL_MAX_WINS],
+                 nseen = 0;
+        seen[nseen++] = cur;
+        for (;;) {
+            uint32_t opos, j;
+            int cycle = 0;
+            if (shell_wins[cur].kind == 0)
+                break;
+            if (strcmp(shell_wins[cur].owner,
+                       shell_wins[pos].id) == 0) {
+                n++;
+                break;
+            }
+            if (!shell_win_find(shell_wins[cur].owner,
+                    strlen(shell_wins[cur].owner), &opos))
+                break;
+            for (j = 0; j < nseen; j++)
+                if (seen[j] == opos)
+                    cycle = 1;
+            if (cycle)
+                break;
+            seen[nseen++] = opos;
+            cur = opos;
+        }
+    }
+    return n;
+}
+/* " grab=1" / " min=1" / " hidden=1" when set. */
+static int shell_append_grab_min(char *buf, size_t cap,
+                                 size_t *len, uint32_t pos)
+{
+    int ok = 1;
+    if (shell_wins[pos].grab)
+        ok = ok && text_append_str(buf, cap, len, " grab=1");
+    if (shell_wins[pos].minimized)
+        ok = ok && text_append_str(buf, cap, len, " min=1");
+    if (shell_hidden(pos))
+        ok = ok && text_append_str(buf, cap, len,
+                                   " hidden=1");
+    return ok;
+}
+
 /* Render head + detail + counts + membrane label, same
  * bytes as Rust ShellState::render. detail is built by
  * the caller in a separate buffer. */
@@ -2868,8 +2949,8 @@ static int32_t handle_shell(const uint8_t *payload,
     static char head[4400];
     const char *rec;
     size_t rlen, i, blen = 0, dlen = 0, hlen = 0;
-    const char *f[11];
-    size_t fl[11];
+    const char *f[13];
+    size_t fl[13];
     int nf = 0, accepted = 0, ok;
     uint32_t pos;
 
@@ -2882,23 +2963,23 @@ static int32_t handle_shell(const uint8_t *payload,
         if (rec[i] < 0x20 || rec[i] > 0x7e)
             return STATUS_INVALID_PARAMETER;
 
-    /* Split on '|' (max 10 fields kept; more = unknown). */
+    /* Split on '|' (max 12 fields kept; more = unknown). */
     f[0] = rec;
     for (i = 0; i < rlen; i++) {
         if (rec[i] == '|') {
-            if (nf < 10) {
+            if (nf < 12) {
                 fl[nf] = (size_t)(rec + i - f[nf]);
                 nf++;
-                if (nf < 10)
+                if (nf < 12)
                     f[nf] = rec + i + 1;
             }
         }
     }
-    if (nf < 10) {
+    if (nf < 12) {
         fl[nf] = (size_t)(rec + rlen - f[nf]);
         nf++;
     } else {
-        nf = 11; /* too many fields: unknown-record */
+        nf = 13; /* too many fields: unknown-record */
     }
 
 #define SHELL_REFUSE(reason) do { \
@@ -3030,7 +3111,9 @@ static int32_t handle_shell(const uint8_t *payload,
                        &dlen, shell_wins[i].kind == 1
                            ? "owned" : "popup"))) &&
                  shell_append_modal_geom(detail,
-                     sizeof(detail), &dlen, &shell_wins[i]);
+                     sizeof(detail), &dlen, &shell_wins[i]) &&
+                 shell_append_grab_min(detail,
+                     sizeof(detail), &dlen, (uint32_t)i);
         for (i = 0; i < shell_ntray; i++)
             ok = ok && text_append_str(detail, sizeof(detail),
                      &dlen, "\ntray ") &&
@@ -3050,8 +3133,10 @@ static int32_t handle_shell(const uint8_t *payload,
             ok = ok && text_append_str(detail, sizeof(detail),
                      &dlen, i ? "," : "") &&
                  text_append_str(detail, sizeof(detail), &dlen,
-                     shell_pending[i].kind == 1
-                         ? "focus:" : "start:") &&
+                     shell_pending[i].kind == 1 ? "focus:"
+                     : shell_pending[i].kind == 2 ? "start:"
+                     : shell_pending[i].kind == 3
+                         ? "dismiss:" : "restore:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3090,7 +3175,8 @@ static int32_t handle_shell(const uint8_t *payload,
                      logon_recorded_profile) &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      " established=false");
-    } else if ((nf == 6 || nf == 8 || nf == 10) &&
+    } else if ((nf == 6 || nf == 8 || nf == 10 ||
+                nf == 12) &&
                shell_field_eq(f[0], fl[0], "win")) {
         const char *bad;
         uint32_t geom_has = 0, geom_w = 0, geom_h = 0;
@@ -3139,17 +3225,27 @@ static int32_t handle_shell(const uint8_t *payload,
                         (shell_field_eq(f[7], fl[7], "top") !=
                          shell_field_eq(f[6], fl[6], "-")))) {
                 SHELL_REFUSE("bad-owner");
-            } else if (nf == 10 &&
+            } else if (nf >= 10 &&
                        !(shell_field_eq(f[8], fl[8], "0") ||
                          (shell_field_eq(f[8], fl[8], "1") &&
                           shell_field_eq(f[7], fl[7],
                                          "owned")))) {
                 SHELL_REFUSE("bad-modal");
-            } else if (nf == 10 &&
+            } else if (nf >= 10 &&
                        !shell_parse_geom(f[9], fl[9],
                            &geom_has, &geom_x, &geom_y,
                            &geom_w, &geom_h)) {
                 SHELL_REFUSE("bad-geometry");
+            } else if (nf == 12 &&
+                       !(shell_field_eq(f[10], fl[10], "0") ||
+                         (shell_field_eq(f[10], fl[10], "1") &&
+                          shell_field_eq(f[7], fl[7],
+                                         "popup")))) {
+                SHELL_REFUSE("bad-grab");
+            } else if (nf == 12 &&
+                       !shell_field_eq(f[11], fl[11], "0") &&
+                       !shell_field_eq(f[11], fl[11], "1")) {
+                SHELL_REFUSE("bad-minimized");
             } else if (shell_nwins >= SEAT_SHELL_MAX_WINS) {
                 SHELL_REFUSE("too-many-windows");
             } else {
@@ -3175,9 +3271,13 @@ static int32_t handle_shell(const uint8_t *payload,
                     shell_wins[pos].kind = 0;
                 }
                 shell_wins[pos].modal =
-                    nf == 10 && f[8][0] == '1' ? 1 : 0;
+                    nf >= 10 && f[8][0] == '1' ? 1 : 0;
                 shell_wins[pos].has_geom =
-                    nf == 10 ? geom_has : 0;
+                    nf >= 10 ? geom_has : 0;
+                shell_wins[pos].grab =
+                    nf == 12 && f[10][0] == '1' ? 1 : 0;
+                shell_wins[pos].minimized =
+                    nf == 12 && f[11][0] == '1' ? 1 : 0;
                 shell_wins[pos].gx = geom_x;
                 shell_wins[pos].gy = geom_y;
                 shell_wins[pos].gw = geom_w;
@@ -3210,7 +3310,9 @@ static int32_t handle_shell(const uint8_t *payload,
                            &dlen, f[7], fl[7]))) &&
                      shell_append_modal_geom(detail,
                          sizeof(detail), &dlen,
-                         &shell_wins[pos]);
+                         &shell_wins[pos]) &&
+                     shell_append_grab_min(detail,
+                         sizeof(detail), &dlen, pos);
             }
         }
     } else if (nf == 2 &&
@@ -3249,6 +3351,8 @@ static int32_t handle_shell(const uint8_t *payload,
                     sizeof(shell_wins[0]));
             shell_nwins--;
             shell_purge_pending(1, f[1], fl[1]);
+            shell_purge_pending(3, f[1], fl[1]);
+            shell_purge_pending(4, f[1], fl[1]);
             if (focus_return[0])
                 npend = shell_queue_intent(1, focus_return,
                     strlen(focus_return));
@@ -3352,10 +3456,74 @@ static int32_t handle_shell(const uint8_t *payload,
         } else if (shell_win_find(f[1], fl[1], &pos)) {
             int target = shell_modal_target(pos);
             int npend;
+            /* Minimized chain of target, topmost first. */
+            uint32_t restore_pos[SEAT_SHELL_MAX_WINS];
+            uint32_t nrestore = 0, ri;
             if (target < 0) {
                 SHELL_REFUSE("modal-cycle");
                 goto click_done;
             }
+            {
+                uint32_t cur = (uint32_t)target,
+                         seen[SEAT_SHELL_MAX_WINS], nseen = 0;
+                for (;;) {
+                    uint32_t opos, j;
+                    int cycle = 0;
+                    for (j = 0; j < nseen; j++)
+                        if (seen[j] == cur)
+                            cycle = 1;
+                    if (cycle)
+                        break;
+                    seen[nseen++] = cur;
+                    if (shell_wins[cur].minimized)
+                        restore_pos[nrestore++] = cur;
+                    if (shell_wins[cur].kind == 0)
+                        break;
+                    if (!shell_win_find(
+                            shell_wins[cur].owner,
+                            strlen(shell_wins[cur].owner),
+                            &opos))
+                        break;
+                    cur = opos;
+                }
+                for (ri = 0; ri < nrestore / 2; ri++) {
+                    uint32_t t = restore_pos[ri];
+                    restore_pos[ri] =
+                        restore_pos[nrestore - 1 - ri];
+                    restore_pos[nrestore - 1 - ri] = t;
+                }
+            }
+            {
+                uint32_t need = 0, pi;
+                int focus_queued = 0;
+                for (ri = 0; ri < nrestore; ri++) {
+                    int q = 0;
+                    for (pi = 0; pi < shell_npending; pi++)
+                        if (shell_pending[pi].kind == 4 &&
+                            strcmp(shell_pending[pi].id,
+                                shell_wins[restore_pos[ri]]
+                                    .id) == 0)
+                            q = 1;
+                    if (!q)
+                        need++;
+                }
+                for (pi = 0; pi < shell_npending; pi++)
+                    if (shell_pending[pi].kind == 1 &&
+                        strcmp(shell_pending[pi].id,
+                               shell_wins[target].id) == 0)
+                        focus_queued = 1;
+                if (!focus_queued)
+                    need++;
+                if (shell_npending + need >
+                    SEAT_SHELL_MAX_PENDING) {
+                    SHELL_REFUSE("intent-queue-full");
+                    goto click_done;
+                }
+            }
+            for (ri = 0; ri < nrestore; ri++)
+                shell_queue_intent(4,
+                    shell_wins[restore_pos[ri]].id,
+                    strlen(shell_wins[restore_pos[ri]].id));
             npend = shell_queue_intent(1,
                 shell_wins[target].id,
                 strlen(shell_wins[target].id));
@@ -3387,10 +3555,114 @@ static int32_t handle_shell(const uint8_t *payload,
                      " focus-pending=") &&
                  text_append_u32(detail, sizeof(detail), &dlen,
                      (uint32_t)npend);
+            if (nrestore) {
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         " restore=[");
+                for (ri = 0; ri < nrestore; ri++)
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             ri ? "," : "") &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             shell_wins[restore_pos[ri]].id);
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen, "]");
+            }
             }
             click_done: ;
         } else {
             SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        }
+    } else if (nf == 3 &&
+               shell_field_eq(f[0], fl[0], "grab")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else if (!shell_field_eq(f[2], fl[2], "0") &&
+                   !shell_field_eq(f[2], fl[2], "1")) {
+            SHELL_REFUSE("bad-grab");
+        } else if (shell_wins[pos].kind != 2) {
+            SHELL_REFUSE("bad-grab");
+        } else {
+            shell_wins[pos].grab = f[2][0] == '1' ? 1 : 0;
+            SHELL_ACCEPT("grab");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "grab ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " grab=") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, shell_wins[pos].grab);
+        }
+    } else if (nf == 2 &&
+               shell_field_eq(f[0], fl[0], "dismiss")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else if (shell_wins[pos].kind != 2) {
+            SHELL_REFUSE("bad-dismiss");
+        } else if (!shell_wins[pos].grab) {
+            SHELL_REFUSE("not-grabbed");
+        } else {
+            int npend = shell_queue_intent(3, f[1], fl[1]);
+            if (npend < 0) {
+                SHELL_REFUSE("intent-queue-full");
+            } else {
+                SHELL_ACCEPT("dismiss");
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen, "dismiss ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[1], fl[1]) &&
+                     text_append_str(detail, sizeof(detail),
+                         &dlen, " route=guest-dismiss grab=1"
+                                " dismiss-pending=") &&
+                     text_append_u32(detail, sizeof(detail),
+                         &dlen, (uint32_t)npend);
+            }
+        }
+    } else if (nf == 2 &&
+               (shell_field_eq(f[0], fl[0], "minimize") ||
+                shell_field_eq(f[0], fl[0], "restore"))) {
+        const char *bad;
+        int minimized =
+            shell_field_eq(f[0], fl[0], "minimize");
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else {
+            shell_wins[pos].minimized =
+                minimized ? 1 : 0;
+            if (minimized) { SHELL_ACCEPT("minimize"); }
+            else { SHELL_ACCEPT("restore"); }
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, minimized ? "minimize "
+                                      : "restore ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " min=") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, minimized ? 1 : 0) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " coupled=") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, shell_coupled_count(pos));
         }
     } else if (nf == 2 &&
                shell_field_eq(f[0], fl[0], "tray-click")) {

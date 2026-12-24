@@ -110,6 +110,8 @@ struct cur_win {
     char owner[SHELL_AGENT_MAX_ID + 1]; /* "-" for top */
     uint32_t kind; /* SHELL_AGENT_KIND_* */
     uint32_t modal;
+    uint32_t grab;
+    uint32_t minimized;
     uint32_t has_geom;
     int32_t gx, gy;
     uint32_t gw, gh;
@@ -258,6 +260,12 @@ int shell_agent_poll(struct shell_agent *a,
         if (raw[i].modal && c->kind != SHELL_AGENT_KIND_OWNED)
             return 1;
         c->modal = raw[i].modal ? 1u : 0u;
+        /* Grab/minimized exact: grab only on popup or
+         * whole poll refuses (never invent grab). */
+        if (raw[i].grab && c->kind != SHELL_AGENT_KIND_POPUP)
+            return 1;
+        c->grab = raw[i].grab ? 1u : 0u;
+        c->minimized = raw[i].minimized ? 1u : 0u;
         c->has_geom = raw[i].has_geom ? 1u : 0u;
         c->gx = raw[i].gx; c->gy = raw[i].gy;
         c->gw = raw[i].gw; c->gh = raw[i].gh;
@@ -283,6 +291,8 @@ int shell_agent_poll(struct shell_agent *a,
                 strcmp(cur[j].owner, a->prev[i].owner) == 0 &&
                 cur[j].kind == a->prev[i].kind &&
                 cur[j].modal == a->prev[i].modal &&
+                cur[j].grab == a->prev[i].grab &&
+                cur[j].minimized == a->prev[i].minimized &&
                 cur[j].has_geom == a->prev[i].has_geom &&
                 (!cur[j].has_geom ||
                  (cur[j].gx == a->prev[i].gx &&
@@ -315,7 +325,30 @@ int shell_agent_poll(struct shell_agent *a,
         int rc;
         if (prev_find(a, cur[j].id) >= 0)
             continue;
-        if (cur[j].kind == SHELL_AGENT_KIND_TOP &&
+        if (cur[j].grab || cur[j].minimized) {
+            /* 12-field: grab/min truth exact, geom or
+             * "-" exact, never dropped. */
+            char geombuf[48];
+            if (cur[j].has_geom)
+                snprintf(geombuf, sizeof(geombuf),
+                         "%d,%d,%u,%u", (int)cur[j].gx,
+                         (int)cur[j].gy, cur[j].gw,
+                         cur[j].gh);
+            else
+                strcpy(geombuf, "-");
+            snprintf(rec, sizeof(rec),
+                     "win|%.64s|%.32s|%.128s|%u|%u|%.64s|%s"
+                     "|%u|%s|%u|%u",
+                     cur[j].id, cur[j].group, cur[j].title,
+                     cur[j].focused, cur[j].surface,
+                     cur[j].owner,
+                     cur[j].kind == SHELL_AGENT_KIND_OWNED
+                         ? "owned"
+                     : cur[j].kind == SHELL_AGENT_KIND_POPUP
+                         ? "popup" : "top",
+                     cur[j].modal, geombuf,
+                     cur[j].grab, cur[j].minimized);
+        } else if (cur[j].kind == SHELL_AGENT_KIND_TOP &&
             !cur[j].has_geom)
             snprintf(rec, sizeof(rec),
                      "win|%.64s|%.32s|%.128s|%u|%u",
@@ -367,6 +400,8 @@ int shell_agent_poll(struct shell_agent *a,
         strcpy(a->prev[a->nprev].owner, cur[j].owner);
         a->prev[a->nprev].kind = cur[j].kind;
         a->prev[a->nprev].modal = cur[j].modal;
+        a->prev[a->nprev].grab = cur[j].grab;
+        a->prev[a->nprev].minimized = cur[j].minimized;
         a->prev[a->nprev].has_geom = cur[j].has_geom;
         a->prev[a->nprev].gx = cur[j].gx;
         a->prev[a->nprev].gy = cur[j].gy;
@@ -446,7 +481,9 @@ int shell_agent_apply_intent(int kind, const char *id,
             return -1;
         return apply_fn(apply_ctx, kind, 0);
     }
-    if (kind != SHELL_AGENT_INTENT_FOCUS)
+    if (kind != SHELL_AGENT_INTENT_FOCUS &&
+        kind != SHELL_AGENT_INTENT_DISMISS &&
+        kind != SHELL_AGENT_INTENT_RESTORE)
         return -1;
     if (strncmp(id, "hwnd:", 5) != 0 || !id[5])
         return -1;

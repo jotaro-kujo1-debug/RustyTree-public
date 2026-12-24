@@ -172,6 +172,38 @@ out=b.sink(tmod,'click hwnd:100 route=guest-focus')
 ck('sink modal redirect targets modal',
    out[0]=='click hwnd:100 route=guest-focus-modal modal=hwnd:101'
    and out[-1]=='svc86-click|hwnd:101')
+# Grab/dismiss + minimize snapshot suffixes carry
+# through exact; lying hidden / grab on owned refuse
+# whole; sink dismiss + click restore (2026-12-24).
+SNAP_GM=SNAP_MOD.replace('geom=100,50,800,600',
+    'geom=100,50,800,600 min=1').replace(
+    'kind=owned modal=1 geom=300,200,400,300',
+    'kind=owned modal=1 geom=300,200,400,300 hidden=1').replace(
+    'kind=popup geom=120,80,220,300',
+    'kind=popup geom=120,80,220,300 grab=1 hidden=1')
+ck('snapshot grab min hidden records exact',
+   b.snapshot_records(SNAP_GM)[:3]==[
+   'win|hwnd:100|explorer|Home - File Explorer|0|1|-|top|0|100,50,800,600|0|1',
+   'win|hwnd:101|explorer|Save As|1|2|hwnd:100|owned|1|300,200,400,300',
+   'win|hwnd:102|explorer|File menu|0|3|hwnd:100|popup|0|120,80,220,300|1|0'])
+for name,bad in [
+    ('snapshot lying hidden',
+     SNAP_GM.replace(' min=1','')),
+    ('snapshot grab on owned',
+     SNAP_GM.replace('kind=owned modal=1',
+                     'kind=owned modal=1 grab=1'))]:
+    try: b.snapshot_records(bad); ck(name+' refused',False)
+    except ValueError: ck(name+' refused',True)
+tgm=b.build_state(b.snapshot_records(SNAP_GM),[],True)
+out=b.sink(tgm,'dismiss hwnd:102')
+ck('sink dismiss routes guest',
+   out[0]=='dismiss hwnd:102 route=guest-dismiss grab=1'
+   and out[-1]=='svc86 dismiss|hwnd:102')
+out=b.sink(tgm,'click hwnd:100 route=guest-focus')
+ck('sink click min modal restore',
+   out[0]=='click hwnd:100 route=guest-focus-modal '
+          'modal=hwnd:101 restore=[hwnd:100]'
+   and out[-1]=='svc86-click|hwnd:101')
 ck('snapshot records exact', b.snapshot_records(SNAP)==[
    'win|hwnd:100|explorer|Home - File Explorer|0|1',
    'tray-add|tray:identity|sid=%s session=1' % SID,

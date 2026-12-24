@@ -34,7 +34,12 @@
  * (2026-12-24 modal/geometry: modal=1 only owned,
  * geom x,y,w,h guest rect; host redirects owner
  * focus to the modal and places popups from geom,
- * never fake placement),
+ * never fake placement), plus |grab|min when grab
+ * or minimized is set (2026-12-24 popup grab/dismiss
+ * + owned minimize/restore: grab=1 only popup,
+ * min=1 minimized truth; seat hides owned/popup
+ * under a minimized owner, host dismiss routes
+ * back as intent kind 3, click restore kind 4),
  * win-remove|id, tray-add/update/remove|id|tip. Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -108,6 +113,8 @@ struct shell_agent_window {
     uint64_t owner_hwnd; /* 0 iff kind top */
     int kind; /* SHELL_AGENT_KIND_* */
     int modal; /* 1 only when kind owned */
+    int grab; /* 1 only when kind popup */
+    int minimized; /* IsIconic truth */
     int has_geom; /* rect below is real guest truth */
     int32_t gx, gy;
     uint32_t gw, gh;
@@ -146,6 +153,8 @@ struct shell_agent_win_prev {
     char owner[SHELL_AGENT_MAX_ID + 1]; /* "-" for top */
     uint32_t kind; /* SHELL_AGENT_KIND_* */
     uint32_t modal;
+    uint32_t grab;
+    uint32_t minimized;
     uint32_t has_geom;
     int32_t gx, gy;
     uint32_t gw, gh;
@@ -182,11 +191,14 @@ void shell_agent_init(struct shell_agent *a);
  * next poll then originates the real new focus, never a
  * faked focused flag. Kind 1 focus: id "hwnd:<n>"
  * nonzero decimal. Kind 2 start: id "tray:start".
+ * Kind 3 dismiss / kind 4 restore: id "hwnd:<n>".
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
 #define SHELL_AGENT_INTENT_FOCUS 1
 #define SHELL_AGENT_INTENT_START 2
+#define SHELL_AGENT_INTENT_DISMISS 3
+#define SHELL_AGENT_INTENT_RESTORE 4
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd);
 int shell_agent_apply_intent(int kind, const char *id,

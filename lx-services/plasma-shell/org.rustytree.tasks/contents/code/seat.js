@@ -9,14 +9,18 @@ function parseState(text) {
         if (!line || line === "established=false") continue;
         var p = line.split("|");
         if (p[0] === "win" && (p.length === 6 || p.length === 8
-                || p.length === 10) && !seen[p[1]]) {
+                || p.length === 10 || p.length === 12)
+                && !seen[p[1]]) {
             seen[p[1]] = true;
             wins.push({id: p[1], group: p[2], title: p[3],
                        focused: p[4] === "1", surface: p[5],
                        owner: p.length >= 8 ? p[6] : "-",
                        kind: p.length >= 8 ? p[7] : "top",
-                       modal: p.length === 10 && p[8] === "1",
-                       geom: p.length === 10 ? p[9] : "-",
+                       modal: p.length >= 10 && p[8] === "1",
+                       geom: p.length >= 10 ? p[9] : "-",
+                       grab: p.length === 12 && p[10] === "1",
+                       minimized: p.length === 12
+                           && p[11] === "1",
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
         } else if (p[0] === "tray-add" && p.length === 3) {
             tray.push({id: p[1], title: p[2]});
@@ -45,6 +49,47 @@ function modalTarget(state, recordId) {
         cur = child;
     }
 }
+function winById(state, id) {
+    for (var i = 0; i < state.windows.length; i++)
+        if (state.windows[i].id === id)
+            return state.windows[i];
+    return null;
+}
+function hidden(state, recordId) {
+    // Owned/popup under minimized owner (svc86 mirror).
+    var cur = recordId, seen = {};
+    seen[cur] = true;
+    for (;;) {
+        var w = winById(state, cur);
+        if (!w || w.kind === "top") return false;
+        if (seen[w.owner]) return false;
+        var o = winById(state, w.owner);
+        if (!o) return false;
+        if (o.minimized) return true;
+        seen[w.owner] = true;
+        cur = w.owner;
+    }
+}
+function restoreChain(state, target) {
+    var out = [], cur = target, seen = {};
+    while (!seen[cur]) {
+        seen[cur] = true;
+        var w = winById(state, cur);
+        if (!w) break;
+        if (w.minimized) out.push(cur);
+        if (w.kind === "top") break;
+        cur = w.owner;
+    }
+    return out.reverse();
+}
+function dismissRoute(state, recordId) {
+    var w = winById(state, recordId);
+    if (!w) return "refused stale-window " + recordId;
+    if (w.kind !== "popup") return "refused bad-dismiss";
+    if (!w.grab) return "refused not-grabbed";
+    return "dismiss " + recordId
+        + " route=guest-dismiss grab=1";
+}
 function clickRoute(state, recordId) {
     for (var i = 0; i < state.windows.length; i++) {
         if (state.windows[i].id === recordId) {
@@ -52,10 +97,15 @@ function clickRoute(state, recordId) {
                 return "click " + recordId + " route=kwin-raise";
             var target = modalTarget(state, recordId);
             if (target === null) return "refused modal-cycle";
+            var restore = restoreChain(state, target);
+            var suffix = restore.length
+                ? " restore=[" + restore.join(",") + "]" : "";
             return target !== recordId
                 ? "click " + recordId
                     + " route=guest-focus-modal modal=" + target
-                : "click " + recordId + " route=guest-focus";
+                    + suffix
+                : "click " + recordId + " route=guest-focus"
+                    + suffix;
         }
     }
     return "refused stale-window " + recordId;
@@ -72,13 +122,16 @@ function taskButtons(state) {
     var pressedOwner = {}, out = [], i, w;
     for (i = 0; i < state.windows.length; i++) {
         w = state.windows[i];
-        if (w.focused && w.kind !== "top") pressedOwner[w.owner] = true;
+        if (w.focused && w.kind !== "top"
+                && !hidden(state, w.id))
+            pressedOwner[w.owner] = true;
     }
     for (i = 0; i < state.windows.length; i++) {
         w = state.windows[i];
         if (w.kind !== "top") continue;
         out.push({id: w.id, title: w.title, group: w.group,
-                  pressed: w.focused || !!pressedOwner[w.id],
+                  pressed: (w.focused || !!pressedOwner[w.id])
+                      && !w.minimized,
                   side: w.side});
     }
     return out;

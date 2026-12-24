@@ -547,3 +547,42 @@ originates geom=0,0,972,729), mingw compile clean. established=false always, no 
 run, not driver-ready, not fully built. Next seam:
 popup grab/dismiss sync to seat + owned
 minimize/restore coupling; guest run Mikal exact yes.
+
+Popup grab/dismiss + owned minimize/restore svc86
+(2026-12-24, membrane): relevance plain -- popup
+grab/dismiss and owned-window minimize coupling are
+Windows semantics the seat must own so host
+focus/taskbar/surfaces match guest truth, no KDE
+flash/marker fallback. Win record optional trailing
+|grab|min after |modal|geom (12-field; grab 1 only
+popup else bad-grab, min 0|1 else bad-minimized).
+grab|id|0|1 guest-originated grab begin/end;
+dismiss|id host-originated queues dismiss intent to
+guest (bad-dismiss/not-grabbed refuse whole, grab
+stays guest truth). minimize|id/restore|id
+guest-originated truth, coupled=<owned/popup
+descendants>; snapshot appends grab=1/min=1/
+hidden=1 (hidden derived under minimized owner,
+taskbar top-only unchanged, minimized top keeps
+button unpressed host-side). Click on minimized
+owner queues restore intents for the minimized
+chain then focus to the modal target (restore=[...]
+exact, queue full refuses whole). Rust + guest C
+byte-exact (cross_e2e portable PASS), guest shell
+agent originates grab (popup + GetCapture heuristic
+labelled) + minimized (IsIconic), dismiss/restore
+intents apply Win32 WM_CANCELMODE/SW_RESTORE
+unproven in guest. Host mirrors: shell-merge,
+plasma/bridge/seat.js, weston-nest, dwm-top,
+window-host wl_client (xdg_popup_grab with last
+input serial or grab-deferred labelled; min/hidden
+surfaces destroy/defer, recreate on restore).
+Proof container: vmci-seat cargo 38+12+3 PASS,
+guest harness 370 PASS, shell-merge PASS=23,
+plasma PASS=67, shell_bridge PASS=195,
+weston-nest PASS=21, window-host PASS=118 (Weston
+headless), dwm-top menu-launch PASS=685 FAIL=0.
+established=false always, no PC/VM/guest/KWin run,
+not driver-ready, not fully built. Next seam:
+frame/input ring live presenter pull/paint loop +
+guest frame origination; guest run Mikal exact yes.

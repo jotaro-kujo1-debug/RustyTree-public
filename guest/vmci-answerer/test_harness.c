@@ -4631,6 +4631,102 @@ int main(void)
             CHECK(arc5 == 1 && cap5.calls == 0,
                   "shell agent bad geometry refuses whole");
         }
+        /* Popup grab/dismiss + owned minimize/restore
+         * (2026-12-24): 12-field |grab|min, dismiss
+         * intent, hidden under minimized owner, click
+         * restore+focus, bad tokens refuse whole. */
+        SHELL_CHECK("win|hwnd:9205|notepad|File|0|9205|"
+                    "hwnd:9201|popup|0|120,80,220,300|1|0",
+                    1, 25, 4,
+                    "kind=popup geom=120,80,220,300 grab=1\n",
+                    "shell 86 popup grab recorded");
+        SHELL_CHECK("win|hwnd:9206|g|T|0|7|-|top|0|-|1|0",
+                    0, 25, 4, "shell refusal: bad-grab\n",
+                    "shell 86 top grab refused");
+        SHELL_CHECK("win|hwnd:9206|g|T|0|7|-|top|0|-|0|2",
+                    0, 25, 4,
+                    "shell refusal: bad-minimized\n",
+                    "shell 86 bad minimized refused");
+        SHELL_CHECK("dismiss|hwnd:9205", 1, 25, 4,
+                    "dismiss hwnd:9205 "
+                    "route=guest-dismiss grab=1 "
+                    "dismiss-pending=2\n",
+                    "shell 86 dismiss routes guest");
+        SHELL_CHECK("grab|hwnd:9205|0", 1, 25, 4,
+                    "grab hwnd:9205 grab=0\n",
+                    "shell 86 grab end guest truth");
+        SHELL_CHECK("dismiss|hwnd:9205", 0, 25, 4,
+                    "shell refusal: not-grabbed\n",
+                    "shell 86 dismiss not grabbed refused");
+        SHELL_CHECK("minimize|hwnd:9201", 1, 25, 4,
+                    "minimize hwnd:9201 min=1 coupled=1\n",
+                    "shell 86 owner minimize coupled");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "kind=popup geom=120,80,220,300 "
+                    "hidden=1\n",
+                    "shell 86 popup hidden under owner min");
+        SHELL_CHECK("click|hwnd:9201", 1, 25, 4,
+                    "route=guest-focus group=notepad "
+                    "rail_surface=9201 focus-pending=3 "
+                    "restore=[hwnd:9201]\n",
+                    "shell 86 click queues restore focus");
+        SHELL_CHECK("restore|hwnd:9201", 1, 25, 4,
+                    "restore hwnd:9201 min=0 coupled=1\n",
+                    "shell 86 owner restore coupled");
+        {
+            static struct shell_agent ag6;
+            static struct fake_shell_source fs6;
+            static struct capture_sink cap6;
+            struct shell_agent_result res6;
+            int arc6;
+            shell_agent_init(&ag6);
+            memset(&fs6, 0, sizeof(fs6));
+            memset(&cap6, 0, sizeof(cap6));
+            snprintf(fs6.ident.sid, sizeof(fs6.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fs6.ident.session = 1;
+            snprintf(fs6.ident.profile,
+                     sizeof(fs6.ident.profile),
+                     "C:\\Users\\mikal");
+            fs6.ident.start_present = 1;
+            fake_shell_win(&fs6, 9401, "notepad.exe",
+                           "notes", 0);
+            fs6.wins[0].minimized = 1;
+            fake_shell_win(&fs6, 9402, "notepad.exe",
+                           "File menu", 0);
+            fs6.wins[1].owner_hwnd = 9401;
+            fs6.wins[1].kind = SHELL_AGENT_KIND_POPUP;
+            fs6.wins[1].grab = 1;
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 &&
+                  strstr(cap6.text,
+                      "win|hwnd:9401|notepad|notes|0|"
+                      "9401|-|top|0|-|0|1\n") &&
+                  strstr(cap6.text,
+                      "win|hwnd:9402|notepad|File menu|0|"
+                      "9402|hwnd:9401|popup|0|-|1|0\n"),
+                  "shell agent originates grab minimized");
+            fs6.wins[0].grab = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 1 && cap6.calls == 0,
+                  "shell agent top grab refuses whole");
+            CHECK(shell_agent_apply_intent(
+                      SHELL_AGENT_INTENT_DISMISS,
+                      "hwnd:9402", fake_shell_apply_fn,
+                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      == 0 &&
+                  shell_agent_apply_intent(
+                      SHELL_AGENT_INTENT_RESTORE,
+                      "hwnd:9401", fake_shell_apply_fn,
+                      &(struct fake_shell_apply){&fs6,0,0,0})
+                      == 0,
+                  "shell agent dismiss restore intents");
+        }
         #undef SHELL_CHECK
         #undef CLIP_CHECK
         #undef END_CHECK

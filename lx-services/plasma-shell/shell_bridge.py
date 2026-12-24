@@ -178,6 +178,11 @@ def sink(state_text, click_record, session=None, armed=None):
         target = plasma_shell.modal_target(state, rid)
         if target is None: return ['refused modal-cycle']
         return [route, mline, f'svc86-click|{target}']
+    if rec.startswith('dismiss '):
+        rid = rec.split()[1] if len(rec.split()) > 1 else ''
+        route = plasma_shell.dismiss_route(state, rid)
+        if route.startswith('refused'): return [route]
+        return [route, mline, f'svc86 dismiss|{rid}']
     if rec.startswith('start'):
         route = plasma_shell.start_route(state)
         out = [route, mline, 'host-menu']
@@ -346,7 +351,8 @@ def connect_seat(addr, timeout=2.0):
 _WIN_SNAP = re.compile(
     r'^win (\S+) group=(.*) title=(.*) focused=([01]) '
     r'surface=(\d+)(?: owner=(\S+) kind=(owned|popup))?'
-    r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?$')
+    r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?'
+    r'( grab=1)?( min=1)?( hidden=1)?$')
 _TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
 
 def _parse_binding_line(line):
@@ -402,6 +408,7 @@ def snapshot_records(text):
     if not lines or lines[0] != 'shell verb=snapshot':
         raise ValueError('refused seat-bad-snapshot')
     records, win_ids, tray_ids = [], set(), set()
+    hidden_claims = {}
     counts = None
     seen_pending = seen_binding = False
     for line in lines[1:]:
@@ -428,10 +435,11 @@ def snapshot_records(text):
             continue
         if line.startswith('shell established=false'):
             continue
-        m = _WIN_SNAP.match(line)  # owner/kind/modal/geom
+        m = _WIN_SNAP.match(line)  # owner/kind/modal/geom/grab/min/hidden
         if m:
             (wid, group, title, focused, surface, owner,
-             kind, modal, geom) = m.groups()
+             kind, modal, geom, grab, minf, hiddenf) = \
+                m.groups()
             # group/title split is first ' title=' by regex
             # backtracking; a group containing that token or a
             # title containing ' focused=' would misparse, so
@@ -447,17 +455,24 @@ def snapshot_records(text):
                     or (modal is not None and kind != 'owned')
                     or (geom is not None
                         and plasma_shell.parse_geom(geom)
-                        in (None, False))):
+                        in (None, False))
+                    or (grab is not None and kind != 'popup')
+                    or (hiddenf is not None and owner is None)):
                 raise ValueError('refused seat-bad-snapshot')
             win_ids.add(wid)
             rec = ('win|%s|%s|%s|%s|%s'
                    % (wid, group, title, focused, surface))
-            if owner is not None or modal or geom:
+            if owner is not None or modal or geom \
+                    or grab or minf:
                 rec += '|%s|%s' % (owner or '-',
                                    kind or 'top')
-            if modal or geom:
+            if modal or geom or grab or minf:
                 rec += '|%s|%s' % ('1' if modal else '0',
                                    geom or '-')
+            if grab or minf:
+                rec += '|%s|%s' % ('1' if grab else '0',
+                                   '1' if minf else '0')
+            hidden_claims[wid] = hiddenf is not None
             records.append(rec)
             continue
         m = _TRAY_SNAP.match(line)
@@ -471,6 +486,18 @@ def snapshot_records(text):
         raise ValueError('refused seat-bad-snapshot')
     if counts != (len(win_ids), len(tray_ids)):
         raise ValueError('refused seat-bad-snapshot')
+    # hidden=1 is derived seat truth: claim must match
+    # the minimized-owner chain exact, else torn snapshot
+    # refuses whole (never paint a lying surface state).
+    if any(hidden_claims.values()):
+        try:
+            st = plasma_shell.parse_state(
+                '\n'.join(records) + '\nestablished=false\n')
+        except ValueError:
+            raise ValueError('refused seat-bad-snapshot')
+        for wid, claim in hidden_claims.items():
+            if plasma_shell.hidden(st, wid) != claim:
+                raise ValueError('refused seat-bad-snapshot')
     return records
 
 def _seat_refusal_reason(text):

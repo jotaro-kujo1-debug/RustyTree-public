@@ -8,9 +8,12 @@ svc86/weston-nest records from a state file, click emits routing
 record to owning side. No PC/VM run; guest run only exact yes.
 State file shape (one record per line, svc86 grammar):
   win|<linux:id|hwnd:id>|<group>|<title>|<focused 0/1>|<surface>
-      [|<owner>|<owned|popup>[|<modal 0/1>|<geom>]]
+      [|<owner>|<owned|popup>[|<modal 0/1>|<geom>
+      [|<grab 0/1>|<min 0/1>]]]]
       (non-top: no taskbar button; modal=1 only owned,
-      geom '-' or x,y,w,h seat truth 2026-12-24)
+      geom '-' or x,y,w,h seat truth 2026-12-24;
+      grab=1 only popup, min=1 minimized, owned/popup
+      hidden under minimized owner 2026-12-24)
   tray-add|<id>|<title>   tray-remove|<id>
   guest|awake|asleep      established=false
 """
@@ -44,6 +47,34 @@ def modal_target(state,record_id):
         if cur in seen: return None
         seen.add(cur)
 
+def hidden(state,record_id):
+    """Owned/popup under a minimized owner ancestor
+    (derived, cycle-safe; svc86 hidden=1 mirror)."""
+    by={w['id']:w for w in state['windows']}
+    cur,seen=record_id,{record_id}
+    while True:
+        w=by.get(cur)
+        if not w or w.get('kind','top')=='top': return False
+        owner=w.get('owner')
+        if owner in seen: return False
+        o=by.get(owner)
+        if not o: return False
+        if o.get('minimized'): return True
+        seen.add(owner); cur=owner
+
+def restore_chain(state,target):
+    """Minimized chain target-up, topmost first."""
+    by={w['id']:w for w in state['windows']}
+    out,cur,seen=[],target,set()
+    while cur not in seen:
+        seen.add(cur)
+        w=by.get(cur)
+        if not w: break
+        if w.get('minimized'): out.append(cur)
+        if w.get('kind','top')=='top': break
+        cur=w.get('owner')
+    return list(reversed(out))
+
 def parse_state(text):
     wins,tray,apps,guest_awake,established=[],{},[],False,False
     seen=set()
@@ -54,14 +85,14 @@ def parse_state(text):
         if line=='established=true': established=True; continue
         p=line.split('|')
         if p[0]=='win':
-            if len(p) not in (6,8,10) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
+            if len(p) not in (6,8,10,12) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
             owner,kind=('-','top') if len(p)==6 else (p[6],p[7])
             if kind not in ('top','owned','popup') or \
                (kind=='top') != (owner=='-') or owner==p[1] or \
                not owner or len(owner)>64:
                 raise ValueError('bad-win-owner '+line)
-            modal,geom=False,None
-            if len(p)==10:
+            modal,geom,grab,minimized=False,None,False,False
+            if len(p)>=10:
                 if p[8] not in ('0','1') or \
                    (p[8]=='1' and kind!='owned'):
                     raise ValueError('bad-win-modal '+line)
@@ -69,6 +100,13 @@ def parse_state(text):
                 geom=parse_geom(p[9])
                 if geom is False:
                     raise ValueError('bad-win-geometry '+line)
+            if len(p)==12:
+                if p[10] not in ('0','1') or \
+                   (p[10]=='1' and kind!='popup'):
+                    raise ValueError('bad-win-grab '+line)
+                if p[11] not in ('0','1'):
+                    raise ValueError('bad-win-minimized '+line)
+                grab=p[10]=='1'; minimized=p[11]=='1'
             if p[1] in seen: raise ValueError('duplicate-window '+p[1])
             if not (p[1].startswith('linux:') or p[1].startswith('hwnd:')):
                 raise ValueError('unknown-window-side '+p[1])
@@ -77,6 +115,7 @@ def parse_state(text):
                          'focused':p[4]=='1','surface':p[5],
                          'owner':owner,'kind':kind,
                          'modal':modal,'geom':geom,
+                         'grab':grab,'minimized':minimized,
                          'side':'linux' if p[1].startswith('linux:') else 'guest'})
         elif p[0]=='app':
             a=_catalog.parse_line(line)
@@ -103,9 +142,11 @@ def task_buttons(state):
     their owner); a focused dialog/menu presses its
     owner's button, Windows taskbar shape."""
     focused_owner={w['owner'] for w in state['windows']
-                   if w['focused'] and w.get('kind','top')!='top'}
+                   if w['focused'] and w.get('kind','top')!='top'
+                   and not hidden(state,w['id'])}
     return [{'id':w['id'],'label':w['title'],'group':w['group'],
-             'pressed':w['focused'] or w['id'] in focused_owner,
+             'pressed':(w['focused'] or w['id'] in focused_owner)
+                       and not w.get('minimized'),
              'side':w['side']} for w in state['windows']
             if w.get('kind','top')=='top']
 
@@ -118,9 +159,22 @@ def click_route(state,record_id):
     if record_id.startswith('linux:'): return f"click {record_id} route=kwin-raise"
     target=modal_target(state,record_id)
     if target is None: return "refused modal-cycle"
+    restore=restore_chain(state,target)
+    suffix=f" restore=[{','.join(restore)}]" if restore else ""
     if target!=record_id:
-        return f"click {record_id} route=guest-focus-modal modal={target}"
-    return f"click {record_id} route=guest-focus"
+        return f"click {record_id} route=guest-focus-modal modal={target}{suffix}"
+    return f"click {record_id} route=guest-focus{suffix}"
+
+def dismiss_route(state,record_id):
+    """Host outside-click on grabbed popup routes
+    dismiss intent to guest (svc86 dismiss mirror);
+    grab truth stays guest-side, never cleared here."""
+    by={w['id']:w for w in state['windows']}
+    w=by.get(record_id)
+    if not w: return f"refused stale-window {record_id}"
+    if w.get('kind')!='popup': return "refused bad-dismiss"
+    if not w.get('grab'): return "refused not-grabbed"
+    return f"dismiss {record_id} route=guest-dismiss grab=1"
 
 def start_route(state):
     """Mirror weston_nest.start_route: bar/widget owns both calls."""

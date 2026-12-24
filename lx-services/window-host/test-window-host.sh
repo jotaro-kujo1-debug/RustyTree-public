@@ -41,7 +41,8 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          seat-unreachable xdg_surface_get_popup \
          xdg_toplevel_set_parent xdg_positioner_set_size \
          popup-deferred kind-change owner-removed \
-         geometry-absent geometry-change modal=1; do
+         geometry-absent geometry-change modal=1 xdg_popup_grab \
+         grab-deferred grab-change owner-minimized; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -227,7 +228,7 @@ PYEOF
     RT_FRAME_RELOAD_INTERVAL_MS=50 \
     timeout 15 ./build/wl_client 7000 > "$RT2/client.log" 2>&1 &
   CPID=$!
-  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 kind=top owner=0 parented=0 modal=0 geom=none binding=bound" "$RT2/client.log"
+  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 kind=top owner=0 parented=0 modal=0 geom=none grab=0 min=0 hidden=0 binding=bound" "$RT2/client.log"
   ok $? "registry creates hwnd=7001 toplevel from seat truth"
   wait_grep "registry-window created hwnd=7002 .*title=Explorer focused=0 windows=2" "$RT2/client.log"
   ok $? "registry creates hwnd=7002 second toplevel"
@@ -300,7 +301,16 @@ wins={'p1':[(7001,'Notepad',1,' geom=100,50,800,600'),
             (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup geom=10,10,200,200'),
             (7007,'NoGeom menu',0,' owner=hwnd:7004 kind=popup')],
       'p5':[(7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
-            (7005,'File menu',0,' owner=hwnd:7004 kind=popup geom=130,90,0,300')]}[mode]
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup geom=130,90,0,300')],
+      'p6':[(7001,'Notepad',0,' geom=100,50,800,600 min=1'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300 hidden=1'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300 grab=1 hidden=1')],
+      'p7':[(7001,'Notepad',1,' geom=100,50,800,600'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300 grab=1')],
+      'p8':[(7001,'Notepad',1,' geom=100,50,800,600'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300')]}[mode]
 lines=['shell verb=snapshot','taskbar groups=x tray=[] wins=%d'%len(wins)]
 for hwnd,title,foc,suffix in wins:
   lines.append('win hwnd:%d group=app title=%s focused=%d surface=%d%s'%(hwnd,title,foc,hwnd,suffix))
@@ -317,7 +327,7 @@ PYEOF
   gen_pop p1
   WAYLAND_DISPLAY=wh-test-$$ RT_WINDOW_HOST_SNAPSHOT_FILE="$RT3/snap.txt" \
     RT_FRAME_RELOAD_INTERVAL_MS=50 \
-    timeout 15 ./build/wl_client 7000 > "$RT3/client.log" 2>&1 &
+    timeout 20 ./build/wl_client 12000 > "$RT3/client.log" 2>&1 &
   CPID=$!
   wait_grep "registry-window created hwnd=7004 .*kind=owned owner=7001 parented=1 modal=1 geom=300,200,400,300" "$RT3/client.log"
   ok $? "modal owned dialog created set_parent owner=7001 geom seat truth"
@@ -349,10 +359,25 @@ PYEOF
   gen_pop p5
   wait_grep "registry-snapshot refused reason=seat-bad-snapshot windows=2" "$RT3/client.log"
   ok $? "malformed geometry snapshot refused whole windows kept"
+  gen_pop p6
+  wait_grep "registry-window destroyed hwnd=7004 why=owner-minimized" "$RT3/client.log"
+  ok $? "owner minimize destroys owned surface hidden coupling"
+  wait_grep "registry-window deferred hwnd=7001 owner=0 reason=minimized" "$RT3/client.log"
+  ok $? "minimized top surface deferred exact"
+  wait_grep "registry-snapshot accepted wins=3 windows=0" "$RT3/client.log"
+  ok $? "minimized snapshot no host surfaces"
+  gen_pop p7
+  wait_grep "registry-window created hwnd=7005 .*kind=popup owner=7001 parented=1 modal=0 geom=120,80,220,300 grab=1 min=0 hidden=0" "$RT3/client.log"
+  ok $? "restore recreates popup grab seat truth"
+  wait_grep "registry-window popup grab-deferred hwnd=7005 owner=7001 reason=no-input-serial" "$RT3/client.log"
+  ok $? "popup grab deferred no input serial labelled"
+  gen_pop p8
+  wait_grep "registry-window destroyed hwnd=7005 why=grab-change" "$RT3/client.log"
+  ok $? "grab end recreates popup no xdg ungrab"
   wait $CPID; rc=$?
   grep -E 'registry-' "$RT3/client.log"
-  [ $rc = 0 ] && grep -q "registry-mode done checks=5 windows=2 created=7 destroyed=5 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=4 reparented=2 established=false" "$RT3/client.log"
-  ok $? "popup/owned/modal/geometry summary exact created/destroyed/deferred/reparented"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=8 windows=3 created=11 destroyed=8 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=7 reparented=3 established=false" "$RT3/client.log"
+  ok $? "popup/owned/modal/geometry/grab/minimize summary exact created/destroyed/deferred/reparented"
 
   # live seat fetch leg: loopback stub seat speaks svc86
   # wire exact (frame 86+len, payload ver1+record, reply

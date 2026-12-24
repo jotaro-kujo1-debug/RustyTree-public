@@ -411,3 +411,19 @@ run, not driver-ready, not fully built. Next seam:
 in-process presenter repaint on Wayland/KWin surface +
 real pointer capture under same binding; guest agent
 originates markers/frames live (Mikal exact yes).
+
+Popup grab/dismiss + owned minimize/restore
+(2026-12-24, membrane): 12-field win records
+|grab|min parsed exact (grab popup-only, bad
+grab/min refuse whole), hidden derived under
+minimized owner, minimized top button unpressed,
+focused hidden dialog does not press owner, click
+route appends restore=[...] for minimized chain
+(modal target respected), dismiss_route routes
+grabbed popup to guest intent. shell_bridge
+snapshot grab/min/hidden suffixes carry through
+exact, lying hidden refuses whole, sink dismiss
+emits svc86 dismiss|id. seat.js mirrors plasma.
+Proof: plasma PASS=67, shell_bridge PASS=195.
+established=false, no PC/VM/guest/KWin run, not
+driver-ready, not fully built.

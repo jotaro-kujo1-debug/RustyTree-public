@@ -1076,6 +1076,27 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// descended, cycle refused modal-cycle, route=
 /// guest-focus-modal modal=<id>); removing a modal
 /// queues focus-return to its owner when present.
+/// Popup grab/dismiss + owned minimize/restore
+/// (2026-12-24): relevance plain -- popup grab and
+/// owned-window minimize coupling are Windows semantics
+/// the seat must own so host focus/taskbar/surfaces
+/// match guest truth, no KDE flash/marker fallback.
+/// Optional trailing |grab|min after |modal|geom
+/// (12-field): grab 1 only popup (bad-grab), min 0|1
+/// (bad-minimized). grab|id|0|1 guest-originated grab
+/// begin/end on a popup; dismiss|id host-originated,
+/// queues a dismiss intent to the guest (popup must
+/// be grabbed: bad-dismiss / not-grabbed refuse whole,
+/// grab state itself stays guest truth, never faked
+/// cleared host-side). minimize|id / restore|id
+/// guest-originated truth: owner minimized hides its
+/// owned/popup descendants (snapshot hidden=1, no
+/// taskbar button already), restore brings them back;
+/// modal chain respected (click on minimized owner
+/// queues restore intents for the minimized chain
+/// then focus intent to the modal target, queue full
+/// refuses whole). Snapshot/win-added append
+/// grab=1 / min=1 / hidden=1 only when set.
 pub const SVC_SHELL: u32 = 86;
 pub const SHELL_VERSION: u32 = 1;
 pub const SHELL_MAX: usize = 4096;
@@ -1157,6 +1178,12 @@ struct ShellWin {
     modal: bool,
     /// Guest window rect x,y,w,h; None = unknown exact.
     geom: Option<(i32, i32, u32, u32)>,
+    /// Popup grab (guest truth): host outside-click
+    /// routes dismiss intent, never clears this.
+    grab: bool,
+    /// Minimized (guest truth); owned/popup under a
+    /// minimized owner are hidden derived, not stored.
+    minimized: bool,
 }
 
 /// Parse svc86 geom field: "-" = unknown, else
@@ -1262,6 +1289,43 @@ impl ShellState {
         let text = self.render(&format!("shell refusal: {reason}"), "shell unchanged");
         (false, text)
     }
+    /// Hidden derived: non-top window with a minimized
+    /// owner ancestor (cycle-safe bounded walk).
+    fn hidden(&self, id: &str) -> bool {
+        let mut cur = id.to_string();
+        let mut seen: Vec<String> = vec![cur.clone()];
+        loop {
+            let Some(w) = self.wins.get(&cur) else {
+                return false;
+            };
+            if w.kind == "top" { return false; }
+            let owner = w.owner.clone();
+            if seen.contains(&owner) { return false; }
+            match self.wins.get(&owner) {
+                Some(o) if o.minimized => return true,
+                Some(_) => { seen.push(owner.clone()); cur = owner; }
+                None => return false,
+            }
+        }
+    }
+    /// Owned/popup descendants of id (owner chain
+    /// reaches id, cycle-safe), for coupling counts.
+    fn coupled_count(&self, id: &str) -> usize {
+        self.wins.keys().filter(|cid| {
+            let mut cur = (*cid).clone();
+            let mut seen: Vec<String> = vec![cur.clone()];
+            loop {
+                let Some(w) = self.wins.get(&cur) else {
+                    return false;
+                };
+                if w.kind == "top" { return false; }
+                if w.owner == id { return true; }
+                if seen.contains(&w.owner) { return false; }
+                seen.push(w.owner.clone());
+                cur = w.owner.clone();
+            }
+        }).count()
+    }
     fn snapshot_detail(&self) -> String {
         // Grouped taskbar line mirrors shell-merge
         // Host::taskbar exact (guest records only here),
@@ -1292,6 +1356,9 @@ impl ShellState {
             if let Some((x, y, gw, gh)) = w.geom {
                 out.push_str(&format!(" geom={x},{y},{gw},{gh}"));
             }
+            if w.grab { out.push_str(" grab=1"); }
+            if w.minimized { out.push_str(" min=1"); }
+            if self.hidden(id) { out.push_str(" hidden=1"); }
         }
         for (id, tip) in &self.tray {
             out.push_str(&format!("\ntray {id} tip={tip}"));
@@ -1378,30 +1445,34 @@ impl ShellState {
         // Normalize win 6-field (top) / 8-field
         // (|owner|kind) into one arm; other counts fall
         // to unknown-record exact as before.
-        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
+        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
             match f.as_slice() {
                 ["win", id, group, title, focused, surface] =>
                     Some((id, group, title, focused, surface,
-                          "-", "top", "0", "-")),
+                          "-", "top", "0", "-", "0", "0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind] =>
                     Some((id, group, title, focused, surface,
-                          owner, kind, "0", "-")),
+                          owner, kind, "0", "-", "0", "0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom] =>
                     Some((id, group, title, focused, surface,
-                          owner, kind, modal, geom)),
+                          owner, kind, modal, geom, "0", "0")),
+                ["win", id, group, title, focused, surface,
+                 owner, kind, modal, geom, grab, min] =>
+                    Some((id, group, title, focused, surface,
+                          owner, kind, modal, geom, grab, min)),
                 _ => None,
             };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
-                     owner, kind, modal, geom) =
+                     owner, kind, modal, geom, grab, min) =
                     win_fields.unwrap();
                 let (id, group, title, focused, surface,
-                     owner, kind, modal, geom) =
+                     owner, kind, modal, geom, grab, min) =
                     (&id, &group, &title, &focused, &surface,
-                     &owner, &kind, &modal, &geom);
+                     &owner, &kind, &modal, &geom, &grab, &min);
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if group.len() > SHELL_MAX_GROUP
                     || title.len() > SHELL_MAX_TITLE
@@ -1453,6 +1524,17 @@ impl ShellState {
                     None => return self.refuse(
                         "bad-geometry".into()),
                 };
+                let grab_flag = match *grab {
+                    "0" => false,
+                    "1" if kind_static == "popup" => true,
+                    _ => return self.refuse("bad-grab".into()),
+                };
+                let min_flag = match *min {
+                    "0" => false,
+                    "1" => true,
+                    _ => return self.refuse(
+                        "bad-minimized".into()),
+                };
                 if self.wins.len() >= SHELL_MAX_WINS {
                     return self.refuse("too-many-windows".into());
                 }
@@ -1461,6 +1543,7 @@ impl ShellState {
                     focused: *focused == "1", surface: surf,
                     owner: owner.to_string(), kind: kind_static,
                     modal: modal_flag, geom: geom_val,
+                    grab: grab_flag, minimized: min_flag,
                 });
                 let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
@@ -1472,6 +1555,11 @@ impl ShellState {
                 if let Some((x, y, gw, gh)) = geom_val {
                     detail.push_str(&format!(
                         " geom={x},{y},{gw},{gh}"));
+                }
+                if grab_flag { detail.push_str(" grab=1"); }
+                if min_flag { detail.push_str(" min=1"); }
+                if self.hidden(id) {
+                    detail.push_str(" hidden=1");
                 }
                 (true, self.render("shell verb=win", &detail))
             }
@@ -1496,7 +1584,8 @@ impl ShellState {
                 }
                 if self.wins.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
-                        !(*k == "focus" && i == id));
+                        !((*k == "focus" || *k == "dismiss"
+                           || *k == "restore") && i == id));
                     let mut detail = format!("win-removed {id}");
                     if let Some(owner) = focus_return {
                         // Checked above: cannot be full.
@@ -1569,6 +1658,45 @@ impl ShellState {
                     let w = &self.wins[focus_id];
                     (w.group.clone(), w.surface)
                 };
+                // Minimized coupling: restore intents for
+                // the minimized chain (target up through
+                // owners, topmost first) before focus;
+                // capacity checked whole, nothing queued
+                // on refusal. Modal target already chosen.
+                let mut restore_ids: Vec<String> = Vec::new();
+                {
+                    let mut cur = focus_id.to_string();
+                    let mut seen: Vec<String> = Vec::new();
+                    loop {
+                        if seen.contains(&cur) { break; }
+                        seen.push(cur.clone());
+                        let Some(w) = self.wins.get(&cur)
+                        else { break; };
+                        if w.minimized {
+                            restore_ids.push(cur.clone());
+                        }
+                        if w.kind == "top" { break; }
+                        cur = w.owner.clone();
+                    }
+                    restore_ids.reverse();
+                }
+                let new_intents = restore_ids.iter()
+                    .filter(|rid| !self.pending.iter()
+                        .any(|(k, i)| *k == "restore"
+                             && i == *rid))
+                    .count()
+                    + (!self.pending.iter().any(|(k, i)|
+                        *k == "focus" && i == focus_id))
+                      as usize;
+                if self.pending.len() + new_intents
+                    > SHELL_MAX_PENDING
+                {
+                    return self.refuse(
+                        "intent-queue-full".into());
+                }
+                for rid in &restore_ids {
+                    let _ = self.queue_intent("restore", rid);
+                }
                 match self.queue_intent("focus", focus_id) {
                     Ok(n) => {
                         let detail = match &target {
@@ -1584,12 +1712,83 @@ impl ShellState {
                                  rail_surface={surface} \
                                  focus-pending={n}"),
                         };
+                        let detail = if restore_ids.is_empty() {
+                            detail
+                        } else {
+                            format!("{detail} restore=[{}]",
+                                    restore_ids.join(","))
+                        };
                         (true, self.render(
                             "shell verb=click", &detail))
                     }
                     Err(()) => self.refuse(
                         "intent-queue-full".into()),
                 }
+            }
+            ["grab", id, state] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                let grab_flag = match *state {
+                    "0" => false,
+                    "1" => true,
+                    _ => return self.refuse("bad-grab".into()),
+                };
+                if self.wins[*id].kind != "popup" {
+                    return self.refuse("bad-grab".into());
+                }
+                self.wins.get_mut(*id).unwrap().grab =
+                    grab_flag;
+                let detail = format!(
+                    "grab {id} grab={}", grab_flag as u32);
+                (true, self.render("shell verb=grab", &detail))
+            }
+            ["dismiss", id] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                if self.wins[*id].kind != "popup" {
+                    return self.refuse("bad-dismiss".into());
+                }
+                if !self.wins[*id].grab {
+                    return self.refuse("not-grabbed".into());
+                }
+                match self.queue_intent("dismiss", id) {
+                    Ok(n) => {
+                        let detail = format!(
+                            "dismiss {id} \
+                             route=guest-dismiss grab=1 \
+                             dismiss-pending={n}");
+                        (true, self.render(
+                            "shell verb=dismiss", &detail))
+                    }
+                    Err(()) => self.refuse(
+                        "intent-queue-full".into()),
+                }
+            }
+            ["minimize", id] | ["restore", id] => {
+                let verb = f[0];
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                let minimized = verb == "minimize";
+                self.wins.get_mut(*id).unwrap().minimized =
+                    minimized;
+                // Coupling count: owned/popup descendants
+                // hidden (minimize) or shown (restore)
+                // with this owner, modal chain included.
+                let coupled = self.coupled_count(id);
+                let detail = format!(
+                    "{verb} {id} min={} coupled={coupled}",
+                    minimized as u32);
+                (true, self.render(
+                    &format!("shell verb={verb}"), &detail))
             }
             ["tray-click", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }

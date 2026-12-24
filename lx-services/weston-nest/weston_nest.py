@@ -62,7 +62,9 @@ def click_route(record_id, merged_records):
     (workspace.activeWindow = w, host permission, no urgency flash);
     hwnd:* activates in guest via svc86 focus intent. Modal owner
     cannot take focus (2026-12-24): 10-field modal=1 owned child
-    redirects route=guest-focus-modal, cycle refused whole."""
+    redirects route=guest-focus-modal, cycle refused whole.
+    Minimized chain (12-field min=1) appends restore=[...]
+    (2026-12-24 grab/dismiss + minimize coupling)."""
     known = {r.split('|')[1] for r in merged_records
              if r.startswith('win|')}
     if record_id not in known:
@@ -72,7 +74,7 @@ def click_route(record_id, merged_records):
     modal_child = {}
     for r in merged_records:
         p = r.split('|')
-        if len(p) == 10 and p[0] == 'win' and p[8] == '1' \
+        if len(p) >= 10 and p[0] == 'win' and p[8] == '1' \
                 and p[7] == 'owned':
             modal_child.setdefault(p[6], []).append(p[1])
     cur, seen = record_id, {record_id}
@@ -81,10 +83,44 @@ def click_route(record_id, merged_records):
         if cur in seen:
             return "refused modal-cycle"
         seen.add(cur)
+    by = {}
+    for r in merged_records:
+        p = r.split('|')
+        if p[0] == 'win' and len(p) in (6, 8, 10, 12):
+            by[p[1]] = p
+    restore, seen2, walk = [], set(), cur
+    while walk not in seen2:
+        seen2.add(walk)
+        p = by.get(walk)
+        if not p:
+            break
+        if len(p) == 12 and p[11] == '1':
+            restore.append(walk)
+        if len(p) < 8 or p[7] == 'top':
+            break
+        walk = p[6]
+    suffix = (f" restore=[{','.join(reversed(restore))}]"
+              if restore else "")
     if cur != record_id:
         return (f"click {record_id} route=guest-focus-modal "
-                f"modal={cur}")
-    return f"click {record_id} route=guest-focus"
+                f"modal={cur}{suffix}")
+    return f"click {record_id} route=guest-focus{suffix}"
+
+def dismiss_route(record_id, merged_records):
+    """Host outside-click on grabbed popup (12-field
+    grab=1) routes dismiss intent to guest; bad tokens
+    refuse whole (svc86 dismiss mirror)."""
+    for r in merged_records:
+        p = r.split('|')
+        if p[0] == 'win' and len(p) in (6, 8, 10, 12) \
+                and p[1] == record_id:
+            if len(p) < 8 or p[7] != 'popup':
+                return "refused bad-dismiss"
+            if len(p) != 12 or p[10] != '1':
+                return "refused not-grabbed"
+            return (f"dismiss {record_id} "
+                    f"route=guest-dismiss grab=1")
+    return f"refused stale-window {record_id}"
 
 def nested_weston_argv(socket='rustytree-weston', width=1920, height=1040):
     """Launch shape only (membrane, not run here): Weston as a Wayland

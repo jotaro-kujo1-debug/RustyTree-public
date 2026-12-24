@@ -5255,7 +5255,7 @@ out=$(RT_SHELL_TASKBAR=1 RT_SHELL_INDEX=1 RT_SHELL_TRAY_INDEX=1 \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'shelltaskbar|shell-|trayclock|menu-launch|presenter|PASS|FAIL'
 [ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=listed groups=2 wins=3 tray=2 rendered=2 overflow=0 tray_rendered=2 tray_overflow=0 clipped=0 blocked=1 reason=none index=1 tray_index=1 shell_px=[1-9][0-9]* shell_diff_px=[1-9][0-9]* shell_text_px=[1-9][0-9]* shell_restored_diff_px=0 selected_group='notepad' selected_id='hwnd:1001' tray_selected='tray:volume' pressed_group='notepad' guest_start=0 identity='none' session=0 profile='none' pending=0 pending_ids='-' binding=unbound established=false" \
-  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus modal=- rail_surface=7 focus_pending=1 established=false spawned=0" \
+  && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus modal=- rail_surface=7 focus_pending=1 restore=- established=false spawned=0" \
   && echo "$out" | grep -q "status=shell-tray-clicked id='tray:volume' route=guest-tray pending=1 established=false spawned=0" \
   && echo "$out" | grep -qF "trayclock state=ok source=override label='11:59 PM' hour24=23 minute=59 tray_clicks=2 clock_px=2608 clock_diff_px=2608 clock_text_px=216" \
   && echo "$out" | grep -q 'intent_count=2' \
@@ -5426,7 +5426,7 @@ out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1);
 ok $? "shell modal/geometry snapshot validates groups=7 wins=10"
 out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'hwnd:1001' 2>&1); rc=$?
 echo "$out" | grep -E 'status=shell-window-clicked|svc86: click'
-[ $rc = 0 ] && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus-modal modal=hwnd:1007 rail_surface=1007 focus_pending=5 established=false spawned=0"
+[ $rc = 0 ] && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus-modal modal=hwnd:1007 rail_surface=1007 focus_pending=5 restore=- established=false spawned=0"
 ok $? "shell owner click redirects to modal exact"
 for rec in 'win-remove|hwnd:1007' 'win-remove|hwnd:1008'; do
   "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
@@ -5504,6 +5504,27 @@ out=$(RT_ARMED_SID="$ARM_SID" RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
       ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
 [ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=armed-record-incomplete spawned=0" ]
 ok $? "shell binding partial armed refused armed-record-incomplete rc=2"
+
+# 334b4 popup grab/dismiss + owned minimize/restore:
+# grab popup + dismiss intent + owner minimize hidden
+# validate in awk reconstruction, click queues restore.
+for rec in 'win|hwnd:1009|notepad|File menu|0|1009|hwnd:1001|popup|0|120,80,220,300|1|0' \
+           'dismiss|hwnd:1009' 'minimize|hwnd:1001'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+echo "$out" | grep -E 'group\|notepad|pending\||status='
+[ $rc = 0 ] && echo "$out" | grep -qxF 'group|notepad|2|0|hwnd:1001|-' \
+  && echo "$out" | grep -qxF 'pending|5|focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001,start:tray:start,dismiss:hwnd:1009' \
+  && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=9 tray=6 markers=3 pending=5 binding=bound established=false'
+ok $? "shell grab/min hidden snapshot validates dismiss pending exact"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'hwnd:1001' 2>&1); rc=$?
+echo "$out" | grep -E 'status=shell-window-clicked|svc86: click'
+[ $rc = 0 ] && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:1001' route=guest-focus modal=- rail_surface=7 focus_pending=6 restore=hwnd:1001 established=false spawned=0"
+ok $? "shell minimized owner click queues restore exact"
+for rec in 'restore|hwnd:1001' 'win-remove|hwnd:1009'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
 
 stop_seat
 rm -rf "$PIN"; mv "$PIN.shellbak" "$PIN"

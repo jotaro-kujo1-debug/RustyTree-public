@@ -87,6 +87,13 @@
  * children before parents. Relevance plain: seat ring
  * owns shared truth; guest dialog/menu paints under
  * its owner host surface, one root/session/shell.
+ * Popup grab/dismiss + owned minimize/restore
+ * (2026-12-24): grab=1 popup xdg_popup_grab with last
+ * input serial (none = grab-deferred labelled, popup
+ * paints; grab change recreates, no xdg ungrab;
+ * popup_done = dismiss to guest). min=1/hidden=1
+ * surfaces destroy/defer, recreate on restore;
+ * lying hidden refuses whole snapshot.
  *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
@@ -123,6 +130,7 @@ struct regwin {
     int kind; /* 0 top, 1 owned, 2 popup */
     unsigned long long owner; /* 0 for top */
     int modal; /* modal owned dialog */
+    int grab, minimized, hidden; /* seat truth */
     int has_geom, gx, gy, gw, gh; /* seat rect truth */
     int anchor_x, anchor_y; /* popup anchor applied */
     int parented; /* set_parent/popup parent applied */
@@ -187,6 +195,7 @@ struct client {
     int r_checks, r_created, r_destroyed, r_retitled;
     int r_focus_changes, r_snapshot_refused;
     int r_popup_deferred, r_reparented;
+    uint32_t last_input_serial;
     int r_frame_commits, r_frame_refused;
     int rsig_have, rsig_missing;
     ino_t rsig_ino; off_t rsig_size;
@@ -801,6 +810,7 @@ struct snapwin {
     int kind; /* 0 top, 1 owned, 2 popup */
     unsigned long long owner; /* 0 for top */
     int modal;
+    int grab, minimized, hidden;
     int has_geom, gx, gy, gw, gh;
 };
 
@@ -970,6 +980,7 @@ static const char *parse_snapshot(char *text,
              * malformed modal/geometry refuses whole
              * snapshot, never fake placement. */
             int kind = 0, modal = 0, has_geom = 0;
+            int grab = 0, minimized = 0, hidden = 0;
             int gx = 0, gy = 0, gw = 0, gh = 0;
             unsigned long long owner = 0;
             const char *rest = tail + consumed;
@@ -992,18 +1003,33 @@ static const char *parse_snapshot(char *text,
                 modal = 1;
                 rest += 8;
             }
-            if (*rest) {
+            if (strncmp(rest, " geom=", 6) == 0) {
                 int c2 = 0;
                 if (sscanf(rest, " geom=%d,%d,%d,%d%n",
                            &gx, &gy, &gw, &gh, &c2) != 4 ||
-                    c2 != (int)strlen(rest) ||
                     gx < -100000 || gx > 100000 ||
                     gy < -100000 || gy > 100000 ||
                     gw < 1 || gw > 16384 ||
                     gh < 1 || gh > 16384)
                     return "seat-bad-snapshot";
                 has_geom = 1;
+                rest += c2;
             }
+            if (strncmp(rest, " grab=1", 7) == 0 &&
+                (rest[7] == 0 || rest[7] == ' ')) {
+                if (kind != 2) return "seat-bad-snapshot";
+                grab = 1; rest += 7;
+            }
+            if (strncmp(rest, " min=1", 6) == 0 &&
+                (rest[6] == 0 || rest[6] == ' ')) {
+                minimized = 1; rest += 6;
+            }
+            if (strncmp(rest, " hidden=1", 9) == 0 &&
+                (rest[9] == 0 || rest[9] == ' ')) {
+                if (kind == 0) return "seat-bad-snapshot";
+                hidden = 1; rest += 9;
+            }
+            if (*rest) return "seat-bad-snapshot";
             for (int i = 0; i < *nwins; i++)
                 if (wins[i].hwnd == hwnd)
                     return "seat-bad-snapshot";
@@ -1017,6 +1043,8 @@ static const char *parse_snapshot(char *text,
             sw->kind = kind;
             sw->owner = owner;
             sw->modal = modal;
+            sw->grab = grab; sw->minimized = minimized;
+            sw->hidden = hidden;
             sw->has_geom = has_geom;
             sw->gx = gx; sw->gy = gy;
             sw->gw = gw; sw->gh = gh;
@@ -1052,6 +1080,21 @@ static const char *parse_snapshot(char *text,
     }
     if (want_wins != *nwins || want_tray != tray_count)
         return "seat-bad-snapshot";
+    for (int i = 0; i < *nwins; i++) {
+        int derived = 0;
+        unsigned long long cur = wins[i].owner;
+        for (int hops = 0; hops < WL_MAX && cur; hops++) {
+            struct snapwin *o = NULL;
+            for (int j = 0; j < *nwins; j++)
+                if (wins[j].hwnd == cur) o = &wins[j];
+            if (!o) break;
+            if (o->minimized) { derived = 1; break; }
+            if (o->kind == 0) break;
+            cur = o->owner;
+        }
+        if (derived != wins[i].hidden)
+            return "seat-bad-snapshot";
+    }
     if (binding == 0) return "missing-binding";
     if (binding == 2) return "unarmed-session";
     if (binding == 3) return "armed-record-incomplete";
@@ -1105,6 +1148,16 @@ static void reg_apply_parent(struct client *c, struct regwin *w) {
 }
 
 static void reg_create(struct client *c, struct snapwin *sw) {
+    if (sw->hidden || sw->minimized) {
+        c->r_popup_deferred++;
+        printf("window-host: registry-window deferred "
+               "hwnd=%llu owner=%llu reason=%s "
+               "popup-deferred=%d established=false\n",
+               sw->hwnd, sw->owner,
+               sw->hidden ? "owner-minimized" : "minimized",
+               c->r_popup_deferred);
+        return;
+    }
     struct regwin *owner = sw->owner
         ? reg_find(c, sw->owner) : NULL;
     if (sw->kind == 2 && (!owner || !owner->xdg_surface ||
@@ -1143,6 +1196,8 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     w->kind = sw->kind;
     w->owner = sw->owner;
     w->modal = sw->modal;
+    w->grab = sw->grab; w->minimized = sw->minimized;
+    w->hidden = sw->hidden;
     w->has_geom = sw->has_geom;
     w->gx = sw->gx; w->gy = sw->gy;
     w->gw = sw->gw; w->gh = sw->gh;
@@ -1176,6 +1231,18 @@ static void reg_create(struct client *c, struct snapwin *sw) {
         xdg_popup_add_listener(w->popup,
                                &reg_popup_listener, w);
         w->parented = 1;
+        if (w->grab && c->seat && c->last_input_serial) {
+            xdg_popup_grab(w->popup, c->seat,
+                           c->last_input_serial);
+            printf("window-host: registry-window popup "
+                   "grab hwnd=%llu owner=%llu "
+                   "established=false\n", w->hwnd, w->owner);
+        } else if (w->grab) {
+            printf("window-host: registry-window popup "
+                   "grab-deferred hwnd=%llu owner=%llu "
+                   "reason=no-input-serial "
+                   "established=false\n", w->hwnd, w->owner);
+        }
     } else {
         w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
         xdg_toplevel_add_listener(w->toplevel,
@@ -1203,10 +1270,12 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     printf("window-host: registry-window created hwnd=%llu "
            "surface=%llu title=%s focused=%d windows=%d "
            "kind=%s owner=%llu parented=%d modal=%d "
-           "geom=%s binding=bound established=false\n",
+           "geom=%s grab=%d min=%d hidden=%d "
+           "binding=bound established=false\n",
            w->hwnd, w->surface_id, w->title, w->focused,
            c->nwins, kind_name(w->kind), w->owner,
-           w->parented, w->modal, geombuf);
+           w->parented, w->modal, geombuf,
+           w->grab, w->minimized, w->hidden);
 }
 
 /* Apply one svc86 snapshot render (file handoff or live
@@ -1300,6 +1369,17 @@ static void apply_snapshot_text(struct client *c, char *text) {
                     w = NULL;
                 }
             }
+            if (w && !w->closed &&
+                (wins[j].hidden || wins[j].minimized)) {
+                reg_destroy(w, wins[j].hidden
+                    ? "owner-minimized" : "minimized");
+                w = NULL;
+            }
+            if (w && !w->closed && w->kind == 2 &&
+                w->grab != wins[j].grab) {
+                reg_destroy(w, "grab-change");
+                w = NULL;
+            }
             if (!w) {
                 reg_create(c, &wins[j]);
                 continue;
@@ -1343,6 +1423,9 @@ static void apply_snapshot_text(struct client *c, char *text) {
                        "established=false\n",
                        w->hwnd, w->modal, w->owner);
             }
+            w->grab = wins[j].grab;
+            w->minimized = wins[j].minimized;
+            w->hidden = wins[j].hidden;
             w->has_geom = wins[j].has_geom;
             w->gx = wins[j].gx; w->gy = wins[j].gy;
             w->gw = wins[j].gw; w->gh = wins[j].gh;
@@ -1699,8 +1782,9 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t s,
                        uint32_t t, uint32_t btn, uint32_t state) {
-    (void)p; (void)s; (void)t;
+    (void)p; (void)t;
     struct client *c = d;
+    c->last_input_serial = s;
     printf("window-host: pointer button 0x%x %s\n", btn,
            state ? "down" : "up");
     if (c->registry_mode) {
@@ -1794,7 +1878,8 @@ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s,
 }
 static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s,
                     uint32_t t, uint32_t key, uint32_t state) {
-    (void)d; (void)k; (void)s; (void)t;
+    (void)k; (void)t;
+    ((struct client *)d)->last_input_serial = s;
     printf("window-host: key %u %s\n", key, state ? "down" : "up");
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t s,

@@ -2258,6 +2258,19 @@ if [ "$MODE" = list-shell-taskbar ]; then
         # only owned, geom bounds as svc86. Torn/malformed
         # refuses whole snapshot, never fake placement.
         wkind = "top"; wowner = "-"; wmodal = 0
+        wgrab = 0; wmin = 0; whidden = 0
+        if (match(rest, / hidden=1$/)) {
+          whidden = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
+        if (match(rest, / min=1$/)) {
+          wmin = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
+        if (match(rest, / grab=1$/)) {
+          wgrab = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
         if (match(rest, / geom=-?[0-9]+,-?[0-9]+,[0-9]+,[0-9]+$/)) {
           suffix = substr(rest, RSTART + 6)
           rest = substr(rest, 1, RSTART - 1)
@@ -2283,6 +2296,8 @@ if [ "$MODE" = list-shell-taskbar ]; then
           if (wowner == "" || length(wowner) > 64) bad()
         }
         if (wmodal && wkind != "owned") bad()
+        if (wgrab && wkind != "popup") bad()
+        if (whidden && wkind == "top") bad()
         if (!match(rest, / focused=[01] surface=[0-9]+$/)) bad()
         foc = substr(rest, RSTART + 9, 1)
         rest = substr(rest, 1, RSTART - 1)
@@ -2296,6 +2311,8 @@ if [ "$MODE" = list-shell-taskbar ]; then
         seenwin[id] = 1
         wgrp[id] = grp; wkindof[id] = wkind
         wownerof[id] = wowner; wfoc[id] = foc
+        wgrabof[id] = wgrab; wminof[id] = wmin
+        whiddenof[id] = whidden
         nw++; worder[nw] = id
         next
       }
@@ -2331,6 +2348,10 @@ if [ "$MODE" = list-shell-taskbar ]; then
             seenpend[parr[k]] = 1
             if (substr(parr[k], 1, 6) == "focus:") {
               if (!(substr(parr[k], 7) in seenwin)) bad()
+            } else if (substr(parr[k], 1, 8) == "dismiss:") {
+              if (!(substr(parr[k], 9) in seenwin)) bad()
+            } else if (substr(parr[k], 1, 8) == "restore:") {
+              if (!(substr(parr[k], 9) in seenwin)) bad()
             } else if (parr[k] != "start:tray:start") bad()
             else if (!("tray:start" in seentray)) bad()
           }
@@ -2388,6 +2409,17 @@ if [ "$MODE" = list-shell-taskbar ]; then
     END {
       if (stage != 4) exit 1
       if (nw != swins || nt != stray) exit 1
+      # hidden=1 derived exact vs minimized owner chain.
+      for (wi = 1; wi <= nw; wi++) {
+        id = worder[wi]; derived = 0; cur = wownerof[id]
+        for (hops = 0; hops < 128 && cur != "-"; hops++) {
+          if (!(cur in wkindof)) break
+          if (wminof[cur]) { derived = 1; break }
+          if (wkindof[cur] == "top") break
+          cur = wownerof[cur]
+        }
+        if (derived != whiddenof[id]) exit 1
+      }
       if (nw > 128 || nt > 64) exit 1
       # Groups are taskbar buttons: top windows only, in
       # id-sorted win-line order. Focused owned/popup
@@ -2403,6 +2435,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
       for (wi = 1; wi <= nw; wi++) {
         id = worder[wi]
         if (wfoc[id] != "1") continue
+        if (whiddenof[id] || wminof[id]) continue
         if (wkindof[id] == "top") {
           gfoc[wgrp[id]]++; gfocus[wgrp[id]] = id
         } else if (wownerof[id] in wgrp) {
@@ -2589,14 +2622,20 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
               rest = substr(rest, sp)
             }
             if (substr(rest, 1, 7) != " group=") next
-            if (match($0, / rail_surface=[0-9]+ focus-pending=[0-9]+$/)) {
+            if (match($0, / rail_surface=[0-9]+ focus-pending=[0-9]+( restore=\[[^]]+\])?$/)) {
               s = substr($0, RSTART + 14); sub(/ focus-pending=/, " ", s)
-              print route, modal, s
+              restore = "-"
+              if (match(s, / restore=\[[^]]+\]$/)) {
+                restore = substr(s, RSTART + 10)
+                sub(/\]$/, "", restore)
+                s = substr(s, 1, RSTART - 1)
+              }
+              print route, modal, s, restore
             }
           }' | head -1)
         [ -n "$SURF" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
         set -- $SURF
-        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=$1 modal=$2 rail_surface=$3 focus_pending=$4 established=false spawned=0"
+        echo "menu-launch status=shell-window-clicked id='$SHELL_ID' route=$1 modal=$2 rail_surface=$3 focus_pending=$4 restore=$5 established=false spawned=0"
       else
         PEND=$(printf '%s\n' "$OUT" | grep -xE "svc86: tray-click $SHELL_ID route=guest-tray pending=[0-9]+" | sed 's/.*pending=//' | head -1)
         [ -n "$PEND" ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
@@ -2607,7 +2646,7 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
       case "$reason" in
-        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|seat-refused) ;;
+        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|seat-refused) ;;
         *) reason=seat-refused ;;
       esac
       echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"

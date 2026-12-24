@@ -514,6 +514,14 @@ fn shell_reason(text: &str) -> &'static str {
         "bad-geometry"
     } else if text.contains("shell refusal: modal-cycle") {
         "modal-cycle"
+    } else if text.contains("shell refusal: bad-grab") {
+        "bad-grab"
+    } else if text.contains("shell refusal: bad-minimized") {
+        "bad-minimized"
+    } else if text.contains("shell refusal: bad-dismiss") {
+        "bad-dismiss"
+    } else if text.contains("shell refusal: not-grabbed") {
+        "not-grabbed"
     } else if text.contains("shell refusal: intent-queue-full") {
         "intent-queue-full"
     } else {

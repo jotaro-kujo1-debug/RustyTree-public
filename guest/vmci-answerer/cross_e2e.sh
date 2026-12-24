@@ -467,7 +467,23 @@ check_shell() {
         shell "$ADDR" --record "snapshot"
     session_leg 0 "svc86: win-removed hwnd:1009 focus-return=hwnd:1001 focus-pending=2" \
         shell "$ADDR" --record "win-remove|hwnd:1009"
-    echo "PASS shell svc86 records->snapshot->click focus-pending popup/owned modal/geometry established=false ($tag)"
+    session_leg 0 "svc86: grab hwnd:1006 grab=1" \
+        shell "$ADDR" --record "grab|hwnd:1006|1"
+    session_leg 2 "reason=bad-grab" \
+        shell "$ADDR" --record "grab|hwnd:1001|1"
+    session_leg 2 "reason=bad-minimized" \
+        shell "$ADDR" --record "win|hwnd:1012|g|T|0|7|-|top|0|-|0|2"
+    session_leg 0 "svc86: dismiss hwnd:1006 route=guest-dismiss grab=1 dismiss-pending=3" \
+        shell "$ADDR" --record "dismiss|hwnd:1006"
+    session_leg 0 "svc86: minimize hwnd:1001 min=1 coupled=2" \
+        shell "$ADDR" --record "minimize|hwnd:1001"
+    session_leg 0 "svc86: win hwnd:1006 group=notepad title=File menu focused=0 surface=1006 owner=hwnd:1001 kind=popup grab=1 hidden=1" \
+        shell "$ADDR" --record "snapshot"
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7 focus-pending=4 restore=[hwnd:1001]" \
+        shell "$ADDR" --record "click|hwnd:1001"
+    session_leg 0 "svc86: restore hwnd:1001 min=0 coupled=2" \
+        shell "$ADDR" --record "restore|hwnd:1001"
+    echo "PASS shell svc86 records->snapshot->click focus-pending popup/owned modal/geometry grab/dismiss minimize/restore established=false ($tag)"
 }
 
 start_server "$TMP/srv-rope.log"

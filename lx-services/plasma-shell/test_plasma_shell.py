@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, tray_click
+from plasma_shell import parse_state, task_buttons, click_route, start_route, tray_click, hidden, dismiss_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -147,6 +147,43 @@ scyc = parse_state('win|hwnd:1|g|A|0|1|hwnd:2|owned|1|-\n'
                    'win|hwnd:2|g|B|0|2|hwnd:1|owned|1|-\n')
 check('modal-cycle-refused',
       click_route(scyc, 'hwnd:1') == 'refused modal-cycle')
+
+# Popup grab/dismiss + owned minimize/restore
+# (2026-12-24): 12-field grab/min, hidden under
+# minimized owner, button unpressed, click restore
+# suffix, dismiss route, bad grab/min refused.
+s4 = parse_state("""win|hwnd:100|notepad|notes|0|100|-|top|0|-|0|1
+win|hwnd:101|notepad|Save As|1|101|hwnd:100|owned|1|-|0|0
+win|hwnd:102|notepad|File menu|0|102|hwnd:100|popup|0|-|1|0
+established=false
+""")
+check('grab-min-parsed', s4['windows'][0]['minimized'] is True
+      and s4['windows'][2]['grab'] is True)
+check('hidden-under-min-owner', hidden(s4, 'hwnd:101')
+      and hidden(s4, 'hwnd:102')
+      and not hidden(s4, 'hwnd:100'))
+b4 = task_buttons(s4)
+check('min-owner-button-unpressed',
+      [x['id'] for x in b4] == ['hwnd:100']
+      and b4[0]['pressed'] is False)
+check('click-min-modal-restore',
+      click_route(s4, 'hwnd:100') ==
+      'click hwnd:100 route=guest-focus-modal '
+      'modal=hwnd:101 restore=[hwnd:100]')
+check('dismiss-grabbed-popup',
+      dismiss_route(s4, 'hwnd:102') ==
+      'dismiss hwnd:102 route=guest-dismiss grab=1'
+      and dismiss_route(s4, 'hwnd:101') ==
+      'refused bad-dismiss'
+      and dismiss_route(s4, 'hwnd:999') ==
+      'refused stale-window hwnd:999')
+for bad in ('win|hwnd:1|g|T|0|1|-|top|0|-|1|0\n',
+            'win|hwnd:1|g|T|0|1|hwnd:2|owned|0|-|1|0\n',
+            'win|hwnd:1|g|T|0|1|-|top|0|-|0|2\n'):
+    try:
+        parse_state(bad); check('bad-grab-min refused', False)
+    except ValueError:
+        check('bad-grab-min refused', True)
 
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

@@ -71,7 +71,12 @@ struct Win { id: String, group: String, title: String, side: &'static str,
              // Modal + geometry (2026-12-24): modal owned
              // dialog redirects owner focus; geom is the
              // guest rect seat truth for popup placement.
-             modal: bool, geom: Option<(i32,i32,u32,u32)> }
+             modal: bool, geom: Option<(i32,i32,u32,u32)>,
+             // Popup grab/dismiss + minimize (2026-12-24):
+             // grab popup-only guest truth, minimized
+             // guest truth; owned/popup hidden derived
+             // under a minimized owner.
+             grab: bool, minimized: bool }
 #[derive(Clone, Debug)]
 struct Tray { id: String, tip: String, gen: u64 }
 
@@ -108,6 +113,41 @@ impl Host {
         self.tray.get("tray:start").map(|t| t.tip.as_str())
             == Some("Start")
     }
+    fn hidden(&self, id: &str) -> bool {
+        let mut cur = id.to_string();
+        let mut seen = vec![cur.clone()];
+        loop {
+            let Some(w) = self.wins.get(&cur) else {
+                return false;
+            };
+            if w.kind == "top" { return false; }
+            if seen.contains(&w.owner) { return false; }
+            match self.wins.get(&w.owner) {
+                Some(o) if o.minimized => return true,
+                Some(_) => {
+                    seen.push(w.owner.clone());
+                    cur = w.owner.clone();
+                }
+                None => return false,
+            }
+        }
+    }
+    fn coupled_count(&self, id: &str) -> usize {
+        self.wins.keys().filter(|cid| {
+            let mut cur = (*cid).clone();
+            let mut seen = vec![cur.clone()];
+            loop {
+                let Some(w) = self.wins.get(&cur) else {
+                    return false;
+                };
+                if w.kind == "top" { return false; }
+                if w.owner == id { return true; }
+                if seen.contains(&w.owner) { return false; }
+                seen.push(w.owner.clone());
+                cur = w.owner.clone();
+            }
+        }).count()
+    }
     fn queue_intent(&mut self, kind: &'static str, id: &str)
         -> Result<usize, String>
     {
@@ -122,8 +162,10 @@ impl Host {
         Ok(self.pending.len())
     }
     // guest record: win|id|group|title|focused|surface
-    //   [|owner|kind[|modal|geom]] modal 1 only owned,
-    //   geom "-" or x,y,w,h (svc86 grammar exact)
+    //   [|owner|kind[|modal|geom[|grab|min]]] modal 1
+    //   only owned, geom "-" or x,y,w,h, grab 1 only
+    //   popup, min 0|1 (svc86 grammar exact); verbs
+    //   grab|id|0|1 dismiss|id minimize|id restore|id
     // tray-add|id|tip tray-update|id|tip tray-remove|id win-remove|id
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
         let f: Vec<&str> = rec.split('|').collect();
@@ -132,21 +174,26 @@ impl Host {
         let win_fields = match f.as_slice() {
             ["win", id, group, title, focused, surface] =>
                 Some((*id, *group, *title, *focused, *surface,
-                      "-", "top", "0", "-")),
+                      "-", "top", "0", "-", "0", "0")),
             ["win", id, group, title, focused, surface,
              owner, kind] =>
                 Some((*id, *group, *title, *focused, *surface,
-                      *owner, *kind, "0", "-")),
+                      *owner, *kind, "0", "-", "0", "0")),
             ["win", id, group, title, focused, surface,
              owner, kind, modal, geom] =>
                 Some((*id, *group, *title, *focused, *surface,
-                      *owner, *kind, *modal, *geom)),
+                      *owner, *kind, *modal, *geom, "0", "0")),
+            ["win", id, group, title, focused, surface,
+             owner, kind, modal, geom, grab, min] =>
+                Some((*id, *group, *title, *focused, *surface,
+                      *owner, *kind, *modal, *geom,
+                      *grab, *min)),
             _ => None,
         };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
-                     owner, kind, modal, geom) =
+                     owner, kind, modal, geom, grab, min) =
                     win_fields.unwrap();
                 if self.wins.contains_key(id) { self.refused += 1; return Err(format!("duplicate-window {id}")); }
                 let surf: u32 = surface.parse().map_err(|_| "bad-surface".to_string())?;
@@ -175,11 +222,24 @@ impl Host {
                         None => { self.refused += 1;
                             return Err("bad-geometry".into()); }
                     };
+                let grab_flag = match grab {
+                    "0" => false,
+                    "1" if kind_static == "popup" => true,
+                    _ => { self.refused += 1;
+                           return Err("bad-grab".into()); }
+                };
+                let min_flag = match min {
+                    "0" => false,
+                    "1" => true,
+                    _ => { self.refused += 1;
+                        return Err("bad-minimized".into()); }
+                };
                 self.wins.insert(id.to_string(), Win { id: id.to_string(), group: group.to_string(),
                     title: title.to_string(), side: "guest", focused: focused == "1",
                     surface: Some(surf), gen: g,
                     owner: owner.to_string(), kind: kind_static,
-                    modal: modal_flag, geom: geom_val });
+                    modal: modal_flag, geom: geom_val,
+                    grab: grab_flag, minimized: min_flag });
                 let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
                 if kind_static != "top" {
@@ -190,6 +250,11 @@ impl Host {
                 if let Some((x, y, gw, gh)) = geom_val {
                     detail.push_str(&format!(
                         " geom={x},{y},{gw},{gh}"));
+                }
+                if grab_flag { detail.push_str(" grab=1"); }
+                if min_flag { detail.push_str(" min=1"); }
+                if self.hidden(id) {
+                    detail.push_str(" hidden=1");
                 }
                 Ok(detail)
             }
@@ -210,7 +275,8 @@ impl Host {
                 match self.wins.remove(*id) {
                     Some(w) if w.side == "guest" => {
                         self.pending.retain(|(k, i)|
-                            !(*k == "focus" && i == id));
+                            !((*k == "focus" || *k == "dismiss"
+                               || *k == "restore") && i == id));
                         let mut detail =
                             format!("win-removed {id}");
                         if let Some(owner) = focus_return {
@@ -246,6 +312,56 @@ impl Host {
                 }
                 else { self.refused += 1; Err(format!("stale-tray {id}")) }
             }
+            ["grab", id, state] => {
+                if !self.wins.contains_key(*id) {
+                    self.refused += 1;
+                    return Err(format!("stale-window {id}"));
+                }
+                let grab_flag = match *state {
+                    "0" => false, "1" => true,
+                    _ => { self.refused += 1;
+                           return Err("bad-grab".into()); }
+                };
+                if self.wins[*id].kind != "popup" {
+                    self.refused += 1;
+                    return Err("bad-grab".into());
+                }
+                self.wins.get_mut(*id).unwrap().grab =
+                    grab_flag;
+                Ok(format!("grab {id} grab={}",
+                           grab_flag as u32))
+            }
+            ["dismiss", id] => {
+                if !self.wins.contains_key(*id) {
+                    self.refused += 1;
+                    return Err(format!("stale-window {id}"));
+                }
+                if self.wins[*id].kind != "popup" {
+                    self.refused += 1;
+                    return Err("bad-dismiss".into());
+                }
+                if !self.wins[*id].grab {
+                    self.refused += 1;
+                    return Err("not-grabbed".into());
+                }
+                let n = self.queue_intent("dismiss", id)?;
+                Ok(format!("dismiss {id} \
+                    route=guest-dismiss grab=1 \
+                    dismiss-pending={n}"))
+            }
+            ["minimize", id] | ["restore", id] => {
+                let verb = f[0];
+                if !self.wins.contains_key(*id) {
+                    self.refused += 1;
+                    return Err(format!("stale-window {id}"));
+                }
+                let minimized = verb == "minimize";
+                self.wins.get_mut(*id).unwrap().minimized =
+                    minimized;
+                Ok(format!("{verb} {id} min={} coupled={}",
+                    minimized as u32,
+                    self.coupled_count(id)))
+            }
             _ => { self.refused += 1; Err(format!("unknown-record {rec}")) }
         }
     }
@@ -255,7 +371,8 @@ impl Host {
         self.wins.insert(id.into(), Win { id: id.into(), group: group.into(), title: title.into(),
             side: "linux", focused: false, surface: None, gen: self.gen,
             owner: "-".into(), kind: "top",
-            modal: false, geom: None });
+            modal: false, geom: None,
+            grab: false, minimized: false });
         Ok(format!("linux-win-added {id}"))
     }
     fn click_route(&mut self, id: &str) -> Result<String, String> {
@@ -293,6 +410,38 @@ impl Host {
         // through svc86 (guest confirms by
         // originating real focus). Queue full
         // refuses whole, paint unchanged.
+        // Minimized coupling: restore intents for the
+        // minimized chain (topmost first) before focus;
+        // capacity whole, paint unchanged on refusal.
+        let mut restore_ids: Vec<String> = Vec::new();
+        if side == "guest" {
+            let mut cur = target.clone();
+            let mut seen2: Vec<String> = Vec::new();
+            loop {
+                if seen2.contains(&cur) { break; }
+                seen2.push(cur.clone());
+                let Some(w) = self.wins.get(&cur)
+                else { break; };
+                if w.minimized {
+                    restore_ids.push(cur.clone());
+                }
+                if w.kind == "top" { break; }
+                cur = w.owner.clone();
+            }
+            restore_ids.reverse();
+            let need = restore_ids.iter().filter(|rid|
+                !self.pending.iter().any(|(k, i)|
+                    *k == "restore" && i == *rid)).count()
+                + (!self.pending.iter().any(|(k, i)|
+                    *k == "focus" && i == &target)) as usize;
+            if self.pending.len() + need > 16 {
+                self.refused += 1;
+                return Err("intent-queue-full".into());
+            }
+            for rid in &restore_ids {
+                self.queue_intent("restore", rid)?;
+            }
+        }
         let pending = if side == "guest" {
             self.queue_intent("focus", &target)?
         } else { self.pending.len() };
@@ -300,11 +449,16 @@ impl Host {
             w.focused = w.id == target;
         }
         let surf = surface.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
+        let restore_suffix = if restore_ids.is_empty() {
+            String::new()
+        } else {
+            format!(" restore=[{}]", restore_ids.join(","))
+        };
         if target != id {
-            Ok(format!("click {id} route=guest-focus-modal modal={target} group={group} rail_surface={surf} focus-pending={pending}"))
+            Ok(format!("click {id} route=guest-focus-modal modal={target} group={group} rail_surface={surf} focus-pending={pending}{restore_suffix}"))
         } else {
             let route = if side == "guest" { "guest-focus" } else { "linux-focus" };
-            Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}"))
+            Ok(format!("click {id} route={route} group={group} rail_surface={surf} focus-pending={pending}{restore_suffix}"))
         }
     }
     fn tray_click(&mut self, id: &str) -> Result<String, String> {
@@ -768,6 +922,45 @@ fn main() {
         check("modal_cycle_refused",
             e3 == "modal-cycle" && h5.pending.is_empty(),
             format!("err={e3} pending={}", h5.pending.len()));
+    }
+    // Popup grab/dismiss + owned minimize/restore
+    // (2026-12-24): grab popup-only, dismiss queues
+    // guest intent, owner minimize hides owned/popup
+    // derived, click queues restore+focus to modal,
+    // bad tokens refuse whole.
+    {
+        let mut h6 = Host::new();
+        h6.apply_guest(
+            "win|hwnd:100|notepad|notes|1|100|-|top|0|-|0|0")
+            .unwrap();
+        h6.apply_guest(
+            "win|hwnd:101|notepad|Save|0|101|hwnd:100|owned|1|-|0|0")
+            .unwrap();
+        let d = h6.apply_guest(
+            "win|hwnd:102|notepad|File|0|102|hwnd:100|popup|0|-|1|0")
+            .unwrap();
+        let dis = h6.apply_guest("dismiss|hwnd:102").unwrap();
+        let e1 = h6.apply_guest("grab|hwnd:100|1").unwrap_err();
+        let e2 = h6.apply_guest(
+            "win|hwnd:103|g|T|0|7|-|top|0|-|0|2").unwrap_err();
+        let mn = h6.apply_guest("minimize|hwnd:100").unwrap();
+        let hidden_owned = h6.hidden("hwnd:101");
+        let hidden_popup = h6.hidden("hwnd:102");
+        let c = h6.click_route("hwnd:100").unwrap();
+        let rs = h6.apply_guest("restore|hwnd:100").unwrap();
+        check("grab_dismiss_minimize_coupling",
+            d.contains("kind=popup grab=1")
+            && dis.contains("route=guest-dismiss")
+            && e1 == "bad-grab" && e2 == "bad-minimized"
+            && mn.contains("min=1 coupled=2")
+            && hidden_owned && hidden_popup
+            && c.contains("route=guest-focus-modal modal=hwnd:101")
+            && c.contains("restore=[hwnd:100]")
+            && rs.contains("min=0 coupled=2")
+            && !h6.hidden("hwnd:101")
+            && h6.taskbar().contains(
+                "ids=[dismiss:hwnd:102,restore:hwnd:100,focus:hwnd:101]"),
+            format!("{c} | {}", h6.taskbar()));
     }
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);

@@ -158,6 +158,13 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
         win->kind = SHELL_AGENT_KIND_TOP;
         win->modal = 0;
     }
+    /* Grab/minimized truth (2026-12-24): popup grab
+     * heuristic labelled exact -- GetCapture()==hwnd
+     * is the menu/popup capture shape; minimized is
+     * IsIconic exact. Guest run unproven. */
+    win->grab = win->kind == SHELL_AGENT_KIND_POPUP &&
+        GetCapture() == hwnd;
+    win->minimized = IsIconic(hwnd) != 0;
     /* Geometry truth: real guest rect or none exact
      * (has_geom=0), never a guessed placement. */
     {
@@ -211,6 +218,20 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
         keybd_event(VK_LWIN, 0, 0, 0);
         keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
         return 0;
+    }
+    if (kind == SHELL_AGENT_INTENT_DISMISS ||
+        kind == SHELL_AGENT_INTENT_RESTORE) {
+        HWND w = (HWND)(uintptr_t)hwnd;
+        if (hwnd == 0 || !IsWindow(w))
+            return -1;
+        if (kind == SHELL_AGENT_INTENT_DISMISS)
+            /* Cancel menu/popup mode; next poll
+             * originates grab end / win-remove truth. */
+            return PostMessageA(w, WM_CANCELMODE, 0, 0)
+                ? 0 : -1;
+        if (IsIconic(w))
+            ShowWindow(w, SW_RESTORE);
+        return IsIconic(w) ? -1 : 0;
     }
     if (kind != SHELL_AGENT_INTENT_FOCUS || hwnd == 0)
         return -1;

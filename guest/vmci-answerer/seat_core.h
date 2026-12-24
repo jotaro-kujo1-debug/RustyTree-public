@@ -840,8 +840,10 @@ int seat_clipboard_query(struct seat_clipboard_snapshot *out);
 int seat_shell_apply(const char *record);
 
 /* Drain one pending host->guest shell intent queued by
- * svc86 click|id (kind 1 focus, id = window id) or
- * tray-click|tray:start (kind 2 start, id =
+ * svc86 click|id (kind 1 focus, id = window id;
+ * kind 4 restore first when the click target chain
+ * is minimized), dismiss|id (kind 3 dismiss, popup
+ * id), or tray-click|tray:start (kind 2 start, id =
  * "tray:start"), FIFO. Returns kind >0 with id copied
  * NUL-terminated into id_out, 0 when none pending, -1
  * bad args (NULL/short cap; queue untouched). In-process

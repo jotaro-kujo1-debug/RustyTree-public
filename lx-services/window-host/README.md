@@ -301,3 +301,24 @@ commit -> screenshot of the real compositor window + histogram.
   popup grab/dismiss + real focus unproven, not
   driver-ready, not fully built. Next seam: popup
   grab/dismiss sync to seat.
+- Popup grab/dismiss + owned minimize/restore
+  (2026-12-24): snapshot suffixes grab=1 (popup
+  only), min=1, hidden=1 parsed exact order, lying
+  hidden (derived minimized-owner chain mismatch)
+  refuses whole snapshot. Grabbed popup
+  xdg_popup_grab with last pointer/keyboard input
+  serial; no seat/serial = grab-deferred labelled,
+  popup paints; grab change destroy+recreate
+  why=grab-change (no xdg ungrab), popup_done is
+  the dismiss signal to guest. min=1/hidden=1
+  surfaces destroy why=minimized/owner-minimized
+  or defer reason=minimized/owner-minimized,
+  recreate on restore snapshot. Proof:
+  test-window-host.sh PASS=118 FAIL=0 (Weston
+  headless grab-deferred, owner-minimize destroy,
+  minimized defer, restore recreate, grab-change).
+  Limits exact: membrane, established=false,
+  Weston headless not KWin/PC, real grab serial/
+  dismiss input unproven, not driver-ready, not
+  fully built. Next seam: live presenter pull/paint
+  loop; guest run Mikal exact yes.
