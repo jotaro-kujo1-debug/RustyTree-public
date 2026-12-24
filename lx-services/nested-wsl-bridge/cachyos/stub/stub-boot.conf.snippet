@@ -1,0 +1,6 @@
+# /etc/wsl.conf inside distro (stub profile). Boot command runs
+# tiny init bridge; systemd stays for distro services. Not applied
+# by this lane. established=false.
+[boot]
+command = /usr/bin/python3 /opt/rustytree/stub-init-bridge.py
+systemd = true
