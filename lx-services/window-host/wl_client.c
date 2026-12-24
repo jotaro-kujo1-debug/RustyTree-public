@@ -95,6 +95,28 @@
  * surfaces destroy/defer, recreate on restore;
  * lying hidden refuses whole snapshot.
  *
+ * Live presenter pull/paint (2026-12-24): relevance
+ * plain -- seat ring owns shared truth both sides
+ * paint into; per-HWND host surfaces already track
+ * the live svc86 registry, so their pixels must come
+ * live from the seat too, not static files. Live-seat
+ * mode without RT_WINDOW_HOST_PIXEL_DIR (one pixel
+ * source; pixel dir set = recorded handoff files as
+ * before) pulls svc87 frames per visible hwnd over
+ * the same seat wire on seq change: svc86 armed
+ * binding (SID/session/profile + markers) revalidated
+ * exact every tick before any svc87 traffic, svc87
+ * snapshot bound line + verb 5 pull-pixels bound line
+ * + record fields + length/FNV-checksum/nonzero
+ * revalidated exact, drift/unarmed/torn/malformed
+ * refuse whole with last good frame kept, never
+ * fake/zero pixels, unchanged seq pulls nothing and
+ * does not recommit. Wire mirrored from shell_bridge
+ * frame_surfaces_from_seat/frame_pixels_from_seat +
+ * vmci-seat svc87 grammar, no new service. Membrane,
+ * established=false always; stub seat is not a guest,
+ * Weston headless is not KWin/PC.
+ *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
  * Usage: wl_client [--once] [timeout_ms]
@@ -149,6 +171,13 @@ struct regwin {
     int sig_have, sig_missing;
     ino_t sig_ino; off_t sig_size;
     long sig_msec, sig_mnsec;
+    /* live svc87 presenter dedup state per distinct
+     * seq/checksum: 1 painted, 2 unchanged-logged,
+     * 3 refused (live_reason exact) */
+    int live_state;
+    unsigned long long live_seq;
+    unsigned live_checksum;
+    char live_reason[48];
 };
 
 struct client {
@@ -197,6 +226,8 @@ struct client {
     int r_popup_deferred, r_reparented;
     uint32_t last_input_serial;
     int r_frame_commits, r_frame_refused;
+    int r_frame_pulls, r_frame_unchanged;
+    char frame_last_reason[48];
     int rsig_have, rsig_missing;
     ino_t rsig_ino; off_t rsig_size;
     long rsig_msec, rsig_mnsec;
@@ -1663,9 +1694,477 @@ static void check_seat_snapshot(struct client *c) {
     c->r_checks++;
     apply_snapshot_text(c, text);
 }
+/* ---- live presenter: svc87 frame pull/paint per hwnd
+ * over the same seat wire (mirror shell_bridge
+ * frame_surfaces_from_seat/frame_pixels_from_seat +
+ * vmci-seat svc87: payload version/verb/session/sid_len
+ * + sid [+ hwnd/seq/checksum/reserved for verb 5
+ * pull-pixels]; reply status + 24-byte header
+ * version/accepted/verb/established-pinned-0/count/
+ * text_len + render [+ pixel tail on accepted pull]).
+ * Binding gate first every tick: svc86 snapshot fetched
+ * and parsed again, armed tuple + markers must equal
+ * the bound tuple exact or no svc87 traffic at all. */
+#define SVC_FRAME 87
+#define FRAME_MAX_BODY (4 + 24 + 16384 + FRAME_PIXEL_MAX)
+struct frame_rec {
+    unsigned long long hwnd, rail, seq, frames, dups;
+    int x, y, w, h, format;
+    long nonzero;
+    unsigned checksum;
+};
+static void wr64le(unsigned char *p, unsigned long long v) {
+    for (int i = 0; i < 8; i++) p[i] = (v >> (8 * i)) & 0xff;
+}
+/* One svc87 exchange. NULL + accepted/count/text filled
+ * (pixel tail pointed into static body) on a well-shaped
+ * reply, else refusal reason; transport failure closes
+ * the stream so the next bounded poll reconnects. */
+static const char *seat_frame_exchange(
+        struct client *c, unsigned verb,
+        const unsigned char *extra, size_t extra_len,
+        int *accepted, unsigned *count, char *text,
+        size_t text_cap, const unsigned char **tail,
+        size_t *tail_len) {
+    static unsigned char body[FRAME_MAX_BODY];
+    *accepted = 0; *count = 0; *tail = NULL; *tail_len = 0;
+    text[0] = 0;
+    if (c->seat_fd < 0) {
+        c->seat_fd = connect_seat(c->seat_addr);
+        if (c->seat_fd < 0) return "seat-unreachable";
+    }
+    unsigned char req[8 + 16 + 128 + 24];
+    size_t sid_len = strlen(c->bound_sid);
+    size_t payload = 16 + sid_len + extra_len;
+    wr32le(req, SVC_FRAME);
+    wr32le(req + 4, (unsigned)payload);
+    wr32le(req + 8, 1); /* FRAME_INPUT_VERSION */
+    wr32le(req + 12, verb);
+    wr32le(req + 16, (unsigned)c->bound_session);
+    wr32le(req + 20, (unsigned)sid_len);
+    memcpy(req + 24, c->bound_sid, sid_len);
+    if (extra_len) memcpy(req + 24 + sid_len, extra, extra_len);
+    const char *reason = NULL;
+    unsigned char hdr[8];
+    if (seat_send_all(c->seat_fd, req, 8 + payload) != 0 ||
+        seat_recv_exact(c->seat_fd, hdr, sizeof hdr) != 0)
+        reason = "seat-eof";
+    uint32_t service = 0, length = 0;
+    if (!reason) {
+        service = rd32le(hdr);
+        length = rd32le(hdr + 4);
+        if (service != SVC_FRAME)
+            reason = "seat-service-mismatch";
+        else if (length > FRAME_MAX_BODY)
+            reason = "seat-oversize-frame";
+        else if (length &&
+                 seat_recv_exact(c->seat_fd, body, length) != 0)
+            reason = "seat-eof";
+    }
+    if (reason) {
+        close(c->seat_fd); c->seat_fd = -1;
+        return reason;
+    }
+    if (length < 4 + 24) return "seat-malformed-reply";
+    if ((int32_t)rd32le(body) != 0) return "seat-status";
+    const unsigned char *h = body + 4;
+    uint32_t ver = rd32le(h), acc = rd32le(h + 4);
+    uint32_t rverb = rd32le(h + 8), est = rd32le(h + 12);
+    uint32_t cnt = rd32le(h + 16), tlen = rd32le(h + 20);
+    if (ver != 1 || acc > 1 || rverb != verb || est != 0 ||
+        length < 4 + 24 + tlen || tlen + 1 > text_cap)
+        return "seat-malformed-reply";
+    memcpy(text, h + 24, tlen);
+    text[tlen] = 0;
+    *tail = h + 24 + tlen;
+    *tail_len = length - 4 - 24 - tlen;
+    if (!strstr(text, "frame-input established=false") ||
+        !strstr(text, "membrane pattern/container payload only") ||
+        !strstr(text, "no real Windows window"))
+        return "seat-malformed-reply";
+    if (acc && (!strstr(text, "frame-input verb=") ||
+                strstr(text, "frame-input refusal")))
+        return "seat-malformed-reply";
+    if (!acc && (!strstr(text, "frame-input refusal: ") ||
+                 strstr(text, "frame-input verb=") ||
+                 cnt != 0 || *tail_len != 0))
+        return "seat-malformed-reply";
+    if (acc && verb != 5 && *tail_len != 0)
+        return "seat-malformed-reply";
+    *accepted = (int)acc;
+    *count = cnt;
+    return NULL;
+}
+/* Seat refusal token exact from render, sanitized. */
+static const char *frame_refusal_token(const char *text,
+                                       char *buf, size_t cap) {
+    const char *p = strstr(text, "frame-input refusal: ");
+    if (!p) return "unknown";
+    p += 21;
+    size_t n = 0;
+    while (p[n] && p[n] != '\n' && p[n] != ' ' && n + 1 < cap &&
+           ((p[n] >= 'a' && p[n] <= 'z') ||
+            (p[n] >= '0' && p[n] <= '9') || p[n] == '-'))
+        n++;
+    if (!n) return "unknown";
+    memcpy(buf, p, n);
+    buf[n] = 0;
+    return buf;
+}
+static void frame_refuse_global(struct client *c,
+                                const char *reason) {
+    if (strcmp(c->frame_last_reason, reason) == 0) return;
+    snprintf(c->frame_last_reason, sizeof c->frame_last_reason,
+             "%s", reason);
+    c->r_frame_refused++;
+    printf("window-host: registry-frame refused hwnd=0 "
+           "reason=%s seq=0 commits=%d refused=%d "
+           "source=seat-svc87 established=false\n", reason,
+           c->r_frame_commits, c->r_frame_refused);
+}
+static void frame_refuse_win(struct regwin *w,
+                             const char *reason,
+                             unsigned long long seq,
+                             unsigned checksum) {
+    struct client *c = w->c;
+    if (w->live_state == 3 && w->live_seq == seq &&
+        w->live_checksum == checksum &&
+        strcmp(w->live_reason, reason) == 0)
+        return;
+    w->live_state = 3;
+    w->live_seq = seq;
+    w->live_checksum = checksum;
+    snprintf(w->live_reason, sizeof w->live_reason, "%s", reason);
+    w->f_refused++;
+    c->r_frame_refused++;
+    printf("window-host: registry-frame refused hwnd=%llu "
+           "reason=%s seq=%llu commits=%d refused=%d "
+           "last-seq=%llu source=seat-svc87 "
+           "established=false\n", w->hwnd, reason, seq,
+           w->f_commits, w->f_refused,
+           w->have_frame ? w->f_seq : 0);
+}
+/* Parse svc87 snapshot render exact (mirror shell_bridge
+ * parse_frame_snapshot): bound line equals bound tuple,
+ * surface lines strict, duplicate/count mismatch refuse
+ * whole seat-bad-frame-snapshot, nothing paints torn. */
+static const char *parse_frame_snapshot(
+        struct client *c, char *text, struct frame_rec *recs,
+        int *nrecs, unsigned header_count) {
+    *nrecs = 0;
+    char want[512];
+    snprintf(want, sizeof want,
+             "snapshot bound sid=%s session=%ld profile=%s "
+             "established=false", c->bound_sid,
+             c->bound_session, c->bound_profile);
+    int seen_bound = 0, seen_counts = 0;
+    long want_surfaces = -1;
+    char *save = NULL;
+    char *line = strtok_r(text, "\n", &save);
+    if (!line || strcmp(line, "frame-input verb=snapshot") != 0)
+        return "seat-bad-frame-snapshot";
+    while ((line = strtok_r(NULL, "\n", &save)) != NULL) {
+        size_t ln = strlen(line);
+        if (ln && line[ln - 1] == '\r') line[--ln] = 0;
+        if (!ln) return "seat-bad-frame-snapshot";
+        if (strncmp(line, "snapshot bound ", 15) == 0) {
+            if (seen_bound || *nrecs)
+                return "seat-bad-frame-snapshot";
+            if (strcmp(line, want) != 0) return "binding-drift";
+            seen_bound = 1;
+            continue;
+        }
+        if (strncmp(line, "surface hwnd=", 13) == 0) {
+            if (!seen_bound || *nrecs >= 128)
+                return "seat-bad-frame-snapshot";
+            struct frame_rec *r = &recs[*nrecs];
+            char sumhex[16] = "";
+            int consumed = 0;
+            if (sscanf(line,
+                       "surface hwnd=%llu rail_surface=%llu "
+                       "seq=%llu geometry=%d,%d %dx%d "
+                       "format=%d nonzero-pixels=%ld "
+                       "checksum=%8[0-9a-f] frames=%llu "
+                       "duplicates=%llu%n",
+                       &r->hwnd, &r->rail, &r->seq, &r->x,
+                       &r->y, &r->w, &r->h, &r->format,
+                       &r->nonzero, sumhex, &r->frames,
+                       &r->dups, &consumed) != 12 ||
+                consumed != (int)ln || strlen(sumhex) != 8 ||
+                r->hwnd < 1 || r->rail < 1 || r->seq < 1 ||
+                r->w < 1 || r->w > 1024 || r->h < 1 ||
+                r->h > 1024 ||
+                (long)r->w * r->h * 4 > FRAME_PIXEL_MAX ||
+                (r->format != 1 && r->format != 2) ||
+                r->nonzero < 0 ||
+                r->nonzero > (long)r->w * r->h ||
+                r->frames < 1)
+                return "seat-bad-frame-snapshot";
+            r->checksum = (unsigned)strtoul(sumhex, NULL, 16);
+            for (int i = 0; i < *nrecs; i++)
+                if (recs[i].hwnd == r->hwnd)
+                    return "seat-bad-frame-snapshot";
+            (*nrecs)++;
+            continue;
+        }
+        if (strncmp(line, "frame-input surfaces=", 21) == 0) {
+            long queued, refused, gen;
+            int consumed = 0;
+            if (sscanf(line,
+                       "frame-input surfaces=%ld "
+                       "queued-input=%ld refused=%ld gen=%ld%n",
+                       &want_surfaces, &queued, &refused,
+                       &gen, &consumed) != 4 ||
+                consumed != (int)ln || want_surfaces < 0 ||
+                queued < 0 || refused < 0 || gen < 0)
+                return "seat-bad-frame-snapshot";
+            seen_counts = 1;
+            continue;
+        }
+        if (strncmp(line, "frame-input established=false", 29) == 0)
+            continue;
+        return "seat-bad-frame-snapshot";
+    }
+    if (!seen_bound || !seen_counts ||
+        want_surfaces != *nrecs ||
+        header_count != (unsigned)*nrecs)
+        return "seat-bad-frame-snapshot";
+    return NULL;
+}
+/* Pull one surface's pixels verb 5 and paint it exact;
+ * any drift/torn/malformed refuses whole, last good
+ * frame kept, never fake/zero pixels. */
+static void pull_and_paint(struct regwin *w,
+                           struct frame_rec *r) {
+    struct client *c = w->c;
+    unsigned char extra[24];
+    wr64le(extra, r->hwnd);
+    wr64le(extra + 8, r->seq);
+    wr32le(extra + 16, r->checksum);
+    wr32le(extra + 20, 0);
+    static char text[16384];
+    int accepted = 0;
+    unsigned count = 0;
+    const unsigned char *tail = NULL;
+    size_t tail_len = 0;
+    const char *reason = seat_frame_exchange(
+        c, 5, extra, sizeof extra, &accepted, &count, text,
+        sizeof text, &tail, &tail_len);
+    char tokbuf[48];
+    if (!reason && !accepted)
+        reason = frame_refusal_token(text, tokbuf, sizeof tokbuf);
+    if (!reason && count != 1) reason = "seat-bad-frame-pixels";
+    char want_bound[512];
+    snprintf(want_bound, sizeof want_bound,
+             "pull bound sid=%s session=%ld profile=%s "
+             "established=false", c->bound_sid,
+             c->bound_session, c->bound_profile);
+    struct frame_rec got;
+    long pixel_bytes = -1;
+    int seen_pixels = 0, seen_bound = 0;
+    if (!reason) {
+        char *save = NULL;
+        char *line = strtok_r(text, "\n", &save);
+        if (!line ||
+            strcmp(line, "frame-input verb=pull-pixels") != 0)
+            reason = "seat-bad-frame-pixels";
+        while (!reason &&
+               (line = strtok_r(NULL, "\n", &save)) != NULL) {
+            if (strncmp(line, "pull bound ", 11) == 0) {
+                if (seen_bound || strcmp(line, want_bound) != 0)
+                    reason = "binding-drift";
+                seen_bound = 1;
+                continue;
+            }
+            if (strncmp(line, "pixels hwnd=", 12) == 0) {
+                char sumhex[16] = "";
+                int consumed = 0;
+                if (seen_pixels ||
+                    sscanf(line,
+                           "pixels hwnd=%llu rail_surface=%llu "
+                           "seq=%llu geometry=%d,%d %dx%d "
+                           "format=%d nonzero-pixels=%ld "
+                           "checksum=%8[0-9a-f] "
+                           "pixel-bytes=%ld%n",
+                           &got.hwnd, &got.rail, &got.seq,
+                           &got.x, &got.y, &got.w, &got.h,
+                           &got.format, &got.nonzero, sumhex,
+                           &pixel_bytes, &consumed) != 11 ||
+                    consumed != (int)strlen(line) ||
+                    strlen(sumhex) != 8)
+                    reason = "seat-bad-frame-pixels";
+                else {
+                    got.checksum =
+                        (unsigned)strtoul(sumhex, NULL, 16);
+                    seen_pixels = 1;
+                }
+                continue;
+            }
+            if (strncmp(line, "frame-input surfaces=", 21) == 0 ||
+                strncmp(line, "frame-input established=false",
+                        29) == 0)
+                continue;
+            reason = "seat-bad-frame-pixels";
+        }
+        if (!reason && (!seen_bound || !seen_pixels))
+            reason = "seat-bad-frame-pixels";
+    }
+    if (!reason &&
+        (got.hwnd != r->hwnd || got.rail != r->rail ||
+         got.seq != r->seq || got.x != r->x || got.y != r->y ||
+         got.w != r->w || got.h != r->h ||
+         got.format != r->format || got.nonzero != r->nonzero ||
+         got.checksum != r->checksum ||
+         pixel_bytes != (long)r->w * r->h * 4))
+        reason = "pixel-drift";
+    if (!reason && tail_len != (size_t)pixel_bytes)
+        reason = "torn-frame";
+    if (!reason) {
+        unsigned h = 0x811c9dc5u;
+        long nonzero = 0;
+        for (long i = 0; i < pixel_bytes; i++) {
+            h ^= tail[i];
+            h *= 0x01000193u;
+        }
+        for (long i = 0; i < pixel_bytes; i += 4)
+            if (tail[i] || tail[i + 1] || tail[i + 2])
+                nonzero++;
+        if (h != r->checksum || nonzero != r->nonzero)
+            reason = "pixel-drift";
+    }
+    if (reason) {
+        frame_refuse_win(w, reason, r->seq, r->checksum);
+        return;
+    }
+    unsigned char *pixels = malloc((size_t)pixel_bytes);
+    if (!pixels) {
+        frame_refuse_win(w, "seat-bad-frame-pixels", r->seq,
+                         r->checksum);
+        return;
+    }
+    memcpy(pixels, tail, (size_t)pixel_bytes);
+    free(w->f_pixels);
+    w->f_seq = r->seq; w->f_w = r->w; w->f_h = r->h;
+    w->f_format = r->format; w->f_nonzero = r->nonzero;
+    w->f_checksum = r->checksum; w->f_pixels = pixels;
+    w->have_frame = 1;
+    w->f_dirty = 1;
+    w->live_state = 1;
+    w->live_seq = r->seq;
+    w->live_checksum = r->checksum;
+    w->live_reason[0] = 0;
+    c->r_frame_pulls++;
+    printf("window-host: registry-frame pulled hwnd=%llu "
+           "seq=%llu geometry=%dx%d format=%d nonzero=%ld "
+           "checksum=%08x pulls=%d source=seat-svc87 "
+           "binding=bound established=false\n", w->hwnd,
+           r->seq, r->w, r->h, r->format, r->nonzero,
+           r->checksum, c->r_frame_pulls);
+    if (w->configured) reg_present_frame(w);
+}
+/* Live presenter tick: revalidate svc86 armed binding
+ * exact, svc87 snapshot, pull+paint changed visible
+ * surfaces only. Min/hidden/grab/modal/popup coupling
+ * and pointer routing unchanged (registry reconcile
+ * owns surfaces; this only paints existing ones). */
+static void check_seat_frames(struct client *c) {
+    if (!c->bound_sid[0]) {
+        frame_refuse_global(c, "unarmed-session");
+        return;
+    }
+    static char text[65536];
+    const char *reason = seat_fetch_snapshot(c, text,
+                                             sizeof text);
+    if (reason) {
+        frame_refuse_global(c, reason);
+        return;
+    }
+    struct snapwin wins[WL_MAX];
+    int nwins = 0;
+    char sid[128], profile[160];
+    long session = 0, gen = -1;
+    reason = parse_snapshot(text, wins, &nwins, sid, &session,
+                            profile, &gen);
+    if (!reason &&
+        (strcmp(sid, c->bound_sid) != 0 ||
+         session != c->bound_session ||
+         strcmp(profile, c->bound_profile) != 0))
+        reason = "binding-drift";
+    if (reason) {
+        frame_refuse_global(c, reason);
+        return;
+    }
+    static char ftext[16384];
+    int accepted = 0;
+    unsigned count = 0;
+    const unsigned char *tail = NULL;
+    size_t tail_len = 0;
+    reason = seat_frame_exchange(c, 4, NULL, 0, &accepted,
+                                 &count, ftext, sizeof ftext,
+                                 &tail, &tail_len);
+    char tokbuf[48];
+    if (!reason && !accepted)
+        reason = frame_refusal_token(ftext, tokbuf,
+                                     sizeof tokbuf);
+    static struct frame_rec recs[128];
+    int nrecs = 0;
+    if (!reason)
+        reason = parse_frame_snapshot(c, ftext, recs, &nrecs,
+                                      count);
+    if (reason) {
+        frame_refuse_global(c, reason);
+        return;
+    }
+    c->frame_last_reason[0] = 0;
+    for (int i = 0; i < WL_MAX; i++) {
+        struct regwin *w = &c->wins[i];
+        if (!w->in_use || w->closed || w->minimized ||
+            w->hidden)
+            continue;
+        struct frame_rec *r = NULL;
+        for (int j = 0; j < nrecs; j++)
+            if (recs[j].hwnd == w->hwnd) r = &recs[j];
+        if (!r) {
+            frame_refuse_win(w, "unknown-surface", 0, 0);
+            continue;
+        }
+        if (w->have_frame && r->seq < w->f_seq) {
+            frame_refuse_win(w, "stale-seq", r->seq,
+                             r->checksum);
+            continue;
+        }
+        if (w->have_frame && r->seq == w->f_seq &&
+            r->checksum != w->f_checksum) {
+            frame_refuse_win(w, "pixel-drift", r->seq,
+                             r->checksum);
+            continue;
+        }
+        if (w->have_frame && r->seq == w->f_seq) {
+            if (w->live_state != 2 || w->live_seq != r->seq ||
+                w->live_checksum != r->checksum) {
+                w->live_state = 2;
+                w->live_seq = r->seq;
+                w->live_checksum = r->checksum;
+                w->f_unchanged++;
+                c->r_frame_unchanged++;
+                printf("window-host: registry-frame unchanged "
+                       "hwnd=%llu seq=%llu commits=%d "
+                       "unchanged=%d source=seat-svc87 "
+                       "established=false\n", w->hwnd, r->seq,
+                       w->f_commits, w->f_unchanged);
+            }
+            continue;
+        }
+        pull_and_paint(w, r);
+    }
+}
 static void check_registry(struct client *c) {
-    if (c->seat_addr) check_seat_snapshot(c);
-    else check_snapshot_file(c);
+    if (c->seat_addr) {
+        check_seat_snapshot(c);
+        /* One pixel source: pixel dir set = recorded
+         * handoff files; unset = live svc87 presenter. */
+        if (!c->pixel_dir) check_seat_frames(c);
+    } else check_snapshot_file(c);
 }
 
 static void present(struct client *c) {
@@ -2057,12 +2556,14 @@ int main(int argc, char **argv) {
     if (c.registry_mode)
         printf("window-host: registry mode %s=%s "
                "pixel-dir=%s pointer-file=%s poll-ms=%d "
-               "established=false\n",
+               "frame-source=%s established=false\n",
                c.seat_addr ? "seat-addr" : "snapshot-file",
                c.seat_addr ? c.seat_addr : c.snapshot_path,
                c.pixel_dir ? c.pixel_dir : "none",
                c.pointer_path ? c.pointer_path : "none",
-               c.poll_ms);
+               c.poll_ms,
+               c.seat_addr && !c.pixel_dir ? "seat-svc87-live"
+               : c.pixel_dir ? "pixel-dir" : "none");
     if (c.frame_mode)
         printf("window-host: frame mode pixel-file=%s "
                "pointer-file=%s poll-ms=%d established=false\n",
@@ -2191,6 +2692,14 @@ int main(int argc, char **argv) {
                    "established=false\n", c.seat_fetches,
                    c.seat_unchanged,
                    c.seat_gen_have ? c.seat_gen : -1);
+            if (!c.pixel_dir)
+                printf("window-host: registry-frame-seat "
+                       "done pulls=%d commits=%d refused=%d "
+                       "unchanged=%d source=seat-svc87 "
+                       "established=false\n",
+                       c.r_frame_pulls, c.r_frame_commits,
+                       c.r_frame_refused,
+                       c.r_frame_unchanged);
             if (c.seat_fd >= 0) close(c.seat_fd);
         }
         printf("window-host: registry-mode done checks=%d "

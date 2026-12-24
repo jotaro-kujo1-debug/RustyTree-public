@@ -586,3 +586,33 @@ established=false always, no PC/VM/guest/KWin run,
 not driver-ready, not fully built. Next seam:
 frame/input ring live presenter pull/paint loop +
 guest frame origination; guest run Mikal exact yes.
+
+Live presenter pull/paint + concurrent stub seat
+(2026-12-24, membrane): relevance plain -- seat
+ring owns shared truth both sides paint into; guest
+arm deposits frames while host presenter pulls, so
+both must be connected at once. window-host
+wl_client live-seat mode now pulls svc87 verb 5
+per visible hwnd on seq change under svc86 armed
+binding revalidated exact every tick (its README
+exact). Named blocker: serve_stub_nk_tcp served
+one connection at a time, presenter held socket
+starved guest-side svc87 deposit/svc86 shell/svc83
+logoff connections (deposit timed out in joined
+leg); smallest wiring fix in own stub code:
+thread per connection, StubNkSeat locked per
+frame, state persists across connections, bad
+connection fails alone. Proof container:
+window-host PASS=149 FAIL=0 (real seat-session
+stub svc82 arm + svc86 markers/windows + svc87
+seq1/seq2 deposits paint exact, unchanged no
+recommit, torn/drift/unarmed refuse whole last
+good kept, pulls=3 commits=3 refused=2
+unchanged=3; Weston headless), vmci-seat cargo
+38+12+3 PASS, shell_bridge PASS=195, plasma
+PASS=67, weston-nest PASS=21. established=false
+always, stub seat is not a guest, no PC/VM/guest/
+KWin run, not driver-ready, not fully built. Next
+seam: guest agent originates svc87 frames live +
+input ring under same binding; guest run Mikal
+exact yes.

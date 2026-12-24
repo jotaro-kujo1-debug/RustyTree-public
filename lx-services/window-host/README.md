@@ -322,3 +322,51 @@ commit -> screenshot of the real compositor window + histogram.
   dismiss input unproven, not driver-ready, not
   fully built. Next seam: live presenter pull/paint
   loop; guest run Mikal exact yes.
+- Live presenter pull/paint loop (2026-12-24):
+  relevance plain -- seat ring owns shared truth
+  both sides paint into; per-HWND host surfaces
+  track live svc86 registry, so pixels now come
+  live from the seat, not static files. Live-seat
+  mode without pixel dir (one pixel source; pixel
+  dir set = recorded handoff files unchanged)
+  pulls svc87 per visible hwnd over the same seat
+  wire on seq change: svc86 armed binding
+  SID/session/profile + markers revalidated exact
+  every tick before svc87 traffic, svc87 snapshot
+  bound line + verb 5 pull-pixels bound line +
+  record fields + length/FNV-checksum/nonzero
+  exact, drift/unarmed/torn/malformed refuse whole
+  last good frame kept, never fake/zero pixels,
+  unchanged seq pulls nothing/no recommit, min/
+  hidden/grab/modal/popup + pointer routing
+  unchanged. Named blocker fixed smallest in own
+  stub: vmci-seat serve_stub_nk_tcp was one
+  connection at a time, presenter held socket
+  starved guest-side deposit/shell/logoff
+  connections (deposit timed out); now thread per
+  connection, seat state locked per frame. Proof
+  container: test-window-host.sh PASS=149 FAIL=0
+  (was 118; real seat-session stub svc82 arm +
+  svc86 markers/windows + svc87 deposits: hwnd
+  7001 seq1 checksum=92ee0a58 + 7002 seq1
+  79bde5b8 nonzero=3072 exact px, unchanged no
+  recommit, 7001 seq2 bd051518 repaint commits=2,
+  exactly 3 commits, torn seq3 deposit refused
+  seat-side no paint, identity drift sid-mismatch
+  + logoff unarmed frame gate refused whole,
+  recovery re-accepts, pulls=3 commits=3
+  refused=2 unchanged=3; fake-stub torn pull tail
+  refused torn-frame last good kept pulls=1
+  commits=1 refused=1; Weston headless).
+  Neighbours FAIL=0: vmci-seat cargo 38+12+3,
+  shell_bridge PASS=195, plasma PASS=67,
+  weston-nest PASS=21. Limits exact: membrane,
+  established=false always, stub seat is not a
+  guest, Weston headless is not KWin/PC proof,
+  64x48 bounded inline frames only (no IVSHMEM/
+  GPU/dmabuf), guest frame origination live +
+  real pointer/focus unproven, not driver-ready,
+  not fully built. Next seam: guest shell agent
+  originates svc87 frames live + input ring from
+  real wl_pointer under same binding; guest/PC
+  run Mikal exact yes.

@@ -42,7 +42,9 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          xdg_toplevel_set_parent xdg_positioner_set_size \
          popup-deferred kind-change owner-removed \
          geometry-absent geometry-change modal=1 xdg_popup_grab \
-         grab-deferred grab-change owner-minimized; do
+         grab-deferred grab-change owner-minimized \
+         check_seat_frames seat-svc87 pull-pixels torn-frame \
+         unknown-surface frame-source registry-frame-seat; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -492,6 +494,251 @@ STUBEOF
   [ "$(sort -u "$ST/requests.txt")" = "86 snapshot" ] && [ "$(wc -l < "$ST/requests.txt")" -ge 6 ]
   ok $? "stub seat saw only svc86 snapshot records"
   kill $STUBPID 2>/dev/null
+
+  # live presenter pull/paint leg: real stub seat binary,
+  # svc82 arm + svc86 markers/windows + svc87 frame
+  # deposits; wl_client live-seat mode (no pixel dir)
+  # pulls per-hwnd on seq change and paints exact,
+  # unchanged seq no recommit, torn deposit refused
+  # seat-side no paint, identity-marker drift and
+  # logoff-unarmed refuse frame gate whole last good
+  # kept. Weston headless, stub seat not a guest.
+  CARGO=${CARGO:-$HOME/.cargo/bin/cargo}
+  if [ -x "$CARGO" ]; then
+    (cd ../vmci-seat && "$CARGO" build --offline -q \
+       --bin seat-session) > /tmp/wh-seat-build.out 2>&1; rc=$?
+    ok $rc "cargo vmci-seat seat-session stub"
+    SEAT_SESSION=../vmci-seat/target/debug/seat-session
+    LT=/tmp/wh-live-$$
+    mkdir -p "$LT"
+    "$SEAT_SESSION" serve-stub 127.0.0.1:0 > "$LT/seat.log" 2>&1 &
+    LPID=$!; sleep 0.3
+    LADDR=$(sed -n 's/.*listening //p' "$LT/seat.log")
+    LSID='S-1-5-21-100-200-300-1001'
+    "$SEAT_SESSION" logon-arm "$LADDR" --user mikal \
+      --domain RUSTYTREE --secret-ref lsa:DefaultPassword \
+      --sid "$LSID" --profile 'C:\Users\mikal' > /dev/null 2>&1
+    ok $? "svc82 logon-arm stub seat sid/profile recorded"
+    for rec in "tray-add|tray:identity|sid=$LSID session=1" \
+               'tray-add|tray:profile|C:\Users\mikal' \
+               'win|hwnd:7001|notepad|Notepad|1|7001' \
+               'win|hwnd:7002|explorer|Explorer|0|7002'; do
+      "$SEAT_SESSION" shell "$LADDR" --record "$rec" \
+        > /dev/null 2>&1
+    done
+    deposit_frame(){ LADDR="$LADDR" LSID="$LSID" python3 - \
+        "$1" "$2" "$3" "$4" <<'PYEOF'
+import os,socket,struct,sys
+hwnd,seq,base,mode=int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3],16),sys.argv[4]
+sid=os.environ['LSID'].encode()
+w,h=64,48; raw=bytearray()
+for y in range(h):
+  for x in range(w): raw+=bytes((0x30,0x50,base,255))
+raw[0:4]=bytes((0,0,255,255))
+raw[w*h//2*4:w*h//2*4+4]=bytes((0,255,0,255))
+raw[-4:]=bytes((255,0,0,255))
+ck=0x811c9dc5
+for c in raw: ck=((ck^c)*0x01000193)&0xffffffff
+send_ck=ck^0xdead if mode=='torn' else ck
+body=(struct.pack('<4I',1,1,1,len(sid))+sid
+  +struct.pack('<QQ',hwnd,seq)
+  +struct.pack('<8I',0,0,w,h,1,w*4,1,1)
+  +struct.pack('<QQQ',0,0,len(raw))
+  +struct.pack('<II',send_ck,0)
+  +struct.pack('<4I',0,0,w,h)+bytes(raw))
+host,port=os.environ['LADDR'].rsplit(':',1)
+with socket.create_connection((host,int(port)),timeout=2) as sk:
+  sk.sendall(struct.pack('<II',87,len(body))+body)
+  hdr=b''
+  while len(hdr)<8: hdr+=sk.recv(8-len(hdr))
+  svc,ln=struct.unpack('<II',hdr); data=b''
+  while len(data)<ln: data+=sk.recv(ln-len(data))
+assert svc==87 and struct.unpack('<i',data[:4])[0]==0, data
+if mode=='torn':
+  assert b'frame-input refusal: torn-frame' in data, data
+else:
+  assert b'nonzero-pixels=3072' in data, data
+print('%08x'%ck)
+PYEOF
+    }
+    wait_count(){ for i in $(seq 1 50); do \
+      [ "$(grep -c "$1" "$2" 2>/dev/null)" -ge "$3" ] \
+        && return 0; sleep 0.1; done; return 1; }
+    LCK1=$(deposit_frame 7001 1 30 ok)
+    ok $? "svc87 deposit hwnd=7001 seq1 nonzero=3072 checksum=$LCK1"
+    LCK2=$(deposit_frame 7002 1 90 ok)
+    ok $? "svc87 deposit hwnd=7002 seq1 nonzero=3072 checksum=$LCK2"
+    WAYLAND_DISPLAY=wh-test-$$ \
+      RT_WINDOW_HOST_SEAT_ADDR="$LADDR" \
+      RT_FRAME_RELOAD_INTERVAL_MS=50 \
+      timeout 20 ./build/wl_client 14000 > "$LT/client.log" 2>&1 &
+    CPID=$!
+    wait_grep "registry mode seat-addr=$LADDR .*frame-source=seat-svc87-live" "$LT/client.log"
+    ok $? "live presenter mode frame-source=seat-svc87-live no pixel dir"
+    wait_grep "registry-frame pulled hwnd=7001 seq=1 .*nonzero=3072 checksum=$LCK1 pulls=1 source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 pull hwnd=7001 seq1 exact checksum=$LCK1"
+    wait_grep "registry-frame committed hwnd=7001 seq=1 .*checksum=$LCK1 commits=1 .*px00=ffff0000 pxcenter=ff00ff00 pxlast=ff0000ff" "$LT/client.log"
+    ok $? "live paint hwnd=7001 seq1 exact pixels"
+    wait_grep "registry-frame committed hwnd=7002 seq=1 .*checksum=$LCK2 commits=1" "$LT/client.log"
+    ok $? "live paint hwnd=7002 seq1 exact checksum=$LCK2"
+    wait_grep "registry-frame unchanged hwnd=7001 seq=1 commits=1 unchanged=1 source=seat-svc87" "$LT/client.log"
+    ok $? "unchanged seq1 hwnd=7001 no recommit"
+    LCK3=$(deposit_frame 7001 2 70 ok)
+    ok $? "svc87 deposit hwnd=7001 seq2 checksum=$LCK3"
+    wait_grep "registry-frame committed hwnd=7001 seq=2 .*checksum=$LCK3 commits=2" "$LT/client.log"
+    ok $? "seq2 repaint hwnd=7001 commits=2 checksum=$LCK3"
+    wait_grep "registry-frame unchanged hwnd=7001 seq=2 commits=2 unchanged=2 source=seat-svc87" "$LT/client.log"
+    ok $? "unchanged seq2 no recommit"
+    sleep 0.4
+    [ "$(grep -c 'registry-frame committed' "$LT/client.log")" = 3 ]
+    ok $? "exactly 3 live commits unchanged pulls nothing"
+    deposit_frame 7001 3 70 torn > /dev/null
+    ok $? "torn svc87 deposit seq3 refused seat-side torn-frame"
+    sleep 0.5
+    ! grep -q "registry-frame committed hwnd=7001 seq=3" "$LT/client.log" && \
+      [ "$(grep -c 'registry-frame committed' "$LT/client.log")" = 3 ]
+    ok $? "torn frame no paint last good seq2 kept"
+    "$SEAT_SESSION" shell "$LADDR" --record \
+      'tray-update|tray:identity|sid=S-1-5-21-100-200-300-1002 session=1' \
+      > /dev/null 2>&1
+    wait_grep "registry-frame refused hwnd=0 reason=sid-mismatch .*source=seat-svc87" "$LT/client.log"
+    ok $? "identity drift frame gate refused whole no svc87 paint"
+    "$SEAT_SESSION" shell "$LADDR" --record \
+      "tray-update|tray:identity|sid=$LSID session=1" \
+      > /dev/null 2>&1
+    wait_count "registry-snapshot accepted wins=2 windows=2" \
+      "$LT/client.log" 2
+    ok $? "binding recovery re-accepts snapshot last good kept"
+    "$SEAT_SESSION" logoff "$LADDR" --session 1 \
+      --user mikal > /dev/null 2>&1
+    wait_grep "registry-frame refused hwnd=0 reason=unarmed-session .*source=seat-svc87" "$LT/client.log"
+    ok $? "logoff unarmed frame gate refused whole no paint"
+    wait $CPID; rc=$?
+    grep -E 'registry-' "$LT/client.log"
+    [ $rc = 0 ] && grep -Eq "registry-mode done checks=[0-9]+ windows=2 created=2 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=[0-9]+ frame-commits=3 frame-refused=2 pointer-records=0 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$LT/client.log" && \
+      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 source=seat-svc87 established=false" "$LT/client.log"
+    ok $? "live presenter summary exact pulls/commits/refused/unchanged"
+    kill $LPID 2>/dev/null
+  else
+    echo "SKIP live presenter real-seat leg (no cargo)"
+  fi
+
+  # torn pull leg: fake stub seat truncates the verb 5
+  # pixel tail for seq2; wl_client refuses torn-frame
+  # whole, last good seq1 kept, no recommit. Stub only.
+  TT=/tmp/wh-torn-$$
+  mkdir -p "$TT"
+  echo seq1 > "$TT/mode"
+  python3 - "$TT" <<'STUBEOF' &
+import os,socket,struct,sys,threading
+d=sys.argv[1]
+SID='S-1-5-21-100-200-300-1001'
+def pattern(base):
+  w,h=64,48; raw=bytearray()
+  for y in range(h):
+    for x in range(w): raw+=bytes((0x30,0x50,base,255))
+  raw[0:4]=bytes((0,0,255,255))
+  raw[w*h//2*4:w*h//2*4+4]=bytes((0,255,0,255))
+  raw[-4:]=bytes((255,0,0,255))
+  ck=0x811c9dc5
+  for c in raw: ck=((ck^c)*0x01000193)&0xffffffff
+  return bytes(raw),ck
+FRAMES={1:pattern(0x30),2:pattern(0x70)}
+for seq,(raw,ck) in FRAMES.items():
+  open('%s/ck%d'%(d,seq),'w').write('%08x'%ck)
+def shell_render():
+  lines=['shell verb=snapshot',
+    'taskbar groups=app:[hwnd:7001] tray=[tray:identity tray:profile tray:start] wins=1',
+    'win hwnd:7001 group=app title=Notepad focused=1 surface=7001',
+    'tray tray:identity tip=sid=%s session=1'%SID,
+    'tray tray:profile tip=C:\\Users\\mikal',
+    'tray tray:start tip=Start','focus-pending count=0 ids=[]',
+    'shell binding state=armed sid=%s session=1 profile=C:\\Users\\mikal established=false'%SID,
+    'shell wins=1 tray=3 refused=0 gen=3',
+    'shell established=false (membrane records only; guest shell agent may originate records, no established guest session, no PC/VM)']
+  text=('\n'.join(lines)+'\n').encode()
+  body=struct.pack('<i',0)+struct.pack('<6I',1,1,1,3,0,len(text))+text
+  return struct.pack('<II',86,len(body))+body
+def frame_reply(verb,detail,tail=b''):
+  text=('frame-input verb=%s\n%s\nframe-input surfaces=1 queued-input=0 refused=0 gen=1\n'
+    'frame-input established=false (membrane pattern/container payload only; no real Windows window, no real IVSHMEM/GPU, no Wayland/KWin surface, no PC/VM)\n'
+    %('snapshot' if verb==4 else 'pull-pixels',detail)).encode()
+  body=(struct.pack('<i',0)
+    +struct.pack('<6I',1,1,verb,0,1,len(text))+text+tail)
+  return struct.pack('<II',87,len(body))+body
+def conn(c):
+  try:
+    while True:
+      hdr=b''
+      while len(hdr)<8:
+        chunk=c.recv(8-len(hdr))
+        if not chunk: return
+        hdr+=chunk
+      svc,length=struct.unpack('<II',hdr); payload=b''
+      while len(payload)<length:
+        chunk=c.recv(length-len(payload))
+        if not chunk: return
+        payload+=chunk
+      mode=open(d+'/mode').read().strip()
+      seq=2 if mode=='torn2' else 1
+      raw,ck=FRAMES[seq]
+      if svc==86:
+        rec=payload[4:].decode('ascii','replace')
+        with open(d+'/requests.txt','a') as f:
+          f.write('86 %s\n'%rec)
+        c.sendall(shell_render())
+      elif svc==87:
+        verb=struct.unpack('<I',payload[4:8])[0]
+        with open(d+'/requests.txt','a') as f:
+          f.write('87 verb=%d\n'%verb)
+        if verb==4:
+          detail=('snapshot bound sid=%s session=1 profile=C:\\Users\\mikal established=false\n'
+            'surface hwnd=7001 rail_surface=7001 seq=%d geometry=0,0 64x48 format=1 nonzero-pixels=3072 checksum=%08x frames=%d duplicates=0'
+            %(SID,seq,ck,seq))
+          c.sendall(frame_reply(4,detail))
+        elif verb==5:
+          detail=('pull bound sid=%s session=1 profile=C:\\Users\\mikal established=false\n'
+            'pixels hwnd=7001 rail_surface=7001 seq=%d geometry=0,0 64x48 format=1 nonzero-pixels=3072 checksum=%08x pixel-bytes=%d'
+            %(SID,seq,ck,len(raw)))
+          tail=raw[:len(raw)//2] if mode=='torn2' else raw
+          c.sendall(frame_reply(5,detail,tail))
+  except OSError:
+    pass
+  finally:
+    c.close()
+srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+srv.bind(('127.0.0.1',0)); srv.listen(4)
+open(d+'/port','w').write(str(srv.getsockname()[1]))
+while True:
+  c,_=srv.accept()
+  threading.Thread(target=conn,args=(c,),daemon=True).start()
+STUBEOF
+  TPID=$!
+  wait_grep "." "$TT/port"
+  TPORT=$(cat "$TT/port")
+  WAYLAND_DISPLAY=wh-test-$$ \
+    RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:$TPORT \
+    RT_FRAME_RELOAD_INTERVAL_MS=50 \
+    timeout 15 ./build/wl_client 7000 > "$TT/client.log" 2>&1 &
+  CPID=$!
+  TCK1=$(cat "$TT/ck1")
+  wait_grep "registry-frame committed hwnd=7001 seq=1 .*checksum=$TCK1 commits=1" "$TT/client.log"
+  ok $? "torn-pull stub seq1 paints exact checksum=$TCK1"
+  wait_grep "registry-frame unchanged hwnd=7001 seq=1 commits=1 unchanged=1 source=seat-svc87" "$TT/client.log"
+  ok $? "torn-pull stub unchanged seq1 no recommit"
+  echo torn2 > "$TT/mode"
+  wait_grep "registry-frame refused hwnd=7001 reason=torn-frame seq=2 commits=1 refused=1 last-seq=1 source=seat-svc87" "$TT/client.log"
+  ok $? "torn pull tail refused whole last good seq1 kept"
+  sleep 0.4
+  [ "$(grep -c 'registry-frame committed' "$TT/client.log")" = 1 ]
+  ok $? "torn pull exactly 1 commit no fake repaint"
+  wait $CPID; rc=$?
+  grep -E 'registry-' "$TT/client.log"
+  [ $rc = 0 ] && grep -q "registry-frame-seat done pulls=1 commits=1 refused=1 unchanged=1 source=seat-svc87 established=false" "$TT/client.log" && \
+    grep -q "87 verb=4" "$TT/requests.txt" && \
+    grep -q "87 verb=5" "$TT/requests.txt"
+  ok $? "torn pull summary exact svc87 snapshot+pull on wire"
+  kill $TPID 2>/dev/null
   kill $WPID 2>/dev/null
 else
   echo "SKIP weston leg (not installed)"

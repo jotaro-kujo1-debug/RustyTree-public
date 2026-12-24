@@ -4627,14 +4627,23 @@ impl StubNkSeat {
     }
 }
 
-/// Serve the stub NK seat on a TCP listener forever: accept one
-/// connection at a time (the seat is a synchronous
-/// question/answer channel), answer frames until the client
-/// hangs up or sends a short/corrupt frame, then accept the
-/// next. A bad connection fails that connection only, never
-/// the listener; answerer state persists across connections.
+/// Serve the stub NK seat on a TCP listener forever: one
+/// thread per connection, seat state locked per frame.
+/// Relevance plain: seat ring owns shared truth both
+/// sides paint into, so the guest arm depositing svc87
+/// frames / originating svc86 records and the host
+/// presenter polling svc86/svc87 must be connected at
+/// the same time; the old one-connection-at-a-time loop
+/// starved every guest-side connection behind the
+/// presenter's held socket (2026-12-24 live presenter
+/// leg, deposit timed out). Frame-atomic locking keeps
+/// one root/session/shell/profile truth; a bad
+/// connection fails that connection only, never the
+/// listener; answerer state persists across connections.
 pub fn serve_stub_nk_tcp(listener: TcpListener) -> Result<(), SeatError> {
-    let mut seat = StubNkSeat::default();
+    let seat = std::sync::Arc::new(std::sync::Mutex::new(
+        StubNkSeat::default(),
+    ));
     loop {
         let (tcp, _) = match listener.accept() {
             Ok(pair) => pair,
@@ -4646,9 +4655,18 @@ pub fn serve_stub_nk_tcp(listener: TcpListener) -> Result<(), SeatError> {
         // the seat for the next connection.
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
-        let mut stream = SeatStream::Tcp(tcp);
-        let _ = serve_connection(&mut stream, &mut |service, payload| {
-            seat.handle(service, payload)
+        let seat = std::sync::Arc::clone(&seat);
+        std::thread::spawn(move || {
+            let mut stream = SeatStream::Tcp(tcp);
+            let _ = serve_connection(
+                &mut stream,
+                &mut |service, payload| {
+                    let mut seat = seat
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    seat.handle(service, payload)
+                },
+            );
         });
     }
 }
