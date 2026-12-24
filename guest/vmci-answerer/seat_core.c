@@ -3776,6 +3776,861 @@ int seat_shell_drain_intent(char *id_out, size_t cap)
     return (int)kind;
 }
 
+/* ---- service 87: frame/input ring (seat arm, membrane) ----
+ *
+ * Relevance, plain: the seat ring owns shared truth both
+ * sides paint into (windows, focus, taskbar, clipboard,
+ * files, profile, input) under one root/session/shell/
+ * profile, Linux boss underneath. Host wl_pointer /
+ * wl_keyboard already queue svc87 verb-2 input into the
+ * Rust stub seat and the live presenter pulls svc87
+ * frames from it, but the guest answerer spoke no svc87
+ * at all (STATUS_NOT_IMPLEMENTED), so host input queued
+ * into a stub and never reached the guest window/input
+ * truth. This is the guest leg: full mirror of host
+ * answer_frame_input_with_state (lx-services/vmci-seat
+ * svc87) in the guest seat state, plus the in-process
+ * drain the guest agent applies through the existing
+ * svc74 SendInput layer (input_win.c). Glue only: svc86
+ * window/focus truth, svc82-armed identity binding,
+ * svc74 event validation, svc78 BGRA8 shape, all as-is;
+ * no donor code, nothing rewritten/snipped.
+ * Wire/render/refusal text byte-exact with the Rust
+ * answerer (parse_frame_input_result /
+ * parse_frame_pull_result / wl_client presenter accept
+ * this guest reply unchanged). Every verb binds first:
+ * svc82-armed sid/session/profile must equal the svc86
+ * tray identity/profile markers (shell_session_binding
+ * mirror) and the record sid/session, else refused
+ * whole exact, no session-0 fallback, no partial
+ * paint/queue. Membrane exact: container pattern frames
+ * only, no real IVSHMEM/GPU/Wayland surface, no PC/VM,
+ * established=false always, guest run unproven. */
+struct fi_surface_rec {
+    uint64_t hwnd, seq;
+    int32_t x, y;
+    uint32_t w, h, format, rail_surface, checksum;
+    uint64_t frames, duplicates;
+    uint8_t pixels[SEAT_FRAME_MAX_PIXEL_BYTES];
+};
+struct fi_input_rec {
+    uint64_t hwnd, seq;
+    uint32_t kind;
+    int32_t x, y;
+    uint32_t code, flags;
+};
+static struct fi_surface_rec fi_surfaces[SEAT_FRAME_MAX_SURFACES];
+static uint32_t fi_nsurfaces;
+static struct fi_input_rec fi_queue[SEAT_FRAME_MAX_QUEUED_INPUT];
+static uint32_t fi_nqueue;
+static struct fi_input_rec fi_last[SEAT_FRAME_MAX_SURFACES];
+static uint32_t fi_nlast;
+static uint64_t fi_refused, fi_gen;
+
+static uint32_t fi_checksum(const uint8_t *p, size_t n)
+{
+    uint32_t h = 0x811c9dc5u;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 0x01000193u;
+    }
+    return h;
+}
+static uint64_t fi_get_u64le(const uint8_t *p)
+{
+    return (uint64_t)get_u32le(p) |
+           ((uint64_t)get_u32le(p + 4) << 32);
+}
+static int fi_append_i32(char *buf, size_t cap, size_t *len,
+                         int32_t v)
+{
+    if (v < 0)
+        return text_append_str(buf, cap, len, "-") &&
+               text_append_u32(buf, cap, len,
+                               (uint32_t)(-(int64_t)v));
+    return text_append_u32(buf, cap, len, (uint32_t)v);
+}
+static int fi_append_hex8(char *buf, size_t cap, size_t *len,
+                          uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+    char tmp[9];
+    int i;
+    for (i = 7; i >= 0; i--) {
+        tmp[i] = hex[v & 0xf];
+        v >>= 4;
+    }
+    tmp[8] = '\0';
+    return text_append_str(buf, cap, len, tmp);
+}
+static int fi_append_bgra(char *buf, size_t cap, size_t *len,
+                          const uint8_t *p)
+{
+    /* Rust {:?} of [u8; 4]: "[b, g, r, a]" exact. */
+    return text_append_str(buf, cap, len, "[") &&
+           text_append_u32(buf, cap, len, p[0]) &&
+           text_append_str(buf, cap, len, ", ") &&
+           text_append_u32(buf, cap, len, p[1]) &&
+           text_append_str(buf, cap, len, ", ") &&
+           text_append_u32(buf, cap, len, p[2]) &&
+           text_append_str(buf, cap, len, ", ") &&
+           text_append_u32(buf, cap, len, p[3]) &&
+           text_append_str(buf, cap, len, "]");
+}
+static uint64_t fi_nonzero(const struct fi_surface_rec *s)
+{
+    uint64_t n = 0;
+    size_t i, bytes = (size_t)s->w * s->h * 4;
+    for (i = 0; i + 4 <= bytes; i += 4)
+        if (s->pixels[i] || s->pixels[i + 1] ||
+            s->pixels[i + 2])
+            n++;
+    return n;
+}
+/* shell_session_binding mirror: NULL when bound, else the
+ * exact Rust refusal reason. */
+static const char *fi_binding_refusal(void)
+{
+    uint32_t pos;
+    const char *tip, *profile;
+    size_t tipn, i;
+    if (!logon_recorded || !logon_recorded_user[0])
+        return "unarmed-session";
+    if (!logon_recorded_sid[0] || !logon_recorded_profile[0])
+        return "armed-record-incomplete";
+    if (!shell_tray_find("tray:identity", 13, &pos))
+        return "missing-identity-marker";
+    tip = shell_tray[pos].tip;
+    tipn = strlen(tip);
+    /* tip = "sid=<sid> session=<n>" exact shape. */
+    if (tipn < 4 || memcmp(tip, "sid=", 4) != 0)
+        return "malformed-identity-marker";
+    for (i = 4; i + 9 <= tipn; i++) {
+        if (memcmp(tip + i, " session=", 9) == 0)
+            break;
+    }
+    if (i + 9 > tipn)
+        return "malformed-identity-marker";
+    {
+        size_t sidn = i - 4, sessn = tipn - (i + 9), k;
+        uint64_t sess = 0;
+        if (!bytes_valid_sid((const uint8_t *)tip + 4, sidn) ||
+            sessn == 0 ||
+            (sessn > 1 && tip[i + 9] == '0'))
+            return "malformed-identity-marker";
+        for (k = 0; k < sessn; k++) {
+            char c = tip[i + 9 + k];
+            if (c < '0' || c > '9')
+                return "malformed-identity-marker";
+            sess = sess * 10 + (uint64_t)(c - '0');
+            if (sess > 0xffffffffull)
+                return "malformed-identity-marker";
+        }
+        if (strlen(logon_recorded_sid) != sidn ||
+            memcmp(logon_recorded_sid, tip + 4, sidn) != 0)
+            return "sid-mismatch";
+        if (sess != logon_recorded_session)
+            return "session-mismatch";
+    }
+    if (!shell_tray_find("tray:profile", 12, &pos))
+        return "missing-profile-marker";
+    profile = shell_tray[pos].tip;
+    if (!bytes_valid_profile((const uint8_t *)profile,
+                             strlen(profile)))
+        return "malformed-profile-marker";
+    if (strcmp(profile, logon_recorded_profile) != 0)
+        return "profile-mismatch";
+    return NULL;
+}
+/* svc86 window by numeric hwnd ("hwnd:<n>" id), or NULL. */
+static struct shell_win_rec *fi_win(uint64_t hwnd)
+{
+    char id[32];
+    size_t n = 0;
+    uint32_t pos;
+    memcpy(id, "hwnd:", 5);
+    n = 5;
+    {
+        char tmp[24];
+        size_t tn = 0;
+        uint64_t v = hwnd;
+        if (v == 0)
+            tmp[tn++] = '0';
+        while (v > 0) {
+            tmp[tn++] = (char)('0' + v % 10);
+            v /= 10;
+        }
+        while (tn > 0)
+            id[n++] = tmp[--tn];
+    }
+    id[n] = '\0';
+    if (!shell_win_find(id, n, &pos))
+        return NULL;
+    return &shell_wins[pos];
+}
+/* svc74 InputEvent::encode validation mirror. */
+static int fi_valid_input(const struct fi_input_rec *q)
+{
+    if (q->x < -32768 || q->x > 65535 ||
+        q->y < -32768 || q->y > 65535)
+        return 0;
+    switch (q->kind) {
+    case SEAT_INPUT_MOUSE_MOVE:
+        return q->code == 0 && q->flags == 0;
+    case SEAT_INPUT_MOUSE_BUTTON:
+        return q->code <= 2 &&
+               (q->flags == SEAT_INPUT_FLAG_DOWN ||
+                q->flags == SEAT_INPUT_FLAG_UP);
+    case SEAT_INPUT_MOUSE_WHEEL: {
+        int32_t d = (int32_t)q->code;
+        return q->flags == 0 && d != 0 &&
+               d >= -12000 && d <= 12000;
+    }
+    case SEAT_INPUT_KEY:
+        return q->code >= 1 && q->code <= 255 &&
+               (q->flags & ~(SEAT_INPUT_FLAG_DOWN |
+                             SEAT_INPUT_FLAG_UP |
+                             SEAT_INPUT_FLAG_EXTENDED)) == 0 &&
+               ((q->flags & SEAT_INPUT_FLAG_DOWN) != 0) !=
+               ((q->flags & SEAT_INPUT_FLAG_UP) != 0);
+    default:
+        return 0;
+    }
+}
+static int32_t fi_reply(int accepted, uint32_t verb,
+                        uint32_t count, const char *head,
+                        const char *detail,
+                        const uint8_t *tail, size_t tail_len,
+                        uint8_t *out, size_t out_cap,
+                        size_t *out_len)
+{
+    static char text[40000];
+    size_t tlen = 0;
+    int ok = text_append_str(text, sizeof(text), &tlen, head) &&
+             text_append_str(text, sizeof(text), &tlen, "\n") &&
+             text_append_str(text, sizeof(text), &tlen, detail) &&
+             text_append_str(text, sizeof(text), &tlen,
+                 "\nframe-input surfaces=") &&
+             text_append_u32(text, sizeof(text), &tlen,
+                             fi_nsurfaces) &&
+             text_append_str(text, sizeof(text), &tlen,
+                 " queued-input=") &&
+             text_append_u32(text, sizeof(text), &tlen, fi_nqueue) &&
+             text_append_str(text, sizeof(text), &tlen,
+                 " refused=") &&
+             text_append_u64(text, sizeof(text), &tlen, fi_refused) &&
+             text_append_str(text, sizeof(text), &tlen, " gen=") &&
+             text_append_u64(text, sizeof(text), &tlen, fi_gen) &&
+             text_append_str(text, sizeof(text), &tlen,
+                 "\nframe-input established=false (membrane "
+                 "pattern/container payload only; no real "
+                 "Windows window, no real IVSHMEM/GPU, no "
+                 "Wayland/KWin surface, no PC/VM)\n");
+    if (!ok || out_cap < SEAT_FRAME_INPUT_HDR_SIZE + tlen +
+                             tail_len) {
+        *out_len = 0;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    put_u32le(out, SEAT_FRAME_INPUT_VERSION);
+    put_u32le(out + 4, accepted ? 1 : 0);
+    put_u32le(out + 8, verb);
+    put_u32le(out + 12, 0); /* established=false always */
+    put_u32le(out + 16, count);
+    put_u32le(out + 20, (uint32_t)tlen);
+    memcpy(out + SEAT_FRAME_INPUT_HDR_SIZE, text, tlen);
+    if (tail_len)
+        memcpy(out + SEAT_FRAME_INPUT_HDR_SIZE + tlen, tail,
+               tail_len);
+    *out_len = SEAT_FRAME_INPUT_HDR_SIZE + tlen + tail_len;
+    return STATUS_OK;
+}
+static int32_t fi_refuse(uint32_t verb, const char *reason,
+                         uint8_t *out, size_t out_cap,
+                         size_t *out_len)
+{
+    char head[160];
+    size_t hlen = 0;
+    fi_refused++;
+    if (!text_append_str(head, sizeof(head), &hlen,
+                         "frame-input refusal: ") ||
+        !text_append_str(head, sizeof(head), &hlen, reason)) {
+        *out_len = 0;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    return fi_reply(0, verb, 0, head, "frame-input unchanged",
+                    NULL, 0, out, out_cap, out_len);
+}
+static int32_t fi_accept(uint32_t verb, uint32_t count,
+                         const char *detail, uint8_t *out,
+                         size_t out_cap, size_t *out_len)
+{
+    const char *name = verb == SEAT_FRAME_VERB_FRAME ? "frame"
+        : verb == SEAT_FRAME_VERB_INPUT ? "input"
+        : verb == SEAT_FRAME_VERB_POLL_INPUT ? "poll-input"
+        : verb == SEAT_FRAME_VERB_PULL_PIXELS ? "pull-pixels"
+        : "snapshot";
+    char head[64];
+    size_t hlen = 0;
+    if (!text_append_str(head, sizeof(head), &hlen,
+                         "frame-input verb=") ||
+        !text_append_str(head, sizeof(head), &hlen, name)) {
+        *out_len = 0;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    return fi_reply(1, verb, count, head, detail, NULL, 0,
+                    out, out_cap, out_len);
+}
+static struct fi_surface_rec *fi_surface(uint64_t hwnd)
+{
+    uint32_t i;
+    for (i = 0; i < fi_nsurfaces; i++)
+        if (fi_surfaces[i].hwnd == hwnd)
+            return &fi_surfaces[i];
+    return NULL;
+}
+
+static int32_t handle_frame_input(const uint8_t *payload,
+                                  size_t payload_len,
+                                  uint8_t *out, size_t out_cap,
+                                  size_t *out_len)
+{
+    static char detail[32768];
+    uint32_t verb, session, sid_len;
+    const uint8_t *body;
+    size_t body_len, dlen;
+    const char *refusal;
+    int ok;
+    *out_len = 0;
+    if (payload_len < 17 || payload_len > SEAT_FRAME_INPUT_MAX)
+        return STATUS_INVALID_PARAMETER;
+    verb = get_u32le(payload + 4);
+    session = get_u32le(payload + 8);
+    sid_len = get_u32le(payload + 12);
+    if (get_u32le(payload) != SEAT_FRAME_INPUT_VERSION ||
+        verb < SEAT_FRAME_VERB_FRAME ||
+        verb > SEAT_FRAME_VERB_PULL_PIXELS ||
+        sid_len == 0 || sid_len > 128 ||
+        payload_len < 16 + (size_t)sid_len ||
+        !bytes_valid_sid(payload + 16, sid_len))
+        return STATUS_INVALID_PARAMETER;
+    body = payload + 16 + sid_len;
+    body_len = payload_len - 16 - sid_len;
+    /* Structural body size per verb, before binding/state
+     * (frame pixel length is semantic torn, below). */
+    ok = verb == SEAT_FRAME_VERB_FRAME ? body_len >= 80
+        : verb == SEAT_FRAME_VERB_INPUT ? body_len == 40
+        : verb == SEAT_FRAME_VERB_PULL_PIXELS ? body_len == 24
+        : body_len == 0;
+    if (!ok)
+        return STATUS_INVALID_PARAMETER;
+    fi_gen++;
+    refusal = fi_binding_refusal();
+    if (refusal)
+        return fi_refuse(verb, refusal, out, out_cap, out_len);
+    if (strlen(logon_recorded_sid) != sid_len ||
+        memcmp(logon_recorded_sid, payload + 16, sid_len) != 0)
+        return fi_refuse(verb, "sid-mismatch", out, out_cap,
+                         out_len);
+    if (session != logon_recorded_session)
+        return fi_refuse(verb, "session-mismatch", out,
+                         out_cap, out_len);
+    dlen = 0;
+    detail[0] = '\0';
+    switch (verb) {
+    case SEAT_FRAME_VERB_FRAME: {
+        uint64_t hwnd = fi_get_u64le(body);
+        uint64_t seq = fi_get_u64le(body + 8);
+        int32_t x = (int32_t)get_u32le(body + 16);
+        int32_t y = (int32_t)get_u32le(body + 20);
+        uint32_t w = get_u32le(body + 24);
+        uint32_t h = get_u32le(body + 28);
+        uint32_t format = get_u32le(body + 32);
+        uint32_t stride = get_u32le(body + 36);
+        uint32_t dirty = get_u32le(body + 40);
+        uint32_t kind = get_u32le(body + 44);
+        uint64_t buffer_id = fi_get_u64le(body + 48);
+        uint64_t buffer_off = fi_get_u64le(body + 56);
+        uint64_t buffer_len = fi_get_u64le(body + 64);
+        uint32_t checksum = get_u32le(body + 72);
+        struct shell_win_rec *win;
+        struct fi_surface_rec *s;
+        const uint8_t *pixels;
+        size_t want;
+        uint32_t i;
+        if (hwnd == 0 || seq == 0 || get_u32le(body + 76) != 0)
+            return STATUS_INVALID_PARAMETER;
+        win = fi_win(hwnd);
+        if (!win)
+            return fi_refuse(verb, "unknown-window", out,
+                             out_cap, out_len);
+        if (w == 0 || h == 0 || w > SEAT_FRAME_MAX_DIM ||
+            h > SEAT_FRAME_MAX_DIM ||
+            (size_t)w * h * 4 > SEAT_FRAME_MAX_PIXEL_BYTES ||
+            stride != w * 4)
+            return fi_refuse(verb, "bad-geometry", out,
+                             out_cap, out_len);
+        if ((format != SEAT_FRAME_FORMAT_BGRA8 &&
+             format != SEAT_FRAME_FORMAT_RGBA8) ||
+            (kind != SEAT_FRAME_PAYLOAD_INLINE &&
+             kind != SEAT_FRAME_PAYLOAD_IVSHMEM_SHAPED))
+            return fi_refuse(verb, "bad-format", out, out_cap,
+                             out_len);
+        if (dirty == 0 || dirty > SEAT_FRAME_MAX_DIRTY ||
+            body_len < 80 + (size_t)dirty * 16)
+            return fi_refuse(verb, "bad-dirty-rect", out,
+                             out_cap, out_len);
+        for (i = 0; i < dirty; i++) {
+            const uint8_t *r = body + 80 + (size_t)i * 16;
+            int32_t dx = (int32_t)get_u32le(r);
+            int32_t dy = (int32_t)get_u32le(r + 4);
+            uint32_t dw = get_u32le(r + 8);
+            uint32_t dh = get_u32le(r + 12);
+            if (dx < 0 || dy < 0 || dw == 0 || dh == 0 ||
+                (uint32_t)dx + dw > w || (uint32_t)dy + dh > h)
+                return fi_refuse(verb, "bad-dirty-rect", out,
+                                 out_cap, out_len);
+        }
+        pixels = body + 80 + (size_t)dirty * 16;
+        want = (size_t)w * h * 4;
+        if (body_len - 80 - (size_t)dirty * 16 != want ||
+            buffer_len != want ||
+            fi_checksum(pixels, want) != checksum)
+            return fi_refuse(verb, "torn-frame", out, out_cap,
+                             out_len);
+        s = fi_surface(hwnd);
+        if (s && seq < s->seq)
+            return fi_refuse(verb, "stale-seq", out, out_cap,
+                             out_len);
+        if (s && seq == s->seq) {
+            if (checksum != s->checksum || w != s->w ||
+                h != s->h || x != s->x || y != s->y ||
+                format != s->format)
+                return fi_refuse(verb, "duplicate-seq-conflict",
+                                 out, out_cap, out_len);
+            s->duplicates++;
+            ok = text_append_str(detail, sizeof(detail), &dlen,
+                     "frame-duplicate hwnd=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 hwnd) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " seq=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 seq) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " duplicates=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 s->duplicates) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " repainted=0 checksum=") &&
+                 fi_append_hex8(detail, sizeof(detail), &dlen,
+                                checksum);
+            if (!ok) return STATUS_BUFFER_TOO_SMALL;
+            return fi_accept(verb, 1, detail, out, out_cap,
+                             out_len);
+        }
+        if (!s && fi_nsurfaces >= SEAT_FRAME_MAX_SURFACES)
+            return fi_refuse(verb, "too-many-surfaces", out,
+                             out_cap, out_len);
+        if (!s) {
+            s = &fi_surfaces[fi_nsurfaces++];
+            memset(s, 0, sizeof(*s));
+            s->hwnd = hwnd;
+        }
+        s->seq = seq; s->x = x; s->y = y; s->w = w; s->h = h;
+        s->format = format; s->rail_surface = win->surface;
+        s->checksum = checksum; s->frames++;
+        memcpy(s->pixels, pixels, want);
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                 "frame hwnd=") &&
+             text_append_u64(detail, sizeof(detail), &dlen, hwnd) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " rail_surface=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             s->rail_surface) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " seq=") &&
+             text_append_u64(detail, sizeof(detail), &dlen, seq) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " geometry=") &&
+             fi_append_i32(detail, sizeof(detail), &dlen, x) &&
+             text_append_str(detail, sizeof(detail), &dlen, ",") &&
+             fi_append_i32(detail, sizeof(detail), &dlen, y) &&
+             text_append_str(detail, sizeof(detail), &dlen, " ") &&
+             text_append_u32(detail, sizeof(detail), &dlen, w) &&
+             text_append_str(detail, sizeof(detail), &dlen, "x") &&
+             text_append_u32(detail, sizeof(detail), &dlen, h) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " format=") &&
+             text_append_u32(detail, sizeof(detail), &dlen, format) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " dirty=") &&
+             text_append_u32(detail, sizeof(detail), &dlen, dirty) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " transport=");
+        if (ok && kind == SEAT_FRAME_PAYLOAD_INLINE)
+            ok = text_append_str(detail, sizeof(detail), &dlen,
+                                 "inline");
+        else if (ok)
+            ok = text_append_str(detail, sizeof(detail), &dlen,
+                     "ivshmem-shaped-descriptor buffer=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 buffer_id) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " offset=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 buffer_off) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " (container payload, no real IVSHMEM)");
+        ok = ok &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " nonzero-pixels=") &&
+             text_append_u64(detail, sizeof(detail), &dlen,
+                             fi_nonzero(s)) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " checksum=") &&
+             fi_append_hex8(detail, sizeof(detail), &dlen,
+                            checksum) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " corner-bgra=") &&
+             fi_append_bgra(detail, sizeof(detail), &dlen,
+                            s->pixels) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " center-bgra=") &&
+             fi_append_bgra(detail, sizeof(detail), &dlen,
+                 s->pixels + ((size_t)(h / 2) * w + w / 2) * 4) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " frames=") &&
+             text_append_u64(detail, sizeof(detail), &dlen,
+                             s->frames);
+        if (!ok) return STATUS_BUFFER_TOO_SMALL;
+        return fi_accept(verb, 1, detail, out, out_cap, out_len);
+    }
+    case SEAT_FRAME_VERB_INPUT: {
+        struct fi_input_rec q;
+        struct shell_win_rec *win;
+        uint32_t i;
+        q.hwnd = fi_get_u64le(body);
+        q.seq = fi_get_u64le(body + 8);
+        q.kind = get_u32le(body + 16);
+        q.x = (int32_t)get_u32le(body + 20);
+        q.y = (int32_t)get_u32le(body + 24);
+        q.code = get_u32le(body + 28);
+        q.flags = get_u32le(body + 32);
+        if (q.hwnd == 0 || q.seq == 0 ||
+            get_u32le(body + 36) != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!fi_valid_input(&q))
+            return fi_refuse(verb, "bad-input-event", out,
+                             out_cap, out_len);
+        win = fi_win(q.hwnd);
+        if (!win)
+            return fi_refuse(verb, "unknown-window", out,
+                             out_cap, out_len);
+        if (!win->focused)
+            return fi_refuse(verb, "unfocused-input-target",
+                             out, out_cap, out_len);
+        for (i = 0; i < fi_nlast; i++) {
+            if (fi_last[i].hwnd != q.hwnd)
+                continue;
+            if (q.seq < fi_last[i].seq)
+                return fi_refuse(verb, "stale-input-seq", out,
+                                 out_cap, out_len);
+            if (q.seq == fi_last[i].seq) {
+                if (memcmp(&fi_last[i], &q, sizeof(q)) != 0)
+                    return fi_refuse(verb,
+                        "duplicate-input-seq-conflict", out,
+                        out_cap, out_len);
+                ok = text_append_str(detail, sizeof(detail),
+                         &dlen, "input-duplicate hwnd=") &&
+                     text_append_u64(detail, sizeof(detail),
+                         &dlen, q.hwnd) &&
+                     text_append_str(detail, sizeof(detail),
+                         &dlen, " seq=") &&
+                     text_append_u64(detail, sizeof(detail),
+                         &dlen, q.seq) &&
+                     text_append_str(detail, sizeof(detail),
+                         &dlen, " requeued=0 queued=") &&
+                     text_append_u32(detail, sizeof(detail),
+                         &dlen, fi_nqueue);
+                if (!ok) return STATUS_BUFFER_TOO_SMALL;
+                return fi_accept(verb, fi_nqueue, detail, out,
+                                 out_cap, out_len);
+            }
+            break;
+        }
+        if (fi_nqueue >= SEAT_FRAME_MAX_QUEUED_INPUT)
+            return fi_refuse(verb, "input-queue-full", out,
+                             out_cap, out_len);
+        if (i < fi_nlast)
+            fi_last[i] = q;
+        else if (fi_nlast < SEAT_FRAME_MAX_SURFACES)
+            fi_last[fi_nlast++] = q;
+        fi_queue[fi_nqueue++] = q;
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                 "input hwnd=") &&
+             text_append_u64(detail, sizeof(detail), &dlen,
+                             q.hwnd) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " seq=") &&
+             text_append_u64(detail, sizeof(detail), &dlen, q.seq) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " kind=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             q.kind) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " x=") &&
+             fi_append_i32(detail, sizeof(detail), &dlen, q.x) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " y=") &&
+             fi_append_i32(detail, sizeof(detail), &dlen, q.y) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " code=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             q.code) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " flags=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             q.flags) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " queued=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             fi_nqueue);
+        if (!ok) return STATUS_BUFFER_TOO_SMALL;
+        return fi_accept(verb, fi_nqueue, detail, out, out_cap,
+                         out_len);
+    }
+    case SEAT_FRAME_VERB_POLL_INPUT: {
+        uint32_t drained = fi_nqueue, i;
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                 "drained=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             drained);
+        for (i = 0; ok && i < drained; i++) {
+            const struct fi_input_rec *q = &fi_queue[i];
+            ok = text_append_str(detail, sizeof(detail), &dlen,
+                     "\ninput-record hwnd=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 q->hwnd) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " seq=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 q->seq) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " kind=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 q->kind) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " x=") &&
+                 fi_append_i32(detail, sizeof(detail), &dlen,
+                               q->x) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " y=") &&
+                 fi_append_i32(detail, sizeof(detail), &dlen,
+                               q->y) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " code=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 q->code) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " flags=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 q->flags);
+        }
+        if (!ok) return STATUS_BUFFER_TOO_SMALL;
+        fi_nqueue = 0;
+        return fi_accept(verb, drained, detail, out, out_cap,
+                         out_len);
+    }
+    case SEAT_FRAME_VERB_PULL_PIXELS: {
+        uint64_t hwnd = fi_get_u64le(body);
+        uint64_t seq = fi_get_u64le(body + 8);
+        uint32_t want_checksum = get_u32le(body + 16);
+        struct fi_surface_rec *s;
+        if (hwnd == 0 || seq == 0 || get_u32le(body + 20) != 0)
+            return STATUS_INVALID_PARAMETER;
+        s = fi_surface(hwnd);
+        if (!s)
+            return fi_refuse(verb, "unknown-surface", out,
+                             out_cap, out_len);
+        if (seq != s->seq || want_checksum != s->checksum)
+            return fi_refuse(verb, "pixel-drift", out, out_cap,
+                             out_len);
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                 "pull bound sid=") &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                             logon_recorded_sid) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " session=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             logon_recorded_session) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " profile=") &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                             logon_recorded_profile) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " established=false\npixels hwnd=") &&
+             text_append_u64(detail, sizeof(detail), &dlen, hwnd) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " rail_surface=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             s->rail_surface) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " seq=") &&
+             text_append_u64(detail, sizeof(detail), &dlen, seq) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " geometry=") &&
+             fi_append_i32(detail, sizeof(detail), &dlen, s->x) &&
+             text_append_str(detail, sizeof(detail), &dlen, ",") &&
+             fi_append_i32(detail, sizeof(detail), &dlen, s->y) &&
+             text_append_str(detail, sizeof(detail), &dlen, " ") &&
+             text_append_u32(detail, sizeof(detail), &dlen, s->w) &&
+             text_append_str(detail, sizeof(detail), &dlen, "x") &&
+             text_append_u32(detail, sizeof(detail), &dlen, s->h) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " format=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             s->format) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " nonzero-pixels=") &&
+             text_append_u64(detail, sizeof(detail), &dlen,
+                             fi_nonzero(s)) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " checksum=") &&
+             fi_append_hex8(detail, sizeof(detail), &dlen,
+                            s->checksum) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " pixel-bytes=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             s->w * s->h * 4);
+        if (!ok) return STATUS_BUFFER_TOO_SMALL;
+        return fi_reply(1, verb, 1,
+                        "frame-input verb=pull-pixels", detail,
+                        s->pixels, (size_t)s->w * s->h * 4,
+                        out, out_cap, out_len);
+    }
+    default: { /* snapshot, surfaces hwnd-sorted (Rust
+                * BTreeMap order) */
+        uint32_t order[SEAT_FRAME_MAX_SURFACES];
+        uint32_t i, j;
+        for (i = 0; i < fi_nsurfaces; i++)
+            order[i] = i;
+        for (i = 0; i < fi_nsurfaces; i++)
+            for (j = i + 1; j < fi_nsurfaces; j++)
+                if (fi_surfaces[order[j]].hwnd <
+                    fi_surfaces[order[i]].hwnd) {
+                    uint32_t t = order[i];
+                    order[i] = order[j];
+                    order[j] = t;
+                }
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                 "snapshot bound sid=") &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                             logon_recorded_sid) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " session=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                             logon_recorded_session) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " profile=") &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                             logon_recorded_profile) &&
+             text_append_str(detail, sizeof(detail), &dlen,
+                 " established=false");
+        for (i = 0; ok && i < fi_nsurfaces; i++) {
+            const struct fi_surface_rec *s =
+                &fi_surfaces[order[i]];
+            ok = text_append_str(detail, sizeof(detail), &dlen,
+                     "\nsurface hwnd=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 s->hwnd) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " rail_surface=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 s->rail_surface) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " seq=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 s->seq) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " geometry=") &&
+                 fi_append_i32(detail, sizeof(detail), &dlen,
+                               s->x) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     ",") &&
+                 fi_append_i32(detail, sizeof(detail), &dlen,
+                               s->y) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " ") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 s->w) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     "x") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 s->h) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " format=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                                 s->format) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " nonzero-pixels=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 fi_nonzero(s)) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " checksum=") &&
+                 fi_append_hex8(detail, sizeof(detail), &dlen,
+                                s->checksum) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " frames=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 s->frames) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " duplicates=") &&
+                 text_append_u64(detail, sizeof(detail), &dlen,
+                                 s->duplicates);
+        }
+        if (!ok) return STATUS_BUFFER_TOO_SMALL;
+        return fi_accept(verb, fi_nsurfaces, detail, out,
+                         out_cap, out_len);
+    }
+    }
+}
+
+/* In-process guest-agent drain (see seat_core.h): binding
+ * drift refuses whole with queue untouched; a head whose
+ * target window vanished or lost focus since queueing is
+ * dropped + counted refused, never applied stale. */
+int seat_frame_input_drain(struct seat_input_event *ev,
+                           uint64_t *seq_out)
+{
+    if (!ev || !seq_out)
+        return -1;
+    if (fi_nqueue == 0)
+        return 0;
+    if (fi_binding_refusal())
+        return -2;
+    while (fi_nqueue > 0) {
+        struct fi_input_rec q = fi_queue[0];
+        struct shell_win_rec *win = fi_win(q.hwnd);
+        memmove(&fi_queue[0], &fi_queue[1],
+                (fi_nqueue - 1) * sizeof(fi_queue[0]));
+        fi_nqueue--;
+        if (!win || !win->focused) {
+            fi_refused++;
+            continue;
+        }
+        ev->hwnd = q.hwnd;
+        ev->kind = q.kind;
+        ev->x = q.x;
+        ev->y = q.y;
+        ev->code = q.code;
+        ev->flags = q.flags;
+        *seq_out = q.seq;
+        return 1;
+    }
+    return 0;
+}
+
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
                       size_t payload_len,
                       seat_reg_lookup_fn reg_lookup, void *reg_ctx,
@@ -5022,6 +5877,12 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
          * no callback, membrane records only. */
         return handle_shell(payload, payload_len,
                             out, out_cap, out_len);
+    case SVC_FRAME_INPUT:
+        /* Service 87: frame/input ring above; no callback,
+         * membrane records + queued input the guest agent
+         * drains in-process. */
+        return handle_frame_input(payload, payload_len,
+                                  out, out_cap, out_len);
     default:
         return STATUS_NOT_IMPLEMENTED;
     }

@@ -434,6 +434,41 @@
  *                      no guest session is established,
  *                      established=false always, guest
  *                      run unproven.
+ *   87  SVC_FRAME_INPUT frame/input ring (2026-12-24
+ *                      guest leg): payload version u32 LE
+ *                      (1), verb u32, session u32,
+ *                      sid_len u32, sid bytes, verb body.
+ *                      Verb 1 frame deposit, 2 input
+ *                      queue (host wl_pointer/wl_keyboard
+ *                      -> focused bound window only),
+ *                      3 poll-input drain, 4 snapshot,
+ *                      5 pull-pixels; guest mirror of
+ *                      host vmci-seat svc87 byte-exact
+ *                      (binding gate first: svc82-armed
+ *                      sid/session/profile must equal the
+ *                      svc86 tray identity/profile
+ *                      markers and the record sid/session,
+ *                      else refused whole exact, no
+ *                      session-0 fallback; stale/duplicate
+ *                      seq, torn frame, unfocused target
+ *                      refused exact). Response 24-byte
+ *                      header (version, accepted, verb,
+ *                      established=0, count, text_len) +
+ *                      render text (+ pixel tail on
+ *                      accepted pull). The guest agent
+ *                      drains queued verb-2 records
+ *                      in-process via
+ *                      seat_frame_input_drain below and
+ *                      applies them through the svc74
+ *                      SendInput layer (input_win.c),
+ *                      closing the host-input loop
+ *                      guest-side; binding drift or a
+ *                      target that lost focus since
+ *                      queueing never applies.
+ *                      Membrane exact: container pattern
+ *                      frames only, no real IVSHMEM/GPU,
+ *                      established=false always, guest
+ *                      run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -600,6 +635,24 @@
 #define SEAT_SHELL_MAX_GROUP 32u
 #define SEAT_SHELL_MAX_TITLE 128u
 #define SEAT_SHELL_MAX_PENDING 16u
+#define SVC_FRAME_INPUT 87u
+#define SEAT_FRAME_INPUT_VERSION 1u
+#define SEAT_FRAME_INPUT_MAX SEAT_MAX_FRAME
+#define SEAT_FRAME_INPUT_HDR_SIZE 24u
+#define SEAT_FRAME_VERB_FRAME 1u
+#define SEAT_FRAME_VERB_INPUT 2u
+#define SEAT_FRAME_VERB_POLL_INPUT 3u
+#define SEAT_FRAME_VERB_SNAPSHOT 4u
+#define SEAT_FRAME_VERB_PULL_PIXELS 5u
+#define SEAT_FRAME_FORMAT_BGRA8 1u
+#define SEAT_FRAME_FORMAT_RGBA8 2u
+#define SEAT_FRAME_PAYLOAD_INLINE 1u
+#define SEAT_FRAME_PAYLOAD_IVSHMEM_SHAPED 2u
+#define SEAT_FRAME_MAX_DIM 1024u
+#define SEAT_FRAME_MAX_PIXEL_BYTES 61440u
+#define SEAT_FRAME_MAX_DIRTY 16u
+#define SEAT_FRAME_MAX_SURFACES 128u
+#define SEAT_FRAME_MAX_QUEUED_INPUT 64u
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u
@@ -850,6 +903,22 @@ int seat_shell_apply(const char *record);
  * only, never on the wire: the host cannot drain its own
  * intent back. established=false always, membrane. */
 int seat_shell_drain_intent(char *id_out, size_t cap);
+
+/* Drain one queued svc87 verb-2 input record FIFO for
+ * in-process application by the guest agent (main_win.c
+ * applies it through input_win_inject, the svc74
+ * SendInput layer). In-process only, never on the wire:
+ * the host cannot drain its own input back (verb 3
+ * poll-input is the wire drain for a separate guest
+ * arm). Returns 1 with ev/seq_out filled, 0 when none
+ * queued (stale-focus heads are dropped and counted
+ * refused first, never applied), -1 bad args (queue
+ * untouched), -2 binding drift: the svc82-armed record
+ * no longer matches the svc86 identity/profile markers,
+ * queue untouched and nothing applied, fail closed.
+ * established=false always, membrane. */
+int seat_frame_input_drain(struct seat_input_event *ev,
+                           uint64_t *seq_out);
 
 /* In-process rendered-payload read for the host->guest
  * clipboard write (clip_listener.c): copies the recorded

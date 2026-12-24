@@ -4727,6 +4727,292 @@ int main(void)
                       == 0,
                   "shell agent dismiss restore intents");
         }
+        /* Service 87 frame/input ring guest leg: host
+         * verb-2 input queues under the bound one-user
+         * session, guest agent drains in-process and
+         * applies (here: exact record readback, the
+         * SendInput layer is input_win.c under Wine);
+         * frame deposit/snapshot/pull mirror host svc87.
+         * State here: svc82 unarmed (shutdown disarmed),
+         * svc86 wins=25 tray=4 with identity/profile
+         * markers for sid ...1001 session 1. */
+        {
+            static uint8_t fi_pl[2048];
+            static const char fi_sid[] =
+                "S-1-5-21-111-222-333-1001";
+            struct seat_input_event dev;
+            uint64_t dseq = 0;
+            uint32_t fi_sum = 0x811c9dc5u;
+            uint8_t fi_px[32];
+            char needle[512];
+            int i;
+            #define FI_PUT32(buf, off, v) do { \
+                uint32_t fv_ = (uint32_t)(v); \
+                (buf)[off] = fv_ & 0xff; \
+                (buf)[off+1] = (fv_ >> 8) & 0xff; \
+                (buf)[off+2] = (fv_ >> 16) & 0xff; \
+                (buf)[off+3] = (fv_ >> 24) & 0xff; } while (0)
+            #define FI_FRAME(verb, sess, sid, bodylen) do { \
+                size_t sidn_ = strlen(sid); \
+                FI_PUT32(fi_pl, 0, 1); \
+                FI_PUT32(fi_pl, 4, verb); \
+                FI_PUT32(fi_pl, 8, sess); \
+                FI_PUT32(fi_pl, 12, sidn_); \
+                memcpy(fi_pl + 16, sid, sidn_); \
+                n = build_frame(in, SVC_FRAME_INPUT, fi_pl, \
+                                16 + sidn_ + (bodylen)); \
+                SERVE(); } while (0)
+            #define FI_CHECK(acc, verb, count, needle, name) \
+                CHECK(rc == 0 && \
+                      resp_service(&m) == SVC_FRAME_INPUT && \
+                      resp_status(&m) == STATUS_OK && \
+                      resp_u32(&m, 0) == 1 && \
+                      resp_u32(&m, 1) == (acc) && \
+                      resp_u32(&m, 2) == (verb) && \
+                      resp_u32(&m, 3) == 0 && \
+                      resp_u32(&m, 4) == (count) && \
+                      m.out_len == 12 + 24 + resp_u32(&m, 5) && \
+                      OUT_HAS(needle) && \
+                      OUT_HAS("frame-input established=false " \
+                          "(membrane pattern/container " \
+                          "payload only; no real Windows " \
+                          "window, no real IVSHMEM/GPU, no " \
+                          "Wayland/KWin surface, no PC/VM)\n") && \
+                      !OUT_HAS("established=true"), name)
+            /* verb body rides after sid in fi_pl; body
+             * offset = 16 + sid_len, built per leg below
+             * through FI_BODY. */
+            #define FI_BODY(sid) (fi_pl + 16 + strlen(sid))
+            #define FI_INPUT(sess, sid, hwnd, seq, kind, x, y, \
+                             code, flags) do { \
+                uint8_t *b_ = FI_BODY(sid); \
+                memset(b_, 0, 40); \
+                FI_PUT32(b_, 0, hwnd); FI_PUT32(b_, 4, 0); \
+                FI_PUT32(b_, 8, seq); FI_PUT32(b_, 12, 0); \
+                FI_PUT32(b_, 16, kind); \
+                FI_PUT32(b_, 20, x); FI_PUT32(b_, 24, y); \
+                FI_PUT32(b_, 28, code); \
+                FI_PUT32(b_, 32, flags); \
+                FI_FRAME(SEAT_FRAME_VERB_INPUT, sess, sid, 40); \
+                } while (0)
+            FI_FRAME(SEAT_FRAME_VERB_POLL_INPUT, 1, fi_sid, 0);
+            FI_CHECK(0, SEAT_FRAME_VERB_POLL_INPUT, 0,
+                     "frame-input refusal: unarmed-session\n",
+                     "frame-input 87 unbound poll refused");
+            n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
+            SERVE();
+            CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+                  OUT_HAS("logon-arm established=false"),
+                  "frame-input 87 arm bound session");
+            SHELL_CHECK("win|hwnd:9501|notepad|Input - Notepad|1|9501",
+                        1, 26, 4, "win-added hwnd:9501",
+                        "frame-input 87 focused win recorded");
+            SHELL_CHECK("win|hwnd:9502|notepad|Other - Notepad|0|9502",
+                        1, 27, 4, "win-added hwnd:9502",
+                        "frame-input 87 unfocused win recorded");
+            FI_INPUT(1, fi_sid, 9501, 1, 2, 10, 20, 0, 1);
+            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
+                     "frame-input verb=input\n"
+                     "input hwnd=9501 seq=1 kind=2 x=10 y=20 "
+                     "code=0 flags=1 queued=1\n",
+                     "frame-input 87 pointer verb2 queued");
+            FI_INPUT(1, fi_sid, 9501, 2, 4, 0, 0, 65, 1);
+            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 2,
+                     "input hwnd=9501 seq=2 kind=4 x=0 y=0 "
+                     "code=65 flags=1 queued=2\n",
+                     "frame-input 87 keyboard kind4 queued");
+            FI_INPUT(1, fi_sid, 9501, 2, 4, 0, 0, 65, 1);
+            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 2,
+                     "input-duplicate hwnd=9501 seq=2 "
+                     "requeued=0 queued=2\n",
+                     "frame-input 87 duplicate idempotent");
+            FI_INPUT(1, fi_sid, 9501, 2, 4, 0, 0, 66, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: "
+                     "duplicate-input-seq-conflict\n",
+                     "frame-input 87 duplicate conflict refused");
+            FI_INPUT(1, fi_sid, 9501, 1, 2, 10, 20, 0, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: stale-input-seq\n",
+                     "frame-input 87 stale seq refused");
+            FI_INPUT(1, fi_sid, 9502, 1, 4, 0, 0, 65, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: "
+                     "unfocused-input-target\n",
+                     "frame-input 87 unfocused refused");
+            FI_INPUT(1, fi_sid, 9999, 1, 4, 0, 0, 65, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: unknown-window\n",
+                     "frame-input 87 unknown window refused");
+            FI_INPUT(1, fi_sid, 9501, 3, 4, 0, 0, 0, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: bad-input-event\n",
+                     "frame-input 87 bad VK refused");
+            FI_INPUT(1, "S-1-5-21-111-222-333-1002", 9501, 3,
+                     4, 0, 0, 65, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: sid-mismatch\n",
+                     "frame-input 87 sid drift refused");
+            FI_INPUT(2, fi_sid, 9501, 3, 4, 0, 0, 65, 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
+                     "frame-input refusal: session-mismatch\n",
+                     "frame-input 87 session drift refused");
+            CHECK(seat_frame_input_drain(&dev, &dseq) == 1 &&
+                  dev.hwnd == 9501 && dseq == 1 &&
+                  dev.kind == 2 && dev.x == 10 && dev.y == 20 &&
+                  dev.code == 0 && dev.flags == 1,
+                  "frame-input 87 guest drain pointer exact");
+            CHECK(seat_frame_input_drain(&dev, &dseq) == 1 &&
+                  dev.hwnd == 9501 && dseq == 2 &&
+                  dev.kind == 4 && dev.code == 65 &&
+                  dev.flags == 1 &&
+                  seat_frame_input_drain(&dev, &dseq) == 0 &&
+                  seat_frame_input_drain(NULL, &dseq) == -1,
+                  "frame-input 87 guest drain keyboard exact");
+            /* Stale focus: queue, remove window, drain
+             * drops it instead of applying. */
+            FI_INPUT(1, fi_sid, 9501, 3, 4, 0, 0, 66, 1);
+            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
+                     "input hwnd=9501 seq=3 kind=4",
+                     "frame-input 87 queue before focus loss");
+            SHELL_CHECK("win-remove|hwnd:9501", 1, 26, 4,
+                        "win-removed hwnd:9501",
+                        "frame-input 87 win removed");
+            CHECK(seat_frame_input_drain(&dev, &dseq) == 0,
+                  "frame-input 87 stale-focus drain dropped");
+            SHELL_CHECK("win|hwnd:9501|notepad|Input - Notepad|1|9501",
+                        1, 27, 4, "win-added hwnd:9501",
+                        "frame-input 87 focused win back");
+            /* Frame deposit 4x2 + snapshot + pull. */
+            for (i = 0; i < 32; i++)
+                fi_px[i] = (uint8_t)(i * 7 + 3);
+            for (i = 0; i < 32; i++) {
+                fi_sum ^= fi_px[i];
+                fi_sum *= 0x01000193u;
+            }
+            #define FI_FRAME_LEG(seq, sum) do { \
+                uint8_t *b_ = FI_BODY(fi_sid); \
+                memset(b_, 0, 80 + 16 + 32); \
+                FI_PUT32(b_, 0, 9501); FI_PUT32(b_, 8, seq); \
+                FI_PUT32(b_, 16, 5); FI_PUT32(b_, 20, 6); \
+                FI_PUT32(b_, 24, 4); FI_PUT32(b_, 28, 2); \
+                FI_PUT32(b_, 32, 1); FI_PUT32(b_, 36, 16); \
+                FI_PUT32(b_, 40, 1); FI_PUT32(b_, 44, 1); \
+                FI_PUT32(b_, 64, 32); \
+                FI_PUT32(b_, 72, sum); \
+                FI_PUT32(b_, 80, 0); FI_PUT32(b_, 84, 0); \
+                FI_PUT32(b_, 88, 4); FI_PUT32(b_, 92, 2); \
+                memcpy(b_ + 96, fi_px, 32); \
+                FI_FRAME(SEAT_FRAME_VERB_FRAME, 1, fi_sid, \
+                         80 + 16 + 32); } while (0)
+            FI_FRAME_LEG(1, fi_sum);
+            snprintf(needle, sizeof(needle),
+                     "frame hwnd=9501 rail_surface=9501 seq=1 "
+                     "geometry=5,6 4x2 format=1 dirty=1 "
+                     "transport=inline nonzero-pixels=8 "
+                     "checksum=%08x corner-bgra=[3, 10, 17, 24] "
+                     "center-bgra=[171, 178, 185, 192] "
+                     "frames=1\n", fi_sum);
+            FI_CHECK(1, SEAT_FRAME_VERB_FRAME, 1, needle,
+                     "frame-input 87 frame deposit exact");
+            FI_FRAME_LEG(1, fi_sum);
+            FI_CHECK(1, SEAT_FRAME_VERB_FRAME, 1,
+                     "frame-duplicate hwnd=9501 seq=1 "
+                     "duplicates=1 repainted=0",
+                     "frame-input 87 frame duplicate exact");
+            FI_FRAME_LEG(2, fi_sum ^ 1);
+            FI_CHECK(0, SEAT_FRAME_VERB_FRAME, 0,
+                     "frame-input refusal: torn-frame\n",
+                     "frame-input 87 torn frame refused");
+            FI_FRAME(SEAT_FRAME_VERB_SNAPSHOT, 1, fi_sid, 0);
+            snprintf(needle, sizeof(needle),
+                     "snapshot bound sid=%s session=1 "
+                     "profile=C:\\Users\\mikal "
+                     "established=false\n"
+                     "surface hwnd=9501 rail_surface=9501 "
+                     "seq=1 geometry=5,6 4x2 format=1 "
+                     "nonzero-pixels=8 checksum=%08x "
+                     "frames=1 duplicates=1\n",
+                     fi_sid, fi_sum);
+            FI_CHECK(1, SEAT_FRAME_VERB_SNAPSHOT, 1, needle,
+                     "frame-input 87 snapshot exact");
+            {
+                uint8_t *b_ = FI_BODY(fi_sid);
+                memset(b_, 0, 24);
+                FI_PUT32(b_, 0, 9501); FI_PUT32(b_, 8, 1);
+                FI_PUT32(b_, 16, fi_sum);
+                FI_FRAME(SEAT_FRAME_VERB_PULL_PIXELS, 1,
+                         fi_sid, 24);
+            }
+            snprintf(needle, sizeof(needle),
+                     "pixels hwnd=9501 rail_surface=9501 seq=1 "
+                     "geometry=5,6 4x2 format=1 "
+                     "nonzero-pixels=8 checksum=%08x "
+                     "pixel-bytes=32\n", fi_sum);
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
+                  resp_u32(&m, 2) == SEAT_FRAME_VERB_PULL_PIXELS &&
+                  resp_u32(&m, 4) == 1 && OUT_HAS(needle) &&
+                  m.out_len == 12 + 24 + resp_u32(&m, 5) + 32 &&
+                  memcmp(m.out + m.out_len - 32, fi_px, 32) == 0,
+                  "frame-input 87 pull pixels exact");
+            {
+                uint8_t *b_ = FI_BODY(fi_sid);
+                memset(b_, 0, 24);
+                FI_PUT32(b_, 0, 9501); FI_PUT32(b_, 8, 1);
+                FI_PUT32(b_, 16, fi_sum ^ 1);
+                FI_FRAME(SEAT_FRAME_VERB_PULL_PIXELS, 1,
+                         fi_sid, 24);
+            }
+            FI_CHECK(0, SEAT_FRAME_VERB_PULL_PIXELS, 0,
+                     "frame-input refusal: pixel-drift\n",
+                     "frame-input 87 pull drift refused");
+            /* Wire poll drain still works for a separate
+             * guest arm. */
+            FI_INPUT(1, fi_sid, 9501, 4, 4, 0, 0, 65, 2);
+            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
+                     "input hwnd=9501 seq=4 kind=4",
+                     "frame-input 87 queue for wire poll");
+            FI_FRAME(SEAT_FRAME_VERB_POLL_INPUT, 1, fi_sid, 0);
+            FI_CHECK(1, SEAT_FRAME_VERB_POLL_INPUT, 1,
+                     "drained=1\n"
+                     "input-record hwnd=9501 seq=4 kind=4 "
+                     "x=0 y=0 code=65 flags=2\n",
+                     "frame-input 87 wire poll drains exact");
+            FI_FRAME(SEAT_FRAME_VERB_POLL_INPUT, 1, fi_sid, 0);
+            FI_CHECK(1, SEAT_FRAME_VERB_POLL_INPUT, 0,
+                     "drained=0\n",
+                     "frame-input 87 wire poll empty exact");
+            /* Binding drift at drain: profile marker moves,
+             * queued input must not apply; restore, it
+             * drains exact. */
+            FI_INPUT(1, fi_sid, 9501, 5, 4, 0, 0, 67, 1);
+            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
+                     "input hwnd=9501 seq=5 kind=4",
+                     "frame-input 87 queue before drift");
+            SHELL_CHECK("tray-update|tray:profile|C:\\Users\\other",
+                        1, 27, 4, "tray-updated tray:profile",
+                        "frame-input 87 profile marker drift");
+            CHECK(seat_frame_input_drain(&dev, &dseq) == -2,
+                  "frame-input 87 drain binding drift refused");
+            SHELL_CHECK("tray-update|tray:profile|C:\\Users\\mikal",
+                        1, 27, 4, "tray-updated tray:profile",
+                        "frame-input 87 profile marker restored");
+            CHECK(seat_frame_input_drain(&dev, &dseq) == 1 &&
+                  dseq == 5 && dev.kind == 4 && dev.code == 67,
+                  "frame-input 87 drain after restore exact");
+            /* Malformed verb: INVALID, empty, no state. */
+            FI_FRAME(99, 1, fi_sid, 0);
+            CHECK(rc == 0 && m.out_len == 12 &&
+                  resp_service(&m) == SVC_FRAME_INPUT &&
+                  resp_status(&m) == STATUS_INVALID_PARAMETER,
+                  "frame-input 87 malformed INVALID no state");
+            #undef FI_INPUT
+            #undef FI_FRAME_LEG
+            #undef FI_BODY
+            #undef FI_CHECK
+            #undef FI_FRAME
+            #undef FI_PUT32
+        }
         #undef SHELL_CHECK
         #undef CLIP_CHECK
         #undef END_CHECK

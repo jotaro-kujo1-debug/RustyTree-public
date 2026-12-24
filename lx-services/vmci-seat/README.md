@@ -453,8 +453,12 @@ frame (64x48 nonzero=3072 checksum=aec6b1a1), membrane
 pattern not a real Windows window. svc72/73/74 stay
 wired beside it, nothing snipped. Tests: 35 roundtrip
 + 12 tcp + 3 bin. established=false always, no PC/VM/
-guest run, guest C answerer does not speak svc87 yet,
-not driver-ready, not fully built.
+guest run, not driver-ready, not fully built.
+Update 2026-12-24: guest C answerer now speaks svc87
+(guest/vmci-answerer seat_core.c, byte-exact mirror +
+in-process drain applied via svc74 SendInput layer;
+its README exact), and `seat-session frame-input`
+queues/polls/snapshots against stub or guest alike.
 
 ## Sources
 
@@ -613,6 +617,6 @@ unchanged=3; Weston headless), vmci-seat cargo
 PASS=67, weston-nest PASS=21. established=false
 always, stub seat is not a guest, no PC/VM/guest/
 KWin run, not driver-ready, not fully built. Next
-seam: guest agent originates svc87 frames live +
-input ring under same binding; guest run Mikal
-exact yes.
+seam: guest agent originates svc87 frames live under
+same binding (input ring guest leg landed 2026-12-24,
+see svc87 section); guest run Mikal exact yes.

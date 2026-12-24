@@ -6,8 +6,8 @@
 # over a real loopback TCP socket, svc82 logon-arm then svc81
 # fence-establish, plus the svc83 logoff / svc84 shutdown
 # session lifecycle, the svc85 clipboard state machine,
-# and svc86 shell-merge guest records against the same
-# guest C state. The two
+# svc86 shell-merge guest records, and svc87 frame/input
+# ring records against the same guest C state. The two
 # implementations were only ever tested against their own
 # stubs; this catches wire drift here instead of on Mikal's PC.
 #
@@ -486,6 +486,63 @@ check_shell() {
     echo "PASS shell svc86 records->snapshot->click focus-pending popup/owned modal/geometry grab/dismiss minimize/restore established=false ($tag)"
 }
 
+
+check_frame_input() {
+    local tag="$1"
+    local sid="S-1-5-21-111-222-333-1001"
+    echo "== seat-session frame-input $ADDR ($tag: svc87 vs guest C) =="
+    session_leg 2 "svc87: frame-input refusal: unarmed-session" \
+        frame-input "$ADDR" --verb poll-input \
+        --sid "$sid" --session 1
+    session_leg 2 "seat-session svc82 established=0" \
+        logon-arm "$ADDR" --user mikal --domain RUSTYTREE \
+        --secret-ref lsa:DefaultPassword --session 1 \
+        --sid "$sid" --profile 'C:\Users\mikal'
+    session_leg 0 "svc86: tray-added tray:identity" \
+        shell "$ADDR" --record \
+        "tray-add|tray:identity|sid=$sid session=1"
+    session_leg 0 "svc86: tray-added tray:profile" \
+        shell "$ADDR" --record \
+        'tray-add|tray:profile|C:\Users\mikal'
+    session_leg 0 "svc86: win-added hwnd:9501" \
+        shell "$ADDR" --record \
+        "win|hwnd:9501|notepad|Input - Notepad|1|9501"
+    session_leg 0 "svc86: win-added hwnd:9502" \
+        shell "$ADDR" --record \
+        "win|hwnd:9502|notepad|Other - Notepad|0|9502"
+    session_leg 0 "seat-session svc87 verb=input accepted=1 established=0 count=1 reason=none" \
+        frame-input "$ADDR" --verb input --sid "$sid" \
+        --session 1 --hwnd 9501 --seq 1 --kind 2 \
+        --x 10 --y 20 --code 0 --flags 1
+    session_leg 0 "svc87: input hwnd=9501 seq=2 kind=4 x=0 y=0 code=65 flags=1 queued=2" \
+        frame-input "$ADDR" --verb input --sid "$sid" \
+        --session 1 --hwnd 9501 --seq 2 --kind 4 \
+        --x 0 --y 0 --code 65 --flags 1
+    session_leg 0 "svc87: input-duplicate hwnd=9501 seq=2 requeued=0 queued=2" \
+        frame-input "$ADDR" --verb input --sid "$sid" \
+        --session 1 --hwnd 9501 --seq 2 --kind 4 \
+        --x 0 --y 0 --code 65 --flags 1
+    session_leg 2 "reason=unfocused-input-target" \
+        frame-input "$ADDR" --verb input --sid "$sid" \
+        --session 1 --hwnd 9502 --seq 1 --kind 4 \
+        --x 0 --y 0 --code 65 --flags 1
+    session_leg 2 "reason=sid-mismatch" \
+        frame-input "$ADDR" --verb input \
+        --sid "S-1-5-21-111-222-333-1002" \
+        --session 1 --hwnd 9501 --seq 3 --kind 4 \
+        --x 0 --y 0 --code 65 --flags 1
+    session_leg 0 "svc87: snapshot bound sid=$sid session=1" \
+        frame-input "$ADDR" --verb snapshot \
+        --sid "$sid" --session 1
+    session_leg 0 "svc87: drained=2" \
+        frame-input "$ADDR" --verb poll-input \
+        --sid "$sid" --session 1
+    session_leg 0 "svc87: drained=0" \
+        frame-input "$ADDR" --verb poll-input \
+        --sid "$sid" --session 1
+    echo "PASS frame-input svc87 unbound->bound queue pointer+keyboard duplicate unfocused sid-drift snapshot poll-drain established=false ($tag)"
+}
+
 start_server "$TMP/srv-rope.log"
 check_rope_refuses portable
 wait_server "$TMP/srv-rope.log"
@@ -506,6 +563,10 @@ start_server "$TMP/srv-shell.log" "" 0
 check_shell portable
 stop_server "$TMP/srv-shell.log"
 
+start_server "$TMP/srv-frame-input.log" "" 0
+check_frame_input portable
+stop_server "$TMP/srv-frame-input.log"
+
 if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     echo "== Wine leg: mingw vmci-answerer.exe --tcp under Wine =="
     command -v wine >/dev/null || { echo "FAIL wine not found" >&2; exit 1; }
@@ -517,8 +578,9 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
         "$HERE/spawn_win.c" "$HERE/event_win.c" "$HERE/input_win.c" \
         "$HERE/file_win.c" "$HERE/state_win.c" "$HERE/seat_core.c" \
         "$HERE/clip_listener.c" "$HERE/clip_source.c" \
-        "$HERE/clip_source_win.c" \
-        -lws2_32 -ladvapi32 -luser32 -lole32
+        "$HERE/clip_source_win.c" "$HERE/shell_agent.c" \
+        "$HERE/shell_agent_win.c" \
+        -lws2_32 -ladvapi32 -luser32 -lole32 -luserenv
     # Pre-create the prefix: first-run prefix creation inside
     # the server invocation aborts in some containers
     # (wine 9.0, no wine32); wineboot alone succeeds.
@@ -539,6 +601,9 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     start_server "$TMP/srv-wine-shell.log" "$TMP/vmci-answerer.exe" 0
     check_shell wine
     stop_server "$TMP/srv-wine-shell.log"
+    start_server "$TMP/srv-wine-frame-input.log" "$TMP/vmci-answerer.exe" 0
+    check_frame_input wine
+    stop_server "$TMP/srv-wine-frame-input.log"
 fi
 
-echo "PASS cross-e2e seat svc82+svc81+svc83+svc84+svc85+svc86 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off, no real clipboard touched, no real ManagedShell agent or guest window touched)"
+echo "PASS cross-e2e seat svc82+svc81+svc83+svc84+svc85+svc86+svc87 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off, no real clipboard touched, no real ManagedShell agent or guest window touched)"

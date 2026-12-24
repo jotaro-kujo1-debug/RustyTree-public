@@ -553,6 +553,32 @@ the header. vsock/VMCI port **27351**.
   `test_shell_agent.sh` — fixture origination -> Rust
   stub seat -> presenter validation chain (+ Wine leg
   when present).
+- Service **87** frame/input ring guest leg (2026-12-24,
+  membrane): full guest mirror of host svc87 (verbs
+  1 frame / 2 input / 3 poll-input / 4 snapshot /
+  5 pull-pixels, binding gate svc82-armed sid/session/
+  profile = svc86 tray identity/profile markers =
+  record sid/session, refused whole exact, stale/
+  duplicate/torn/unfocused exact, render byte-exact
+  with Rust parse_frame_input_result/pull). Relevance
+  plain: seat ring owns shared input truth both sides
+  paint into under one bound session; host
+  wl_pointer/wl_keyboard verb-2 input queued only into
+  the Rust stub before, never reaching the guest.
+  Guest agent drains queued input in-process
+  (`seat_frame_input_drain`, binding drift refused,
+  stale-focus dropped never applied) and `main_win.c`
+  applies it through the svc74 SendInput layer between
+  connections, agent opt-in exact. Proof container:
+  harness 405 legs (35 svc87), cross_e2e svc87 leg
+  Rust<->C, test_shell_agent PASS=26 (Wine: bound
+  keyboard queue -> drain -> SendInput applied=1 into
+  real Wine notepad, queue empty), mingw PE32+ builds.
+  Membrane exact: pattern frames only, no real
+  IVSHMEM/GPU, established=false always, no PC/VM/
+  guest run. Next seam: guest agent originates svc87
+  frames live; guest run Mikal exact yes. Not
+  driver-ready, not fully built.
 - `win_list.c` — real window lister (service 71) + surface lister (72).
 - `spawn_win.c` — real process spawner (service 5).
 - `event_win.c` — real named manual-reset events (services 3/4).
@@ -567,7 +593,7 @@ the header. vsock/VMCI port **27351**.
 - `reg_win.c` — real registry lookup/set/enumerate (services 1/2/80).
 - `test_harness.c` — Linux harness, fake registry map.
 - `seat_tcp_linux.c` — portable loopback TCP wrapper around
-  `seat_core.c` (NULL callbacks; 70/81/82/83/84/85 answer,
+  `seat_core.c` (NULL callbacks; 70/81/82/83/84/85/86/87 answer,
   rest NOT_IMPLEMENTED) for container/Actions cross-impl
   E2E.
 - `cross_e2e.sh` — Rust rope/probe/seat-session <-> guest C

@@ -31,6 +31,13 @@
 #      session override (Wine reports no session id);
 #      labelled exact. Agent-off leg: no env, snapshot
 #      stays empty.
+#   4. svc87 guest input loop (same Wine leg): arm the
+#      bound session from the agent-originated identity/
+#      profile markers, queue host keyboard verb-2 input
+#      for the focused real notepad hwnd, and the guest
+#      agent drains it in-process between connections
+#      and applies it through SendInput (applied=1 in
+#      the answerer log, queue empty on snapshot).
 #
 # Membrane exact: established=false everywhere, no PC,
 # no VM, no real guest run, driver not ready, RustyTree
@@ -280,6 +287,43 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
       "status=shell-taskbar-listed" && \
       printf '%s' "$out" | grep -q "established=false"
     leg "presenter validates wine agent snapshot" $?
+
+    # svc87 guest input loop: bound arm from the agent
+    # markers, queue keyboard input for the focused
+    # notepad, agent drains + SendInput between
+    # connections, snapshot queue empty exact.
+    WSID="$(sed -n 's/.*tray:identity tip=sid=\([^ ]*\) session=.*/\1/p' \
+        "$TMP/wine-snap.txt" | head -1)"
+    WPROFILE="$(sed -n 's/.*tray:profile tip=\(.*\)/\1/p' \
+        "$TMP/wine-snap.txt" | head -1)"
+    WHWND="$(sed -n 's/.*win hwnd:\([0-9]*\) group=notepad.*focused=1.*/\1/p' \
+        "$TMP/wine-snap.txt" | head -1)"
+    if [ -n "$WSID" ] && [ -n "$WPROFILE" ] && [ -n "$WHWND" ]; then
+        "$SESSION" logon-arm "$WADDR" --user mikal \
+            --domain RUSTYTREE \
+            --secret-ref lsa:DefaultPassword --session 1 \
+            --sid "$WSID" --profile "$WPROFILE" \
+            > "$TMP/wine-arm.log" 2>&1
+        out="$("$SESSION" frame-input "$WADDR" --verb input \
+            --sid "$WSID" --session 1 --hwnd "$WHWND" \
+            --seq 1 --kind 4 --x 0 --y 0 --code 65 \
+            --flags 1 2>&1)"; rc=$?
+        [ $rc = 0 ] && printf '%s' "$out" | grep -q \
+          "seat-session svc87 verb=input accepted=1 established=0 count=1"
+        leg "wine svc87 keyboard input queued bound" $?
+        sleep 1
+        out="$("$SESSION" frame-input "$WADDR" \
+            --verb snapshot --sid "$WSID" --session 1 2>&1)"
+        rc=$?
+        [ $rc = 0 ] && printf '%s' "$out" | grep -q \
+          "queued-input=0" && \
+          grep -q "shell agent input hwnd=$WHWND seq=1 kind=4 code=65 flags=1 applied=1" \
+            "$TMP/answerer.log"
+        leg "wine svc87 agent drains SendInput applied" $?
+    else
+        SKIP=$((SKIP+1))
+        echo "SKIP wine svc87 leg: no focused notepad/markers"
+    fi
 
     out="$("$SESSION" shell "$WADDR" --record \
         "tray-click|tray:identity" 2>&1)"; rc=$?
