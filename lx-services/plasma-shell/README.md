@@ -80,3 +80,31 @@ guest intent awake / power-on-available asleep, tray → svc86
 tray-click. Tests: test_shell_bridge.py PASS=18 FAIL=0.
 Limits: no seat transport run, no KWin script loaded, no widget
 loaded in Plasma, established=false. PC install exact yes only.
+
+2026-12-23 svc86 session markers into sink (membrane): relevance
+plain -- seat ring owns shared truth both sides paint into, one
+root/session/shell/profile; host shell actions now carry the
+guest identity truth instead of anonymous clicks. Sink parses
+svc86 tray:identity (sid=<SID> session=<n>, grammar mirrors
+nk-logon valid_sid/valid_profile + shell_session_binding refusal
+names) / tray:profile / tray:start markers out of state; every
+accepted click/start/tray/launch/profile-sync record carries
+`session|sid=..|session=..|profile=..|start=0/1
+established=false`, or `session|unbound established=false` when
+the guest agent has not originated markers -- never fake
+established. Broken markers (malformed/missing identity or
+profile, session 0) refuse whole; caller armed session (svc82
+shape) with absent markers or session-number mismatch refuses
+whole. Bound svc89/svc90 sink cases now require markers in
+state. test_shell_bridge.py PASS=41 FAIL=0 (neighbours:
+plasma-shell 43, launch-split 29, profile-overlay 33,
+app-catalog 29, openshell-wine 31, weston-nest 10, all FAIL=0).
+Limits: markers are state-file records, no live guest agent
+originating them into this sink yet, no seat transport run,
+established=false always, no PC/VM/guest run, not driver-ready,
+not fully built. Direction note (Mikal 2026-12-23 ~21:17 PST):
+unified shell via headless VM, one for the Windows side too
+unless pain -- this sink is the host half of that shape; guest
+half not started here. Next seam: watcher tick driven by
+seat/UE-V capture events; guest agent originates markers into
+the live state writer (Mikal exact yes).

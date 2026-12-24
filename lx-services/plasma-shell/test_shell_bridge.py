@@ -48,10 +48,36 @@ ck('launch right-click local', '|host|instant-local|' in b.sink(tc,'launch notep
 tca=b.build_state(G,KW,False,catalog_records=CAT)
 ck('launch auto asleep instant host', 'auto-host-guest-asleep' in b.sink(tca,'launch notepad')[0])
 ck('launch guest-only asleep refused', b.sink(tca,'launch steam')[0].startswith('refused guest-asleep'))
-ck('launch session mismatch refused', b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused session-mismatch'))
-ck('launch session bound intent', '|1|auto-preferred established=false' in b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0])
-ck('profile-sync svc90 watch', b.sink(tc,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0]=='svc90 watch|steam|profile:mikal|save:steam|1 established=false')
-ck('profile-sync session mismatch refused', b.sink(tc,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused session-mismatch'))
+ck('launch session mismatch refused', b.sink(tc,'launch steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused'))
+# svc86 session markers into sink: guest agent identity truth rides
+# state as tray markers; bound actions require them, broken or
+# armed-mismatched markers refuse whole, absent = honest unbound.
+SID='S-1-5-21-100-200-300-1001'
+GM=G+['tray-add|tray:identity|sid=%s session=1' % SID,
+      'tray-add|tray:profile|C:\\Users\\mikal',
+      'tray-add|tray:start|Start']
+tm=b.build_state(GM,KW,True,catalog_records=CAT)
+ML='session|sid=%s|session=1|profile=C:\\Users\\mikal|start=1 established=false' % SID
+ck('markers parsed', b.session_markers(b.plasma_shell.parse_state(tm))[0]=={'sid':SID,'session':1,'profile':'C:\\Users\\mikal','start':True,'established':False})
+ck('guest click carries markers', b.sink(tm,'click hwnd:100 route=guest-focus')[1]==ML)
+ck('linux click carries markers', ML in b.sink(tm,'click linux:-a1- route=kwin-raise'))
+ck('start carries markers', ML in b.sink(tm,'start route=x'))
+ck('tray click carries markers', ML in b.sink(tm,'tray-click|tray:net'))
+ck('absent markers unbound not fake', b.sink(t,'click hwnd:100 route=guest-focus')[1]=='session|unbound established=false')
+ck('launch carries markers', b.sink(tm,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[1]==ML)
+ck('launch session bound intent', '|1|auto-preferred established=false' in b.sink(tm,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0])
+ck('profile-sync svc90 watch', b.sink(tm,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0]=='svc90 watch|steam|profile:mikal|save:steam|1 established=false')
+ck('profile-sync carries markers', b.sink(tm,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:mikal'})[1]==ML)
+ck('profile-sync session mismatch refused', b.sink(tm,'profile-sync steam',session={'session_id':1,'profile_ref':'profile:other'})[0].startswith('refused session-mismatch'))
 ck('profile-sync stale refused', b.sink(tc,'profile-sync nope')[0].startswith('refused stale-app'))
+ck('armed vs marker session mismatch refused', b.sink(tm,'click hwnd:100 route=guest-focus',session={'session_id':2,'profile_ref':'profile:mikal'})==['refused session-mismatch armed=2 marker=1'])
+ck('armed but markers absent refused', b.sink(t,'click hwnd:100 route=guest-focus',session={'session_id':1,'profile_ref':'profile:mikal'})==['refused missing-identity-marker'])
+for name,recs,want in [
+  ('malformed identity', ['tray-add|tray:identity|sid=nope session=1','tray-add|tray:profile|C:\\Users\\mikal'], 'refused malformed-identity-marker'),
+  ('session zero', ['tray-add|tray:identity|sid=%s session=0' % SID,'tray-add|tray:profile|C:\\Users\\mikal'], 'refused malformed-identity-marker'),
+  ('missing profile', ['tray-add|tray:identity|sid=%s session=1' % SID], 'refused missing-profile-marker'),
+  ('profile without identity', ['tray-add|tray:profile|C:\\Users\\mikal'], 'refused missing-identity-marker')]:
+    tb=b.build_state(G+recs,KW,True)
+    ck(name+' refused whole', b.sink(tb,'click hwnd:100 route=guest-focus')==[want])
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

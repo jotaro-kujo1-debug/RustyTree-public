@@ -57,12 +57,77 @@ def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=
         raise
     return text
 
+def _valid_sid(sid):
+    # Mirror nk-logon valid_sid exactly.
+    if not sid.startswith('S-1-'): return False
+    groups = sid[4:].split('-')
+    return len(groups) >= 2 and all(g.isdigit() for g in groups)
+
+def _valid_profile(p):
+    # Mirror nk-logon valid_profile exactly.
+    return (bool(p) and len(p) <= 128 and p.strip() == p
+            and all(0x20 <= ord(c) <= 0x7e and c != '|' for c in p))
+
+def session_markers(state):
+    """svc86 identity truth out of state tray markers (guest shell
+    agent originates tray:identity/tray:profile/tray:start).
+    Returns (markers|None, refusal|None): both None = markers
+    absent, honest unbound; refusal = marker present but broken,
+    fail closed whole, names mirror shell_session_binding.
+    established is always False (membrane)."""
+    tray = {t['id']: t['title'] for t in state['tray']}
+    ident, profile = tray.get('tray:identity'), tray.get('tray:profile')
+    if ident is None and profile is None:
+        return None, None
+    if ident is None:
+        return None, 'refused missing-identity-marker'
+    parsed = None
+    if ident.startswith('sid=') and ' session=' in ident:
+        sid, _, sess = ident[4:].partition(' session=')
+        if (_valid_sid(sid) and sess.isdigit()
+                and not (len(sess) > 1 and sess[0] == '0')
+                and int(sess) >= 1):
+            parsed = (sid, int(sess))
+    if parsed is None:
+        return None, 'refused malformed-identity-marker'
+    if profile is None:
+        return None, 'refused missing-profile-marker'
+    if not _valid_profile(profile):
+        return None, 'refused malformed-profile-marker'
+    return {'sid': parsed[0], 'session': parsed[1],
+            'profile': profile,
+            'start': tray.get('tray:start') == 'Start',
+            'established': False}, None
+
+def _marker_line(markers):
+    if markers is None:
+        return 'session|unbound established=false'
+    return ('session|sid=%s|session=%d|profile=%s|start=%d '
+            'established=false' % (markers['sid'], markers['session'],
+            markers['profile'], 1 if markers['start'] else 0))
+
 def sink(state_text, click_record, session=None):
     """Widget click record -> action lines for owning side.
     Shapes widgets emit: 'click <id> route=...', 'start route=...',
     'tray-click|<id>'. Re-validated against current state: stale
-    refused, route recomputed here, widget claim never trusted."""
+    refused, route recomputed here, widget claim never trusted.
+    Every accepted record carries the svc86 session marker line
+    (SID/session/profile/Start, established=false) sourced from
+    state, or 'session|unbound' when the guest agent has not
+    originated markers -- never fake established. Broken markers
+    refuse whole; a caller-supplied armed session (svc82 shape
+    {'session_id','profile_ref'}) with absent markers or a
+    session-number mismatch also refuses whole."""
     state = plasma_shell.parse_state(state_text)
+    markers, refusal = session_markers(state)
+    if refusal: return [refusal]
+    if session is not None:
+        if markers is None:
+            return ['refused missing-identity-marker']
+        if str(session.get('session_id')) != str(markers['session']):
+            return ['refused session-mismatch armed=%s marker=%d'
+                    % (session.get('session_id'), markers['session'])]
+    mline = _marker_line(markers)
     rec = click_record.strip()
     if rec.startswith('click '):
         rid = rec.split()[1] if len(rec.split()) > 1 else ''
@@ -70,12 +135,12 @@ def sink(state_text, click_record, session=None):
         if route.startswith('refused'): return [route]
         if rid.startswith('linux:'):
             internal = rid[len('linux:'):]
-            return [route, 'kwin-raise-script',
+            return [route, mline, 'kwin-raise-script',
                     weston_nest.KWIN_RAISE_SCRIPT % internal]
-        return [route, f'svc86-click|{rid}']
+        return [route, mline, f'svc86-click|{rid}']
     if rec.startswith('start'):
         route = plasma_shell.start_route(state)
-        out = [route, 'host-menu']
+        out = [route, mline, 'host-menu']
         if state['guest_awake']: out.append('svc86 tray-click|tray:start')
         else: out.append('power-on-available')
         return out
@@ -83,7 +148,7 @@ def sink(state_text, click_record, session=None):
         tid = rec[len('tray-click|'):].split()[0] if rec[len('tray-click|'):] else ''
         route = plasma_shell.tray_click(state, tid)
         if route.startswith('refused'): return [route]
-        return [route, f'svc86 tray-click|{tid}']
+        return [route, mline, f'svc86 tray-click|{tid}']
     if rec.startswith('launch '):
         # svc89 launch split: decision + would-run argv, never an
         # actual launch from the sink. Explicit side= is the
@@ -95,7 +160,7 @@ def sink(state_text, click_record, session=None):
                                 side, state['guest_awake'], session)
         if not d['ok']:
             return [d['refused']]
-        return [launch_split.intent_line(d),
+        return [launch_split.intent_line(d), mline,
                 'argv ' + json.dumps(launch_split.argv_for(d))]
     if rec.startswith('profile-sync '):
         # svc90 overlay watcher: watch request only, validated
@@ -108,7 +173,7 @@ def sink(state_text, click_record, session=None):
             session=session)
         if line.startswith('refused'):
             return [line]
-        return [line, 'argv ' + json.dumps(
+        return [line, mline, 'argv ' + json.dumps(
             ['rt-profile-overlay', '--watch', line])]
     return [f'refused unknown-click {rec}']
 

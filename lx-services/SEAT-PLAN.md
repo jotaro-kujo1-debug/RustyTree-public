@@ -183,6 +183,19 @@ real guest overlay/UE-V capture, one tick per call. Next:
 session markers from svc86 state into sink, watcher tick
 driven by seat/UE-V capture events.
 
+svc86 markers into sink: implemented membrane 2026-12-23
+(plasma-shell/shell_bridge.py session_markers): sink parses
+tray:identity/tray:profile/tray:start out of state (grammar +
+refusal names mirror shell_session_binding), every accepted
+click/start/tray/launch/profile-sync record carries
+session|sid/session/profile/start established=false, absent
+markers = session|unbound (never fake established), broken
+markers or armed-session mismatch/absent refuse whole.
+test_shell_bridge PASS=41 FAIL=0. established=false, markers
+are state records, no live guest origination into this sink
+yet. Next: watcher tick driven by seat/UE-V capture events,
+guest agent originates markers into live state writer.
+
 ## avgpu DX12 split
 
 Guest thinks Linux owns GTX 1060. Guest stub driver presents
