@@ -126,6 +126,23 @@ ck('parse lying established none',
    b.parse_shell_result(struct.pack('<6I',1,1,0,0,1,len(SNAP))+SNAP.encode()) is None)
 ck('parse counts lie none',
    b.parse_shell_result(struct.pack('<6I',1,1,9,4,0,len(SNAP))+SNAP.encode()) is None)
+# Popup/owned snapshot lines carry owner/kind through
+# exact; self-owner refuses whole (2026-12-24).
+SNAP_POP=SNAP.replace('shell wins=1','shell wins=3').replace(
+ 'tray tray:identity',
+ 'win hwnd:101 group=explorer title=Save As focused=1 surface=2 owner=hwnd:100 kind=owned\n'
+ 'win hwnd:102 group=explorer title=File menu focused=0 surface=3 owner=hwnd:100 kind=popup\n'
+ 'tray tray:identity')
+ck('snapshot owner kind records exact',
+   b.snapshot_records(SNAP_POP)[:3]==[
+   'win|hwnd:100|explorer|Home - File Explorer|0|1',
+   'win|hwnd:101|explorer|Save As|1|2|hwnd:100|owned',
+   'win|hwnd:102|explorer|File menu|0|3|hwnd:100|popup'])
+try:
+    b.snapshot_records(SNAP_POP.replace(
+        'owner=hwnd:100 kind=owned','owner=hwnd:101 kind=owned'))
+    ck('snapshot self-owner refused',False)
+except ValueError: ck('snapshot self-owner refused',True)
 ck('snapshot records exact', b.snapshot_records(SNAP)==[
    'win|hwnd:100|explorer|Home - File Explorer|0|1',
    'tray-add|tray:identity|sid=%s session=1' % SID,

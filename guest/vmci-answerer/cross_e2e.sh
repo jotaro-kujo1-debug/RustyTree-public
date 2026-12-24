@@ -443,7 +443,19 @@ check_shell() {
         shell "$ADDR" --record "win-remove|hwnd:2001"
     session_leg 0 "svc86: taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=2" \
         shell "$ADDR" --record "snapshot"
-    echo "PASS shell svc86 records->snapshot->click focus-pending established=false ($tag)"
+    session_leg 0 "svc86: win-added hwnd:1005 group=notepad rail_surface=1005 owner=hwnd:1001 kind=owned" \
+        shell "$ADDR" --record "win|hwnd:1005|notepad|Save As|0|1005|hwnd:1001|owned"
+    session_leg 0 "svc86: win-added hwnd:1006 group=notepad rail_surface=1006 owner=hwnd:1001 kind=popup" \
+        shell "$ADDR" --record "win|hwnd:1006|notepad|File menu|0|1006|hwnd:1001|popup"
+    session_leg 2 "reason=bad-kind" \
+        shell "$ADDR" --record "win|hwnd:1007|notepad|T|0|7|hwnd:1001|child"
+    session_leg 2 "reason=bad-owner" \
+        shell "$ADDR" --record "win|hwnd:1008|notepad|T|0|7|-|owned"
+    session_leg 0 "svc86: taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=4" \
+        shell "$ADDR" --record "snapshot"
+    session_leg 0 "svc86: win hwnd:1005 group=notepad title=Save As focused=0 surface=1005 owner=hwnd:1001 kind=owned" \
+        shell "$ADDR" --record "snapshot"
+    echo "PASS shell svc86 records->snapshot->click focus-pending popup/owned established=false ($tag)"
 }
 
 start_server "$TMP/srv-rope.log"

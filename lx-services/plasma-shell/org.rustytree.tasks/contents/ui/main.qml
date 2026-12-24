@@ -46,18 +46,18 @@ PlasmoidItem {
     compactRepresentation: RowLayout {
         spacing: 2
         Repeater {
-            model: root.seatState.windows
+            model: Seat.taskButtons(root.seatState)
             delegate: Rectangle {
                 required property var modelData
                 implicitWidth: 160; implicitHeight: 36; radius: 3
-                color: modelData.focused ? root.oliveDark : root.oliveBar
+                color: modelData.pressed ? root.oliveDark : root.oliveBar
                 border.color: root.oliveDark
                 PlasmaComponents.Label {
                     anchors.fill: parent; anchors.margins: 6
                     verticalAlignment: Text.AlignVCenter
                     elide: Text.ElideRight
                     text: modelData.title
-                    color: modelData.focused ? "white" : root.inkText
+                    color: modelData.pressed ? "white" : root.inkText
                 }
                 MouseArea {
                     anchors.fill: parent

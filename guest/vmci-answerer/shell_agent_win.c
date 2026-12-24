@@ -115,15 +115,18 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
         return TRUE;
     if (GetWindowTextA(hwnd, title, sizeof(title)) <= 0)
         return TRUE;
-    /* Taskbar truth, ManagedShell-shaped: tool windows
-     * and owned popups are not taskbar buttons unless
-     * they ask to be (WS_EX_APPWINDOW). */
+    /* Window truth (2026-12-24 popup/owned): owned
+     * dialogs/menus originate with owner+kind so the
+     * host paints them under the owner surface and
+     * off the taskbar (kind carries that, seat-side).
+     * Unowned tool windows stay skipped unless
+     * WS_EX_APPWINDOW. Captioned owned = owned dialog;
+     * uncaptioned owned = popup (window_host classify
+     * shape: captioned is toplevel even owned). */
     exstyle = GetWindowLongA(hwnd, GWL_EXSTYLE);
     owner = GetWindow(hwnd, GW_OWNER);
-    if ((exstyle & WS_EX_TOOLWINDOW) &&
+    if (!owner && (exstyle & WS_EX_TOOLWINDOW) &&
         !(exstyle & WS_EX_APPWINDOW))
-        return TRUE;
-    if (owner && !(exstyle & WS_EX_APPWINDOW))
         return TRUE;
     c->count++;
     if (c->count > c->cap)
@@ -136,6 +139,16 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
     group_of(pid, win->group, sizeof(win->group));
     snprintf(win->title, sizeof(win->title), "%s", title);
     win->focused = hwnd == c->foreground;
+    if (owner && owner != hwnd) {
+        LONG style = GetWindowLongA(hwnd, GWL_STYLE);
+        win->owner_hwnd = (uint64_t)(uintptr_t)owner;
+        win->kind = (style & WS_CAPTION) == WS_CAPTION
+            ? SHELL_AGENT_KIND_OWNED
+            : SHELL_AGENT_KIND_POPUP;
+    } else {
+        win->owner_hwnd = 0;
+        win->kind = SHELL_AGENT_KIND_TOP;
+    }
     return TRUE;
 }
 

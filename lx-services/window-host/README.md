@@ -196,10 +196,55 @@ zero-copy GPU path, shm copy is the GDI path.
   session, Weston headless is not KWin/PC, pixel files
   still recorded handoffs, popup/owned parenting not
   yet on registry surfaces, not driver-ready, not
-  fully built. Next seam: popup/owned parenting on
-  registry surfaces (svc86 owner/parent -> xdg_popup /
-  set_parent); real guest seat + pointer/focus on
-  KWin/PC (Mikal exact yes).
+  fully built.
+- Popup/owned parenting (2026-12-24): relevance plain:
+  seat ring owns shared truth both sides paint into; a
+  guest dialog/menu paints under its owner host
+  surface, never a stray top-level with its own
+  taskbar button. svc86 win record gains optional
+  trailing |owner|kind (kind top|owned|popup, owner
+  "-" iff top, dangling owner allowed at seat;
+  6-field stays top; bad-kind/bad-owner refuse whole)
+  in Rust seat + guest C seat_core byte-exact, guest
+  shell agent originates it (captioned owned = owned,
+  uncaptioned owned = popup, window_host classify
+  shape; owned windows no longer filtered out),
+  snapshot win line appends owner=/kind= non-top only,
+  taskbar groups/buttons top-only everywhere (seat,
+  shell-merge, dwm_top awk reconstruction, plasma
+  task_buttons + tasks-widget seat.js; focused
+  dialog/menu presses owner button/group). wl_client
+  registry: owned = xdg_toplevel + set_parent(owner)
+  (unparented labelled until owner lands, live
+  reparent/unparent), popup = xdg_popup via
+  positioner on owner xdg_surface (deferred exact
+  counted, no surface, until owner exists; popup
+  owner/kind change destroy+recreate; owner removal
+  destroys popup, unparents owned; children destroy
+  before parents). Proof container 2026-12-24:
+  test-window-host.sh PASS=101 FAIL=0 (was 85; Weston
+  headless owned parented=1, popup configure 320x240,
+  dangling popup deferred=1 windows=3/4, owner-change
+  recreate, deferred creates on owner landing, owner
+  removal popup destroyed + owned unparented, summary
+  created=6 destroyed=4 popups=1 owned=1
+  popup-deferred=2 reparented=2), vmci-seat cargo
+  36+12+3 PASS, guest harness 346 PASS, cross_e2e
+  portable PASS (Rust<->C owner/kind byte parity),
+  shell-merge PASS=20, plasma-shell PASS=49,
+  shell_bridge PASS=185, dwm_top menu-launch legs
+  PASS=680 FAIL=0, mingw shell_agent_win
+  compile clean. Limits exact: membrane,
+  established=false always; stub/recorded snapshots,
+  Weston headless not KWin/PC (no wl_seat, popup
+  grab/real pointer unproven), popup position is
+  anchor-rect placeholder not guest geometry,
+  WS_EX_APPWINDOW owned still gets no taskbar button,
+  modal focus redirect not on wl_client yet, not
+  driver-ready, not fully built. Next seam: modal
+  focus redirect + popup geometry from seat truth;
+  real guest seat + pointer/focus on KWin/PC (Mikal
+  exact yes).
 
 ## Pixel proof shape
 `present(hwnd, bgra, w, h)` returns a proof dict, never exit-0
@@ -215,8 +260,8 @@ commit -> screenshot of the real compositor window + histogram.
   repaints one bridge pixel file and registry mode drives
   per-HWND toplevels from an svc86 snapshot file (above).
   Live seat-socket fetch landed (above; stub seat only).
-  Not yet: popup/child/owned/modal parenting
-  from window_host.py on wl_client surfaces, input records
+  Popup/owned parenting landed (above). Not yet:
+  child/modal parenting from window_host.py, input records
   go to the pointer file for the bridge (not rev-102 frames
   into the seat directly), demo mode frame is generated
   black+olive. Weston headless has no wl_seat, so real

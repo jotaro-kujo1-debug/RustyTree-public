@@ -8,6 +8,7 @@ svc86/weston-nest records from a state file, click emits routing
 record to owning side. No PC/VM run; guest run only exact yes.
 State file shape (one record per line, svc86 grammar):
   win|<linux:id|hwnd:id>|<group>|<title>|<focused 0/1>|<surface>
+      [|<owner>|<owned|popup>]  (non-top: no taskbar button)
   tray-add|<id>|<title>   tray-remove|<id>
   guest|awake|asleep      established=false
 """
@@ -26,13 +27,19 @@ def parse_state(text):
         if line=='established=true': established=True; continue
         p=line.split('|')
         if p[0]=='win':
-            if len(p)!=6 or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
+            if len(p) not in (6,8) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
+            owner,kind=('-','top') if len(p)==6 else (p[6],p[7])
+            if kind not in ('top','owned','popup') or \
+               (kind=='top') != (owner=='-') or owner==p[1] or \
+               not owner or len(owner)>64:
+                raise ValueError('bad-win-owner '+line)
             if p[1] in seen: raise ValueError('duplicate-window '+p[1])
             if not (p[1].startswith('linux:') or p[1].startswith('hwnd:')):
                 raise ValueError('unknown-window-side '+p[1])
             seen.add(p[1])
             wins.append({'id':p[1],'group':p[2],'title':p[3],
                          'focused':p[4]=='1','surface':p[5],
+                         'owner':owner,'kind':kind,
                          'side':'linux' if p[1].startswith('linux:') else 'guest'})
         elif p[0]=='app':
             a=_catalog.parse_line(line)
@@ -54,9 +61,16 @@ def parse_state(text):
             'guest_awake':guest_awake,'established':established}
 
 def task_buttons(state):
-    """Task widget model: merged buttons, pressed = focused."""
+    """Task widget model: merged buttons, pressed = focused.
+    Owned/popup windows get no button (they paint under
+    their owner); a focused dialog/menu presses its
+    owner's button, Windows taskbar shape."""
+    focused_owner={w['owner'] for w in state['windows']
+                   if w['focused'] and w.get('kind','top')!='top'}
     return [{'id':w['id'],'label':w['title'],'group':w['group'],
-             'pressed':w['focused'],'side':w['side']} for w in state['windows']]
+             'pressed':w['focused'] or w['id'] in focused_owner,
+             'side':w['side']} for w in state['windows']
+            if w.get('kind','top')=='top']
 
 def click_route(state,record_id):
     """Mirror weston_nest.click_route exactly."""

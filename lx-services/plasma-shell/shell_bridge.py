@@ -341,7 +341,7 @@ def connect_seat(addr, timeout=2.0):
 
 _WIN_SNAP = re.compile(
     r'^win (\S+) group=(.*) title=(.*) focused=([01]) '
-    r'surface=(\d+)$')
+    r'surface=(\d+)(?: owner=(\S+) kind=(owned|popup))?$')
 _TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
 
 def _parse_binding_line(line):
@@ -423,9 +423,10 @@ def snapshot_records(text):
             continue
         if line.startswith('shell established=false'):
             continue
-        m = _WIN_SNAP.match(line)
+        m = _WIN_SNAP.match(line)  # owner/kind: non-top only
         if m:
-            wid, group, title, focused, surface = m.groups()
+            wid, group, title, focused, surface, owner, kind = \
+                m.groups()
             # group/title split is first ' title=' by regex
             # backtracking; a group containing that token or a
             # title containing ' focused=' would misparse, so
@@ -434,11 +435,17 @@ def snapshot_records(text):
                     or ' focused=' in title
                     or '|' in group or '|' in title
                     or not wid.startswith('hwnd:')
-                    or int(surface) == 0 or wid in win_ids):
+                    or int(surface) == 0 or wid in win_ids
+                    or (owner is not None and
+                        (not owner.startswith('hwnd:')
+                         or owner == wid or len(owner) > 64))):
                 raise ValueError('refused seat-bad-snapshot')
             win_ids.add(wid)
-            records.append('win|%s|%s|%s|%s|%s'
-                           % (wid, group, title, focused, surface))
+            rec = ('win|%s|%s|%s|%s|%s'
+                   % (wid, group, title, focused, surface))
+            if owner is not None:
+                rec += '|%s|%s' % (owner, kind)
+            records.append(rec)
             continue
         m = _TRAY_SNAP.match(line)
         if m:

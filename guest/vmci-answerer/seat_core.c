@@ -2569,7 +2569,12 @@ int seat_clipboard_host_stream_pull(
  * boxes carry no truth. Guest mirror of host
  * answer_shell_with_state (lx-services/vmci-seat svc86):
  * payload version u32 LE (1) + one shell-merge record
- * verbatim (win|id|group|title|focused|surface,
+ * verbatim (win|id|group|title|focused|surface
+ * [|owner|kind] popup/owned parenting 2026-12-24:
+ * kind top|owned|popup, owner "-" iff top else owner
+ * id, dangling allowed; snapshot appends owner/kind
+ * for non-top only, taskbar groups top only,
+ * bad-kind/bad-owner refuse; byte-exact with Rust,
  * win-remove|id, tray-add|id|tip, tray-update|id|tip,
  * tray-remove|id) or seat verbs snapshot / click|id /
  * tray-click|id. Semantic refusals mirror shell-merge
@@ -2593,6 +2598,8 @@ struct shell_win_rec {
     char title[SEAT_SHELL_MAX_TITLE + 1];
     uint32_t focused;
     uint32_t surface;
+    char owner[SEAT_SHELL_MAX_ID + 1]; /* "-" for top */
+    uint32_t kind; /* 0 top, 1 owned, 2 popup */
 };
 struct shell_tray_rec {
     char id[SEAT_SHELL_MAX_ID + 1];
@@ -2732,8 +2739,8 @@ static int32_t handle_shell(const uint8_t *payload,
     static char head[4400];
     const char *rec;
     size_t rlen, i, blen = 0, dlen = 0, hlen = 0;
-    const char *f[7];
-    size_t fl[7];
+    const char *f[9];
+    size_t fl[9];
     int nf = 0, accepted = 0, ok;
     uint32_t pos;
 
@@ -2746,23 +2753,23 @@ static int32_t handle_shell(const uint8_t *payload,
         if (rec[i] < 0x20 || rec[i] > 0x7e)
             return STATUS_INVALID_PARAMETER;
 
-    /* Split on '|' (max 7 fields kept; more = unknown). */
+    /* Split on '|' (max 8 fields kept; more = unknown). */
     f[0] = rec;
     for (i = 0; i < rlen; i++) {
         if (rec[i] == '|') {
-            if (nf < 7) {
+            if (nf < 8) {
                 fl[nf] = (size_t)(rec + i - f[nf]);
                 nf++;
-                if (nf < 7)
+                if (nf < 8)
                     f[nf] = rec + i + 1;
             }
         }
     }
-    if (nf < 7) {
+    if (nf < 8) {
         fl[nf] = (size_t)(rec + rlen - f[nf]);
         nf++;
     } else {
-        nf = 8; /* too many fields: unknown-record */
+        nf = 9; /* too many fields: unknown-record */
     }
 
 #define SHELL_REFUSE(reason) do { \
@@ -2816,6 +2823,8 @@ static int32_t handle_shell(const uint8_t *payload,
             int first_id = 1;
             for (wi = 0; wi < shell_nwins; wi++) {
                 const char *g = shell_wins[wi].group;
+                if (shell_wins[wi].kind != 0)
+                    continue; /* taskbar: top only */
                 if (done_group && strcmp(g, done_group) <= 0)
                     continue;
                 if (!best || strcmp(g, best) < 0)
@@ -2831,6 +2840,8 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail),
                      &dlen, ":[");
             for (wi = 0; wi < shell_nwins; wi++) {
+                if (shell_wins[wi].kind != 0)
+                    continue;
                 if (strcmp(shell_wins[wi].group, best) != 0)
                     continue;
                 if (!first_id)
@@ -2878,7 +2889,17 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail), &dlen,
                      " surface=") &&
                  text_append_u32(detail, sizeof(detail), &dlen,
-                     shell_wins[i].surface);
+                     shell_wins[i].surface) &&
+                 (shell_wins[i].kind == 0 ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " owner=") &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, shell_wins[i].owner) &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, " kind=") &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, shell_wins[i].kind == 1
+                           ? "owned" : "popup")));
         for (i = 0; i < shell_ntray; i++)
             ok = ok && text_append_str(detail, sizeof(detail),
                      &dlen, "\ntray ") &&
@@ -2938,7 +2959,8 @@ static int32_t handle_shell(const uint8_t *payload,
                      logon_recorded_profile) &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      " established=false");
-    } else if (nf == 6 && shell_field_eq(f[0], fl[0], "win")) {
+    } else if ((nf == 6 || nf == 8) &&
+               shell_field_eq(f[0], fl[0], "win")) {
         const char *bad;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
@@ -2971,6 +2993,19 @@ static int32_t handle_shell(const uint8_t *payload,
                 SHELL_REFUSE("bad-surface");
             } else if (surf == 0) {
                 SHELL_REFUSE("rail-surface-zero");
+            } else if (nf == 8 &&
+                       !shell_field_eq(f[7], fl[7], "top") &&
+                       !shell_field_eq(f[7], fl[7], "owned") &&
+                       !shell_field_eq(f[7], fl[7], "popup")) {
+                SHELL_REFUSE("bad-kind");
+            } else if (nf == 8 &&
+                       (fl[6] == 0 ||
+                        fl[6] > SEAT_SHELL_MAX_ID ||
+                        (fl[6] == fl[1] &&
+                         memcmp(f[6], f[1], fl[1]) == 0) ||
+                        (shell_field_eq(f[7], fl[7], "top") !=
+                         shell_field_eq(f[6], fl[6], "-")))) {
+                SHELL_REFUSE("bad-owner");
             } else if (shell_nwins >= SEAT_SHELL_MAX_WINS) {
                 SHELL_REFUSE("too-many-windows");
             } else {
@@ -2983,6 +3018,18 @@ static int32_t handle_shell(const uint8_t *payload,
                 shell_wins[pos].focused =
                     f[4][0] == '1' ? 1 : 0;
                 shell_wins[pos].surface = (uint32_t)surf;
+                if (nf == 8) {
+                    shell_copy(shell_wins[pos].owner,
+                               f[6], fl[6]);
+                    shell_wins[pos].kind =
+                        shell_field_eq(f[7], fl[7], "owned")
+                            ? 1
+                        : shell_field_eq(f[7], fl[7], "popup")
+                            ? 2 : 0;
+                } else {
+                    strcpy(shell_wins[pos].owner, "-");
+                    shell_wins[pos].kind = 0;
+                }
                 shell_nwins++;
                 SHELL_ACCEPT("win");
                 dlen = 0;
@@ -2997,7 +3044,18 @@ static int32_t handle_shell(const uint8_t *payload,
                      text_append_str(detail, sizeof(detail),
                          &dlen, " rail_surface=") &&
                      text_append_u32(detail, sizeof(detail),
-                         &dlen, (uint32_t)surf);
+                         &dlen, (uint32_t)surf) &&
+                     (shell_wins[pos].kind == 0 ||
+                      (text_append_str(detail,
+                           sizeof(detail), &dlen,
+                           " owner=") &&
+                       text_append(detail, sizeof(detail),
+                           &dlen, f[6], fl[6]) &&
+                       text_append_str(detail,
+                           sizeof(detail), &dlen,
+                           " kind=") &&
+                       text_append(detail, sizeof(detail),
+                           &dlen, f[7], fl[7])));
             }
         }
     } else if (nf == 2 &&

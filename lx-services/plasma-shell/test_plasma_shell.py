@@ -92,5 +92,26 @@ for frag in ('route=kwin-raise', 'route=guest-focus',
              'refused stale-window'):
     check(f'weston-parity-{frag}', frag in weston)
 
+# Popup/owned parenting (2026-12-24): no taskbar button
+# for owned/popup; focused dialog presses owner button.
+s2 = parse_state("""win|hwnd:100|notepad|notes - Notepad|0|100
+win|hwnd:101|notepad|Save As|1|101|hwnd:100|owned
+win|hwnd:102|notepad|File menu|0|102|hwnd:100|popup
+established=false
+""")
+b2 = task_buttons(s2)
+check('owned-popup-no-button', [x['id'] for x in b2] == ['hwnd:100'])
+check('focused-dialog-presses-owner', b2[0]['pressed'] is True)
+check('owner-kind-parsed', s2['windows'][1]['owner'] == 'hwnd:100'
+      and s2['windows'][1]['kind'] == 'owned'
+      and s2['windows'][0]['kind'] == 'top')
+for bad in ('win|hwnd:1|g|T|0|1|-|owned\n',
+            'win|hwnd:1|g|T|0|1|hwnd:1|popup\n',
+            'win|hwnd:1|g|T|0|1|hwnd:2|child\n'):
+    try:
+        parse_state(bad); check('bad-owner-kind refused', False)
+    except ValueError:
+        check('bad-owner-kind refused', True)
+
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

@@ -5395,6 +5395,23 @@ echo "$out" | grep -qF 'win hwnd:1001 group=notepad title=Untitled - Notepad foc
   && echo "$out" | grep -qF 'win hwnd:2001 group=explorer title=Documents focused=0'
 ok $? "shell guest focus truth unflipped by queued intents"
 
+# 334b2 popup/owned parenting: owned dialog + popup menu
+# records cross svc86, snapshot owner/kind validates in
+# the awk reconstruction, taskbar groups stay top-only
+# (groups=7, notepad count 2) while wins counts all.
+for rec in 'win|hwnd:1005|notepad|Save As|0|1005|hwnd:1001|owned' \
+           'win|hwnd:1006|notepad|File menu|0|1006|hwnd:1001|popup'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+echo "$out" | grep -E 'group\|notepad|status='
+[ $rc = 0 ] && echo "$out" | grep -qxF 'group|notepad|2|1|hwnd:1001|hwnd:1001' \
+  && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=10 tray=6 markers=3 pending=4 binding=unbound established=false'
+ok $? "shell owned/popup no taskbar button groups=7 wins=10 notepad=2"
+for rec in 'win-remove|hwnd:1005' 'win-remove|hwnd:1006'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+
 # 334c one-user session binding gate in presenters, seat-
 # side armed-record fetch: snapshot binding line carries
 # the seat's own svc82 record; env copy (RT_ARMED_*) must

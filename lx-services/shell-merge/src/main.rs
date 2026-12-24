@@ -63,7 +63,11 @@ fn read_frame(s: &mut TcpStream) -> Option<(u8, u32, String)> {
 
 #[derive(Clone, Debug)]
 struct Win { id: String, group: String, title: String, side: &'static str,
-             focused: bool, surface: Option<u32>, gen: u64 }
+             focused: bool, surface: Option<u32>, gen: u64,
+             // Popup/owned parenting (2026-12-24): owner
+             // "-" + kind "top" default; owned/popup paint
+             // under owner, no taskbar button.
+             owner: String, kind: &'static str }
 #[derive(Clone, Debug)]
 struct Tray { id: String, tip: String, gen: u64 }
 
@@ -113,21 +117,52 @@ impl Host {
         self.pending.push((kind, id.to_string()));
         Ok(self.pending.len())
     }
-    // guest record: win|id|group|title|focused|surface  tray-add|id|tip
-    // tray-update|id|tip tray-remove|id win-remove|id focus|id
+    // guest record: win|id|group|title|focused|surface[|owner|kind]
+    // tray-add|id|tip tray-update|id|tip tray-remove|id win-remove|id
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
         let f: Vec<&str> = rec.split('|').collect();
         self.gen += 1;
         let g = self.gen;
+        let win_fields = match f.as_slice() {
+            ["win", id, group, title, focused, surface] =>
+                Some((*id, *group, *title, *focused, *surface,
+                      "-", "top")),
+            ["win", id, group, title, focused, surface,
+             owner, kind] =>
+                Some((*id, *group, *title, *focused, *surface,
+                      *owner, *kind)),
+            _ => None,
+        };
         match f.as_slice() {
-            ["win", id, group, title, focused, surface] => {
-                if self.wins.contains_key(*id) { self.refused += 1; return Err(format!("duplicate-window {id}")); }
+            ["win", ..] if win_fields.is_some() => {
+                let (id, group, title, focused, surface,
+                     owner, kind) = win_fields.unwrap();
+                if self.wins.contains_key(id) { self.refused += 1; return Err(format!("duplicate-window {id}")); }
                 let surf: u32 = surface.parse().map_err(|_| "bad-surface".to_string())?;
                 if surf == 0 { self.refused += 1; return Err("rail-surface-zero".into()); }
+                let kind_static: &'static str = match kind {
+                    "top" => "top", "owned" => "owned",
+                    "popup" => "popup",
+                    _ => { self.refused += 1;
+                           return Err("bad-kind".into()); }
+                };
+                if owner.is_empty() || owner.len() > 64
+                    || owner == id
+                    || (kind_static == "top") != (owner == "-") {
+                    self.refused += 1;
+                    return Err("bad-owner".into());
+                }
                 self.wins.insert(id.to_string(), Win { id: id.to_string(), group: group.to_string(),
-                    title: title.to_string(), side: "guest", focused: *focused == "1",
-                    surface: Some(surf), gen: g });
-                Ok(format!("win-added {id} group={group} rail_surface={surf}"))
+                    title: title.to_string(), side: "guest", focused: focused == "1",
+                    surface: Some(surf), gen: g,
+                    owner: owner.to_string(), kind: kind_static });
+                let mut detail = format!(
+                    "win-added {id} group={group} rail_surface={surf}");
+                if kind_static != "top" {
+                    detail.push_str(&format!(
+                        " owner={owner} kind={kind_static}"));
+                }
+                Ok(detail)
             }
             ["win-remove", id] => {
                 match self.wins.remove(*id) {
@@ -166,7 +201,8 @@ impl Host {
         if self.wins.contains_key(id) { self.refused += 1; return Err(format!("duplicate-window {id}")); }
         self.gen += 1;
         self.wins.insert(id.into(), Win { id: id.into(), group: group.into(), title: title.into(),
-            side: "linux", focused: false, surface: None, gen: self.gen });
+            side: "linux", focused: false, surface: None, gen: self.gen,
+            owner: "-".into(), kind: "top" });
         Ok(format!("linux-win-added {id}"))
     }
     fn click_route(&mut self, id: &str) -> Result<String, String> {
@@ -238,7 +274,12 @@ impl Host {
     fn taskbar(&self) -> String {
         // grouped: group -> window ids, both sides merged, sorted
         let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for w in self.wins.values() { groups.entry(&w.group).or_default().push(&w.id); }
+        // Taskbar buttons top only; owned/popup under owner.
+        for w in self.wins.values() {
+            if w.kind == "top" {
+                groups.entry(&w.group).or_default().push(&w.id);
+            }
+        }
         let g: Vec<String> = groups.iter().map(|(k, v)| format!("{k}:[{}]", v.join(","))).collect();
         // Markers are not tray tiles: identity/profile/
         // Start render as first-class fields, tray list
@@ -576,6 +617,33 @@ fn main() {
                 "input-record hwnd=7001 seq=1 kind=4"),
         "svc87 input focused queued+drained, unfocused/sid \
          refused whole, established=false".into());
+    // Popup/owned parenting (2026-12-24): owned/popup
+    // records accepted with owner/kind, taskbar groups
+    // top only, bad-kind/bad-owner refuse exact.
+    {
+        let mut h3 = Host::new();
+        let d1 = h3.apply_guest(
+            "win|hwnd:100|notepad|notes|0|100").unwrap();
+        let d2 = h3.apply_guest(
+            "win|hwnd:101|notepad|Save As|1|101|hwnd:100|owned")
+            .unwrap();
+        let d3 = h3.apply_guest(
+            "win|hwnd:102|notepad|File menu|0|102|hwnd:100|popup")
+            .unwrap();
+        let e1 = h3.apply_guest(
+            "win|hwnd:103|g|T|0|7|hwnd:100|child").unwrap_err();
+        let e2 = h3.apply_guest(
+            "win|hwnd:104|g|T|0|7|-|owned").unwrap_err();
+        check("popup_owned_parenting",
+            d1.contains("win-added hwnd:100")
+            && d2.contains("owner=hwnd:100 kind=owned")
+            && d3.contains("owner=hwnd:100 kind=popup")
+            && e1 == "bad-kind" && e2 == "bad-owner"
+            && h3.taskbar().contains(
+                "groups=notepad:[hwnd:100]")
+            && h3.taskbar().contains("wins=3"),
+            h3.taskbar());
+    }
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);
     if fail > 0 { std::process::exit(1); }

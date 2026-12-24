@@ -2082,3 +2082,69 @@ fn svc87_frame_input_ring_bound_to_armed_session() {
     assert_eq!(status, STATUS_INVALID_PARAMETER);
     assert!(data.is_empty());
 }
+
+#[test]
+fn svc86_popup_owned_parenting_records() {
+    // Popup/owned parenting (2026-12-24): optional
+    // |owner|kind on win records; snapshot carries
+    // owner/kind for non-top only, taskbar groups list
+    // top windows only, bad-kind/bad-owner refuse whole,
+    // dangling owner allowed (owner record may land
+    // later), 6-field stays top. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "win|hwnd:1001|notepad|Untitled - Notepad|0|7");
+    assert!(r.accepted && !r.established);
+    let r = call(&mut st,
+        "win|hwnd:1002|notepad|Save As|1|8|hwnd:1001|owned");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "win-added hwnd:1002 group=notepad rail_surface=8 \
+         owner=hwnd:1001 kind=owned"), "{}", r.text);
+    let r = call(&mut st,
+        "win|hwnd:1003|notepad|File menu|0|9|hwnd:1001|popup");
+    assert!(r.accepted, "{}", r.text);
+    // Dangling owner: seat accepts, host defers.
+    let r = call(&mut st,
+        "win|hwnd:1004|calc|About|0|10|hwnd:9999|owned");
+    assert!(r.accepted, "{}", r.text);
+    for (rec, reason) in [
+        ("win|hwnd:2001|g|T|0|7|hwnd:1001|child", "bad-kind"),
+        ("win|hwnd:2002|g|T|0|7|-|owned", "bad-owner"),
+        ("win|hwnd:2003|g|T|0|7|hwnd:1001|top", "bad-owner"),
+        ("win|hwnd:2004|g|T|0|7|hwnd:2004|popup", "bad-owner"),
+        ("win|hwnd:2005|g|T|0|7||popup", "bad-owner"),
+        ("win|hwnd:2006|g|T|0|7|hwnd:1001", "unknown-record \
+         win|hwnd:2006|g|T|0|7|hwnd:1001"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            &format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 4, "{rec} changed state");
+    }
+    let r = call(&mut st, "snapshot");
+    assert!(r.accepted && !r.established);
+    assert_eq!(r.wins, 4);
+    // Taskbar groups: top only (1001), wins counts all.
+    assert!(r.text.contains(
+        "taskbar groups=notepad:[hwnd:1001] tray=[] wins=4"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "win hwnd:1001 group=notepad title=Untitled - Notepad \
+         focused=0 surface=7\n"), "{}", r.text);
+    assert!(r.text.contains(
+        "win hwnd:1002 group=notepad title=Save As focused=1 \
+         surface=8 owner=hwnd:1001 kind=owned"), "{}", r.text);
+    assert!(r.text.contains(
+        "surface=9 owner=hwnd:1001 kind=popup"), "{}", r.text);
+    assert!(r.text.contains(
+        "surface=10 owner=hwnd:9999 kind=owned"), "{}", r.text);
+}

@@ -38,7 +38,9 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          unarmed-session sid-mismatch binding-drift \
          too-many-windows RT_WINDOW_HOST_SEAT_ADDR \
          check_seat_snapshot seat-malformed-reply \
-         seat-unreachable; do
+         seat-unreachable xdg_surface_get_popup \
+         xdg_toplevel_set_parent xdg_positioner_set_size \
+         popup-deferred kind-change owner-removed; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -224,7 +226,7 @@ PYEOF
     RT_FRAME_RELOAD_INTERVAL_MS=50 \
     timeout 15 ./build/wl_client 7000 > "$RT2/client.log" 2>&1 &
   CPID=$!
-  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 binding=bound" "$RT2/client.log"
+  wait_grep "registry-window created hwnd=7001 .*title=Notepad focused=1 windows=1 kind=top owner=0 parented=0 binding=bound" "$RT2/client.log"
   ok $? "registry creates hwnd=7001 toplevel from seat truth"
   wait_grep "registry-window created hwnd=7002 .*title=Explorer focused=0 windows=2" "$RT2/client.log"
   ok $? "registry creates hwnd=7002 second toplevel"
@@ -253,7 +255,7 @@ PYEOF
   ok $? "unarmed snapshot refused whole last good kept"
   wait $CPID; rc=$?
   grep -E 'registry-' "$RT2/client.log"
-  [ $rc = 0 ] && grep -q "registry-mode done checks=3 windows=2 created=3 destroyed=1 retitled=1 focus-changes=1 snapshot-refused=1 frame-commits=3 frame-refused=0 pointer-records=1 pointer-refused=0 established=false" "$RT2/client.log"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=3 windows=2 created=3 destroyed=1 retitled=1 focus-changes=1 snapshot-refused=1 frame-commits=3 frame-refused=0 pointer-records=1 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$RT2/client.log"
   ok $? "registry-mode summary exact"
   # sid mismatch from start: nothing created, hook refused
   gen_snap mismatch >/dev/null; : > "$RT2/pointer.txt"
@@ -266,8 +268,74 @@ PYEOF
   [ $rc = 0 ] && [ ! -s "$RT2/pointer.txt" ] && \
     echo "$out" | grep -q "registry-snapshot refused reason=sid-mismatch windows=0" && \
     echo "$out" | grep -q "registry-pointer refused source=test-hook hwnd=0 reason=unknown-window" && \
-    echo "$out" | grep -q "registry-mode done checks=1 windows=0 created=0 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=1"
+    echo "$out" | grep -q "registry-mode done checks=1 windows=0 created=0 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=1 popups=0 owned=0 popup-deferred=0 reparented=0"
   ok $? "sid-mismatch creates nothing hook records nothing"
+
+  # popup/owned parenting leg: owned dialog set_parent,
+  # popup menu xdg_popup, dangling-owner popup deferred
+  # exact (no stray toplevel), popup owner change
+  # recreates, owner removal destroys popup + unparents
+  # owned. Weston headless, placeholder pixels only.
+  RT3=/tmp/wh-pop-$$
+  mkdir -p "$RT3"
+  gen_pop(){ python3 - "$RT3" "$1" <<'PYEOF'
+import os,sys
+d,mode=sys.argv[1],sys.argv[2]
+SID='S-1-5-21-100-200-300-1001'
+wins={'p1':[(7001,'Notepad',1,''),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup')],
+      'p2':[(7001,'Notepad',1,''),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned'),
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup'),
+            (7999,'Calc',0,'')],
+      'p3':[(7004,'Save As',0,' owner=hwnd:7001 kind=owned'),
+            (7005,'File menu',0,' owner=hwnd:7004 kind=popup'),
+            (7006,'Ghost menu',0,' owner=hwnd:7999 kind=popup')]}[mode]
+lines=['shell verb=snapshot','taskbar groups=x tray=[] wins=%d'%len(wins)]
+for hwnd,title,foc,suffix in wins:
+  lines.append('win hwnd:%d group=app title=%s focused=%d surface=%d%s'%(hwnd,title,foc,hwnd,suffix))
+lines+=['tray tray:identity tip=sid=%s session=1'%SID,
+        'tray tray:profile tip=C:\\Users\\mikal',
+        'tray tray:start tip=Start','focus-pending count=0 ids=[]',
+        'shell binding state=armed sid=%s session=1 profile=C:\\Users\\mikal established=false'%SID,
+        'shell wins=%d tray=3 refused=0 gen=3'%len(wins),
+        'shell established=false (membrane records only)']
+tmp=d+'/snap.txt.tmp'; open(tmp,'w').write('\n'.join(lines)+'\n')
+os.replace(tmp,d+'/snap.txt')
+PYEOF
+  }
+  gen_pop p1
+  WAYLAND_DISPLAY=wh-test-$$ RT_WINDOW_HOST_SNAPSHOT_FILE="$RT3/snap.txt" \
+    RT_FRAME_RELOAD_INTERVAL_MS=50 \
+    timeout 15 ./build/wl_client 7000 > "$RT3/client.log" 2>&1 &
+  CPID=$!
+  wait_grep "registry-window created hwnd=7004 .*kind=owned owner=7001 parented=1" "$RT3/client.log"
+  ok $? "owned dialog created set_parent owner=7001"
+  wait_grep "registry-window created hwnd=7005 .*kind=popup owner=7001 parented=1" "$RT3/client.log"
+  ok $? "popup menu created xdg_popup owner=7001"
+  wait_grep "registry-window popup deferred hwnd=7006 owner=7999 reason=owner-absent popup-deferred=1" "$RT3/client.log"
+  ok $? "dangling-owner popup deferred no stray toplevel"
+  wait_grep "registry-snapshot accepted wins=4 windows=3" "$RT3/client.log"
+  ok $? "popup snapshot windows=3 of wins=4 deferred exact"
+  gen_pop p2
+  wait_grep "registry-window destroyed hwnd=7005 why=kind-change" "$RT3/client.log"
+  ok $? "popup owner change destroys for recreate"
+  wait_grep "registry-window created hwnd=7005 .*kind=popup owner=7004 parented=1" "$RT3/client.log"
+  ok $? "popup recreated under owned dialog owner=7004"
+  wait_grep "registry-window created hwnd=7006 .*kind=popup owner=7999 parented=1" "$RT3/client.log"
+  ok $? "deferred popup creates when owner lands"
+  gen_pop p3
+  wait_grep "registry-window destroyed hwnd=7006 why=owner-removed" "$RT3/client.log"
+  ok $? "owner removal destroys popup child first"
+  wait_grep "registry-window unparented hwnd=7004 owner=7001 kind=owned" "$RT3/client.log"
+  ok $? "owner removal unparents owned dialog stays"
+  wait $CPID; rc=$?
+  grep -E 'registry-' "$RT3/client.log"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=3 windows=2 created=6 destroyed=4 retitled=0 focus-changes=0 snapshot-refused=0 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=2 reparented=2 established=false" "$RT3/client.log"
+  ok $? "popup/owned summary exact created/destroyed/deferred/reparented"
 
   # live seat fetch leg: loopback stub seat speaks svc86
   # wire exact (frame 86+len, payload ver1+record, reply
@@ -376,7 +444,7 @@ STUBEOF
   ok $? "seat recovery re-accepts bound snapshot"
   wait $CPID; rc=$?
   grep -E 'registry-' "$ST/client.log"
-  [ $rc = 0 ] && grep -q "registry-mode done checks=6 windows=2 created=3 destroyed=1 retitled=1 focus-changes=1 snapshot-refused=3 frame-commits=3 frame-refused=0 pointer-records=0 pointer-refused=0 established=false" "$ST/client.log" && \
+  [ $rc = 0 ] && grep -q "registry-mode done checks=6 windows=2 created=3 destroyed=1 retitled=1 focus-changes=1 snapshot-refused=3 frame-commits=3 frame-refused=0 pointer-records=0 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$ST/client.log" && \
     grep -Eq "registry-seat done fetches=[0-9]+ unchanged=[1-9][0-9]* last-gen=5 established=false" "$ST/client.log"
   ok $? "seat-mode summary exact checks/refused/unchanged"
   [ "$(sort -u "$ST/requests.txt")" = "86 snapshot" ] && [ "$(wc -l < "$ST/requests.txt")" -ge 6 ]

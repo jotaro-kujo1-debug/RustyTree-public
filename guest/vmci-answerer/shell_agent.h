@@ -24,8 +24,12 @@
  * on a PC/VM; container proof is the portable harness
  * plus Wine. Guest run only on Mikal exact yes.
  *
- * Wire shape is the existing svc86 grammar verbatim, no
- * extension: win|hwnd:<n>|group|title|focused|surface,
+ * Wire shape is the svc86 grammar verbatim:
+ * win|hwnd:<n>|group|title|focused|surface, plus
+ * |hwnd:<owner>|owned|popup for owned dialogs/menus
+ * (2026-12-24 popup/owned parenting: seat ring owns
+ * shared truth; dialogs/menus paint under their owner
+ * host surface, no own taskbar button),
  * win-remove|id, tray-add/update/remove|id|tip. Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -87,12 +91,17 @@ struct shell_agent_identity {
     int start_present; /* Shell_TrayWnd exists */
 };
 
+#define SHELL_AGENT_KIND_TOP 0
+#define SHELL_AGENT_KIND_OWNED 1
+#define SHELL_AGENT_KIND_POPUP 2
 struct shell_agent_window {
     uint64_t hwnd;
     uint32_t pid;
     char group[64];  /* exe basename, core sanitizes */
     char title[256]; /* core sanitizes + clips */
     int focused;
+    uint64_t owner_hwnd; /* 0 iff kind top */
+    int kind; /* SHELL_AGENT_KIND_* */
 };
 
 /* Source read: fill identity + up to cap windows.
@@ -125,6 +134,8 @@ struct shell_agent_win_prev {
     char title[SHELL_AGENT_MAX_TITLE + 1];
     uint32_t focused;
     uint32_t surface;
+    char owner[SHELL_AGENT_MAX_ID + 1]; /* "-" for top */
+    uint32_t kind; /* SHELL_AGENT_KIND_* */
 };
 
 struct shell_agent {

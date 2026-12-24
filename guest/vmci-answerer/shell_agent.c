@@ -107,6 +107,8 @@ struct cur_win {
     char title[SHELL_AGENT_MAX_TITLE + 1];
     uint32_t focused;
     uint32_t surface;
+    char owner[SHELL_AGENT_MAX_ID + 1]; /* "-" for top */
+    uint32_t kind; /* SHELL_AGENT_KIND_* */
 };
 
 static uint32_t surface_of(uint64_t hwnd)
@@ -163,7 +165,7 @@ int shell_agent_poll(struct shell_agent *a,
     uint32_t nraw = 0, ncur = 0, i, j;
     int focused_seen = 0;
     char rec[SHELL_AGENT_MAX_ID + SHELL_AGENT_MAX_GROUP +
-             SHELL_AGENT_MAX_TITLE + 64];
+             SHELL_AGENT_MAX_TITLE + SHELL_AGENT_MAX_ID + 80];
     char identity_tip[SHELL_AGENT_MAX_TITLE + 1];
     char profile_tip[SHELL_AGENT_MAX_TITLE + 1];
 
@@ -226,6 +228,26 @@ int shell_agent_poll(struct shell_agent *a,
         if (c->focused)
             focused_seen = 1;
         c->surface = surface_of(raw[i].hwnd);
+        /* Owner/kind exact: top has no owner; owned/
+         * popup need a real other owner or the whole
+         * poll refuses (never invent parenting). */
+        if (raw[i].kind == SHELL_AGENT_KIND_TOP) {
+            if (raw[i].owner_hwnd != 0)
+                return 1;
+            strcpy(c->owner, "-");
+            c->kind = SHELL_AGENT_KIND_TOP;
+        } else if (raw[i].kind == SHELL_AGENT_KIND_OWNED ||
+                   raw[i].kind == SHELL_AGENT_KIND_POPUP) {
+            if (raw[i].owner_hwnd == 0 ||
+                raw[i].owner_hwnd == raw[i].hwnd)
+                return 1;
+            snprintf(c->owner, sizeof(c->owner),
+                     "hwnd:%llu",
+                     (unsigned long long)raw[i].owner_hwnd);
+            c->kind = (uint32_t)raw[i].kind;
+        } else {
+            return 1;
+        }
         ncur++;
     }
 
@@ -238,7 +260,9 @@ int shell_agent_poll(struct shell_agent *a,
                 strcmp(cur[j].group, a->prev[i].group) == 0 &&
                 strcmp(cur[j].title, a->prev[i].title) == 0 &&
                 cur[j].focused == a->prev[i].focused &&
-                cur[j].surface == a->prev[i].surface) {
+                cur[j].surface == a->prev[i].surface &&
+                strcmp(cur[j].owner, a->prev[i].owner) == 0 &&
+                cur[j].kind == a->prev[i].kind) {
                 keep = 1;
                 break;
             }
@@ -265,9 +289,19 @@ int shell_agent_poll(struct shell_agent *a,
         int rc;
         if (prev_find(a, cur[j].id) >= 0)
             continue;
-        snprintf(rec, sizeof(rec), "win|%.64s|%.32s|%.128s|%u|%u",
-                 cur[j].id, cur[j].group, cur[j].title,
-                 cur[j].focused, cur[j].surface);
+        if (cur[j].kind == SHELL_AGENT_KIND_TOP)
+            snprintf(rec, sizeof(rec),
+                     "win|%.64s|%.32s|%.128s|%u|%u",
+                     cur[j].id, cur[j].group, cur[j].title,
+                     cur[j].focused, cur[j].surface);
+        else
+            snprintf(rec, sizeof(rec),
+                     "win|%.64s|%.32s|%.128s|%u|%u|%.64s|%s",
+                     cur[j].id, cur[j].group, cur[j].title,
+                     cur[j].focused, cur[j].surface,
+                     cur[j].owner,
+                     cur[j].kind == SHELL_AGENT_KIND_OWNED
+                         ? "owned" : "popup");
         rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
         if (rc != 1) {
             if (result)
@@ -279,6 +313,8 @@ int shell_agent_poll(struct shell_agent *a,
         strcpy(a->prev[a->nprev].title, cur[j].title);
         a->prev[a->nprev].focused = cur[j].focused;
         a->prev[a->nprev].surface = cur[j].surface;
+        strcpy(a->prev[a->nprev].owner, cur[j].owner);
+        a->prev[a->nprev].kind = cur[j].kind;
         a->nprev++;
     }
 

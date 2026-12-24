@@ -73,6 +73,19 @@
  * guest seat/KWin proof is PC (Mikal exact yes).
  * Membrane, established=false always.
  *
+ * Popup/owned parenting (2026-12-24): svc86 win lines
+ * may carry owner=hwnd:<n> kind=owned|popup. Owned =
+ * xdg_toplevel + set_parent(owner toplevel) (unparented
+ * labelled until owner surface exists); popup =
+ * xdg_popup on the owner xdg_surface via positioner
+ * (deferred exact, no surface, until owner exists --
+ * never a stray toplevel). Kind change or popup owner
+ * change destroys+recreates (popup parent immutable);
+ * owned owner change set_parent live. Destroy order
+ * children before parents. Relevance plain: seat ring
+ * owns shared truth; guest dialog/menu paints under
+ * its owner host surface, one root/session/shell.
+ *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
  * Usage: wl_client [--once] [timeout_ms]
@@ -105,9 +118,13 @@ struct regwin {
     unsigned long long hwnd, surface_id;
     char title[256];
     int focused, configured, closed, placeholder;
+    int kind; /* 0 top, 1 owned, 2 popup */
+    unsigned long long owner; /* 0 for top */
+    int parented; /* set_parent/popup parent applied */
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
+    struct xdg_popup *popup;
     struct zxdg_toplevel_decoration_v1 *deco;
     /* per-window frame state, same rules as frame mode */
     int have_frame, f_w, f_h, f_format, f_dirty;
@@ -164,6 +181,7 @@ struct client {
     struct regwin *ptr_win;
     int r_checks, r_created, r_destroyed, r_retitled;
     int r_focus_changes, r_snapshot_refused;
+    int r_popup_deferred, r_reparented;
     int r_frame_commits, r_frame_refused;
     int rsig_have, rsig_missing;
     ino_t rsig_ino; off_t rsig_size;
@@ -681,6 +699,36 @@ static void reg_check_pixel(struct regwin *w) {
     if (w->configured) reg_present_frame(w);
 }
 
+static const char *kind_name(int kind) {
+    return kind == 1 ? "owned" : kind == 2 ? "popup" : "top";
+}
+static void reg_popup_configure(void *d, struct xdg_popup *pp,
+                                int32_t x, int32_t y,
+                                int32_t width, int32_t height) {
+    (void)pp;
+    struct regwin *w = d;
+    printf("window-host: registry-window popup configure "
+           "hwnd=%llu owner=%llu %d,%d %dx%d "
+           "established=false\n", w->hwnd, w->owner, x, y,
+           width, height);
+}
+static void reg_popup_done(void *d, struct xdg_popup *pp) {
+    (void)pp;
+    struct regwin *w = d;
+    w->closed = 1;
+    printf("window-host: registry-window popup done "
+           "hwnd=%llu -> WM_CLOSE to guest "
+           "established=false\n", w->hwnd);
+}
+static void reg_popup_repositioned(void *d,
+                                   struct xdg_popup *pp,
+                                   uint32_t token) {
+    (void)d; (void)pp; (void)token;
+}
+static const struct xdg_popup_listener reg_popup_listener = {
+    reg_popup_configure, reg_popup_done,
+    reg_popup_repositioned
+};
 static void reg_xs_configure(void *d, struct xdg_surface *s,
                              uint32_t serial) {
     struct regwin *w = d;
@@ -731,6 +779,7 @@ static void reg_destroy(struct regwin *w, const char *why) {
            why, c->nwins - 1);
     if (c->ptr_win == w) c->ptr_win = NULL;
     if (w->deco) zxdg_toplevel_decoration_v1_destroy(w->deco);
+    if (w->popup) xdg_popup_destroy(w->popup);
     if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
     if (w->xdg_surface) xdg_surface_destroy(w->xdg_surface);
     if (w->surface) wl_surface_destroy(w->surface);
@@ -744,6 +793,8 @@ struct snapwin {
     unsigned long long hwnd, surface_id;
     char title[256];
     int focused;
+    int kind; /* 0 top, 1 owned, 2 popup */
+    unsigned long long owner; /* 0 for top */
 };
 
 static int valid_sid_str(const char *s) {
@@ -900,13 +951,30 @@ static const char *parse_snapshot(char *text,
             int consumed = 0, focused = -1;
             if (sscanf(tail, "%d surface=%ld%n", &focused,
                        &surface, &consumed) != 2 ||
-                consumed != (int)strlen(tail) ||
                 (focused != 0 && focused != 1) ||
                 surface < 1 || hwnd < 1 || !*group ||
                 strchr(group, '|') || strchr(title, '|') ||
                 strstr(group, " title=") ||
                 strlen(title) >= 256)
                 return "seat-bad-snapshot";
+            /* Optional owner/kind suffix, non-top only,
+             * exact consume; dangling owner allowed. */
+            int kind = 0;
+            unsigned long long owner = 0;
+            const char *rest = tail + consumed;
+            if (*rest) {
+                char kindbuf[8];
+                int c2 = 0;
+                if (sscanf(rest, " owner=hwnd:%llu kind=%7s%n",
+                           &owner, kindbuf, &c2) != 2 ||
+                    c2 != (int)strlen(rest) || owner < 1 ||
+                    owner == hwnd)
+                    return "seat-bad-snapshot";
+                if (strcmp(kindbuf, "owned") == 0) kind = 1;
+                else if (strcmp(kindbuf, "popup") == 0)
+                    kind = 2;
+                else return "seat-bad-snapshot";
+            }
             for (int i = 0; i < *nwins; i++)
                 if (wins[i].hwnd == hwnd)
                     return "seat-bad-snapshot";
@@ -917,6 +985,8 @@ static const char *parse_snapshot(char *text,
             sw->hwnd = hwnd;
             sw->surface_id = (unsigned long long)surface;
             sw->focused = focused;
+            sw->kind = kind;
+            sw->owner = owner;
             strcpy(sw->title, title);
             continue;
         }
@@ -979,7 +1049,42 @@ static const char *parse_snapshot(char *text,
     return NULL;
 }
 
+/* Parent an owned toplevel under its owner toplevel when
+ * both exist; unparented is labelled, never faked. */
+static void reg_apply_parent(struct client *c, struct regwin *w) {
+    struct regwin *o = w->owner ? reg_find(c, w->owner) : NULL;
+    int want = o && o->toplevel && !o->closed;
+    if (want && !w->parented) {
+        xdg_toplevel_set_parent(w->toplevel, o->toplevel);
+        w->parented = 1;
+        c->r_reparented++;
+        printf("window-host: registry-window parented "
+               "hwnd=%llu owner=%llu kind=owned "
+               "established=false\n", w->hwnd, w->owner);
+    } else if (!want && w->parented) {
+        xdg_toplevel_set_parent(w->toplevel, NULL);
+        w->parented = 0;
+        c->r_reparented++;
+        printf("window-host: registry-window unparented "
+               "hwnd=%llu owner=%llu kind=owned "
+               "established=false\n", w->hwnd, w->owner);
+    }
+}
+
 static void reg_create(struct client *c, struct snapwin *sw) {
+    struct regwin *owner = sw->owner
+        ? reg_find(c, sw->owner) : NULL;
+    if (sw->kind == 2 && (!owner || !owner->xdg_surface ||
+                          owner->closed)) {
+        /* xdg_popup needs a parent surface; defer exact,
+         * never a stray toplevel. Next snapshot retries. */
+        c->r_popup_deferred++;
+        printf("window-host: registry-window popup deferred "
+               "hwnd=%llu owner=%llu reason=owner-absent "
+               "popup-deferred=%d established=false\n",
+               sw->hwnd, sw->owner, c->r_popup_deferred);
+        return;
+    }
     struct regwin *w = NULL;
     for (int i = 0; i < WL_MAX; i++)
         if (!c->wins[i].in_use) { w = &c->wins[i]; break; }
@@ -990,29 +1095,57 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     w->hwnd = sw->hwnd;
     w->surface_id = sw->surface_id;
     w->focused = sw->focused;
+    w->kind = sw->kind;
+    w->owner = sw->owner;
     strcpy(w->title, sw->title);
     w->surface = wl_compositor_create_surface(c->compositor);
     w->xdg_surface = xdg_wm_base_get_xdg_surface(c->wm_base,
                                                  w->surface);
     xdg_surface_add_listener(w->xdg_surface,
                              &reg_xs_listener, w);
-    w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
-    xdg_toplevel_add_listener(w->toplevel, &reg_tl_listener, w);
-    xdg_toplevel_set_title(w->toplevel, w->title);
-    xdg_toplevel_set_app_id(w->toplevel, "rustytree");
-    if (c->deco_mgr) {
-        w->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(
-            c->deco_mgr, w->toplevel);
-        zxdg_toplevel_decoration_v1_set_mode(
-            w->deco, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    if (w->kind == 2) {
+        struct xdg_positioner *pos =
+            xdg_wm_base_create_positioner(c->wm_base);
+        xdg_positioner_set_size(pos, 320, 240);
+        xdg_positioner_set_anchor_rect(pos, 0, 0, 1, 1);
+        xdg_positioner_set_anchor(pos,
+            XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(pos,
+            XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+        xdg_positioner_set_constraint_adjustment(pos,
+            XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+            XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
+        w->popup = xdg_surface_get_popup(w->xdg_surface,
+                                         owner->xdg_surface,
+                                         pos);
+        xdg_positioner_destroy(pos);
+        xdg_popup_add_listener(w->popup,
+                               &reg_popup_listener, w);
+        w->parented = 1;
+    } else {
+        w->toplevel = xdg_surface_get_toplevel(w->xdg_surface);
+        xdg_toplevel_add_listener(w->toplevel,
+                                  &reg_tl_listener, w);
+        xdg_toplevel_set_title(w->toplevel, w->title);
+        xdg_toplevel_set_app_id(w->toplevel, "rustytree");
+        if (c->deco_mgr) {
+            w->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(
+                c->deco_mgr, w->toplevel);
+            zxdg_toplevel_decoration_v1_set_mode(
+                w->deco,
+                ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        }
+        if (w->kind == 1) reg_apply_parent(c, w);
     }
     wl_surface_commit(w->surface);
     c->nwins++;
     c->r_created++;
     printf("window-host: registry-window created hwnd=%llu "
            "surface=%llu title=%s focused=%d windows=%d "
+           "kind=%s owner=%llu parented=%d "
            "binding=bound established=false\n", w->hwnd,
-           w->surface_id, w->title, w->focused, c->nwins);
+           w->surface_id, w->title, w->focused, c->nwins,
+           kind_name(w->kind), w->owner, w->parented);
 }
 
 /* Apply one svc86 snapshot render (file handoff or live
@@ -1050,40 +1183,77 @@ static void apply_snapshot_text(struct client *c, char *text) {
     strcpy(c->bound_sid, sid);
     c->bound_session = session;
     strcpy(c->bound_profile, profile);
-    /* destroy absent (incl. host-closed once seat drops it) */
-    for (int i = 0; i < WL_MAX; i++) {
-        struct regwin *w = &c->wins[i];
-        if (!w->in_use) continue;
-        int present = 0;
-        for (int j = 0; j < nwins; j++)
-            if (wins[j].hwnd == w->hwnd) present = 1;
-        if (!present) reg_destroy(w, "seat-removed");
+    /* Destroy absent children before parents; a popup
+     * whose owner left the snapshot destroys with it
+     * (deferred recreate if owner returns), an owned
+     * window unparents and stays. */
+    for (int pass = 2; pass >= 0; pass--) {
+        for (int i = 0; i < WL_MAX; i++) {
+            struct regwin *w = &c->wins[i];
+            if (!w->in_use || w->kind != pass) continue;
+            int present = 0, owner_present = 0;
+            for (int j = 0; j < nwins; j++) {
+                if (wins[j].hwnd == w->hwnd) present = 1;
+                if (wins[j].hwnd == w->owner)
+                    owner_present = 1;
+            }
+            if (!present)
+                reg_destroy(w, "seat-removed");
+            else if (w->kind == 2 && !owner_present)
+                reg_destroy(w, "owner-removed");
+        }
     }
-    for (int j = 0; j < nwins; j++) {
-        struct regwin *w = reg_find(c, wins[j].hwnd);
-        if (!w) {
-            reg_create(c, &wins[j]);
-            continue;
+    /* Create/update top, then owned, then popup so owner
+     * surfaces exist before children need them. */
+    for (int pass = 0; pass <= 2; pass++) {
+        for (int j = 0; j < nwins; j++) {
+            if (wins[j].kind != pass) continue;
+            struct regwin *w = reg_find(c, wins[j].hwnd);
+            if (w && !w->closed &&
+                (w->kind != wins[j].kind ||
+                 (w->kind == 2 &&
+                  w->owner != wins[j].owner))) {
+                /* Role/popup-parent immutable: recreate. */
+                reg_destroy(w, "kind-change");
+                w = NULL;
+            }
+            if (!w) {
+                reg_create(c, &wins[j]);
+                continue;
+            }
+            if (w->closed) continue; /* WM_CLOSE, no respawn */
+            if (w->kind == 1 && w->owner != wins[j].owner) {
+                if (w->parented) {
+                    xdg_toplevel_set_parent(w->toplevel,
+                                            NULL);
+                    w->parented = 0;
+                }
+                w->owner = wins[j].owner;
+            }
+            if (w->kind == 1) reg_apply_parent(c, w);
+            if (strcmp(w->title, wins[j].title) != 0) {
+                strcpy(w->title, wins[j].title);
+                if (w->toplevel) {
+                    xdg_toplevel_set_title(w->toplevel,
+                                           w->title);
+                    wl_surface_commit(w->surface);
+                }
+                c->r_retitled++;
+                printf("window-host: registry-window retitled "
+                       "hwnd=%llu title=%s established=false\n",
+                       w->hwnd, w->title);
+            }
+            if (w->focused != wins[j].focused) {
+                w->focused = wins[j].focused;
+                c->r_focus_changes++;
+                printf("window-host: registry-window focus "
+                       "hwnd=%llu focused=%d "
+                       "activation=compositor "
+                       "established=false\n",
+                       w->hwnd, w->focused);
+            }
+            w->surface_id = wins[j].surface_id;
         }
-        if (w->closed) continue; /* WM_CLOSE sent, no respawn */
-        if (strcmp(w->title, wins[j].title) != 0) {
-            strcpy(w->title, wins[j].title);
-            xdg_toplevel_set_title(w->toplevel, w->title);
-            wl_surface_commit(w->surface);
-            c->r_retitled++;
-            printf("window-host: registry-window retitled "
-                   "hwnd=%llu title=%s established=false\n",
-                   w->hwnd, w->title);
-        }
-        if (w->focused != wins[j].focused) {
-            w->focused = wins[j].focused;
-            c->r_focus_changes++;
-            printf("window-host: registry-window focus "
-                   "hwnd=%llu focused=%d "
-                   "activation=compositor established=false\n",
-                   w->hwnd, w->focused);
-        }
-        w->surface_id = wins[j].surface_id;
     }
     printf("window-host: registry-snapshot accepted wins=%d "
            "windows=%d created=%d destroyed=%d retitled=%d "
@@ -1601,6 +1771,12 @@ static const struct wl_registry_listener reg_listener = {
     reg_global, reg_remove
 };
 
+static int count_kind(struct client *c, int kind) {
+    int n = 0;
+    for (int i = 0; i < WL_MAX; i++)
+        if (c->wins[i].in_use && c->wins[i].kind == kind) n++;
+    return n;
+}
 int main(int argc, char **argv) {
     int once = 0, timeout_ms = 5000;
     for (int i = 1; i < argc; i++) {
@@ -1844,24 +2020,33 @@ int main(int argc, char **argv) {
                "retitled=%d focus-changes=%d "
                "snapshot-refused=%d frame-commits=%d "
                "frame-refused=%d pointer-records=%d "
-               "pointer-refused=%d established=false\n",
+               "pointer-refused=%d popups=%d owned=%d "
+               "popup-deferred=%d reparented=%d "
+               "established=false\n",
                c.r_checks, c.nwins, c.r_created,
                c.r_destroyed, c.r_retitled,
                c.r_focus_changes, c.r_snapshot_refused,
                c.r_frame_commits, c.r_frame_refused,
-               c.ptr_records, c.ptr_refused);
+               c.ptr_records, c.ptr_refused,
+               count_kind(&c, 2), count_kind(&c, 1),
+               c.r_popup_deferred, c.r_reparented);
         int any_configured = 0;
-        for (int i = 0; i < WL_MAX; i++)
-            if (c.wins[i].in_use) {
-                any_configured |= c.wins[i].configured;
-                struct regwin *w = &c.wins[i];
-                if (w->deco)
-                    zxdg_toplevel_decoration_v1_destroy(w->deco);
-                xdg_toplevel_destroy(w->toplevel);
-                xdg_surface_destroy(w->xdg_surface);
-                wl_surface_destroy(w->surface);
-                free(w->f_pixels);
-            }
+        for (int pass = 2; pass >= 0; pass--)
+            for (int i = 0; i < WL_MAX; i++)
+                if (c.wins[i].in_use &&
+                    c.wins[i].kind == pass) {
+                    any_configured |= c.wins[i].configured;
+                    struct regwin *w = &c.wins[i];
+                    if (w->deco)
+                        zxdg_toplevel_decoration_v1_destroy(
+                            w->deco);
+                    if (w->popup) xdg_popup_destroy(w->popup);
+                    if (w->toplevel)
+                        xdg_toplevel_destroy(w->toplevel);
+                    xdg_surface_destroy(w->xdg_surface);
+                    wl_surface_destroy(w->surface);
+                    free(w->f_pixels);
+                }
         wl_registry_destroy(reg);
         wl_display_disconnect(c.display);
         /* zero windows is a valid bound state (all refused

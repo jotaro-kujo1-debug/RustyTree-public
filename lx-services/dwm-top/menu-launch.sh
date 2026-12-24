@@ -2252,6 +2252,17 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (sp == 0) bad()
         id = substr(rest, 1, sp - 1)
         rest = substr(rest, sp + 7)
+        # Optional owner/kind suffix (non-top only,
+        # 2026-12-24 popup/owned parenting).
+        wkind = "top"; wowner = "-"
+        if (match(rest, / owner=[^ ]+ kind=(owned|popup)$/)) {
+          suffix = substr(rest, RSTART)
+          rest = substr(rest, 1, RSTART - 1)
+          split(suffix, sparts, " ")
+          wowner = substr(sparts[2], 7)
+          wkind = substr(sparts[3], 6)
+          if (wowner == "" || length(wowner) > 64) bad()
+        }
         if (!match(rest, / focused=[01] surface=[0-9]+$/)) bad()
         foc = substr(rest, RSTART + 9, 1)
         rest = substr(rest, 1, RSTART - 1)
@@ -2261,12 +2272,11 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (id == "" || length(id) > 64 || grp == "" || length(grp) > 32) bad()
         if (id ~ /[|]/ || grp ~ /[|]/) bad()
         if (id in seenwin) bad()
+        if (wkind != "top" && wowner == id) bad()
         seenwin[id] = 1
-        nw++
-        if (!(grp in gcount)) { ng++; gorder[ng] = grp; gfirst[grp] = id; gfocus[grp] = "-"; gfoc[grp] = 0 }
-        gcount[grp]++
-        gids[grp] = gids[grp] (gcount[grp] > 1 ? "," : "") id
-        if (foc == "1") { gfoc[grp]++; gfocus[grp] = id }
+        wgrp[id] = grp; wkindof[id] = wkind
+        wownerof[id] = wowner; wfoc[id] = foc
+        nw++; worder[nw] = id
         next
       }
       if (substr(line, 1, 5) == "tray ") {
@@ -2359,6 +2369,27 @@ if [ "$MODE" = list-shell-taskbar ]; then
       if (stage != 4) exit 1
       if (nw != swins || nt != stray) exit 1
       if (nw > 128 || nt > 64) exit 1
+      # Groups are taskbar buttons: top windows only, in
+      # id-sorted win-line order. Focused owned/popup
+      # presses its owner (owner group/id), never itself.
+      for (wi = 1; wi <= nw; wi++) {
+        id = worder[wi]
+        if (wkindof[id] != "top") continue
+        grp = wgrp[id]
+        if (!(grp in gcount)) { ng++; gorder[ng] = grp; gfirst[grp] = id; gfocus[grp] = "-"; gfoc[grp] = 0 }
+        gcount[grp]++
+        gids[grp] = gids[grp] (gcount[grp] > 1 ? "," : "") id
+      }
+      for (wi = 1; wi <= nw; wi++) {
+        id = worder[wi]
+        if (wfoc[id] != "1") continue
+        if (wkindof[id] == "top") {
+          gfoc[wgrp[id]]++; gfocus[wgrp[id]] = id
+        } else if (wownerof[id] in wgrp) {
+          og = wgrp[wownerof[id]]
+          if (og in gcount) { gfoc[og]++; gfocus[og] = wownerof[id] }
+        }
+      }
       # Reconstruction must equal the taskbar line exact:
       # groups in first-seen (id-sorted win line) order is
       # NOT the taskbar order, so rebuild sorted by group

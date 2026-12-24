@@ -992,7 +992,8 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// Shell-merge guest records (seat arm): payload version
 /// u32=1 + one shell-merge record verbatim (the exact grammar
 /// lx-services/shell-merge Host::apply_guest consumes:
-/// win|id|group|title|focused|surface, win-remove|id,
+/// win|id|group|title|focused|surface[|owner|kind],
+/// win-remove|id,
 /// tray-add|id|tip, tray-update|id|tip, tray-remove|id), or
 /// the seat verbs snapshot (read merged guest truth back),
 /// click|id and tray-click|id (click-route: guest-focus /
@@ -1047,7 +1048,19 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// wire byte-exact (cross_e2e Rust<->C) and its shell
 /// agent originates records into that state in-process
 /// (seat_shell_apply); guest run unproven, no PC/VM
-/// touched.
+/// touched. Popup/owned parenting (2026-12-24):
+/// relevance plain -- seat ring owns shared truth both
+/// sides paint into; a guest dialog/menu must paint as
+/// a child of its owner host surface (xdg_popup /
+/// set_parent), never as a stray top-level with its own
+/// taskbar button. Optional trailing |owner|kind:
+/// kind top|owned|popup, owner "-" iff top, else the
+/// owner window id (dangling allowed at the seat: the
+/// owner record may land later; host defers/unparents).
+/// 6-field records stay top (compat). Snapshot win line
+/// appends " owner=<id> kind=<kind>" only for non-top;
+/// taskbar groups list top windows only (wins count is
+/// all windows). bad-kind/bad-owner refuse whole.
 pub const SVC_SHELL: u32 = 86;
 pub const SHELL_VERSION: u32 = 1;
 pub const SHELL_MAX: usize = 4096;
@@ -1121,6 +1134,10 @@ pub fn encode_shell_request(record: &str) -> Option<Vec<u8>> {
 #[derive(Clone, Debug)]
 struct ShellWin {
     group: String, title: String, focused: bool, surface: u32,
+    /// "-" for top, else owner window id.
+    owner: String,
+    /// "top" | "owned" | "popup".
+    kind: &'static str,
 }
 
 /// Answerer state for svc86: merged guest window/tray truth
@@ -1199,7 +1216,11 @@ impl ShellState {
         let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
             std::collections::BTreeMap::new();
         for (id, w) in &self.wins {
-            groups.entry(&w.group).or_default().push(id);
+            // Taskbar buttons are top windows only;
+            // owned/popup paint under their owner.
+            if w.kind == "top" {
+                groups.entry(&w.group).or_default().push(id);
+            }
         }
         let g: Vec<String> = groups.iter()
             .map(|(k, v)| format!("{k}:[{}]", v.join(","))).collect();
@@ -1210,6 +1231,10 @@ impl ShellState {
             out.push_str(&format!(
                 "\nwin {id} group={} title={} focused={} surface={}",
                 w.group, w.title, w.focused as u32, w.surface));
+            if w.kind != "top" {
+                out.push_str(&format!(
+                    " owner={} kind={}", w.owner, w.kind));
+            }
         }
         for (id, tip) in &self.tray {
             out.push_str(&format!("\ntray {id} tip={tip}"));
@@ -1266,8 +1291,28 @@ impl ShellState {
             else if id.len() > SHELL_MAX_ID { Some("field-too-long") }
             else { None }
         };
+        // Normalize win 6-field (top) / 8-field
+        // (|owner|kind) into one arm; other counts fall
+        // to unknown-record exact as before.
+        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str)> =
+            match f.as_slice() {
+                ["win", id, group, title, focused, surface] =>
+                    Some((id, group, title, focused, surface,
+                          "-", "top")),
+                ["win", id, group, title, focused, surface,
+                 owner, kind] =>
+                    Some((id, group, title, focused, surface,
+                          owner, kind)),
+                _ => None,
+            };
         match f.as_slice() {
-            ["win", id, group, title, focused, surface] => {
+            ["win", ..] if win_fields.is_some() => {
+                let (id, group, title, focused, surface,
+                     owner, kind) = win_fields.unwrap();
+                let (id, group, title, focused, surface,
+                     owner, kind) =
+                    (&id, &group, &title, &focused, &surface,
+                     &owner, &kind);
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if group.len() > SHELL_MAX_GROUP
                     || title.len() > SHELL_MAX_TITLE
@@ -1297,15 +1342,32 @@ impl ShellState {
                 if surf == 0 {
                     return self.refuse("rail-surface-zero".into());
                 }
+                let kind_static: &'static str = match *kind {
+                    "top" => "top",
+                    "owned" => "owned",
+                    "popup" => "popup",
+                    _ => return self.refuse("bad-kind".into()),
+                };
+                if owner.is_empty() || owner.len() > SHELL_MAX_ID
+                    || *owner == *id
+                    || (kind_static == "top") != (*owner == "-")
+                {
+                    return self.refuse("bad-owner".into());
+                }
                 if self.wins.len() >= SHELL_MAX_WINS {
                     return self.refuse("too-many-windows".into());
                 }
                 self.wins.insert(id.to_string(), ShellWin {
                     group: group.to_string(), title: title.to_string(),
                     focused: *focused == "1", surface: surf,
+                    owner: owner.to_string(), kind: kind_static,
                 });
-                let detail = format!(
+                let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
+                if kind_static != "top" {
+                    detail.push_str(&format!(
+                        " owner={owner} kind={kind_static}"));
+                }
                 (true, self.render("shell verb=win", &detail))
             }
             ["win-remove", id] => {

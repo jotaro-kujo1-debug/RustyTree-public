@@ -494,3 +494,23 @@ KWin, no PC/VM/guest run, not driver-ready, not fully
 built. Next seam: live presenter pull/paint loop on seq
 change; guest agent originates frames live (Mikal exact
 yes).
+
+Popup/owned parenting svc86 (2026-12-24, membrane):
+relevance plain -- seat ring owns shared truth both
+sides paint into; guest dialog/menu paints under its
+owner host surface, no own taskbar button. Win record
+optional trailing |owner|kind (top|owned|popup, owner
+"-" iff top, dangling allowed, 6-field = top,
+bad-kind/bad-owner refuse whole, seat-session reason
+tokens added); snapshot win line appends owner/kind
+non-top only; taskbar groups top-only, wins counts
+all. Rust + guest C byte-exact (cross_e2e portable
+PASS), guest shell agent originates owner/kind
+(captioned owned=owned, uncaptioned owned=popup).
+Proof: cargo test 36+12+3 PASS, guest harness 346
+PASS, window-host PASS=101 (Weston headless xdg_popup
++ set_parent), shell-merge PASS=20, plasma PASS=49,
+shell_bridge PASS=185. established=false always, no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: modal focus redirect + popup geometry in
+seat truth; guest run only Mikal exact yes.

@@ -132,6 +132,16 @@ static int counting_sink_fn(void *ctx, const char *record)
         return -1;
     return 1;
 }
+struct capture_sink { char text[8192]; int calls; };
+static int capture_sink_fn(void *ctx, const char *record)
+{
+    struct capture_sink *c = ctx;
+    c->calls++;
+    strncat(c->text, record,
+            sizeof(c->text) - strlen(c->text) - 2);
+    strcat(c->text, "\n");
+    return 1;
+}
 static void fake_shell_win(struct fake_shell_source *f,
                            uint64_t hwnd, const char *group,
                            const char *title, int focused)
@@ -4402,6 +4412,109 @@ int main(void)
                             "focus-pending count=0 ids=[]\n",
                             "shell pending empty after drain");
             }
+        }
+        /* Popup/owned parenting records (2026-12-24):
+         * |owner|kind accepted, snapshot carries
+         * owner/kind non-top only, taskbar groups top
+         * only, bad-kind/bad-owner refuse whole. */
+        SHELL_CHECK("win|hwnd:9001|notepad|Save As|0|9001|"
+                    "hwnd:7001|owned", 1, 22, 4,
+                    "win-added hwnd:9001 group=notepad "
+                    "rail_surface=9001 owner=hwnd:7001 "
+                    "kind=owned\n",
+                    "shell 86 owned dialog recorded");
+        SHELL_CHECK("win|hwnd:9002|notepad|File menu|0|9002|"
+                    "hwnd:7001|popup", 1, 23, 4,
+                    "owner=hwnd:7001 kind=popup\n",
+                    "shell 86 popup menu recorded");
+        SHELL_CHECK("win|hwnd:9003|g|T|0|7|hwnd:7001|child",
+                    0, 23, 4,
+                    "shell refusal: bad-kind\n",
+                    "shell 86 bad kind refused");
+        SHELL_CHECK("win|hwnd:9004|g|T|0|7|-|owned",
+                    0, 23, 4,
+                    "shell refusal: bad-owner\n",
+                    "shell 86 owned without owner refused");
+        SHELL_CHECK("win|hwnd:9005|g|T|0|7|hwnd:9005|popup",
+                    0, 23, 4,
+                    "shell refusal: bad-owner\n",
+                    "shell 86 self-owner refused");
+        SHELL_CHECK("snapshot", 1, 23, 4,
+                    "win hwnd:9001 group=notepad title=Save As "
+                    "focused=0 surface=9001 owner=hwnd:7001 "
+                    "kind=owned\n"
+                    "win hwnd:9002 group=notepad "
+                    "title=File menu focused=0 surface=9002 "
+                    "owner=hwnd:7001 kind=popup\n",
+                    "shell 86 snapshot owner kind exact");
+        /* Agent originates owner/kind (2026-12-24):
+         * owned dialog + popup menu ride 8-field win
+         * records, top stays 6-field, no-change poll
+         * sends nothing, kind change is remove+re-add. */
+        {
+            static struct shell_agent ag4;
+            static struct fake_shell_source fs4;
+            static struct capture_sink cap;
+            struct shell_agent_result res4;
+            int arc4;
+            shell_agent_init(&ag4);
+            memset(&fs4, 0, sizeof(fs4));
+            memset(&cap, 0, sizeof(cap));
+            snprintf(fs4.ident.sid, sizeof(fs4.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fs4.ident.session = 1;
+            snprintf(fs4.ident.profile,
+                     sizeof(fs4.ident.profile),
+                     "C:\\Users\\mikal");
+            fs4.ident.start_present = 1;
+            fake_shell_win(&fs4, 9101, "notepad.exe",
+                           "notes - Notepad", 1);
+            fake_shell_win(&fs4, 9102, "notepad.exe",
+                           "Save As", 0);
+            fs4.wins[1].owner_hwnd = 9101;
+            fs4.wins[1].kind = SHELL_AGENT_KIND_OWNED;
+            fake_shell_win(&fs4, 9103, "notepad.exe",
+                           "File menu", 0);
+            fs4.wins[2].owner_hwnd = 9101;
+            fs4.wins[2].kind = SHELL_AGENT_KIND_POPUP;
+            arc4 = shell_agent_poll(&ag4, fake_shell_read,
+                                    &fs4, capture_sink_fn,
+                                    &cap, &res4);
+            CHECK(arc4 == 0 && res4.originated == 6 &&
+                  strstr(cap.text,
+                      "win|hwnd:9101|notepad|notes - "
+                      "Notepad|1|9101\n") &&
+                  strstr(cap.text,
+                      "win|hwnd:9102|notepad|Save As|0|"
+                      "9102|hwnd:9101|owned\n") &&
+                  strstr(cap.text,
+                      "win|hwnd:9103|notepad|File menu|0|"
+                      "9103|hwnd:9101|popup\n"),
+                  "shell agent originates owner kind exact");
+            memset(&cap, 0, sizeof(cap));
+            arc4 = shell_agent_poll(&ag4, fake_shell_read,
+                                    &fs4, capture_sink_fn,
+                                    &cap, &res4);
+            CHECK(arc4 == 0 && res4.originated == 0 &&
+                  cap.calls == 0,
+                  "shell agent owner kind no-change silent");
+            fs4.wins[2].kind = SHELL_AGENT_KIND_OWNED;
+            memset(&cap, 0, sizeof(cap));
+            arc4 = shell_agent_poll(&ag4, fake_shell_read,
+                                    &fs4, capture_sink_fn,
+                                    &cap, &res4);
+            CHECK(arc4 == 0 && res4.originated == 2 &&
+                  strstr(cap.text,
+                      "win-remove|hwnd:9103\n") &&
+                  strstr(cap.text, "|hwnd:9101|owned\n"),
+                  "shell agent kind change remove re-add");
+            fs4.wins[1].owner_hwnd = 0;
+            memset(&cap, 0, sizeof(cap));
+            arc4 = shell_agent_poll(&ag4, fake_shell_read,
+                                    &fs4, capture_sink_fn,
+                                    &cap, &res4);
+            CHECK(arc4 == 1 && cap.calls == 0,
+                  "shell agent owned no owner refuses whole");
         }
         #undef SHELL_CHECK
         #undef CLIP_CHECK
