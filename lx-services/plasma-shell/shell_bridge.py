@@ -9,7 +9,7 @@ records and routes to owning side. Cores glued as-is
 (weston_nest, plasma_shell), no rewrite. established=false.
 No PC/VM run; PC install only Mikal exact yes.
 """
-import json, os, re, socket, struct, sys, tempfile
+import json, os, re, socket, struct, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'weston-nest'))
@@ -374,14 +374,11 @@ def _seat_refusal_reason(text):
     m = re.search(r'^shell refusal: (.+)$', text, re.M)
     return m.group(1) if m else 'unknown'
 
-def write_state_from_seat(path, sock, kwin_windows, guest_awake,
-                          catalog_records=(), session=None):
-    """Live writer: svc86 snapshot off the seat -> merged state
-    publish. Refused snapshot, torn snapshot, broken identity
-    markers, or armed-session mismatch/absent markers refuse
-    whole and the old state file stays untouched. Absent
-    markers with no armed session publish honest unbound.
-    established=false always."""
+def _seat_state_text(sock, kwin_windows, guest_awake,
+                     catalog_records=(), session=None):
+    """Snapshot -> validated merged state text + markers, no
+    publish. Shared by the one-shot writer and the watcher tick
+    so both refuse on exactly the same classes."""
     result = seat_shell(sock, 'snapshot')
     if not result['accepted']:
         raise SeatRefused('refused seat-snapshot %s'
@@ -400,7 +397,138 @@ def write_state_from_seat(path, sock, kwin_windows, guest_awake,
             raise ValueError(
                 'refused session-mismatch armed=%s marker=%d'
                 % (session.get('session_id'), markers['session']))
+    return text, markers
+
+def write_state_from_seat(path, sock, kwin_windows, guest_awake,
+                          catalog_records=(), session=None):
+    """Live writer: svc86 snapshot off the seat -> merged state
+    publish. Refused snapshot, torn snapshot, broken identity
+    markers, or armed-session mismatch/absent markers refuse
+    whole and the old state file stays untouched. Absent
+    markers with no armed session publish honest unbound.
+    established=false always."""
+    text, _markers = _seat_state_text(
+        sock, kwin_windows, guest_awake, catalog_records, session)
     return _publish(path, text)
+
+# --- svc90 watcher tick: bounded poll around the seat writer ---
+# Relevance plain: seat ring owns shared truth both sides paint
+# into, one root/session/shell/profile; the host bar must stay
+# live from seat truth without a human re-running the one-shot
+# --write-seat writer. Each tick re-snapshots svc86 and consumes
+# any new UE-V capture event records (svc90 sync intents from
+# profile_overlay, glued as-is), republishing atomically only
+# when the merged state text actually changed. Any refusal
+# (torn/lying snapshot, broken markers, armed-session or
+# capture-session mismatch, bad capture record) keeps the old
+# state file untouched and stops the loop whole -- fail closed,
+# never a partial bar. Absent markers publish honest unbound;
+# established=false always. Membrane: container/loopback stub
+# only, no PC/VM/guest run (Mikal exact yes only).
+MAX_TICKS = 100000
+MAX_INTERVAL = 3600.0
+
+def validate_capture_events(events, catalog_records=(), session=None):
+    """UE-V capture records -> parsed svc90 intents. Shape via
+    profile_overlay.parse_intent as-is (established=true refuses);
+    when a catalog rides along the app/profile/save must match it
+    exact, and an armed session must match the capture session
+    (unbound capture under an armed session refuses)."""
+    apps = {}
+    if catalog_records:
+        apps = {a['id']: a for a in catalog.merge(
+            catalog.parse_records(catalog_records))}
+    parsed = []
+    for line in events:
+        if not line.strip():
+            continue
+        d = profile_overlay.parse_intent(line)
+        if session is not None and d['session_id'] != str(
+                session.get('session_id')):
+            raise ValueError(
+                'refused session-mismatch armed=%s capture=%s'
+                % (session.get('session_id'), d['session_id']))
+        if apps:
+            app = apps.get(d['id'])
+            if (app is None or app['profile_ref'] != d['profile_ref']
+                    or app['save_ref'] != d['save_ref']):
+                raise ValueError('refused capture-mismatch %s'
+                                 % d['id'])
+        parsed.append(d)
+    return parsed
+
+def watch_tick(path, sock, kwin_windows, guest_awake,
+               catalog_records=(), session=None, capture_events=()):
+    """One watcher tick: validate capture events first (bad
+    capture = zero seat traffic), snapshot the seat, refuse
+    whole on any mismatch, publish atomically only on change.
+    Returns {'changed','capture','markers','established','line'}."""
+    captures = validate_capture_events(capture_events,
+                                       catalog_records, session)
+    text, markers = _seat_state_text(
+        sock, kwin_windows, guest_awake, catalog_records, session)
+    for d in captures:
+        if d['session_id'] == 'unbound':
+            continue
+        if markers is None:
+            raise ValueError('refused missing-identity-marker')
+        if d['session_id'] != str(markers['session']):
+            raise ValueError(
+                'refused session-mismatch capture=%s marker=%d'
+                % (d['session_id'], markers['session']))
+    old = None
+    if os.path.isfile(path):
+        with open(path) as f:
+            old = f.read()
+    changed = old != text
+    if changed:
+        _publish(path, text)
+    line = ('svc90 watch-tick|changed=%d|capture=%d|%s'
+            % (1 if changed else 0, len(captures),
+               _marker_line(markers)))
+    return {'changed': changed, 'capture': len(captures),
+            'markers': markers, 'established': False, 'line': line}
+
+def _validate_watch_bounds(ticks, interval):
+    if (not isinstance(ticks, int) or isinstance(ticks, bool)
+            or not 1 <= ticks <= MAX_TICKS):
+        raise ValueError('refused bad-ticks %r' % (ticks,))
+    if (not isinstance(interval, (int, float))
+            or isinstance(interval, bool)
+            or not 0 <= interval <= MAX_INTERVAL):
+        raise ValueError('refused bad-interval %r' % (interval,))
+
+def watch_loop(path, sock, kwin_windows, guest_awake,
+               catalog_records=(), session=None, ticks=1,
+               interval=0.0, capture_events=(), sleep=time.sleep,
+               on_tick=None):
+    """Bounded poll loop: ticks snapshots, interval seconds
+    between (never after the last). kwin_windows/capture_events
+    may be callables re-read per tick (live KWin list / capture
+    file); capture lines already seen in this loop are not
+    re-counted as new events. A refusal propagates and stops
+    the loop whole, last good state kept. Returns tick dicts."""
+    _validate_watch_bounds(ticks, interval)
+    seen, out = set(), []
+    for n in range(1, ticks + 1):
+        kwin = kwin_windows() if callable(kwin_windows) \
+            else kwin_windows
+        events = capture_events() if callable(capture_events) \
+            else capture_events
+        fresh = [e for e in events
+                 if e.strip() and e.strip() not in seen]
+        seen.update(e.strip() for e in events if e.strip())
+        tick = watch_tick(path, sock, kwin, guest_awake,
+                          catalog_records, session, fresh)
+        tick['tick'] = n
+        tick['line'] = tick['line'].replace(
+            'svc90 watch-tick|', 'svc90 watch-tick|tick=%d|' % n, 1)
+        out.append(tick)
+        if on_tick is not None:
+            on_tick(tick)
+        if n < ticks and interval:
+            sleep(interval)
+    return out
 
 def sink_to_seat(state_text, click_record, sock, session=None):
     """Sink + seat: route via sink() first (stale/broken/armed
@@ -459,6 +587,43 @@ if __name__ == '__main__':
                     _arg('--write-seat'), sock, kwin,
                     '--awake' in args, session=_session())
             print('wrote %s' % _arg('--write-seat'))
+        elif '--watch-seat' in args:
+            # svc90 watcher tick loop: bounded poll of the seat
+            # writer; KWin JSON + capture-event file re-read per
+            # tick, publish only on change, refusal stops whole.
+            def _kwin():
+                return json.load(open(_arg('--kwin')))
+            def _captures():
+                if '--capture-events' not in args:
+                    return []
+                try:
+                    return open(_arg('--capture-events')).readlines()
+                except OSError:
+                    raise ValueError(
+                        'refused capture-events-missing %s'
+                        % _arg('--capture-events'))
+            catalog_records = ()
+            if '--catalog' in args:
+                catalog_records = [l.strip() for l in
+                                   open(_arg('--catalog'))
+                                   if l.strip()]
+            try:
+                ticks = int(_arg('--ticks')) \
+                    if '--ticks' in args else 1
+                interval = float(_arg('--interval')) \
+                    if '--interval' in args else 0.0
+            except ValueError:
+                raise ValueError('refused bad-ticks-or-interval')
+            _validate_watch_bounds(ticks, interval)
+            with connect_seat(_arg('--seat')) as sock:
+                watch_loop(_arg('--watch-seat'), sock, _kwin,
+                           '--awake' in args,
+                           catalog_records=catalog_records,
+                           session=_session(), ticks=ticks,
+                           interval=interval,
+                           capture_events=_captures,
+                           on_tick=lambda t: print(t['line'],
+                                                   flush=True))
         elif '--click' in args:
             state = open(_arg('--state')).read()
             for line in sink(state, _arg('--click'),

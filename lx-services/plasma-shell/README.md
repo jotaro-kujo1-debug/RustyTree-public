@@ -153,3 +153,36 @@ driver-ready, not fully built. Next seam: svc90 watcher tick
 driven by seat/UE-V capture events; dwm-top/weston-nest
 presenters calling the one-user session binding gate still
 owed; guest agent originates markers (Mikal exact yes).
+
+2026-12-23 svc90 watcher tick (membrane): relevance plain --
+seat ring owns shared truth both sides paint into, one
+root/session/shell/profile; the host bar stays live from seat
+truth without a human re-running the one-shot --write-seat
+writer. `watch_loop`/`watch_tick` in shell_bridge.py glue the
+existing writer as-is (shared `_seat_state_text` validation, no
+internals rewritten): bounded poll `--watch-seat <state>
+--seat <host:port> --kwin <json> [--awake] [--session <n>]
+[--ticks N] [--interval S] [--capture-events <file>]
+[--catalog <file>]`, KWin JSON + capture file re-read per tick,
+new UE-V capture records (svc90 sync intents, validated via
+profile_overlay.parse_intent + catalog app/profile/save +
+armed/marker session match, deduped within the loop) counted
+per tick, state republished atomically only when merged text
+changed (unchanged tick keeps inode), any refusal (bad capture
+= zero seat traffic, torn/lying snapshot, broken markers,
+armed/capture session mismatch, bad ticks/interval) keeps old
+state and stops the loop whole, absent markers honest unbound,
+tick line `svc90 watch-tick|tick=N|changed=0/1|capture=N|
+session|... established=false`. Proof container:
+test_shell_bridge.py PASS=93 FAIL=0 (73+20 watcher checks);
+loopback TCP CLI smoke ticks=3 changed 1/0/1 capture 1/0/0,
+bad-ticks exit 2. Neighbours FAIL=0: plasma-shell 43,
+weston-nest 10, app-catalog 29, launch-split 29,
+profile-overlay 33, openshell-wine 31. Limits exact:
+membrane, established=false always; stub seat is not a guest,
+capture events are file records not a live UE-V agent, no
+inotify, bounded poll only, no KWin script/widget loaded, no
+PC/VM/guest run, not driver-ready, not fully built. Next seam:
+dwm-top/weston-nest presenters calling the one-user session
+binding gate; guest agent originates markers/captures live
+(Mikal exact yes).

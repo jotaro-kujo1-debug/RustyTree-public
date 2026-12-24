@@ -219,5 +219,122 @@ try: b.connect_seat('127.0.0.1:1',timeout=0.5); ck('seat unreachable refused',Fa
 except ValueError as e: ck('seat unreachable refused',str(e).startswith('refused seat-unreachable'))
 try: b.connect_seat('nope'); ck('seat bad addr refused',False)
 except ValueError as e: ck('seat bad addr refused',str(e).startswith('refused seat-bad-addr'))
+# svc90 watcher tick: bounded poll around the seat writer,
+# publish only on change, capture events validated, refusal
+# keeps old state and stops the loop whole.
+CAP='svc90 sync|steam|profile:mikal|save:steam|1|0|1|0 established=false'
+SNAP2=SNAP.replace('title=Home - File Explorer','title=Downloads')
+with tempfile.TemporaryDirectory() as d:
+    p=os.path.join(d,'shell-state.txt')
+    fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,SNAP),
+                 shell_reply(1,1,4,SNAP2)])
+    sleeps=[]
+    ticks=b.watch_loop(p,fs,KW,True,session={'session_id':1},
+                       ticks=3,interval=0.25,
+                       sleep=lambda s: sleeps.append(s))
+    ck('watch unchanged tick no republish',
+       [t['changed'] for t in ticks]==[True,False,True]
+       and 'Downloads' in open(p).read())
+    ck('watch ticks snapshot each time',
+       fs.sent_records()==['snapshot']*3)
+    ck('watch sleep between only', sleeps==[0.25,0.25])
+    ck('watch tick line exact', ticks[1]['line']==(
+       'svc90 watch-tick|tick=2|changed=0|capture=0|'+ML)
+       and ticks[1]['established'] is False)
+    # inode stable on unchanged tick = no atomic republish happened
+    ino=os.stat(p).st_ino
+    fs=FakeSock([shell_reply(1,1,4,SNAP2)])
+    t1=b.watch_tick(p,fs,KW,True,session={'session_id':1})
+    ck('watch unchanged keeps inode', t1['changed'] is False
+       and os.stat(p).st_ino==ino)
+    # capture event: validated, counted once across loop re-reads
+    fs=FakeSock([shell_reply(1,1,4,SNAP2),shell_reply(1,1,4,SNAP2)])
+    ticks=b.watch_loop(p,fs,KW,True,catalog_records=CAT,
+                       session={'session_id':1},ticks=2,
+                       capture_events=lambda: [CAP])
+    ck('watch capture counted once',
+       [t['capture'] for t in ticks]==[1,0]
+       and 'capture=1' in ticks[0]['line'])
+    old=open(p).read()
+    # bad capture: zero seat traffic, old kept
+    for name,cap,kw,want in [
+        ('capture established claim',
+         CAP.replace('established=false','established=true'),
+         {},'refused established-claim'),
+        ('capture catalog mismatch',
+         CAP.replace('save:steam','save:other'),
+         {'catalog_records':CAT},'refused capture-mismatch steam'),
+        ('capture armed mismatch',
+         CAP.replace('|1|0|1|0','|2|0|1|0'),
+         {'session':{'session_id':1}},
+         'refused session-mismatch armed=1 capture=2'),
+        ('capture unbound under armed',
+         CAP.replace('|1|0|1|0','|unbound|0|1|0'),
+         {'session':{'session_id':1}},
+         'refused session-mismatch armed=1 capture=unbound')]:
+        fs=FakeSock([shell_reply(1,1,4,SNAP2)])
+        try: b.watch_tick(p,fs,KW,True,capture_events=[cap],**kw)
+        except ValueError as e:
+            ck(name+' refused no traffic', str(e)==want
+               and fs.sent==[] and open(p).read()==old)
+        else: ck(name+' refused no traffic',False)
+    # capture session vs snapshot markers mismatch refuses publish
+    fs=FakeSock([shell_reply(1,1,4,SNAP)])
+    try: b.watch_tick(p,fs,KW,True,
+                      capture_events=[CAP.replace('|1|0|1|0','|2|0|1|0')])
+    except ValueError as e:
+        ck('capture vs marker mismatch keeps old',
+           str(e)=='refused session-mismatch capture=2 marker=1'
+           and open(p).read()==old)
+    else: ck('capture vs marker mismatch keeps old',False)
+    # armed mismatch mid-loop stops whole, last good kept
+    fs=FakeSock([shell_reply(1,1,4,SNAP2),shell_reply(1,1,4,SNAP),
+                 shell_reply(1,1,4,SNAP)])
+    try: b.watch_loop(p,fs,KW,True,session={'session_id':2},ticks=3)
+    except ValueError as e:
+        ck('watch armed mismatch stops loop',
+           str(e).startswith('refused session-mismatch')
+           and fs.sent_records()==['snapshot']
+           and open(p).read()==old)
+    else: ck('watch armed mismatch stops loop',False)
+    # broken markers tick keeps old
+    bad=SNAP.replace('sid=%s session=1' % SID,'sid=nope session=1')
+    fs=FakeSock([shell_reply(1,1,4,bad)])
+    try: b.watch_tick(p,fs,KW,True)
+    except ValueError as e:
+        ck('watch broken markers keeps old',
+           str(e)=='refused malformed-identity-marker'
+           and open(p).read()==old)
+    else: ck('watch broken markers keeps old',False)
+    # honest unbound: snapshot without markers, no armed session
+    snap_unbound=render('shell verb=snapshot',
+        'win hwnd:100 group=explorer title=Home focused=0 surface=1\n'
+        'tray tray:net tip=Network',1,1)
+    p2=os.path.join(d,'unbound.txt')
+    fs=FakeSock([shell_reply(1,1,1,snap_unbound)])
+    t1=b.watch_tick(p2,fs,KW,True)
+    ck('watch absent markers honest unbound',
+       t1['markers'] is None and t1['line'].endswith(
+           'session|unbound established=false')
+       and 'established=true' not in open(p2).read())
+    # bound capture against unbound snapshot refuses, nothing written
+    p3=os.path.join(d,'never.txt')
+    fs=FakeSock([shell_reply(1,1,1,snap_unbound)])
+    try: b.watch_tick(p3,fs,KW,True,capture_events=[CAP])
+    except ValueError as e:
+        ck('bound capture unbound snapshot refused',
+           str(e)=='refused missing-identity-marker'
+           and not os.path.exists(p3))
+    else: ck('bound capture unbound snapshot refused',False)
+for name,kw in [('ticks zero',{'ticks':0}),
+                ('ticks negative',{'ticks':-1}),
+                ('ticks bool',{'ticks':True}),
+                ('interval negative',{'ticks':1,'interval':-1}),
+                ('interval huge',{'ticks':1,'interval':99999})]:
+    try: b.watch_loop('x',FakeSock([]),KW,True,**kw)
+    except ValueError as e:
+        ck('watch '+name+' refused',
+           str(e).startswith('refused bad-'))
+    else: ck('watch '+name+' refused',False)
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

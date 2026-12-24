@@ -57,3 +57,12 @@ guest touched.
 Next seam: session markers from svc86 state into the sink; watcher
 tick driven by seat/UE-V capture events; real guest overlay only
 behind Mikal exact yes for any PC/guest run.
+
+2026-12-23 update: watcher tick driven by seat/UE-V capture
+events landed host-side in plasma-shell/shell_bridge.py
+(`watch_loop`, `--watch-seat`): svc90 sync intents from a
+capture-events file are validated (parse_intent + catalog +
+session) and counted per bounded tick while the seat snapshot
+republishes shell state only on change, refusal keeps old
+state. Still membrane, established=false, no live UE-V agent
+or guest overlay; see plasma-shell README latest entry.
