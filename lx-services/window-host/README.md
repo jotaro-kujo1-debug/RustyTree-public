@@ -392,3 +392,27 @@ commit -> screenshot of the real compositor window + histogram.
   fully built. Next seam: guest agent originates
   svc87 frames + applies drained input; guest/PC
   run Mikal exact yes.
+- Live keyboard queue (2026-12-24): relevance plain --
+  seat ring owns shared truth; pointer input already
+  queues back into the ring, keyboard was print-only.
+  In live-seat mode real wl_keyboard events on the
+  entered registry surface queue svc87 verb 2 kind=4
+  (code=Windows VK, flags down=1/up=2/extended=4)
+  under the bound tuple, focused window only, local
+  refusal zero seat traffic, seat token exact, seq
+  shared monotonic with pointer. evdev->VK map covers
+  common keyboard (verified vs input-event-codes.h);
+  unmapped refuses unmapped-key, never guessed VK.
+  Modifier keys queue as own VKs; xkb modifier masks
+  recorded/logged raw, not decoded/faked.
+  RT_WINDOW_HOST_KEY_TEST=hwnd,evdev,state[;...]
+  labelled scripted hook, live-seat only (no file
+  sink). Test leg: A down/up seq2/3 vk65, shift
+  down/up seq4/5 vk160, unfocused 7002 + unmapped
+  999 refused, verb3 drain exact 5 records then
+  empty, summary input-queued=5 input-refused=2.
+  Limits exact: membrane, established=false, stub
+  drain is not guest input application, real
+  wl_keyboard on KWin/PC unproven, not driver-ready,
+  not fully built. Next seam: guest agent applies
+  drained input; guest/PC run Mikal exact yes.

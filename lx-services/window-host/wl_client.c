@@ -129,6 +129,24 @@
  * Guest drains via verb 3 poll-input. Membrane,
  * established=false; stub drain is not guest input.
  *
+ * Live keyboard queue (2026-12-24): same live-seat
+ * mode, real wl_keyboard key events on the entered
+ * registry surface queue svc87 verb 2 kind=4 input
+ * (code = Windows VK, flags down=1/up=2/extended=4,
+ * vmci-seat InputEvent grammar exact) under the bound
+ * tuple, focused window only. wl_keyboard key codes
+ * are evdev codes; evdev->VK map covers the common
+ * keyboard, unmapped keys refuse exact unmapped-key
+ * with zero seat traffic, never a guessed VK.
+ * Modifier keys queue as their own VKs (shift/ctrl/
+ * alt/meta); wl_keyboard modifiers masks are recorded
+ * and logged raw (xkb mask order is keymap-defined,
+ * not decoded or faked). RT_WINDOW_HOST_KEY_TEST=
+ * hwnd,evdev,state[;...] is the labelled scripted
+ * hook (scripted=1 real=0, Weston headless has no
+ * wl_seat; real keyboard proof is PC/KDE), live-seat
+ * mode only. Membrane, established=false.
+ *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
  * Usage: wl_client [--once] [timeout_ms]
@@ -233,6 +251,9 @@ struct client {
     struct regwin wins[WL_MAX];
     int nwins;
     struct regwin *ptr_win;
+    struct regwin *kbd_win;
+    unsigned kbd_mods_dep, kbd_mods_lat, kbd_mods_lock,
+        kbd_mods_grp;
     int r_checks, r_created, r_destroyed, r_retitled;
     int r_focus_changes, r_snapshot_refused;
     int r_popup_deferred, r_reparented;
@@ -246,6 +267,9 @@ struct client {
     long rsig_msec, rsig_mnsec;
     int rhook_have, rhook_done, rhook_x, rhook_y;
     unsigned long long rhook_hwnd;
+    int khook_done, nkhook;
+    unsigned long long khook_hwnd[8];
+    int khook_evdev[8], khook_state[8];
     char bound_sid[128], bound_profile[160];
     long bound_session;
 };
@@ -552,6 +576,8 @@ static unsigned reg_argb(struct regwin *w, long i) {
            ((unsigned)q[1] << 8) | q[2];
 }
 
+static struct regwin *reg_find(struct client *c,
+                               unsigned long long hwnd);
 static const char *queue_seat_input(struct client *c,
     struct regwin *w, unsigned long long seq, int kind,
     int x, int y, int code, int flags, char *tok, size_t cap);
@@ -636,6 +662,137 @@ static void record_reg_pointer(struct client *c,
            w->f_seq, kind, x, y, code, flags, c->ptr_records);
 }
 
+/* evdev key code (wl_keyboard key) -> Windows VK for
+ * svc87 kind=4; 0 = unmapped, refuse exact, never guess.
+ * *ext = INPUT_FLAG_EXTENDED keys. Codes verified
+ * against linux/input-event-codes.h in container. */
+static int evdev_to_vk(int ev, int *ext) {
+    *ext = 0;
+    if (ev >= 16 && ev <= 25) return "QWERTYUIOP"[ev - 16];
+    if (ev >= 30 && ev <= 38) return "ASDFGHJKL"[ev - 30];
+    if (ev >= 44 && ev <= 50) return "ZXCVBNM"[ev - 44];
+    if (ev >= 2 && ev <= 10) return '1' + ev - 2;
+    if (ev >= 59 && ev <= 68) return 0x70 + ev - 59; /* F1-F10 */
+    switch (ev) {
+    case 1: return 0x1b;            /* ESC */
+    case 11: return '0';
+    case 12: return 0xbd;           /* minus */
+    case 13: return 0xbb;           /* equal */
+    case 14: return 0x08;           /* backspace */
+    case 15: return 0x09;           /* tab */
+    case 26: return 0xdb;           /* [ */
+    case 27: return 0xdd;           /* ] */
+    case 28: return 0x0d;           /* enter */
+    case 29: return 0xa2;           /* left ctrl */
+    case 39: return 0xba;           /* ; */
+    case 40: return 0xde;           /* ' */
+    case 41: return 0xc0;           /* ` */
+    case 42: return 0xa0;           /* left shift */
+    case 43: return 0xdc;           /* backslash */
+    case 51: return 0xbc;           /* , */
+    case 52: return 0xbe;           /* . */
+    case 53: return 0xbf;           /* / */
+    case 54: return 0xa1;           /* right shift */
+    case 55: return 0x6a;           /* numpad * */
+    case 56: return 0xa4;           /* left alt */
+    case 57: return 0x20;           /* space */
+    case 58: return 0x14;           /* caps lock */
+    case 69: return 0x90;           /* num lock */
+    case 70: return 0x91;           /* scroll lock */
+    case 71: case 72: case 73:
+        return 0x67 + ev - 71;      /* numpad 7,8,9 */
+    case 74: return 0x6d;           /* numpad - */
+    case 75: case 76: case 77:
+        return 0x64 + ev - 75;      /* numpad 4,5,6 */
+    case 78: return 0x6b;           /* numpad + */
+    case 79: case 80: case 81:
+        return 0x61 + ev - 79;      /* numpad 1,2,3 */
+    case 82: return 0x60;           /* numpad 0 */
+    case 83: return 0x6e;           /* numpad . */
+    case 87: return 0x7a;           /* F11 */
+    case 88: return 0x7b;           /* F12 */
+    case 96: *ext = 1; return 0x0d; /* numpad enter */
+    case 97: *ext = 1; return 0xa3; /* right ctrl */
+    case 98: *ext = 1; return 0x6f; /* numpad / */
+    case 99: *ext = 1; return 0x2c; /* print screen */
+    case 100: *ext = 1; return 0xa5;/* right alt */
+    case 102: *ext = 1; return 0x24;/* home */
+    case 103: *ext = 1; return 0x26;/* up */
+    case 104: *ext = 1; return 0x21;/* page up */
+    case 105: *ext = 1; return 0x25;/* left */
+    case 106: *ext = 1; return 0x27;/* right */
+    case 107: *ext = 1; return 0x23;/* end */
+    case 108: *ext = 1; return 0x28;/* down */
+    case 109: *ext = 1; return 0x22;/* page down */
+    case 110: *ext = 1; return 0x2d;/* insert */
+    case 111: *ext = 1; return 0x2e;/* delete */
+    case 119: return 0x13;          /* pause */
+    case 125: *ext = 1; return 0x5b;/* left meta */
+    case 126: *ext = 1; return 0x5c;/* right meta */
+    case 127: *ext = 1; return 0x5d;/* menu */
+    default: return 0;
+    }
+}
+
+/* Queue one keyboard event svc87 verb2 kind=4 under the
+ * bound tuple, mirroring record_reg_pointer live rules:
+ * focused window only, local refusal = zero seat
+ * traffic, seat refusal token exact, seq per hwnd
+ * monotonic shared with pointer input. */
+static void record_reg_key(struct client *c,
+                           struct regwin *w,
+                           const char *source, int evdev,
+                           int state) {
+    int live = c->seat_addr && !c->pixel_dir;
+    int ext = 0;
+    int vk = evdev_to_vk(evdev, &ext);
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    else if (!w->focused) reason = "unfocused-window";
+    else if (state != 0 && state != 1) reason = "bad-state";
+    else if (!vk) reason = "unmapped-key";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-key refused source=%s "
+               "hwnd=%llu evdev=%d reason=%s queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0, evdev, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    int flags = (state ? 1 : 2) | (ext ? 4 : 0);
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 4, 0, 0,
+                                      vk, flags,
+                                      tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-key refused source=%s "
+               "hwnd=%llu seq=%llu evdev=%d vk=%d "
+               "reason=%s queued=%d input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq, evdev, vk,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-key queued source=%s "
+           "hwnd=%llu seq=%llu frame-seq=%llu kind=4 "
+           "evdev=%d vk=%d flags=%d mods-depressed=%u "
+           "queued=%d verb=input source=seat-svc87 "
+           "binding=bound established=false\n", source,
+           w->hwnd, seq, w->f_seq, evdev, vk, flags,
+           c->kbd_mods_dep, c->r_input_queued);
+}
+
 static void reg_frame_done(void *d, struct wl_callback *cb,
                            uint32_t t) {
     (void)d; (void)t;
@@ -696,6 +853,17 @@ static void reg_maybe_hook(struct regwin *w) {
                c->rhook_y);
         record_reg_pointer(c, w, "test-hook", 2, c->rhook_x,
                            c->rhook_y, 0, 1);
+    }
+    if (c->nkhook && !c->khook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done)) {
+        c->khook_done = 1;
+        printf("window-host: registry-key-test-hook "
+               "scripted=1 real=0 keys=%d "
+               "established=false\n", c->nkhook);
+        for (int i = 0; i < c->nkhook; i++)
+            record_reg_key(c, reg_find(c, c->khook_hwnd[i]),
+                           "test-hook", c->khook_evdev[i],
+                           c->khook_state[i]);
     }
 }
 
@@ -874,6 +1042,7 @@ static void reg_destroy(struct regwin *w, const char *why) {
            "why=%s windows=%d established=false\n", w->hwnd,
            why, c->nwins - 1);
     if (c->ptr_win == w) c->ptr_win = NULL;
+    if (c->kbd_win == w) c->kbd_win = NULL;
     if (w->deco) zxdg_toplevel_decoration_v1_destroy(w->deco);
     if (w->popup) xdg_popup_destroy(w->popup);
     if (w->toplevel) xdg_toplevel_destroy(w->toplevel);
@@ -1893,8 +2062,17 @@ static const char *queue_seat_input(struct client *c,
         frame_refusal_token(text, tok, cap);
         return "seat-refused";
     }
-    if (count != 1 ||
-        !strstr(text, "frame-input verb=input"))
+    /* seat accept count = queued total, not 1: pointer
+     * first hid that; keyboard seq2 exposed it. Detail
+     * line must echo this exact event + queued=count. */
+    char want[160];
+    snprintf(want, sizeof want,
+             "input hwnd=%llu seq=%llu kind=%d x=%d y=%d "
+             "code=%d flags=%d queued=%u",
+             w->hwnd, seq, kind, x, y, code, flags, count);
+    if (count < 1 ||
+        !strstr(text, "frame-input verb=input") ||
+        !strstr(text, want))
         return "seat-malformed-reply";
     return NULL;
 }
@@ -2449,30 +2627,53 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t s,
     (void)k; (void)s; (void)keys;
     struct client *c = d;
     unsigned long long hwnd = 0;
+    c->kbd_win = NULL;
     if (c->registry_mode)
         for (int i = 0; i < WL_MAX; i++)
             if (c->wins[i].in_use &&
-                c->wins[i].surface == sf)
+                c->wins[i].surface == sf) {
+                c->kbd_win = &c->wins[i];
                 hwnd = c->wins[i].hwnd;
+            }
     printf("window-host: keyboard enter hwnd=%llu "
            "(WM_SETFOCUS) established=false\n", hwnd);
 }
 static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s,
                       struct wl_surface *sf) {
-    (void)d; (void)k; (void)s; (void)sf;
-    printf("window-host: keyboard leave (WM_KILLFOCUS)\n");
+    (void)k; (void)s;
+    struct client *c = d;
+    if (c->kbd_win && c->kbd_win->surface == sf)
+        c->kbd_win = NULL;
+    printf("window-host: keyboard leave (WM_KILLFOCUS) "
+           "established=false\n");
 }
 static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s,
                     uint32_t t, uint32_t key, uint32_t state) {
     (void)k; (void)t;
-    ((struct client *)d)->last_input_serial = s;
+    struct client *c = d;
+    c->last_input_serial = s;
     printf("window-host: key %u %s\n", key, state ? "down" : "up");
+    if (c->registry_mode)
+        record_reg_key(c, c->kbd_win, "real", (int)key,
+                       state ? 1 : 0);
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t s,
                      uint32_t dep, uint32_t lat, uint32_t lock,
                      uint32_t grp) {
-    (void)d; (void)k; (void)s; (void)dep; (void)lat; (void)lock;
-    (void)grp;
+    (void)k; (void)s;
+    struct client *c = d;
+    /* xkb masks recorded/logged raw: bit order is
+     * keymap-defined, modifier keys themselves queue
+     * as VKs via kbd_key, nothing decoded or faked. */
+    c->kbd_mods_dep = dep;
+    c->kbd_mods_lat = lat;
+    c->kbd_mods_lock = lock;
+    c->kbd_mods_grp = grp;
+    printf("window-host: keyboard modifiers hwnd=%llu "
+           "depressed=%u latched=%u locked=%u group=%u "
+           "established=false\n",
+           c->kbd_win ? c->kbd_win->hwnd : 0,
+           dep, lat, lock, grp);
 }
 static void kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate,
                        int32_t delay) {
@@ -2558,6 +2759,7 @@ int main(int argc, char **argv) {
     c.seat_addr = getenv("RT_WINDOW_HOST_SEAT_ADDR");
     c.pixel_dir = getenv("RT_WINDOW_HOST_PIXEL_DIR");
     const char *erhook = getenv("RT_WINDOW_HOST_POINTER_TEST");
+    const char *ekhook = getenv("RT_WINDOW_HOST_KEY_TEST");
     if (c.pixel_path && *c.pixel_path) c.frame_mode = 1;
     if (c.snapshot_path && *c.snapshot_path) c.registry_mode = 1;
     if (c.seat_addr && *c.seat_addr) c.registry_mode = 1;
@@ -2589,7 +2791,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if ((c.pixel_dir && !c.registry_mode) ||
-        (erhook && !c.registry_mode)) {
+        (erhook && !c.registry_mode) ||
+        (ekhook && !c.registry_mode)) {
         die_plain("RT_WINDOW_HOST_PIXEL_DIR/POINTER_TEST "
                   "without RT_WINDOW_HOST_SNAPSHOT_FILE/"
                   "SEAT_ADDR; "
@@ -2619,6 +2822,38 @@ int main(int argc, char **argv) {
             return 1;
         }
         c.rhook_have = 1;
+    }
+    if (ekhook) {
+        /* hwnd,evdev,state[;...] live-seat mode only:
+         * keyboard has no file sink, one sink exact. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = ekhook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            int ev, st;
+            if (c.nkhook >= 8 ||
+                sscanf(p, "%llu,%d,%d%n", &hw, &ev, &st,
+                       &consumed) != 3 ||
+                hw < 1 || ev < 1 || ev > 1023 ||
+                (st != 0 && st != 1)) {
+                bad = 1;
+                break;
+            }
+            c.khook_hwnd[c.nkhook] = hw;
+            c.khook_evdev[c.nkhook] = ev;
+            c.khook_state[c.nkhook] = st;
+            c.nkhook++;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nkhook) {
+            die_plain("RT_WINDOW_HOST_KEY_TEST bad (want "
+                      "hwnd,evdev,state[;...] and live "
+                      "seat); refusing");
+            return 1;
+        }
     }
     if (einterval) {
         char *end = NULL;
@@ -2774,6 +3009,17 @@ int main(int argc, char **argv) {
             record_reg_pointer(&c, reg_find(&c, c.rhook_hwnd),
                                "test-hook", 2, c.rhook_x,
                                c.rhook_y, 0, 1);
+        }
+        if (c.nkhook && !c.khook_done) {
+            c.khook_done = 1;
+            printf("window-host: registry-key-test-hook "
+                   "scripted=1 real=0 keys=%d "
+                   "established=false\n", c.nkhook);
+            for (int i = 0; i < c.nkhook; i++)
+                record_reg_key(&c,
+                               reg_find(&c, c.khook_hwnd[i]),
+                               "test-hook", c.khook_evdev[i],
+                               c.khook_state[i]);
         }
         if (c.seat_addr) {
             printf("window-host: registry-seat done "

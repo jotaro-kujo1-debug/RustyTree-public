@@ -45,6 +45,8 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          grab-deferred grab-change owner-minimized \
          check_seat_frames seat-svc87 pull-pixels torn-frame \
          queue_seat_input registry-input verb=input \
+         record_reg_key evdev_to_vk registry-key \
+         RT_WINDOW_HOST_KEY_TEST unmapped-key kbd_win \
          unknown-surface frame-source registry-frame-seat; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
@@ -66,6 +68,10 @@ out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 .
 [ $rc = 1 ] && echo "$out" | grep -q "SEAT_ADDR both set"; ok $? "snapshot file + seat addr together refuse one truth source"
 out=$(RT_WINDOW_HOST_SEAT_ADDR=badaddr ./build/wl_client --once 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "SEAT_ADDR bad"; ok $? "bad seat addr refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_KEY_TEST=7001,30,1 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "KEY_TEST bad"; ok $? "key hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_KEY_TEST=7001,30,2 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "KEY_TEST bad"; ok $? "key hook bad state refuses before display"
 
 # real compositor leg when weston exists: headless backend, no seat
 if command -v weston >/dev/null; then
@@ -572,6 +578,7 @@ PYEOF
     WAYLAND_DISPLAY=wh-test-$$ \
       RT_WINDOW_HOST_SEAT_ADDR="$LADDR" \
       RT_WINDOW_HOST_POINTER_TEST=7001,10,12 \
+      RT_WINDOW_HOST_KEY_TEST='7001,30,1;7001,30,0;7002,30,1;7001,999,1;7001,42,1;7001,42,0' \
       RT_FRAME_RELOAD_INTERVAL_MS=50 \
       timeout 20 ./build/wl_client 14000 > "$LT/client.log" 2>&1 &
     CPID=$!
@@ -590,6 +597,24 @@ PYEOF
     # drain verb3 returns the exact record once, then empty.
     wait_grep "registry-input queued source=test-hook hwnd=7001 seq=1 frame-seq=1 kind=2 x=10 y=12 code=0 flags=1 queued=1 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
     ok $? "svc87 verb2 input queued focused hwnd=7001 exact"
+    # live keyboard queue: labelled hook A down/up +
+    # shift down/up queue kind=4 VKs seq2-5 under bound
+    # tuple; unfocused 7002 + unmapped evdev999 refuse
+    # exact zero seat traffic. Real wl_keyboard is PC.
+    wait_grep "registry-key-test-hook scripted=1 real=0 keys=6" "$LT/client.log"
+    ok $? "registry key hook labelled scripted not real"
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=2 frame-seq=1 kind=4 evdev=30 vk=65 flags=1 .*queued=2 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=4 key A down vk=65 flags=1 queued seq=2"
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=3 .*kind=4 evdev=30 vk=65 flags=2 .*queued=3" "$LT/client.log"
+    ok $? "svc87 kind=4 key A up vk=65 flags=2 queued seq=3"
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=4 .*kind=4 evdev=42 vk=160 flags=1 .*queued=4" "$LT/client.log"
+    ok $? "modifier shift down queues own VK=160 seq=4"
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=5 .*kind=4 evdev=42 vk=160 flags=2 .*queued=5" "$LT/client.log"
+    ok $? "modifier shift up queues VK=160 flags=2 seq=5"
+    wait_grep "registry-key refused source=test-hook hwnd=7002 evdev=30 reason=unfocused-window queued=3 input-refused=1" "$LT/client.log"
+    ok $? "key to unfocused hwnd=7002 refused exact"
+    wait_grep "registry-key refused source=test-hook hwnd=7001 evdev=999 reason=unmapped-key queued=3 input-refused=2" "$LT/client.log"
+    ok $? "unmapped evdev=999 refused never guessed VK"
     LADDR="$LADDR" LSID="$LSID" python3 - <<'PYEOF2'
 import os,socket,struct
 sid=os.environ['LSID'].encode()
@@ -607,13 +632,18 @@ def exch(verb,extra=b''):
 d=exch(3)
 assert b'frame-input verb=poll-input' in d, d
 assert b'input-record hwnd=7001 seq=1 kind=2 x=10 y=12 code=0 flags=1' in d, d
-assert struct.unpack('<I',d[4+16:4+20])[0]==1, d
+assert b'input-record hwnd=7001 seq=2 kind=4 x=0 y=0 code=65 flags=1' in d, d
+assert b'input-record hwnd=7001 seq=3 kind=4 x=0 y=0 code=65 flags=2' in d, d
+assert b'input-record hwnd=7001 seq=4 kind=4 x=0 y=0 code=160 flags=1' in d, d
+assert b'input-record hwnd=7001 seq=5 kind=4 x=0 y=0 code=160 flags=2' in d, d
+assert b'hwnd=7002' not in d, d
+assert struct.unpack('<I',d[4+16:4+20])[0]==5, d
 d=exch(3)
 assert struct.unpack('<I',d[4+16:4+20])[0]==0, d
 assert b'input-record' not in d, d
-print('poll-input drain exact once then empty')
+print('poll-input drain exact 5 records once then empty')
 PYEOF2
-    ok $? "svc87 verb3 drain exact record once then empty"
+    ok $? "svc87 verb3 drain exact pointer+key records once then empty"
     LCK3=$(deposit_frame 7001 2 70 ok)
     ok $? "svc87 deposit hwnd=7001 seq2 checksum=$LCK3"
     wait_grep "registry-frame committed hwnd=7001 seq=2 .*checksum=$LCK3 commits=2" "$LT/client.log"
@@ -647,8 +677,8 @@ PYEOF2
     wait $CPID; rc=$?
     grep -E 'registry-' "$LT/client.log"
     [ $rc = 0 ] && grep -Eq "registry-mode done checks=[0-9]+ windows=2 created=2 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=[0-9]+ frame-commits=3 frame-refused=2 pointer-records=1 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$LT/client.log" && \
-      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 input-queued=1 input-refused=0 source=seat-svc87 established=false" "$LT/client.log"
-    ok $? "live presenter+input summary exact pulls/commits/refused/unchanged/queued"
+      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 input-queued=5 input-refused=2 source=seat-svc87 established=false" "$LT/client.log"
+    ok $? "live presenter+pointer+keyboard summary exact pulls/commits/refused/unchanged/queued"
     kill $LPID 2>/dev/null
   else
     echo "SKIP live presenter real-seat leg (no cargo)"
