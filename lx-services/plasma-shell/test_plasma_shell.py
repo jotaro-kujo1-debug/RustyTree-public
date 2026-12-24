@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, tray_click, hidden, dismiss_route, start_menu, menu_click_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, hidden, dismiss_route, start_menu, menu_click_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -260,6 +260,30 @@ check('start-qml-menu-paints',
       and 'Kirigami.Icon' in start_qml
       and 'modelData.pressed' in start_qml
       and 'Qt.RightButton' in start_qml)
+
+# Start-button pressed-state sync (2026-12-24): pressed =
+# menu expanded (same paint as task buttons), guest_awake
+# seat truth, route = start_route; JS/QML mirror.
+check('start-button-unpressed-awake',
+      start_button(s) == {'label': 'start', 'pressed': False,
+          'guest_awake': True, 'route': start_route(s)})
+check('start-button-pressed-expanded',
+      start_button(s, True)['pressed'] is True
+      and start_button(s, True)['route'] == start_route(s))
+s_asleep = parse_state('guest|asleep\nestablished=false\n')
+check('start-button-asleep-route',
+      start_button(s_asleep, True)['guest_awake'] is False
+      and start_button(s_asleep, True)['pressed'] is True
+      and 'power-on-available'
+          in start_button(s_asleep)['route'])
+check('start-js-button-mirror',
+      'function startButton(state, expanded)' in start_js
+      and 'pressed: !!expanded' in start_js
+      and 'route: startRoute(state)' in start_js)
+check('start-qml-button-pressed-paint',
+      'Seat.startButton(root.seatState, root.expanded).pressed'
+          in start_qml
+      and '? root.oliveDark : root.startGreen' in start_qml)
 
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

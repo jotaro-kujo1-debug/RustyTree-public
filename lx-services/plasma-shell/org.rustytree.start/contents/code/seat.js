@@ -136,3 +136,11 @@ function startRoute(state) {
         ? "start route=host-menu+guest-intent tray-click|tray:start"
         : "start route=host-menu guest-asleep power-on-available";
 }
+function startButton(state, expanded) {
+    // plasma_shell.start_button mirror: pressed = menu
+    // expanded (same pressed paint as task buttons),
+    // guestAwake is seat truth, route is startRoute.
+    return {label: "start", pressed: !!expanded,
+            guestAwake: !!state.guestAwake,
+            route: startRoute(state)};
+}

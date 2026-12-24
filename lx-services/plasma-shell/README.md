@@ -465,3 +465,23 @@ compiled/rendered (no qmllint/plasmawindowed), sink not run
 here (container python has no json module), no guest agent
 originating catalog live, no PC/VM/guest run, not
 driver-ready, not fully built.
+
+2026-12-24 Start-button pressed-state sync (membrane):
+relevance plain -- one shell paints one pressed truth;
+task buttons and menu entries already pressed from seat
+focus, Start button alone always painted unpressed green
+even with its menu open. plasma_shell.start_button(state,
+expanded) = label start + pressed=expanded (widget-local
+menu truth, never seat-claimed) + guest_awake seat truth +
+route=start_route(state); CLI --start-button [expanded].
+Start seat.js startButton mirrors it; Start QML compact
+button paints oliveDark when pressed, startGreen otherwise
+(same pressed paint as task buttons). Proof container:
+plasma-shell PASS=87 FAIL=0 (was 82); startButton under bun
+matches Python awake/asleep x expanded/unpressed; sink CLI
+now runs here (container python 3.12.3 has json again):
+shell_bridge --click guest-focus -> svc86-click, exit 0;
+test_shell_bridge PASS=234 FAIL=0. Limits exact: membrane,
+established=false; QML not compiled/rendered, expanded is
+local not seat-synced across sides, no PC/VM/guest run,
+not driver-ready, not fully built.

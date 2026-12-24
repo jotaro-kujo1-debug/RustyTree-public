@@ -226,6 +226,16 @@ def start_route(state):
         return 'start route=host-menu+guest-intent tray-click|tray:start'
     return 'start route=host-menu guest-asleep power-on-available'
 
+def start_button(state,expanded=False):
+    """Start-button model: pressed = menu expanded, same
+    pressed paint as task buttons (oliveDark/white in QML);
+    guest_awake is seat truth, route is start_route(state)
+    so the button, menu header, and sink agree. Expanded
+    is widget-local menu truth, never seat-claimed."""
+    return {'label':'start','pressed':bool(expanded),
+            'guest_awake':bool(state['guest_awake']),
+            'route':start_route(state)}
+
 def tray_click(state,tray_id):
     if tray_id not in {t['id'] for t in state['tray']}:
         return f"refused stale-tray {tray_id}"
@@ -235,6 +245,10 @@ if __name__=='__main__':
     args=sys.argv[1:]
     state=parse_state(open(args[args.index('--state')+1]).read())
     if '--click' in args: print(click_route(state,args[args.index('--click')+1]))
+    elif '--start-button' in args:
+        b=start_button(state,'expanded' in args)
+        print(f"start-button|{b['label']}|{1 if b['pressed'] else 0}|"
+              f"{'awake' if b['guest_awake'] else 'asleep'}|{b['route']}")
     elif '--start' in args: print(start_route(state))
     elif '--buttons' in args:
         for b in task_buttons(state):

@@ -46,7 +46,11 @@ PlasmoidItem {
 
     compactRepresentation: Rectangle {
         implicitWidth: 110; implicitHeight: 40
-        radius: 4; color: root.startGreen
+        radius: 4
+        // Pressed while menu expanded: same oliveDark
+        // pressed paint as task buttons (Seat.startButton).
+        color: Seat.startButton(root.seatState, root.expanded).pressed
+            ? root.oliveDark : root.startGreen
         border.color: root.oliveDark
         PlasmaComponents.Label {
             anchors.centerIn: parent
