@@ -103,6 +103,11 @@ SNAP_DETAIL=('taskbar groups=explorer:[hwnd:100] '
   'tray tray:start tip=Start\n'
   'focus-pending count=0 ids=[]' % SID)
 SNAP=render('shell verb=snapshot',SNAP_DETAIL,1,4)
+ck('snapshot tray hidden record exact',
+   'tray-add|tray:net|Network|hidden:1' in b.snapshot_records(
+       SNAP.replace('tray tray:net tip=Network',
+                    'tray tray:net tip=Network hidden=1'))
+   and 'tray-add|tray:net|Network' in b.snapshot_records(SNAP))
 ck('snapshot icon records exact',
    b.snapshot_records(SNAP.replace('surface=1','surface=1 icon=win-explorer'))[0]
    .endswith('|-|top|0|-|0|0|win-explorer'))

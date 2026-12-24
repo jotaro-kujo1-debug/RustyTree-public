@@ -2596,8 +2596,9 @@ int seat_clipboard_host_stream_pull(
  * not-task-window, already-minimized / modal-open
  * refuse whole), Restore rides click coupling,
  * guest min truth never faked; byte-exact Rust,
- * win-remove|id, tray-add|id|tip, tray-update|id|tip,
- * tray-remove|id) or seat verbs snapshot / click|id /
+ * win-remove|id, tray-add|id|tip[|owner][|hidden:0|1],
+ * tray-update same, tray-remove|id) or seat verbs
+ * snapshot / click|id /
  * tray-click|id. Semantic refusals mirror shell-merge
  * Host::apply_guest exact (duplicate/stale/unknown/
  * zero-surface) plus bounded-shape refusals, STATUS_OK
@@ -2638,6 +2639,10 @@ struct shell_tray_rec {
     uint64_t owner_hwnd;
     uint32_t uid, callback, version;
     uint32_t has_owner;
+    /* Hidden/overflow truth (2026-12-24): trailing
+     * hidden:0|1 on tray-add/update, old records
+     * visible; snapshot tip line carries hidden=1. */
+    uint32_t hidden;
 };
 /* Id-sorted (strcmp order, same as Rust BTreeMap<String>
  * byte order for printable ASCII), persistent across
@@ -2737,6 +2742,33 @@ static int shell_parse_tray_owner(const char **f,
     *cb = (uint32_t)c;
     *ver = (uint32_t)v;
     return 1;
+}
+
+/* Optional trailing hidden:0|hidden:1 (nf 4 no-owner,
+ * nf 8 with owner), mirror exact Rust
+ * parse_tray_hidden. Returns 1 ok (*out -1 absent:
+ * add visible / update keep, else 0/1), 0 malformed
+ * (caller refuses bad-tray-hidden whole). */
+static int shell_parse_tray_hidden(const char **f,
+                                   const size_t *fl,
+                                   int nf, int *out)
+{
+    *out = -1;
+    if (nf == 3 || nf == 7)
+        return 1;
+    if (nf != 4 && nf != 8)
+        return 0;
+    if (fl[nf - 1] == 8 &&
+        memcmp(f[nf - 1], "hidden:0", 8) == 0) {
+        *out = 0;
+        return 1;
+    }
+    if (fl[nf - 1] == 8 &&
+        memcmp(f[nf - 1], "hidden:1", 8) == 0) {
+        *out = 1;
+        return 1;
+    }
+    return 0;
 }
 
 static void shell_purge_pending(uint32_t kind, const char *id,
@@ -3191,7 +3223,10 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail), &dlen,
                      " tip=") &&
                  text_append_str(detail, sizeof(detail), &dlen,
-                     shell_tray[i].tip);
+                     shell_tray[i].tip) &&
+                 (!shell_tray[i].hidden ||
+                  text_append_str(detail, sizeof(detail),
+                      &dlen, " hidden=1"));
         ok = ok && text_append_str(detail, sizeof(detail),
                  &dlen, "\nfocus-pending count=") &&
              text_append_u32(detail, sizeof(detail), &dlen,
@@ -3452,21 +3487,26 @@ static int32_t handle_shell(const uint8_t *payload,
         } else {
             SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
         }
-    } else if ((nf == 3 || nf == 7) &&
+    } else if ((nf == 3 || nf == 4 || nf == 7 ||
+                nf == 8) &&
                shell_field_eq(f[0], fl[0], "tray-add")) {
         const char *bad;
         uint64_t ohwnd = 0;
         uint32_t ouid = 0, ocb = 0, over = 0;
+        int thidden = -1;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
             SHELL_REFUSE("field-too-long");
-        } else if (nf == 7 &&
+        } else if (nf >= 7 &&
                    !shell_parse_tray_owner(f, fl, &ohwnd,
                        &ouid, &ocb, &over)) {
             SHELL_REFUSE("bad-tray-owner");
+        } else if (!shell_parse_tray_hidden(f, fl, nf,
+                       &thidden)) {
+            SHELL_REFUSE("bad-tray-hidden");
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
             SHELL_REFUSE_ID("duplicate-tray ", f[1], fl[1]);
         } else if (shell_ntray >= SEAT_SHELL_MAX_TRAY) {
@@ -3480,7 +3520,9 @@ static int32_t handle_shell(const uint8_t *payload,
             shell_tray[pos].uid = ouid;
             shell_tray[pos].callback = ocb;
             shell_tray[pos].version = over;
-            shell_tray[pos].has_owner = nf == 7;
+            shell_tray[pos].has_owner = nf >= 7;
+            shell_tray[pos].hidden =
+                thidden == 1 ? 1u : 0u;
             shell_ntray++;
             SHELL_ACCEPT("tray-add");
             dlen = 0;
@@ -3488,7 +3530,7 @@ static int32_t handle_shell(const uint8_t *payload,
                      &dlen, "tray-added ") &&
                  text_append(detail, sizeof(detail), &dlen,
                      f[1], fl[1]) &&
-                 (nf != 7 ||
+                 (nf < 7 ||
                   (text_append_str(detail, sizeof(detail),
                        &dlen, " owner=hwnd:") &&
                    text_append_u64(detail, sizeof(detail),
@@ -3504,32 +3546,42 @@ static int32_t handle_shell(const uint8_t *payload,
                    text_append_str(detail, sizeof(detail),
                        &dlen, " ver=") &&
                    text_append_u32(detail, sizeof(detail),
-                       &dlen, over)));
+                       &dlen, over))) &&
+                 (thidden != 1 ||
+                  text_append_str(detail, sizeof(detail),
+                      &dlen, " hidden=1"));
         }
-    } else if ((nf == 3 || nf == 7) &&
+    } else if ((nf == 3 || nf == 4 || nf == 7 ||
+                nf == 8) &&
                shell_field_eq(f[0], fl[0], "tray-update")) {
         const char *bad;
         uint64_t ohwnd = 0;
         uint32_t ouid = 0, ocb = 0, over = 0;
+        int thidden = -1;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
             SHELL_REFUSE("field-too-long");
-        } else if (nf == 7 &&
+        } else if (nf >= 7 &&
                    !shell_parse_tray_owner(f, fl, &ohwnd,
                        &ouid, &ocb, &over)) {
             SHELL_REFUSE("bad-tray-owner");
+        } else if (!shell_parse_tray_hidden(f, fl, nf,
+                       &thidden)) {
+            SHELL_REFUSE("bad-tray-hidden");
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
             shell_copy(shell_tray[pos].tip, f[2], fl[2]);
-            if (nf == 7) {
+            if (nf >= 7) {
                 shell_tray[pos].owner_hwnd = ohwnd;
                 shell_tray[pos].uid = ouid;
                 shell_tray[pos].callback = ocb;
                 shell_tray[pos].version = over;
                 shell_tray[pos].has_owner = 1;
             }
+            if (thidden >= 0)
+                shell_tray[pos].hidden = (uint32_t)thidden;
             SHELL_ACCEPT("tray-update");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -3539,7 +3591,10 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail), &dlen,
                      " tip=") &&
                  text_append(detail, sizeof(detail), &dlen,
-                     f[2], fl[2]);
+                     f[2], fl[2]) &&
+                 (!shell_tray[pos].hidden ||
+                  text_append_str(detail, sizeof(detail),
+                      &dlen, " hidden=1"));
         } else {
             SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
         }

@@ -187,3 +187,11 @@ in guest, host presenter paints svc87 surface in the
 Olive shell; guest run only Mikal exact yes. Then
 unified icons/catalog, launch split, overlay watcher/
 profile swap-back per approved plan.
+
+Tray hidden/overflow (2026-12-24): tray-add/update
+trailing hidden:0|1 mirrored exact vmci-seat/guest C
+(old records visible, malformed bad-tray-hidden whole);
+taskbar tray list is visible icons only, hidden stays
+in state and tray_click still routes. PASS=26 FAIL=0
+(was 25). Membrane, established=false, no PC/VM/guest
+run, not driver-ready, not fully built.

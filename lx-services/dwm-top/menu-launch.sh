@@ -1070,7 +1070,10 @@
 # tray icons, pending:
 #   identity|<sid>|<session>  profile|<dir>  start|1
 #   group|<group>|<wins>|<focused wins>|<first id>|<focused id or ->
-#   tray|<id>|<tip>  (real tray only, markers excluded)
+#   tray|<id>|<tip>  (visible real tray only, markers +
+#   hidden/overflow excluded: snapshot tip suffix
+#   ' hidden=1' is guest hidden truth 2026-12-24, the
+#   icon stays in seat state and its click still routes)
 #   pending|<count>|<kind:id,... or ->
 # then status=shell-taskbar-listed groups=G wins=N tray=M
 # markers=K pending=P established=false spawned=0,
@@ -2323,12 +2326,17 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (sp == 0) bad()
         id = substr(rest, 1, sp - 1)
         tip = substr(rest, sp + 5)
+        thid = 0
+        if (match(tip, / hidden=1$/)) {
+          thid = 1
+          tip = substr(tip, 1, RSTART - 1)
+        }
         if (id == "" || length(id) > 64 || length(tip) > 128) bad()
         if (id ~ /[|]/ || tip ~ /[|]/) bad()
         if (id in seentray) bad()
         seentray[id] = 1
         nt++
-        torder[nt] = id; ttip[id] = tip
+        torder[nt] = id; ttip[id] = tip; thidden[id] = thid
         next
       }
       if (substr(line, 1, 14) == "focus-pending ") {
@@ -2496,6 +2504,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
       }
       for (i = 1; i <= nt; i++) {
         if (torder[i] == "tray:start" || torder[i] == "tray:identity" || torder[i] == "tray:profile") continue
+        if (thidden[torder[i]]) continue
         realtray++
         printf "tray|%s|%s\n", torder[i], ttip[torder[i]]
       }
@@ -2654,7 +2663,7 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
       case "$reason" in
-        stale-window|stale-tray|marker-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|seat-refused) ;;
+        stale-window|stale-tray|marker-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|bad-tray-owner|bad-tray-hidden|seat-refused) ;;
         *) reason=seat-refused ;;
       esac
       echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"

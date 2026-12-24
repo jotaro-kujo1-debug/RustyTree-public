@@ -4786,7 +4786,7 @@ int main(void)
          * shell_agent_apply_intent accepts them exact;
          * bad id/kind never reaches the apply fn. */
         SHELL_CHECK("win|hwnd:9208|notepad|apply me|0|9208",
-                    1, 25, 4, "win-added hwnd:9208",
+                    1, 26, 4, "win-added hwnd:9208",
                     "shell 86 apply target added");
         SHELL_CHECK("task-minimize|hwnd:9208", 1, 26, 4,
                     "minimize-pending=2\n",
@@ -4857,23 +4857,23 @@ int main(void)
          * owner suffixes refuse whole. */
         SHELL_CHECK("tray-add|tray:probe|Probe|hwnd:9301"
                     "|uid:7|cb:32769|ver:0",
-                    1, 24, 5,
+                    1, 25, 5,
                     "tray-added tray:probe owner=hwnd:9301 "
                     "uid=7 cb=32769 ver=0\n",
                     "shell 86 tray owner originated");
         SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:0|uid:1"
                     "|cb:32769|ver:0",
-                    0, 24, 5, "bad-tray-owner",
+                    0, 25, 5, "bad-tray-owner",
                     "shell 86 tray owner hwnd 0 refused");
         SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:9302"
                     "|uid:70000|cb:32769|ver:4",
-                    0, 24, 5, "bad-tray-owner",
+                    0, 25, 5, "bad-tray-owner",
                     "shell 86 tray ver4 uid 16-bit refused");
         SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:09302"
                     "|uid:1|cb:32769|ver:0",
-                    0, 24, 5, "bad-tray-owner",
+                    0, 25, 5, "bad-tray-owner",
                     "shell 86 tray owner non-canonical refused");
-        SHELL_CHECK("tray-click|tray:probe", 1, 24, 5,
+        SHELL_CHECK("tray-click|tray:probe", 1, 25, 5,
                     "tray-click tray:probe route=guest-tray "
                     "pending=1 owner=hwnd:9301\n",
                     "shell 86 tray click owner exact");
@@ -4902,9 +4902,45 @@ int main(void)
                   fa7.calls == 1,
                   "shell tray ver4 bad uid never calls");
         }
-        SHELL_CHECK("tray-remove|tray:probe", 1, 24, 4,
+        SHELL_CHECK("tray-remove|tray:probe", 1, 25, 4,
                     "tray-removed tray:probe",
                     "shell 86 tray owner icon removed");
+        /* Tray hidden/overflow (2026-12-24): 8-field
+         * owner+hidden:1 originates, snapshot carries
+         * hidden=1, click still routes kind 7,
+         * malformed hidden refuses whole, old 3-field
+         * update keeps hidden, hidden:0 clears. */
+        SHELL_CHECK("tray-add|tray:hid|Hid|hwnd:9301"
+                    "|uid:9|cb:32769|ver:0|hidden:1",
+                    1, 25, 5,
+                    "tray-added tray:hid owner=hwnd:9301 "
+                    "uid=9 cb=32769 ver=0 hidden=1\n",
+                    "shell 86 tray hidden originated");
+        SHELL_CHECK("snapshot", 1, 25, 5,
+                    "tray tray:hid tip=Hid hidden=1\n",
+                    "shell 86 snapshot tray hidden exact");
+        SHELL_CHECK("tray-click|tray:hid", 1, 25, 5,
+                    "tray-click tray:hid route=guest-tray "
+                    "pending=1 owner=hwnd:9301\n",
+                    "shell 86 hidden tray click routes");
+        SHELL_CHECK("tray-add|tray:bad|Bad|hidden:2",
+                    0, 25, 5, "bad-tray-hidden",
+                    "shell 86 tray hidden 2 refused");
+        SHELL_CHECK("tray-add|tray:bad|Bad|hidden:01",
+                    0, 25, 5, "bad-tray-hidden",
+                    "shell 86 tray hidden non-canonical refused");
+        SHELL_CHECK("tray-update|tray:hid|Hid2",
+                    1, 25, 5,
+                    "tray-updated tray:hid tip=Hid2 "
+                    "hidden=1\n",
+                    "shell 86 old update keeps hidden");
+        SHELL_CHECK("tray-update|tray:hid|Hid2|hidden:0",
+                    1, 25, 5,
+                    "tray-updated tray:hid tip=Hid2\n",
+                    "shell 86 tray hidden clears exact");
+        SHELL_CHECK("tray-remove|tray:hid", 1, 25, 4,
+                    "tray-removed tray:hid",
+                    "shell 86 tray hidden icon removed");
         /* Agent tray origination diff: fake source icon
          * with owner originates tray-add suffix exact,
          * tip change tray-update, gone tray-remove;
@@ -4937,7 +4973,8 @@ int main(void)
                       &res8) == 0 &&
                   strstr(cap8.text,
                       "tray-add|tray:probe|Probe|hwnd:9301"
-                      "|uid:7|cb:32769|ver:4\n") != NULL,
+                      "|uid:7|cb:32769|ver:4|hidden:0\n")
+                      != NULL,
                   "shell agent originates tray owner exact");
             cap8.text[0] = '\0'; cap8.calls = 0;
             snprintf(fs8.tray[0].tip,
@@ -4965,6 +5002,47 @@ int main(void)
                       &fs8, capture_sink_fn, &cap8,
                       &res8) == 1 && cap8.calls == 0,
                   "shell agent marker tray refuses whole");
+            /* Hidden icon originates hidden:1, flip to
+             * visible tray-updates hidden:0, bad hidden
+             * value refuses whole poll. */
+            {
+                static struct shell_agent ag7b;
+                shell_agent_init(&ag7b);
+                snprintf(fs8.tray[0].id,
+                         sizeof(fs8.tray[0].id),
+                         "tray:probe");
+                snprintf(fs8.tray[0].tip,
+                         sizeof(fs8.tray[0].tip), "Probe");
+                fs8.tray[0].hidden = 1;
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 &&
+                      strstr(cap8.text,
+                          "tray-add|tray:probe|Probe|"
+                          "hwnd:9301|uid:7|cb:32769|"
+                          "ver:4|hidden:1\n") != NULL,
+                      "shell agent originates hidden exact");
+                fs8.tray[0].hidden = 0;
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 && cap8.calls == 1 &&
+                      strstr(cap8.text,
+                          "tray-update|tray:probe|Probe|"
+                          "hwnd:9301|uid:7|cb:32769|"
+                          "ver:4|hidden:0\n") != NULL,
+                      "shell agent hidden flip update exact");
+                fs8.tray[0].hidden = 2;
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 1 && cap8.calls == 0,
+                      "shell agent bad hidden refuses whole");
+            }
         }
         {
             static struct shell_agent ag6;
@@ -5145,7 +5223,8 @@ int main(void)
                           strstr(cap8.text,
                               "tray-add|tray:9301-7|"
                               "Volume/40%|hwnd:9301|uid:7|"
-                              "cb:32769|ver:0\n") != NULL &&
+                              "cb:32769|ver:0|hidden:0\n")
+                              != NULL &&
                           res8.established == 0,
                           "shell explorer tray originates exact");
                 }

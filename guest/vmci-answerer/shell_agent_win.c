@@ -193,11 +193,18 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
 #define RT_TB_BUTTONCOUNT (WM_USER + 24)
 #define RT_TB_GETBUTTON (WM_USER + 23)
 /* 64-bit TBBUTTON: iBitmap, idCommand, fsState,
- * fsStyle, reserved[6], dwData at 16, iString at 24. */
+ * fsStyle, reserved[6], dwData at 16, iString at 24.
+ * fsState byte at 8; TBSTATE_HIDDEN 0x08 (Microsoft
+ * commctrl.h) marks a button not shown in the row. */
 #define RT_TBBUTTON_SIZE 32u
+#define RT_TBBUTTON_FSSTATE_OFF 8u
+#define RT_TBSTATE_HIDDEN 0x08u
 #define RT_TBBUTTON_DWDATA_OFF 16u
 
-static int read_tray_toolbar(HWND toolbar,
+/* overflow=1: NotifyIconOverflowWindow toolbar, every
+ * icon hidden; main TrayNotifyWnd toolbar hidden only
+ * when its button state says TBSTATE_HIDDEN. */
+static int read_tray_toolbar(HWND toolbar, int overflow,
                              struct shell_agent_tray *tray,
                              uint32_t tray_cap,
                              uint32_t *count,
@@ -264,6 +271,9 @@ static int read_tray_toolbar(HWND toolbar,
         if (shell_agent_tray_from_explorer(raw, sizeof(raw),
                                            &icon) != 0)
             continue;
+        icon.hidden = overflow ||
+            (tb[RT_TBBUTTON_FSSTATE_OFF] &
+             RT_TBSTATE_HIDDEN) != 0;
         for (j = 0; j < *count && j < tray_cap; j++)
             if (strcmp(tray[j].id, icon.id) == 0)
                 dup = 1;
@@ -309,12 +319,12 @@ static int read_tray(struct shell_agent_tray *tray,
         return 0; /* no Explorer toolbar: zero is truth
                    * (Wine shape, container-verified) */
     if (main_bar &&
-        read_tray_toolbar(main_bar, tray, tray_cap,
+        read_tray_toolbar(main_bar, 0, tray, tray_cap,
                           &count, &attempted,
                           &parsed) != 0)
         return -1;
     if (over_bar && over_bar != main_bar &&
-        read_tray_toolbar(over_bar, tray, tray_cap,
+        read_tray_toolbar(over_bar, 1, tray, tray_cap,
                           &count, &attempted,
                           &parsed) != 0)
         return -1;

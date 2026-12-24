@@ -656,3 +656,17 @@ OleSetClipboard. Harness 295 legs (incl. 26 svc86), mingw PE32+ builds,
 Wine scratch IDataObject run PASS except QueryGetData
 through Wine's clipboard proxy (exact limit). No guest/
 PC/Explorer proof; established=false.
+
+Tray hidden/overflow (2026-12-24): shell_agent_tray
+hidden flag; Win32 enumeration marks
+NotifyIconOverflowWindow toolbar icons hidden=1 and
+main TrayNotifyWnd toolbar icons hidden=0 unless the
+TBBUTTON fsState carries TBSTATE_HIDDEN (0x08,
+Microsoft commctrl.h); core originates trailing
+|hidden:<0|1> on real-icon tray-add/update, flip
+updates, bad hidden value refuses whole poll. Guest C
+seat_core mirrors svc86 hidden parse/snapshot exact.
+Harness 425 PASS (was 414), mingw guest exe compiles.
+Membrane, established=false, no real guest run (Wine
+Explorer has no tray toolbar, zero icons there exact),
+not driver-ready, not fully built.

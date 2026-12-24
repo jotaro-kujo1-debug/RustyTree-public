@@ -1594,6 +1594,64 @@ fn svc86_shell_records_snapshot_click_refusals() {
 }
 
 #[test]
+fn svc86_shell_tray_hidden_overflow() {
+    // Tray hidden/overflow (2026-12-24): trailing
+    // hidden:0|1 on tray-add/update (4/8-field), old
+    // 3/7-field visible, malformed refuses
+    // bad-tray-hidden whole, snapshot carries hidden=1,
+    // hidden click still queues kind-7 intent.
+    // established=false throughout.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:0|hidden:0");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:vol owner=hwnd:9301 uid=7 cb=32769 ver=0\n"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-add|tray:hid|Hid|hidden:1");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:hid hidden=1\n"), "{}", r.text);
+    for rec in ["tray-add|tray:bad|Bad|hidden:2",
+                "tray-add|tray:bad|Bad|hidden:01",
+                "tray-add|tray:bad|Bad|hid:1",
+                "tray-update|tray:hid|Hid|hidden:x"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(
+            "shell refusal: bad-tray-hidden"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.tray, 2, "{rec} changed state");
+    }
+    // Old 3-field update keeps hidden truth.
+    let r = call(&mut st, "tray-update|tray:hid|Hid2");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:hid tip=Hid2 hidden=1\n"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("tray tray:hid tip=Hid2 hidden=1\n"),
+        "{}", r.text);
+    assert!(r.text.contains("tray tray:vol tip=Volume\n"),
+        "{}", r.text);
+    // Hidden click still routes (kind-7 intent queued).
+    let r = call(&mut st, "tray-click|tray:hid");
+    assert!(r.accepted && r.text.contains(
+        "tray-click tray:hid route=guest-tray pending=1"),
+        "{}", r.text);
+    // hidden:0 clears; snapshot suffix gone.
+    let r = call(&mut st, "tray-update|tray:hid|Hid2|hidden:0");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:hid tip=Hid2\n"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("tray tray:hid tip=Hid2\n")
+        && !r.text.contains("tip=Hid2 hidden=1"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
 fn svc86_shell_focus_intent_queue_sync() {
     // Focus/taskbar sync both sides: host click queues a
     // pending focus intent (deduped), tray:start click

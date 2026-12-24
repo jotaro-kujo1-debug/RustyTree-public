@@ -620,3 +620,30 @@ KWin run, not driver-ready, not fully built. Next
 seam: guest agent originates svc87 frames live under
 same binding (input ring guest leg landed 2026-12-24,
 see svc87 section); guest run Mikal exact yes.
+
+Tray hidden/overflow (2026-12-24 weave): relevance plain --
+seat ring owns shared truth both taskbars paint into under
+one root/session/shell/profile, Linux boss underneath; a
+hidden Explorer tray icon painted in the host Olive tray
+main row like a visible one. Now tray-add/update carry
+optional trailing hidden:0|1 (4-field no-owner, 8-field
+with owner suffix; old 3/7-field parse visible, update
+without field keeps hidden, malformed refuses
+bad-tray-hidden whole) in vmci-seat Rust + guest C
+seat_core + shell-merge byte-exact; snapshot tray line
+carries ' hidden=1' suffix, tray-click on a hidden icon
+still queues kind-7. Guest agent originates hidden:1 for
+NotifyIconOverflowWindow toolbar icons and TBSTATE_HIDDEN
+buttons, hidden:0 main TrayNotifyWnd toolbar. Host paint
+excludes hidden from main row (plasma tray_buttons +
+trayclock seat.js/QML model, shell-merge taskbar list,
+dwm-top presenter list), hidden count in paint model
+only, no invented overflow UI. Proof container:
+vmci-seat cargo 40+12+3 PASS (was 39+12+3), shell-merge
+PASS=26 (was 25), guest C harness 425 PASS (was 414),
+plasma PASS=113 (was 108), shell_bridge PASS=248 (was
+247), trayclock/tasks/start seat.js under bun exact,
+mingw guest exe compiles, dwm-top presenter list against
+stub seat excludes hidden + click routes. Membrane,
+established=false, QML unrendered, no real guest run,
+not driver-ready, not fully built.

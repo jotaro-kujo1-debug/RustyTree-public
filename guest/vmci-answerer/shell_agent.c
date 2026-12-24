@@ -368,7 +368,9 @@ int shell_agent_poll(struct shell_agent *a,
         for (j = 0; j < i; j++)
             if (strcmp(raw_tray[j].id, raw_tray[i].id) == 0)
                 return 1;
-        if (raw_tray[i].owner_hwnd == 0 ||
+        if ((raw_tray[i].hidden != 0 &&
+             raw_tray[i].hidden != 1) ||
+            raw_tray[i].owner_hwnd == 0 ||
             raw_tray[i].callback == 0 ||
             (raw_tray[i].version != 0 &&
              raw_tray[i].version != 3 &&
@@ -559,17 +561,20 @@ int shell_agent_poll(struct shell_agent *a,
             a->prev_tray[at].callback ==
                 cur_tray[j].callback &&
             a->prev_tray[at].version ==
-                cur_tray[j].version)
+                cur_tray[j].version &&
+            a->prev_tray[at].hidden ==
+                cur_tray[j].hidden)
             continue;
         snprintf(rec, sizeof(rec),
                  "%s|%.64s|%.128s|hwnd:%llu|uid:%u|cb:%u"
-                 "|ver:%u",
+                 "|ver:%u|hidden:%u",
                  at >= 0 ? "tray-update" : "tray-add",
                  cur_tray[j].id, cur_tray[j].tip,
                  (unsigned long long)
                      cur_tray[j].owner_hwnd,
                  cur_tray[j].uid, cur_tray[j].callback,
-                 cur_tray[j].version);
+                 cur_tray[j].version,
+                 cur_tray[j].hidden ? 1u : 0u);
         rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
         if (rc != 1) {
             if (result) *result = res;

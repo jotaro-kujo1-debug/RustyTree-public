@@ -2,7 +2,7 @@
 """Plasma-shell tests (membrane). Run: python3 test_plasma_shell.py"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
+from plasma_shell import parse_state, task_buttons, click_route, start_route, start_button, tray_click, tray_buttons, tray_hidden_count, hidden, dismiss_route, start_menu, menu_click_route, task_menu, task_menu_route
 
 PASS = FAIL = 0
 def check(name, cond):
@@ -339,6 +339,43 @@ check('tray-js-current-format-mirror',
       and 'refused stale-tray' in tray_js
       and 'refused marker-tray' in tray_js
       and 'tray:identity' in tray_js)
+# Tray hidden/overflow (2026-12-24): hidden:1 icon stays
+# in state, excluded from main-row buttons, count exact,
+# click still routes; old 3-field visible; re-add without
+# field keeps hidden, hidden:0 clears; malformed refuses.
+s7c = parse_state('tray-add|tray:net|Network\n'
+                  'tray-add|tray:hid|Hid|hidden:1\n'
+                  'tray-add|tray:vol|Volume|hidden:0\n'
+                  'tray-add|tray:start|Start\n'
+                  'established=false\n')
+check('tray-hidden-excluded-main-row',
+      [t['id'] for t in tray_buttons(s7c)]
+      == ['tray:net', 'tray:vol']
+      and tray_hidden_count(s7c) == 1
+      and {t['id']: t['hidden'] for t in s7c['tray']}
+          == {'tray:net': False, 'tray:hid': True,
+              'tray:vol': False, 'tray:start': False})
+check('tray-hidden-click-still-routes',
+      tray_click(s7c, 'tray:hid')
+      == 'tray-click|tray:hid route=guest-focus')
+s7d = parse_state('tray-add|tray:hid|Hid|hidden:1\n'
+                  'tray-add|tray:hid|Hid2\n'
+                  'established=false\n')
+s7e = parse_state('tray-add|tray:hid|Hid|hidden:1\n'
+                  'tray-add|tray:hid|Hid|hidden:0\n'
+                  'established=false\n')
+check('tray-hidden-keep-and-clear',
+      tray_buttons(s7d) == []
+      and [t['id'] for t in tray_buttons(s7e)] == ['tray:hid'])
+try:
+    parse_state('tray-add|tray:bad|Bad|hidden:2\n')
+    _bad_hidden = False
+except ValueError as e:
+    _bad_hidden = 'bad-tray-hidden' in str(e)
+check('tray-hidden-malformed-refused', _bad_hidden)
+check('tray-js-hidden-mirror',
+      'hidden:1' in tray_js and 'trayHiddenCount' in tray_js
+      and '!t.hidden' in tray_js)
 check('tray-qml-paints-buttons-route',
       'Seat.trayButtons(root.seatState)' in tray_qml
       and 'Seat.trayClick(' in tray_qml

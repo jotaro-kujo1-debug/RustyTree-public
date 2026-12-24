@@ -561,3 +561,18 @@ carrying owner. Proof container: plasma-shell PASS=108
 (was 392) RESULT PASS all, mingw guest exe compiles.
 Membrane, established=false, QML unrendered, no PC/VM/guest
 run, not driver-ready, not fully built.
+
+Tray hidden/overflow (2026-12-24 weave): state tray-add
+may carry trailing hidden:0|1 (absent visible/keep,
+malformed bad-tray-hidden refuses whole in
+plasma_shell.parse_state; shell_bridge snapshot parser
+carries seat ' hidden=1' suffix into the record and
+back). tray_buttons + trayclock seat.js trayButtons
+exclude hidden/overflow from the main row, markers
+still excluded, order preserved, tray_hidden_count /
+trayHiddenCount count only, no invented overflow UI;
+hidden click still routes guest-tray. Proof container:
+plasma PASS=113 (was 108), shell_bridge PASS=248 (was
+247), seat.js (trayclock/tasks/start) under bun exact.
+Membrane, established=false, QML unrendered, no PC/VM/
+guest run, not driver-ready, not fully built.

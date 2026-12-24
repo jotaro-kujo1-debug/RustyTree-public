@@ -44,7 +44,14 @@
  * optional owner suffix |hwnd:<n>|uid:<n>|cb:<n>|ver:<n>
  * on tray-add/update (2026-12-24 tray owner: real icon
  * origination carries Shell_NotifyIcon owner so a host
- * tray click posts the real callback guest-side).
+ * tray click posts the real callback guest-side), plus
+ * trailing |hidden:<0|1> on real-icon tray-add/update
+ * (2026-12-24 tray hidden/overflow: overflow-toolbar
+ * or TBSTATE_HIDDEN icon originates hidden:1, main
+ * TrayNotifyWnd toolbar hidden:0; seat ring carries
+ * it so the host Olive tray main row excludes it and
+ * both taskbars agree; old 3/7-field records parse
+ * visible seat-side, malformed refuses whole).
  * Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -140,6 +147,7 @@ struct shell_agent_tray {
     uint32_t uid;
     uint32_t callback;
     uint32_t version; /* 0, 3, or 4 */
+    int hidden; /* 1 = overflow/hidden, 0 = main row */
 };
 
 /* Explorer tray enumeration (2026-12-24): the guest
@@ -164,9 +172,12 @@ struct shell_agent_tray {
  * that layout and the parser fails closed on anything
  * that does not validate (zero owner/callback, version
  * not 0/3/4, VERSION_4 uID over 16 bits, short read).
- * Hidden/overflow icons originate too: svc86 has no
- * hidden flag yet, the icon exists and its callback
- * posts the same either way, labelled exact. Wine
+ * Hidden/overflow icons originate too, marked
+ * hidden=1 (which toolbar the button came from, or
+ * TBBUTTON fsState TBSTATE_HIDDEN 0x08, Microsoft
+ * commctrl.h): svc86 carries hidden:1 trailing, the
+ * host main tray row excludes it, its callback posts
+ * the same either way. Wine
  * Explorer has Shell_TrayWnd with __wine_tray_icon
  * children and no toolbar (container-verified
  * 2026-12-24), so under Wine enumeration honestly

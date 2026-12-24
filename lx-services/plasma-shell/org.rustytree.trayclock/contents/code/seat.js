@@ -7,6 +7,10 @@
 // first position, tray-remove drops (parse_state dict
 // semantics); session markers tray:identity/profile/start
 // are identity truth, never painted as tray icons.
+// Hidden/overflow (2026-12-24): tray-add may carry
+// trailing hidden:0|1 (absent = visible/keep, malformed
+// record skipped); trayButtons main row excludes hidden,
+// trayClick still routes a hidden icon.
 function parseState(text) {
     var wins = [], tray = [], guestAwake = false, seen = {};
     var lines = text.split("\n");
@@ -31,12 +35,21 @@ function parseState(text) {
                        icon: p.length === 13 && p[12] !== "-"
                            ? p[12] : "-",
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
-        } else if (p[0] === "tray-add" && p.length === 3) {
+        } else if (p[0] === "tray-add"
+                && (p.length === 3
+                    || (p.length === 4
+                        && (p[3] === "hidden:0"
+                            || p[3] === "hidden:1")))) {
             var found = null;
             for (var j = 0; j < tray.length; j++)
                 if (tray[j].id === p[1]) found = tray[j];
-            if (found) found.title = p[2];
-            else tray.push({id: p[1], title: p[2]});
+            if (found) {
+                found.title = p[2];
+                if (p.length === 4)
+                    found.hidden = p[3] === "hidden:1";
+            } else tray.push({id: p[1], title: p[2],
+                hidden: p.length === 4
+                    && p[3] === "hidden:1"});
         } else if (p[0] === "tray-remove" && p.length >= 2) {
             tray = tray.filter(function (t) {
                 return t.id !== p[1];
@@ -49,14 +62,25 @@ function parseState(text) {
 }
 function trayButtons(state) {
     // plasma_shell.tray_buttons mirror: seat tray order,
-    // session markers excluded, no invented pressed truth.
+    // session markers + hidden/overflow excluded from
+    // the main row, no invented pressed truth.
     return state.tray.filter(function (t) {
         return t.id !== "tray:identity"
             && t.id !== "tray:profile"
-            && t.id !== "tray:start";
+            && t.id !== "tray:start"
+            && !t.hidden;
     }).map(function (t) {
         return {id: t.id, title: t.title};
     });
+}
+function trayHiddenCount(state) {
+    // plasma_shell.tray_hidden_count mirror: count only,
+    // no invented overflow UI.
+    return state.tray.filter(function (t) {
+        return t.hidden && t.id !== "tray:identity"
+            && t.id !== "tray:profile"
+            && t.id !== "tray:start";
+    }).length;
 }
 function trayClick(state, trayId) {
     // plasma_shell.tray_click mirror: markers/stale refuse.

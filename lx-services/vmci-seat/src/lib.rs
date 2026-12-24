@@ -994,7 +994,13 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// lx-services/shell-merge Host::apply_guest consumes:
 /// win|id|group|title|focused|surface[|owner|kind],
 /// win-remove|id,
-/// tray-add|id|tip, tray-update|id|tip, tray-remove|id), or
+/// tray-add|id|tip[|owner suffix][|hidden:0|1],
+/// tray-update same, tray-remove|id; old 3/7-field
+/// records parse visible, malformed hidden refuses
+/// bad-tray-hidden whole -- guest overflow/hidden icon
+/// truth crosses the seat or the host Olive tray paints
+/// it in the main row like a visible one (2026-12-24
+/// tray hidden/overflow), or
 /// the seat verbs snapshot (read merged guest truth back),
 /// click|id and tray-click|id (click-route: guest-focus /
 /// guest-tray, stale refused exact). Focus/taskbar sync
@@ -1282,10 +1288,12 @@ pub struct ShellState {
     wins: std::collections::BTreeMap<String, ShellWin>,
     /// tip + optional Shell_NotifyIcon owner
     /// (hwnd, uid, callback, version) originated with
-    /// the icon; None = legacy/marker, kind-7 click
-    /// fails closed guest-side, never faked.
+    /// the icon + hidden/overflow flag; None owner =
+    /// legacy/marker, kind-7 click fails closed
+    /// guest-side, never faked.
     tray: std::collections::BTreeMap<
-        String, (String, Option<(u64, u32, u32, u32)>)>,
+        String, (String, Option<(u64, u32, u32, u32)>,
+                 bool)>,
     /// Pending host->guest intents, FIFO: ("focus", win id)
     /// from click|id, ("start", "tray:start") / ("tray",
     /// icon id) from tray-click|id. Guest drains in-process.
@@ -1297,6 +1305,22 @@ pub struct ShellState {
 /// Tray owner suffix hwnd:<n>|uid:<n>|cb:<n>|ver:<0|3|4>,
 /// canonical decimal, hwnd/cb nonzero, ver4 uid 16-bit
 /// (Microsoft NOTIFYICONDATA). Mirror exact guest C.
+/// Optional trailing hidden:0|hidden:1 on tray-add/
+/// update (4-field no-owner, 8-field with owner).
+/// Ok(None) = absent (add: visible; update: keep),
+/// Err = malformed, caller refuses bad-tray-hidden
+/// whole. Mirror exact guest C / shell-merge.
+fn parse_tray_hidden(f: &[&str]) -> Result<Option<bool>, ()> {
+    match f.len() {
+        3 | 7 => Ok(None),
+        4 | 8 => match f[f.len() - 1] {
+            "hidden:0" => Ok(Some(false)),
+            "hidden:1" => Ok(Some(true)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
 fn parse_tray_owner(f: &[&str]) -> Option<(u64, u32, u32, u32)> {
     fn num(s: &str, prefix: &str) -> Option<u64> {
         let v = s.strip_prefix(prefix)?;
@@ -1405,8 +1429,9 @@ impl ShellState {
             if w.minimized { out.push_str(" min=1"); }
             if self.hidden(id) { out.push_str(" hidden=1"); }
         }
-        for (id, (tip, _owner)) in &self.tray {
+        for (id, (tip, _owner, hidden)) in &self.tray {
             out.push_str(&format!("\ntray {id} tip={tip}"));
+            if *hidden { out.push_str(" hidden=1"); }
         }
         let ids: Vec<String> = self.pending.iter()
             .map(|(k, id)| format!("{k}:{id}")).collect();
@@ -1647,18 +1672,25 @@ impl ShellState {
                     self.refuse(format!("stale-window {id}"))
                 }
             }
-            ["tray-add", id, tip] | ["tray-add", id, tip, _, _, _, _] => {
+            ["tray-add", id, tip] | ["tray-add", id, tip, _]
+            | ["tray-add", id, tip, _, _, _, _]
+            | ["tray-add", id, tip, _, _, _, _, _] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if tip.len() > SHELL_MAX_TITLE {
                     return self.refuse("field-too-long".into());
                 }
-                let owner = if f.len() == 7 {
+                let owner = if f.len() >= 7 {
                     match parse_tray_owner(&f) {
                         Some(o) => Some(o),
                         None => return self.refuse(
                             "bad-tray-owner".into()),
                     }
                 } else { None };
+                let hidden = match parse_tray_hidden(&f) {
+                    Ok(h) => h.unwrap_or(false),
+                    Err(()) => return self.refuse(
+                        "bad-tray-hidden".into()),
+                };
                 if self.tray.contains_key(*id) {
                     return self.refuse(format!("duplicate-tray {id}"));
                 }
@@ -1666,32 +1698,44 @@ impl ShellState {
                     return self.refuse("too-many-tray".into());
                 }
                 self.tray.insert(id.to_string(),
-                                 (tip.to_string(), owner));
+                                 (tip.to_string(), owner,
+                                  hidden));
                 let mut detail = format!("tray-added {id}");
                 if let Some((h, u, c, v)) = owner {
                     detail.push_str(&format!(
                         " owner=hwnd:{h} uid={u} cb={c} ver={v}"));
                 }
+                if hidden { detail.push_str(" hidden=1"); }
                 (true, self.render("shell verb=tray-add", &detail))
             }
             ["tray-update", id, tip]
-            | ["tray-update", id, tip, _, _, _, _] => {
+            | ["tray-update", id, tip, _]
+            | ["tray-update", id, tip, _, _, _, _]
+            | ["tray-update", id, tip, _, _, _, _, _] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if tip.len() > SHELL_MAX_TITLE {
                     return self.refuse("field-too-long".into());
                 }
-                let owner = if f.len() == 7 {
+                let owner = if f.len() >= 7 {
                     match parse_tray_owner(&f) {
                         Some(o) => Some(o),
                         None => return self.refuse(
                             "bad-tray-owner".into()),
                     }
                 } else { None };
+                let hidden = match parse_tray_hidden(&f) {
+                    Ok(h) => h,
+                    Err(()) => return self.refuse(
+                        "bad-tray-hidden".into()),
+                };
                 match self.tray.get_mut(*id) {
                     Some(t) => {
                         t.0 = tip.to_string();
                         if owner.is_some() { t.1 = owner; }
-                        let detail = format!("tray-updated {id} tip={tip}");
+                        if let Some(h) = hidden { t.2 = h; }
+                        let mut detail = format!(
+                            "tray-updated {id} tip={tip}");
+                        if t.2 { detail.push_str(" hidden=1"); }
                         (true, self.render("shell verb=tray-update", &detail))
                     }
                     None => self.refuse(format!("stale-tray {id}")),
@@ -2017,7 +2061,7 @@ pub fn shell_session_binding(
     let (Some(armed_sid), Some(armed_profile)) =
         (logon.arm.armed_sid.clone(), logon.arm.armed_profile.clone())
     else { return refuse("armed-record-incomplete") };
-    let Some((tip, _)) = shell.tray.get("tray:identity") else {
+    let Some((tip, _, _)) = shell.tray.get("tray:identity") else {
         return refuse("missing-identity-marker");
     };
     let parsed = tip.strip_prefix("sid=").and_then(|rest| {
@@ -2033,7 +2077,7 @@ pub fn shell_session_binding(
     };
     if sid != armed_sid { return refuse("sid-mismatch"); }
     if marker_session != session { return refuse("session-mismatch"); }
-    let Some((profile, _)) = shell.tray.get("tray:profile") else {
+    let Some((profile, _, _)) = shell.tray.get("tray:profile") else {
         return refuse("missing-profile-marker");
     };
     if !nk_logon::valid_profile(profile) {

@@ -106,8 +106,10 @@ int main(void)
             snprintf(w->group, sizeof(w->group), "%s", f[3]);
             snprintf(w->title, sizeof(w->title), "%s", f[4]);
             w->focused = strcmp(f[5], "1") == 0;
-        } else if (n == 7 && strcmp(f[0], "tray") == 0) {
-            /* tray|<icon>|<tip>|<hwnd>|<uid>|<cb>|<ver> */
+        } else if ((n == 7 || n == 8) &&
+                   strcmp(f[0], "tray") == 0) {
+            /* tray|<icon>|<tip>|<hwnd>|<uid>|<cb>|<ver>
+             * [|<hidden 0|1>] fixture, default visible */
             struct shell_agent_tray *t;
             if (ntray >= SHELL_AGENT_MAX_TRAY)
                 return 2;
@@ -119,6 +121,7 @@ int main(void)
             t->uid = (uint32_t)strtoul(f[4], NULL, 10);
             t->callback = (uint32_t)strtoul(f[5], NULL, 10);
             t->version = (uint32_t)strtoul(f[6], NULL, 10);
+            t->hidden = n == 8 && strcmp(f[7], "1") == 0;
         } else {
             fprintf(stderr, "probe: bad fixture line\n");
             return 2;

@@ -81,8 +81,27 @@ struct Win { id: String, group: String, title: String, side: &'static str,
 struct Tray { id: String, tip: String, gen: u64,
     // Shell_NotifyIcon owner (hwnd, uid, cb, ver)
     // originated with the icon; None legacy/marker.
-    owner: Option<(u64, u32, u32, u32)> }
+    owner: Option<(u64, u32, u32, u32)>,
+    // Hidden/overflow truth (2026-12-24): guest
+    // NotifyIconOverflowWindow / TBSTATE_HIDDEN icon;
+    // host main tray row excludes it, click still
+    // routes. Old records parse visible.
+    hidden: bool }
 
+// Optional trailing hidden:0|hidden:1 (4/8-field),
+// mirror exact vmci-seat parse_tray_hidden: Ok(None)
+// absent (add visible, update keep), Err malformed.
+fn parse_tray_hidden(f: &[&str]) -> Result<Option<bool>, ()> {
+    match f.len() {
+        3 | 7 => Ok(None),
+        4 | 8 => match f[f.len() - 1] {
+            "hidden:0" => Ok(Some(false)),
+            "hidden:1" => Ok(Some(true)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
 // Tray owner suffix, mirror exact guest C / vmci-seat.
 fn parse_tray_owner(f: &[&str]) -> Option<(u64, u32, u32, u32)> {
     fn num(s: &str, prefix: &str) -> Option<u64> {
@@ -191,7 +210,8 @@ impl Host {
     //   popup, min 0|1 (svc86 grammar exact); verbs
     //   grab|id|0|1 dismiss|id minimize|id restore|id
     //   task-minimize|id task-close|id (host menu intents)
-    // tray-add|id|tip tray-update|id|tip tray-remove|id win-remove|id
+    // tray-add|id|tip[|owner][|hidden:0|1] tray-update same
+    // tray-remove|id win-remove|id (old records visible)
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
         let f: Vec<&str> = rec.split('|').collect();
         self.gen += 1;
@@ -320,36 +340,55 @@ impl Host {
                     None => { self.refused += 1; Err(format!("stale-window {id}")) }
                 }
             }
-            ["tray-add", id, tip] | ["tray-add", id, tip, _, _, _, _] => {
-                let owner = if f.len() == 7 {
+            ["tray-add", id, tip] | ["tray-add", id, tip, _]
+            | ["tray-add", id, tip, _, _, _, _]
+            | ["tray-add", id, tip, _, _, _, _, _] => {
+                let owner = if f.len() >= 7 {
                     match parse_tray_owner(&f) {
                         Some(o) => Some(o),
                         None => { self.refused += 1;
                             return Err("bad-tray-owner".into()); }
                     }
                 } else { None };
+                let hidden = match parse_tray_hidden(&f) {
+                    Ok(h) => h.unwrap_or(false),
+                    Err(()) => { self.refused += 1;
+                        return Err("bad-tray-hidden".into()); }
+                };
                 if self.tray.contains_key(*id) { self.refused += 1; return Err(format!("duplicate-tray {id}")); }
-                self.tray.insert(id.to_string(), Tray { id: id.to_string(), tip: tip.to_string(), gen: g, owner });
+                self.tray.insert(id.to_string(), Tray { id: id.to_string(), tip: tip.to_string(), gen: g, owner, hidden });
                 let mut d = format!("tray-added {id}");
                 if let Some((h, u, c, v)) = owner {
                     d.push_str(&format!(
                         " owner=hwnd:{h} uid={u} cb={c} ver={v}"));
                 }
+                if hidden { d.push_str(" hidden=1"); }
                 Ok(d)
             }
             ["tray-update", id, tip]
-            | ["tray-update", id, tip, _, _, _, _] => {
-                let owner = if f.len() == 7 {
+            | ["tray-update", id, tip, _]
+            | ["tray-update", id, tip, _, _, _, _]
+            | ["tray-update", id, tip, _, _, _, _, _] => {
+                let owner = if f.len() >= 7 {
                     match parse_tray_owner(&f) {
                         Some(o) => Some(o),
                         None => { self.refused += 1;
                             return Err("bad-tray-owner".into()); }
                     }
                 } else { None };
+                let hidden = match parse_tray_hidden(&f) {
+                    Ok(h) => h,
+                    Err(()) => { self.refused += 1;
+                        return Err("bad-tray-hidden".into()); }
+                };
                 match self.tray.get_mut(*id) {
                     Some(t) => { t.tip = tip.to_string(); t.gen = g;
                         if owner.is_some() { t.owner = owner; }
-                        Ok(format!("tray-updated {id} tip={tip}")) }
+                        if let Some(h) = hidden { t.hidden = h; }
+                        let mut d = format!(
+                            "tray-updated {id} tip={tip}");
+                        if t.hidden { d.push_str(" hidden=1"); }
+                        Ok(d) }
                     None => { self.refused += 1; Err(format!("stale-tray {id}")) }
                 }
             }
@@ -638,8 +677,12 @@ impl Host {
         let g: Vec<String> = groups.iter().map(|(k, v)| format!("{k}:[{}]", v.join(","))).collect();
         // Markers are not tray tiles: identity/profile/
         // Start render as first-class fields, tray list
-        // carries real tray icons only.
-        let t: Vec<&str> = self.tray.keys().map(|s| s.as_str())
+        // carries visible real tray icons only --
+        // hidden/overflow icons stay in state (click
+        // routes) but never paint in the main row.
+        let t: Vec<&str> = self.tray.values()
+            .filter(|tr| !tr.hidden)
+            .map(|tr| tr.id.as_str())
             .filter(|id| !matches!(*id,
                 "tray:start" | "tray:identity" | "tray:profile"))
             .collect();
@@ -714,6 +757,34 @@ fn main() {
         format!("tray={:?}", host.tray.keys().collect::<Vec<_>>()));
     let refused = results.iter().filter(|r| r.starts_with("refused")).count();
     check("fail_closed", refused == 7, format!("refused={refused} {:?}", results.iter().filter(|r| r.starts_with("refused")).collect::<Vec<_>>()));
+    // Tray hidden/overflow (2026-12-24): hidden icon in
+    // state, excluded from taskbar main row, click still
+    // routes, malformed hidden refuses whole, old
+    // 3-field update keeps, hidden:0 clears back in.
+    {
+        let mut hh = Host::new();
+        let a = hh.apply_guest(
+            "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:0|hidden:0").unwrap();
+        let b = hh.apply_guest(
+            "tray-add|tray:hid|Hid|hidden:1").unwrap();
+        let bad = hh.apply_guest(
+            "tray-add|tray:bad|Bad|hidden:2").unwrap_err();
+        let bar1 = hh.taskbar();
+        let click = hh.tray_click("tray:hid").unwrap();
+        hh.apply_guest("tray-update|tray:hid|Hid2").unwrap();
+        let kept = hh.tray["tray:hid"].hidden;
+        hh.apply_guest(
+            "tray-update|tray:hid|Hid2|hidden:0").unwrap();
+        check("tray_hidden_overflow",
+            a == "tray-added tray:vol owner=hwnd:9301 uid=7 cb=32769 ver=0"
+            && b == "tray-added tray:hid hidden=1"
+            && bad == "bad-tray-hidden"
+            && bar1.contains("tray=[tray:vol]")
+            && click.contains("route=guest-tray")
+            && kept && !hh.tray["tray:hid"].hidden
+            && hh.taskbar().contains("tray=[tray:hid,tray:vol]"),
+            format!("bar={bar1} click={click}"));
+    }
     // host merge: Linux windows same taskbar
     let l1 = host.add_linux("wayland:dolphin", "dolphin", "Home - Dolphin").unwrap();
     let l2 = host.add_linux("wayland:konsole", "konsole", "Konsole").unwrap();

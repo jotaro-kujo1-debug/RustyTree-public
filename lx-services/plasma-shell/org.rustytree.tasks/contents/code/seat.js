@@ -25,8 +25,16 @@ function parseState(text) {
                        icon: p.length === 13 && p[12] !== "-"
                            ? p[12] : "-",
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
-        } else if (p[0] === "tray-add" && p.length === 3) {
-            tray.push({id: p[1], title: p[2]});
+        } else if (p[0] === "tray-add"
+                && (p.length === 3
+                    || (p.length === 4
+                        && (p[3] === "hidden:0"
+                            || p[3] === "hidden:1")))) {
+            // Hidden/overflow truth carried (2026-12-24
+            // trayclock mirror); malformed skipped.
+            tray.push({id: p[1], title: p[2],
+                       hidden: p.length === 4
+                           && p[3] === "hidden:1"});
         } else if (p[0] === "guest") {
             guestAwake = p[1] === "awake";
         }

@@ -151,8 +151,7 @@ def sink(state_text, click_record, session=None, armed=None):
     match labels binding=bound, no armed record labels
     binding=unbound, established=false always."""
     state = plasma_shell.parse_state(state_text)
-    records = ['tray-add|%s|%s' % (t['id'], t['title'])
-               for t in state['tray']]
+    records = [_tray_record(t) for t in state['tray']]
     binding, refusal = _binding_refusal(records, armed)
     if refusal: return [refusal]
     markers, refusal = session_markers(state)
@@ -388,7 +387,19 @@ _WIN_SNAP = re.compile(
     r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?'
     r'( grab=1)?( min=1)?( hidden=1)?'
     r'(?: icon=(\S+))?$')
-_TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
+# Snapshot tray line: tip may carry spaces; hidden=1 is
+# the seat suffix only as the exact trailing token
+# (2026-12-24 tray hidden/overflow). A tip literally
+# ending ' hidden=1' reads hidden -- same suffix shape
+# as win hidden=1, labelled exact.
+_TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*?)( hidden=1)?$')
+
+def _tray_record(t):
+    """State tray entry -> svc86-shaped record, hidden
+    truth carried trailing when set (markers never)."""
+    rec = 'tray-add|%s|%s' % (t['id'], t['title'])
+    if t.get('hidden'): rec += '|hidden:1'
+    return rec
 
 def _parse_binding_line(line):
     """One `shell binding state=...` snapshot line ->
@@ -525,11 +536,13 @@ def snapshot_records(text):
             continue
         m = _TRAY_SNAP.match(line)
         if m:
-            tid, tip = m.groups()
+            tid, tip, hiddenf = m.groups()
             if '|' in tip or tid in tray_ids:
                 raise ValueError('refused seat-bad-snapshot')
             tray_ids.add(tid)
-            records.append('tray-add|%s|%s' % (tid, tip))
+            records.append('tray-add|%s|%s%s'
+                           % (tid, tip,
+                              '|hidden:1' if hiddenf else ''))
             continue
         raise ValueError('refused seat-bad-snapshot')
     if counts != (len(win_ids), len(tray_ids)):
