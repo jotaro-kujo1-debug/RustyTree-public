@@ -639,15 +639,70 @@ def watch_loop(path, sock, kwin_windows, guest_awake,
             sleep(interval)
     return out
 
+def _resolve_sink_binding(sock, armed):
+    """svc86 snapshot -> armed tuple from seat truth for the
+    click sink. Returns (armed|None, source). Relevance
+    plain: seat ring owns shared truth both sides paint
+    into; a click must not route for another user/session,
+    and the armed record it checks must come from the seat,
+    not a driftable env copy. Seat armed binds exact (env
+    copy set must equal it or armed-record-drift), seat
+    unarmed + env copy = drift, seat unarmed alone = honest
+    unbound, incomplete/malformed/torn snapshot or snapshot
+    markers mismatching the tuple refuse whole; no binding
+    line (recorded/legacy snapshot only) = env copy labelled
+    env-fallback, prior checks exact in sink(). Caller sends
+    no click on refusal."""
+    result = seat_shell(sock, 'snapshot')
+    if not result['accepted']:
+        raise SeatRefused('refused seat-snapshot %s'
+                          % _seat_refusal_reason(result['text']))
+    records = snapshot_records(result['text'])
+    seat = snapshot_binding(result['text'])
+    if seat is not None:
+        if seat[0] == 'armed-record-incomplete':
+            raise ValueError('refused armed-record-incomplete')
+        if seat[0] == 'unarmed':
+            if armed is not None:
+                raise ValueError('refused armed-record-drift')
+            return None, 'seat-unarmed'
+        seat_armed = (seat[1], seat[2], seat[3])
+        if armed is not None and tuple(armed) != seat_armed:
+            raise ValueError('refused armed-record-drift')
+        armed, source = seat_armed, 'seat'
+    else:
+        source = 'env-fallback' if armed is not None \
+            else 'legacy-unbound'
+    if armed is not None:
+        # snapshot markers must match the resolved tuple
+        # exact before any click routes (state markers are
+        # gated again inside sink()).
+        _binding, refusal = _binding_refusal(records, armed)
+        if refusal:
+            raise ValueError(refusal)
+    return armed, source
+
 def sink_to_seat(state_text, click_record, sock, session=None,
                  armed=None):
-    """Sink + seat: route via sink() first (stale/broken/armed
-    mismatch refuse before any seat traffic), then send the
-    svc86 intent it emitted (click|<id> / tray-click|<id>) over
-    the seat. Seat refusal/transport failure returns refusal +
-    marker line only, never a partial success claim. No svc86
+    """Sink + seat: fetch the armed record from the seat
+    first (_resolve_sink_binding; drift/unarmed+env/
+    incomplete/malformed/marker mismatch refuse whole, no
+    click sent), route via sink() under that tuple (stale/
+    broken/state-marker mismatch refuse, no click sent),
+    then send the svc86 intent it emitted (click|<id> /
+    tray-click|<id>) over the seat. Accepted output carries
+    a binding-source line (seat|seat-unarmed|env-fallback|
+    legacy-unbound) before the seat line. Seat refusal/
+    transport failure on the click returns refusal + marker
+    line only, never a partial success claim; snapshot
+    fetch failure returns the single refusal line. No svc86
     intent (linux click, asleep start, launch, profile-sync)
-    sends nothing and says seat|none exact."""
+    sends no click and says seat|none exact. No-seat sink()
+    path unchanged (env copy gate, same rc/shape)."""
+    try:
+        armed, source = _resolve_sink_binding(sock, armed)
+    except ValueError as e:
+        return [str(e)]
     out = sink(state_text, click_record, session=session,
                armed=armed)
     if out[0].startswith('refused'):
@@ -660,8 +715,9 @@ def sink_to_seat(state_text, click_record, sock, session=None,
         elif line.startswith('svc86 tray-click|'):
             records.append('tray-click|'
                            + line[len('svc86 tray-click|'):])
+    sline = 'binding-source|%s established=false' % source
     if not records:
-        return out + ['seat|none established=false']
+        return out + [sline, 'seat|none established=false']
     try:
         for record in records:
             result = seat_shell(sock, record)
@@ -671,7 +727,8 @@ def sink_to_seat(state_text, click_record, sock, session=None,
                         mline]
     except SeatRefused as e:
         return [str(e), mline]
-    return out + ['seat|svc86|accepted=1|wins=%d|tray=%d '
+    return out + [sline,
+                  'seat|svc86|accepted=1|wins=%d|tray=%d '
                   'established=false'
                   % (result['wins'], result['tray'])]
 

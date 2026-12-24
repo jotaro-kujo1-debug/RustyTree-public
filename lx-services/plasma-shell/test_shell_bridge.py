@@ -173,32 +173,41 @@ with tempfile.TemporaryDirectory() as d:
     try: b.write_state_from_seat(p,fs,KW,True); ck('seat eof refused',False)
     except ValueError as e: ck('seat eof refused',str(e)=='refused seat-eof')
     ck('all seat refusals keep old', open(p).read()==old)
-# sink output to seat: guest click/start/tray sent, linux/none not
+# sink output to seat: armed record fetched from seat first
+# (svc86 snapshot binding line; SNAP is legacy no-line, so
+# these legs ride labelled legacy-unbound/env-fallback),
+# then guest click/start/tray sent, linux/none not. Refusals
+# send no click (snapshot fetch only).
 CLICK_OK=render('shell verb=click','click hwnd:100 route=guest-focus group=explorer rail_surface=1 focus-pending=1',1,4)
-fs=FakeSock([shell_reply(1,1,4,CLICK_OK)])
+fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,session={'session_id':1})
-ck('sink seat click sent', fs.sent_records()==['click|hwnd:100'])
-ck('sink seat click accepted line', out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 established=false' and ML in out)
+ck('sink seat click sent', fs.sent_records()==['snapshot','click|hwnd:100'])
+ck('sink seat click accepted line', out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 established=false' and ML in out
+   and 'binding-source|legacy-unbound established=false' in out)
 START_OK=render('shell verb=tray-click','tray-click tray:start route=guest-tray pending=1',1,4)
-fs=FakeSock([shell_reply(1,1,4,START_OK)])
+fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,START_OK)])
 out=b.sink_to_seat(tm,'start route=x',fs)
-ck('sink seat start sent', fs.sent_records()==['tray-click|tray:start'] and out[-1].startswith('seat|svc86|accepted=1'))
-fs=FakeSock([])
+ck('sink seat start sent', fs.sent_records()==['snapshot','tray-click|tray:start'] and out[-1].startswith('seat|svc86|accepted=1'))
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click linux:-a1- route=kwin-raise',fs)
-ck('sink linux click no seat traffic', fs.sent==[] and out[-1]=='seat|none established=false')
-fs=FakeSock([])
+ck('sink linux click snapshot only', fs.sent_records()==['snapshot'] and out[-1]=='seat|none established=false')
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click hwnd:999 route=guest-focus',fs)
-ck('sink stale no seat traffic', fs.sent==[] and out[0].startswith('refused stale'))
-fs=FakeSock([])
+ck('sink stale no click sent', fs.sent_records()==['snapshot'] and out[0].startswith('refused stale'))
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,session={'session_id':2})
-ck('sink armed mismatch no seat traffic', fs.sent==[] and out[0].startswith('refused session-mismatch'))
+ck('sink armed mismatch no click sent', fs.sent_records()==['snapshot'] and out[0].startswith('refused session-mismatch'))
 ref=render('shell refusal: stale-window hwnd:100','shell unchanged',1,4)
-fs=FakeSock([shell_reply(0,1,4,ref)])
+fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(0,1,4,ref)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
 ck('sink seat refusal no success claim', out==['refused seat-stale-window hwnd:100',ML])
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
+ck('sink seat click eof refusal only', out==['refused seat-eof',ML])
 fs=FakeSock([])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
-ck('sink seat eof refusal only', out==['refused seat-eof',ML])
+ck('sink seat snapshot eof refusal only', out==['refused seat-eof']
+   and fs.sent_records()==['snapshot'])
 # real loopback TCP: connect_seat + snapshot roundtrip
 srv=socket.socket(); srv.bind(('127.0.0.1',0)); srv.listen(1)
 addr='127.0.0.1:%d' % srv.getsockname()[1]
@@ -477,15 +486,18 @@ with tempfile.TemporaryDirectory() as d:
                      cwd=os.path.dirname(os.path.abspath(__file__)))
     ck('binding cli env partial rc2', r.returncode==2
        and r.stdout.strip()=='refused armed-record-incomplete')
-fs=FakeSock([])
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,
                    armed=(SID,1,'C:\\Users\\other'))
-ck('binding sink seat mismatch no traffic', fs.sent==[]
+ck('binding sink seat mismatch no click sent',
+   fs.sent_records()==['snapshot']
    and out==['refused profile-mismatch'])
-fs=FakeSock([shell_reply(1,1,4,CLICK_OK)])
+fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,armed=ARMED)
-ck('binding sink seat bound sent', fs.sent_records()==['click|hwnd:100']
-   and MLB in out and out[-1].startswith('seat|svc86|accepted=1'))
+ck('binding sink seat bound sent',
+   fs.sent_records()==['snapshot','click|hwnd:100']
+   and MLB in out and out[-1].startswith('seat|svc86|accepted=1')
+   and 'binding-source|env-fallback established=false' in out)
 # svc87 frame/input consumer under seat-fetched binding:
 # svc86 snapshot resolves armed tuple from seat truth first,
 # markers match exact, then svc87 snapshot/input; drift /
@@ -647,5 +659,157 @@ except ValueError as e:
     ck('frame input bad event zero traffic',
        str(e)=='refused bad-input-event' and fs.sent==[])
 else: ck('frame input bad event zero traffic',False)
+# sink-side seat fetch: click sink resolves armed tuple from
+# svc86 snapshot binding line before gating (same
+# snapshot_binding helper as writer/frame paths). Seat armed
+# binds exact with no env, env copy must equal seat tuple or
+# armed-record-drift whole (no click sent), seat unarmed+env
+# drift, incomplete/malformed/torn/marker mismatch refuse
+# whole, legacy snapshot = env copy labelled env-fallback.
+# Membrane, established=false always.
+UNARMED_LINE='shell binding state=unarmed established=false'
+SNAP_UNARMED=render('shell verb=snapshot',
+                    SNAP_DETAIL+'\n'+UNARMED_LINE,1,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,1,4,CLICK_OK)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
+ck('sink seat-fetched bound no env sent',
+   fs.sent_records()==['snapshot','click|hwnd:100']
+   and MLB in out
+   and 'binding-source|seat established=false' in out
+   and out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 '
+                 'established=false')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,1,4,START_OK)])
+out=b.sink_to_seat(tm,'tray-click|tray:start',fs,armed=ARMED)
+ck('sink seat-fetched env equal tray sent',
+   fs.sent_records()==['snapshot','tray-click|tray:start']
+   and MLB in out
+   and 'binding-source|seat established=false' in out)
+fs=FakeSock([shell_reply(1,1,4,SNAP_UNARMED),
+             shell_reply(1,1,4,CLICK_OK)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
+ck('sink seat unarmed honest unbound sent',
+   fs.sent_records()==['snapshot','click|hwnd:100']
+   and ML in out
+   and 'binding-source|seat-unarmed established=false' in out)
+for name,snap,armed,click,want in [
+  ('env drift',SNAP_ARMED,
+   ('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'),
+   'click hwnd:100 route=guest-focus',
+   'refused armed-record-drift'),
+  ('env drift linux click',SNAP_ARMED,
+   (SID,1,'C:\\Users\\other'),
+   'click linux:-a1- route=kwin-raise',
+   'refused armed-record-drift'),
+  ('unarmed env drift',SNAP_UNARMED,ARMED,
+   'click hwnd:100 route=guest-focus',
+   'refused armed-record-drift'),
+  ('incomplete',
+   render('shell verb=snapshot',SNAP_DETAIL+'\n'
+          'shell binding state=armed-record-incomplete '
+          'session=1 established=false',1,4),None,
+   'click hwnd:100 route=guest-focus',
+   'refused armed-record-incomplete'),
+  ('malformed binding line',
+   render('shell verb=snapshot',SNAP_DETAIL+'\n'
+          'shell binding state=armed sid=nope session=1 '
+          'profile=x established=false',1,4),None,
+   'click hwnd:100 route=guest-focus',
+   'refused seat-bad-snapshot'),
+  ('torn snapshot',SNAP_ARMED.replace('surface=1','surface=0'),
+   None,'click hwnd:100 route=guest-focus',
+   'refused seat-bad-snapshot'),
+  ('snapshot marker sid mismatch',
+   SNAP_ARMED.replace('tip=sid=%s' % SID,
+                      'tip=sid=S-1-5-21-100-200-300-1002'),
+   None,'click hwnd:100 route=guest-focus',
+   'refused sid-mismatch'),
+  ('snapshot marker missing',
+   SNAP_ARMED.replace('tray tray:profile','tray tray:other'),
+   None,'click hwnd:100 route=guest-focus',
+   'refused missing-profile-marker')]:
+    fs=FakeSock([shell_reply(1,1,4,snap),
+                 shell_reply(1,1,4,CLICK_OK)])
+    out=b.sink_to_seat(tm,click,fs,armed=armed)
+    ck('sink seat fetch '+name+' refused no click',
+       out==[want] and fs.sent_records()==['snapshot'])
+# state markers mismatching the seat tuple refuse in sink()
+# gate, no click sent (snapshot markers themselves match)
+tm_other=b.build_state(
+    G+['tray-add|tray:identity|sid=%s session=1' % SID,
+       'tray-add|tray:profile|C:\\Users\\other',
+       'tray-add|tray:start|Start'],KW,True)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,1,4,CLICK_OK)])
+out=b.sink_to_seat(tm_other,'click hwnd:100 route=guest-focus',fs)
+ck('sink state marker vs seat tuple refused no click',
+   out==['refused profile-mismatch']
+   and fs.sent_records()==['snapshot'])
+# snapshot refusal answer refuses whole, no click sent
+fs=FakeSock([shell_reply(0,1,4,render(
+    'shell refusal: stale-window hwnd:9','shell unchanged',1,4))])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
+ck('sink snapshot refusal no click',
+   out==['refused seat-snapshot stale-window hwnd:9']
+   and fs.sent_records()==['snapshot'])
+# CLI --click-seat over real loopback: seat-armed binds with
+# no env (rc0, binding-source|seat), env drift rc2 no click
+# record reaches the stub (snapshot only on the wire).
+import subprocess
+def serve_replies(replies,got):
+    srv=socket.socket(); srv.setsockopt(
+        socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    srv.bind(('127.0.0.1',0)); srv.listen(1)
+    addr='127.0.0.1:%d' % srv.getsockname()[1]
+    def run():
+        conn,_=srv.accept(); buf=b''
+        for reply in replies:
+            while len(buf)<8 or len(buf)<8+struct.unpack(
+                    '<II',buf[:8])[1]:
+                chunk=conn.recv(4096)
+                if not chunk: break
+                buf+=chunk
+            ln=8+struct.unpack('<II',buf[:8])[1]
+            got.append(buf[12:ln].decode()); buf=buf[ln:]
+            conn.sendall(reply)
+        conn.close(); srv.close()
+    th=threading.Thread(target=run); th.start()
+    return addr,th
+with tempfile.TemporaryDirectory() as d:
+    sp=os.path.join(d,'state.txt'); open(sp,'w').write(tm)
+    got=[]
+    addr,th=serve_replies([shell_reply(1,1,4,SNAP_ARMED),
+                           shell_reply(1,1,4,CLICK_OK)],got)
+    env={k:v for k,v in os.environ.items()
+         if not k.startswith('RT_ARMED_')}
+    r=subprocess.run([sys.executable,'shell_bridge.py',
+                      '--state',sp,'--seat',addr,
+                      '--click-seat',
+                      'click hwnd:100 route=guest-focus'],
+                     capture_output=True,text=True,env=env,
+                     cwd=os.path.dirname(
+                         os.path.abspath(__file__)))
+    th.join(timeout=5)
+    ck('sink cli seat-fetched bound rc0', r.returncode==0
+       and MLB in r.stdout
+       and 'binding-source|seat established=false' in r.stdout
+       and got==['snapshot','click|hwnd:100'])
+    got=[]
+    addr,th=serve_replies([shell_reply(1,1,4,SNAP_ARMED)],got)
+    env=dict(env,RT_ARMED_SID='S-1-5-21-100-200-300-1002',
+             RT_ARMED_SESSION='1',
+             RT_ARMED_PROFILE='C:\\Users\\mikal')
+    r=subprocess.run([sys.executable,'shell_bridge.py',
+                      '--state',sp,'--seat',addr,
+                      '--click-seat',
+                      'click hwnd:100 route=guest-focus'],
+                     capture_output=True,text=True,env=env,
+                     cwd=os.path.dirname(
+                         os.path.abspath(__file__)))
+    th.join(timeout=5)
+    ck('sink cli env drift rc2 no click', r.returncode==2
+       and r.stdout.strip()=='refused armed-record-drift'
+       and got==['snapshot'])
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

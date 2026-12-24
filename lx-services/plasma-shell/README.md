@@ -289,3 +289,40 @@ not a guest, no PC/VM/guest run, not driver-ready, not fully
 built. Next seam: sink-side seat fetch, dwm_top pixel paint
 of svc87 surfaces (needs pixel pull/IVSHMEM-shaped path);
 guest agent originates markers/frames live (Mikal exact yes).
+
+2026-12-23 sink-side seat fetch (membrane): relevance plain --
+seat ring owns shared truth both sides paint into, one
+root/session/shell/profile; a click must not route for
+another user/session, and the armed record the sink checks
+must come from seat truth, not a driftable env copy.
+sink_to_seat now fetches the svc86 snapshot first and
+resolves the armed tuple via the same snapshot_binding
+helper as the seat writer/watcher and svc87 frame consumer
+(_resolve_sink_binding): seat armed binds exact with no env
+needed (binding=bound, binding-source|seat), env copy set
+must equal the seat tuple exact or refuse whole
+armed-record-drift (no click sent, linux/KWin route refused
+too), seat unarmed + env copy = armed-record-drift, seat
+unarmed alone = honest unbound (binding-source|seat-unarmed),
+armed-record-incomplete / malformed binding line / torn
+snapshot / snapshot-or-state marker mismatch refuse whole
+with no click sent (snapshot fetch only on the wire), legacy
+no-binding-line snapshot = env copy labelled
+binding-source|env-fallback (no env = legacy-unbound) with
+prior sink() checks exact. Snapshot fetch failure returns
+the single refusal line; click-send seat refusal keeps
+refusal + marker line; no-seat sink()/--click unchanged
+(env gate, same rc/shape). Proof container:
+test_shell_bridge.py PASS=167 FAIL=0 (151 + 1 snapshot-eof
+leg + 15 sink seat-fetch legs incl. CLI --click-seat real
+loopback: seat-armed no-env rc0 bound source=seat, env
+drift rc2 snapshot-only on wire); neighbours FAIL=0:
+plasma-shell 43, weston-nest 17, launch-split 29,
+profile-overlay 33, app-catalog 29. Limits exact: membrane,
+established=false always; unbound/legacy still routes
+labelled, stub seat is not a guest, no KWin script/widget
+loaded, no PC/VM/guest run, not driver-ready, not fully
+built. Next seam: dwm_top pixel paint of svc87 surfaces
+(needs pixel pull/IVSHMEM-shaped path, no fake pixels);
+guest agent originates markers/frames live (Mikal exact
+yes).
