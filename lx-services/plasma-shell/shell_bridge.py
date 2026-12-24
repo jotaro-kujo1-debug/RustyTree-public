@@ -9,7 +9,7 @@ records and routes to owning side. Cores glued as-is
 (weston_nest, plasma_shell), no rewrite. established=false.
 No PC/VM run; PC install only Mikal exact yes.
 """
-import json, os, sys, tempfile
+import json, os, re, socket, struct, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'weston-nest'))
@@ -40,10 +40,10 @@ def build_state(guest_records, kwin_windows, guest_awake, catalog_records=()):
     plasma_shell.parse_state(text)  # validate before publishing
     return text
 
-def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=()):
-    """Atomic publish: tmp in same dir + os.replace. On refusal the
-    old state file is untouched (fail closed, no partial bar)."""
-    text = build_state(guest_records, kwin_windows, guest_awake, catalog_records)
+def _publish(path, text):
+    """Atomic publish of prebuilt state text: tmp in same dir +
+    os.replace. Caller validated; refusal before this point keeps
+    the old state file untouched (no partial bar)."""
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, prefix='.shell-state.', suffix='.tmp')
@@ -56,6 +56,12 @@ def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=
         except OSError: pass
         raise
     return text
+
+def write_state(path, guest_records, kwin_windows, guest_awake, catalog_records=()):
+    """Build + atomic publish. On refusal the old state file is
+    untouched (fail closed, no partial bar)."""
+    return _publish(path, build_state(guest_records, kwin_windows,
+                                      guest_awake, catalog_records))
 
 def _valid_sid(sid):
     # Mirror nk-logon valid_sid exactly.
@@ -177,17 +183,301 @@ def sink(state_text, click_record, session=None):
             ['rt-profile-overlay', '--watch', line])]
     return [f'refused unknown-click {rec}']
 
+# --- seat transport: writer input + sink output over svc86 ---
+# Relevance plain: seat ring owns shared truth both sides paint
+# into; one root/session/shell/profile. Until now the writer ate
+# stdin lines and the sink printed svc86 intents nobody sent, so
+# guest identity/window truth could not reach the live bar and a
+# bar click could not reach the guest. This glues the existing
+# vmci-seat wire as-is (frame: service u32 LE + payload_len u32
+# LE + payload; reply body status i32 LE + data; svc86 payload
+# version u32=1 + record verbatim; 24-byte result header +
+# render text, established field pinned 0) -- mirror of
+# vmci-seat encode_shell_request/parse_shell_result/SeatClient
+# ::call, no new service, no donor code touched. Membrane:
+# loopback stub seat proves the wire in container only;
+# established=false always, no PC/VM/guest run (exact yes only).
+SVC_SHELL = 86
+SHELL_VERSION = 1
+SHELL_MAX = 4096
+SHELL_HDR_SIZE = 24
+SHELL_MAX_WINS = 128
+SHELL_MAX_TRAY = 64
+MAX_FRAME = 65536 + 1024
+STATUS_OK = 0
+
+class SeatRefused(ValueError):
+    """Seat refusal/transport failure, exact name, fail closed.
+    str() starts 'refused seat-...' so CLI/sink share one shape."""
+
+def encode_shell_request(record):
+    """Mirror vmci-seat encode_shell_request: None = cannot ride
+    the wire (empty, oversize, non-printable-ASCII)."""
+    if (not record or len(record) + 4 > SHELL_MAX
+            or not all(0x20 <= ord(c) <= 0x7e for c in record)):
+        return None
+    return struct.pack('<I', SHELL_VERSION) + record.encode('ascii')
+
+def parse_shell_result(data):
+    """Mirror vmci-seat parse_shell_result exactly: header must
+    agree with render, established=true is a lie, accepted and
+    refusal text must not mix. None = malformed/lying reply."""
+    if len(data) < SHELL_HDR_SIZE:
+        return None
+    f = struct.unpack('<6I', data[:SHELL_HDR_SIZE])
+    if (f[0] != SHELL_VERSION or f[1] > 1 or f[4] != 0
+            or f[2] > SHELL_MAX_WINS or f[3] > SHELL_MAX_TRAY
+            or len(data) != SHELL_HDR_SIZE + f[5]):
+        return None
+    try:
+        text = data[SHELL_HDR_SIZE:].decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    if ('shell established=false' not in text
+            or 'membrane records only' not in text
+            or 'guest shell agent may originate records' not in text):
+        return None
+    accepted = f[1] == 1
+    if accepted and ('shell verb=' not in text
+                     or 'shell refusal' in text):
+        return None
+    if not accepted and ('shell refusal: ' not in text
+                         or 'shell verb=' in text):
+        return None
+    m = re.search(r'^shell wins=(\d+) tray=(\d+) refused=',
+                  text, re.M)
+    if not m or int(m.group(1)) != f[2] or int(m.group(2)) != f[3]:
+        return None
+    return {'accepted': accepted, 'wins': f[2], 'tray': f[3],
+            'established': False, 'text': text}
+
+def _recv_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise SeatRefused('refused seat-eof')
+        buf += chunk
+    return buf
+
+def seat_shell(sock, record):
+    """One svc86 record over an open seat stream -> result dict.
+    Transport/status/malformed/lying reply raises SeatRefused
+    whole; accepted=false is a real answer returned as-is,
+    caller must treat guest truth as unchanged."""
+    payload = encode_shell_request(record)
+    if payload is None:
+        raise SeatRefused('refused seat-bad-record')
+    try:
+        sock.sendall(struct.pack('<II', SVC_SHELL, len(payload))
+                     + payload)
+        service, length = struct.unpack(
+            '<II', _recv_exact(sock, 8))
+        if service != SVC_SHELL:
+            raise SeatRefused(
+                'refused seat-service-mismatch want=86 got=%d'
+                % service)
+        if length > MAX_FRAME:
+            raise SeatRefused('refused seat-oversize-frame')
+        body = _recv_exact(sock, length) if length else b''
+    except SeatRefused:
+        raise
+    except OSError as e:
+        raise SeatRefused('refused seat-unreachable %s'
+                          % (e.strerror or e))
+    if len(body) < 4:
+        raise SeatRefused('refused seat-malformed-reply')
+    status = struct.unpack('<i', body[:4])[0]
+    if status != STATUS_OK:
+        raise SeatRefused('refused seat-status=0x%08x'
+                          % (status & 0xffffffff))
+    result = parse_shell_result(body[4:])
+    if result is None:
+        raise SeatRefused('refused seat-malformed-reply')
+    return result
+
+def connect_seat(addr, timeout=2.0):
+    """host:port -> seat stream (loopback stub in container;
+    real guest seat only behind Mikal exact yes)."""
+    host, sep, port = addr.rpartition(':')
+    if not sep or not host or not port.isdigit():
+        raise SeatRefused('refused seat-bad-addr %s' % addr)
+    try:
+        return socket.create_connection((host, int(port)),
+                                        timeout=timeout)
+    except OSError as e:
+        raise SeatRefused('refused seat-unreachable %s'
+                          % (e.strerror or e))
+
+_WIN_SNAP = re.compile(
+    r'^win (\S+) group=(.*) title=(.*) focused=([01]) '
+    r'surface=(\d+)$')
+_TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
+
+def snapshot_records(text):
+    """svc86 snapshot render -> guest records for build_state.
+    Fail closed whole: unknown line, duplicate id, non-hwnd
+    window, zero surface, count mismatch, or a group/title/tip
+    carrying '|' (cannot ride svc86 grammar) refuse all --
+    a torn snapshot paints nothing. Identity/profile/start
+    tray markers ride through as tray-add records exact."""
+    lines = text.splitlines()
+    if not lines or lines[0] != 'shell verb=snapshot':
+        raise ValueError('refused seat-bad-snapshot')
+    records, win_ids, tray_ids = [], set(), set()
+    counts = None
+    for line in lines[1:]:
+        if line.startswith('taskbar groups='):
+            continue
+        if line.startswith('focus-pending count='):
+            continue
+        if line.startswith('shell wins='):
+            m = re.match(r'^shell wins=(\d+) tray=(\d+) '
+                         r'refused=\d+ gen=\d+$', line)
+            if not m:
+                raise ValueError('refused seat-bad-snapshot')
+            counts = (int(m.group(1)), int(m.group(2)))
+            continue
+        if line.startswith('shell established=false'):
+            continue
+        m = _WIN_SNAP.match(line)
+        if m:
+            wid, group, title, focused, surface = m.groups()
+            # group/title split is first ' title=' by regex
+            # backtracking; a group containing that token or a
+            # title containing ' focused=' would misparse, so
+            # refuse the ambiguous snapshot whole.
+            if (not group or ' title=' in group
+                    or ' focused=' in title
+                    or '|' in group or '|' in title
+                    or not wid.startswith('hwnd:')
+                    or int(surface) == 0 or wid in win_ids):
+                raise ValueError('refused seat-bad-snapshot')
+            win_ids.add(wid)
+            records.append('win|%s|%s|%s|%s|%s'
+                           % (wid, group, title, focused, surface))
+            continue
+        m = _TRAY_SNAP.match(line)
+        if m:
+            tid, tip = m.groups()
+            if '|' in tip or tid in tray_ids:
+                raise ValueError('refused seat-bad-snapshot')
+            tray_ids.add(tid)
+            records.append('tray-add|%s|%s' % (tid, tip))
+            continue
+        raise ValueError('refused seat-bad-snapshot')
+    if counts != (len(win_ids), len(tray_ids)):
+        raise ValueError('refused seat-bad-snapshot')
+    return records
+
+def _seat_refusal_reason(text):
+    m = re.search(r'^shell refusal: (.+)$', text, re.M)
+    return m.group(1) if m else 'unknown'
+
+def write_state_from_seat(path, sock, kwin_windows, guest_awake,
+                          catalog_records=(), session=None):
+    """Live writer: svc86 snapshot off the seat -> merged state
+    publish. Refused snapshot, torn snapshot, broken identity
+    markers, or armed-session mismatch/absent markers refuse
+    whole and the old state file stays untouched. Absent
+    markers with no armed session publish honest unbound.
+    established=false always."""
+    result = seat_shell(sock, 'snapshot')
+    if not result['accepted']:
+        raise SeatRefused('refused seat-snapshot %s'
+                          % _seat_refusal_reason(result['text']))
+    records = snapshot_records(result['text'])
+    text = build_state(records, kwin_windows, guest_awake,
+                       catalog_records)
+    markers, refusal = session_markers(
+        plasma_shell.parse_state(text))
+    if refusal:
+        raise ValueError(refusal)
+    if session is not None:
+        if markers is None:
+            raise ValueError('refused missing-identity-marker')
+        if str(session.get('session_id')) != str(markers['session']):
+            raise ValueError(
+                'refused session-mismatch armed=%s marker=%d'
+                % (session.get('session_id'), markers['session']))
+    return _publish(path, text)
+
+def sink_to_seat(state_text, click_record, sock, session=None):
+    """Sink + seat: route via sink() first (stale/broken/armed
+    mismatch refuse before any seat traffic), then send the
+    svc86 intent it emitted (click|<id> / tray-click|<id>) over
+    the seat. Seat refusal/transport failure returns refusal +
+    marker line only, never a partial success claim. No svc86
+    intent (linux click, asleep start, launch, profile-sync)
+    sends nothing and says seat|none exact."""
+    out = sink(state_text, click_record, session=session)
+    if out[0].startswith('refused'):
+        return out
+    mline = out[1]
+    records = []
+    for line in out:
+        if line.startswith('svc86-click|'):
+            records.append('click|' + line[len('svc86-click|'):])
+        elif line.startswith('svc86 tray-click|'):
+            records.append('tray-click|'
+                           + line[len('svc86 tray-click|'):])
+    if not records:
+        return out + ['seat|none established=false']
+    try:
+        for record in records:
+            result = seat_shell(sock, record)
+            if not result['accepted']:
+                return ['refused seat-%s'
+                        % _seat_refusal_reason(result['text']),
+                        mline]
+    except SeatRefused as e:
+        return [str(e), mline]
+    return out + ['seat|svc86|accepted=1|wins=%d|tray=%d '
+                  'established=false'
+                  % (result['wins'], result['tray'])]
+
 if __name__ == '__main__':
     args = sys.argv[1:]
-    if '--write' in args:
-        # guest svc86 records stdin lines, kwin JSON file, awake flag
-        guest = [l.strip() for l in sys.stdin if l.strip()]
-        kwin = json.load(open(args[args.index('--kwin') + 1]))
-        path = args[args.index('--write') + 1]
-        write_state(path, guest, kwin, '--awake' in args)
-        print(f'wrote {path}')
-    elif '--click' in args:
-        state = open(args[args.index('--state') + 1]).read()
-        for line in sink(state, args[args.index('--click') + 1]):
-            print(line)
+    def _arg(flag):
+        return args[args.index(flag) + 1]
+    def _session():
+        return ({'session_id': int(_arg('--session'))}
+                if '--session' in args else None)
+    try:
+        if '--write' in args:
+            # guest svc86 records stdin, kwin JSON, awake flag
+            guest = [l.strip() for l in sys.stdin if l.strip()]
+            kwin = json.load(open(_arg('--kwin')))
+            write_state(_arg('--write'), guest, kwin,
+                        '--awake' in args)
+            print('wrote %s' % _arg('--write'))
+        elif '--write-seat' in args:
+            # live writer: svc86 snapshot off seat -> state file
+            kwin = json.load(open(_arg('--kwin')))
+            with connect_seat(_arg('--seat')) as sock:
+                write_state_from_seat(
+                    _arg('--write-seat'), sock, kwin,
+                    '--awake' in args, session=_session())
+            print('wrote %s' % _arg('--write-seat'))
+        elif '--click' in args:
+            state = open(_arg('--state')).read()
+            for line in sink(state, _arg('--click'),
+                             session=_session()):
+                print(line)
+        elif '--click-seat' in args:
+            state = open(_arg('--state')).read()
+            with connect_seat(_arg('--seat')) as sock:
+                out = sink_to_seat(state, _arg('--click-seat'),
+                                   sock, session=_session())
+            for line in out:
+                print(line)
+            if out[0].startswith('refused'):
+                sys.exit(2)
+    except SeatRefused as e:
+        print(str(e))
+        sys.exit(6 if 'seat-unreachable' in str(e)
+                 or 'seat-eof' in str(e) else 2)
+    except ValueError as e:
+        print(str(e))
+        sys.exit(2)
     print('established=false', file=sys.stderr)

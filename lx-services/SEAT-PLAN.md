@@ -196,6 +196,26 @@ are state records, no live guest origination into this sink
 yet. Next: watcher tick driven by seat/UE-V capture events,
 guest agent originates markers into live state writer.
 
+svc86 seat-wired bridge: implemented membrane 2026-12-23
+(plasma-shell/shell_bridge.py seat_shell/write_state_from_seat/
+sink_to_seat): live writer pulls svc86 snapshot off the seat
+wire (vmci-seat framing glued as-is, parse mirrors Rust,
+lying/established=true replies refuse), converts render to
+guest records incl identity/profile/start markers, merges
+KWin/catalog, atomic publish only after marker + optional
+armed-session validation, refusal keeps old state; sink sends
+emitted click/tray-click intents over svc86 after local
+stale/broken/armed checks (zero seat traffic on local
+refusal), seat accept line only on accept, linux/launch/
+profile-sync send nothing exact. test_shell_bridge PASS=73
+FAIL=0 + cross-impl vs Rust serve-stub loopback (seed,
+write-seat, click/start accepted, session-2 mismatch
+refused). established=false, stub is not a guest, one
+snapshot per call no poll loop, no PC/VM/guest run. Next:
+svc90 watcher tick on seat/UE-V capture events; dwm-top/
+weston-nest binding gate still owed; guest agent originates
+markers only Mikal exact yes.
+
 ## avgpu DX12 split
 
 Guest thinks Linux owns GTX 1060. Guest stub driver presents

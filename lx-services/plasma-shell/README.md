@@ -108,3 +108,48 @@ unless pain -- this sink is the host half of that shape; guest
 half not started here. Next seam: watcher tick driven by
 seat/UE-V capture events; guest agent originates markers into
 the live state writer (Mikal exact yes).
+
+2026-12-23 shell_bridge seat-wired writer+sink (membrane):
+relevance plain -- seat ring owns shared truth both sides paint
+into, one root/session/shell/profile; guest identity/window
+truth now reaches the live bar and bar clicks reach the guest
+over the existing svc86 seat wire instead of stdin/print-only
+intents. Writer: `--write-seat <state> --seat <host:port>
+--kwin <json> [--awake] [--session <n>]` sends svc86
+`snapshot`, converts render to guest records exact
+(win/tray-add, identity/profile/start markers ride through),
+merges KWin + catalog as before, publishes atomically only
+after marker validation; broken markers or armed-session
+mismatch/absent refuse whole, old state untouched, absent
+markers unarmed = honest unbound. Sink: `--click-seat <rec>
+--state <state> --seat <host:port> [--session <n>]` routes
+via sink() first (stale/broken/armed mismatch = zero seat
+traffic), sends emitted `click|<id>`/`tray-click|<id>` over
+svc86, appends `seat|svc86|accepted=1|wins=..|tray=..
+established=false` only on seat accept; seat refusal/
+transport failure returns refusal + marker line only, no
+partial success; linux click/asleep start/launch/profile-sync
+send nothing, `seat|none` exact. Wire glued as-is from
+vmci-seat (frame service+len u32LE, reply status i32LE +
+24-byte header + render, established field pinned 0;
+encode/parse mirror encode_shell_request/parse_shell_result,
+lying header/counts/established=true refuse). Exit codes
+mirror seat-session: 2 refusal, 6 unreachable/eof.
+Proof container: test_shell_bridge.py PASS=73 FAIL=0 (41+32:
+snapshot conversion/refusals, writer keeps-old on every
+refusal class, sink sends/no-traffic classes, loopback TCP);
+cross-impl vs prebuilt Rust seat-session serve-stub loopback:
+seeded win+identity/profile/start records, python
+--write-seat published merged state with markers,
+--click-seat guest click + start accepted=1, --session 2
+write refused session-mismatch exit 2. Neighbours FAIL=0:
+plasma-shell 43, weston-nest 10, app-catalog 29,
+launch-split 29, profile-overlay 33, openshell-wine 31.
+Limits exact: membrane, established=false always; stub seat
+is not a guest, no live guest agent originating markers, no
+continuous poll loop (one snapshot per call), no KWin script
+loaded, no widget loaded in Plasma, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: svc90 watcher tick
+driven by seat/UE-V capture events; dwm-top/weston-nest
+presenters calling the one-user session binding gate still
+owed; guest agent originates markers (Mikal exact yes).

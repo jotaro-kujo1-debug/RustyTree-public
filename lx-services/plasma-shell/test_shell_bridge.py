@@ -79,5 +79,145 @@ for name,recs,want in [
   ('profile without identity', ['tray-add|tray:profile|C:\\Users\\mikal'], 'refused missing-identity-marker')]:
     tb=b.build_state(G+recs,KW,True)
     ck(name+' refused whole', b.sink(tb,'click hwnd:100 route=guest-focus')==[want])
+# seat transport: writer snapshot in + sink intent out over svc86
+# wire (frame svc u32LE+len u32LE, reply status i32LE+24B header+
+# render), mirror of vmci-seat. FakeSock records sent frames and
+# replays canned replies; lying/torn replies refuse whole.
+import socket, struct, threading
+def shell_reply(accepted,wins,tray,text,established=0,service=86,status=0):
+    hdr=struct.pack('<6I',1,accepted,wins,tray,established,len(text))
+    body=struct.pack('<i',status)+hdr+text.encode()
+    return struct.pack('<II',service,len(body))+body
+def render(head,detail,wins,tray):
+    return ('%s\n%s\nshell wins=%d tray=%d refused=0 gen=3\n'
+            'shell established=false (membrane records only; guest '
+            'shell agent may originate records, no established '
+            'guest session, no PC/VM)\n' % (head,detail,wins,tray))
+SNAP_DETAIL=('taskbar groups=explorer:[hwnd:100] '
+  'tray=[tray:identity,tray:net,tray:profile,tray:start] wins=1\n'
+  'win hwnd:100 group=explorer title=Home - File Explorer focused=0 surface=1\n'
+  'tray tray:identity tip=sid=%s session=1\n'
+  'tray tray:net tip=Network\n'
+  'tray tray:profile tip=C:\\Users\\mikal\n'
+  'tray tray:start tip=Start\n'
+  'focus-pending count=0 ids=[]' % SID)
+SNAP=render('shell verb=snapshot',SNAP_DETAIL,1,4)
+class FakeSock:
+    def __init__(self,replies): self.replies=list(replies); self.sent=[]; self.buf=b''
+    def sendall(self,data): self.sent.append(data)
+    def recv(self,n):
+        if not self.buf:
+            if not self.replies: return b''
+            self.buf=self.replies.pop(0)
+        out,self.buf=self.buf[:n],self.buf[n:]
+        return out
+    def sent_records(self):
+        recs=[]
+        for f in self.sent:
+            svc,ln=struct.unpack('<II',f[:8])
+            assert svc==86 and ln==len(f)-8
+            assert struct.unpack('<I',f[8:12])[0]==1
+            recs.append(f[12:].decode())
+        return recs
+ck('encode bad record none', b.encode_shell_request('') is None
+   and b.encode_shell_request('x'*5000) is None
+   and b.encode_shell_request('win|\x01') is None)
+ck('parse lying established none',
+   b.parse_shell_result(struct.pack('<6I',1,1,0,0,1,len(SNAP))+SNAP.encode()) is None)
+ck('parse counts lie none',
+   b.parse_shell_result(struct.pack('<6I',1,1,9,4,0,len(SNAP))+SNAP.encode()) is None)
+ck('snapshot records exact', b.snapshot_records(SNAP)==[
+   'win|hwnd:100|explorer|Home - File Explorer|0|1',
+   'tray-add|tray:identity|sid=%s session=1' % SID,
+   'tray-add|tray:net|Network','tray-add|tray:profile|C:\\Users\\mikal',
+   'tray-add|tray:start|Start'])
+for name,bad in [('snapshot dup win',SNAP.replace('tray tray:net','win hwnd:100 group=x title=y focused=0 surface=2\ntray tray:net')),
+                 ('snapshot zero surface',SNAP.replace('surface=1','surface=0')),
+                 ('snapshot non-hwnd',SNAP.replace('hwnd:100','linux:100')),
+                 ('snapshot unknown line',SNAP.replace('focus-pending','bogus line\nfocus-pending')),
+                 ('snapshot count mismatch',SNAP.replace('shell wins=1','shell wins=2'))]:
+    try: b.snapshot_records(bad); ck(name+' refused',False)
+    except ValueError: ck(name+' refused',True)
+with tempfile.TemporaryDirectory() as d:
+    p=os.path.join(d,'shell-state.txt')
+    fs=FakeSock([shell_reply(1,1,4,SNAP)])
+    txt=b.write_state_from_seat(p,fs,KW,True,session={'session_id':1})
+    ck('seat writer sent snapshot', fs.sent_records()==['snapshot'])
+    ck('seat writer markers in state', ML.split(' established')[0] not in txt
+       and ('tray-add|tray:identity|sid=%s session=1' % SID) in txt
+       and 'win|hwnd:100|explorer|Home - File Explorer|0|1' in txt
+       and 'established=false' in txt and 'established=true' not in txt)
+    old=open(p).read()
+    # armed mismatch: refuse whole, old file untouched
+    fs=FakeSock([shell_reply(1,1,4,SNAP)])
+    try: b.write_state_from_seat(p,fs,KW,True,session={'session_id':2}); ck('seat writer armed mismatch refused',False)
+    except ValueError as e: ck('seat writer armed mismatch refused',str(e).startswith('refused session-mismatch'))
+    ck('seat writer refusal keeps old', open(p).read()==old)
+    # broken markers in snapshot refuse publish whole
+    bad=SNAP.replace('sid=%s session=1' % SID,'sid=nope session=1')
+    fs=FakeSock([shell_reply(1,1,4,bad)])
+    try: b.write_state_from_seat(p,fs,KW,True); ck('seat writer broken markers refused',False)
+    except ValueError as e: ck('seat writer broken markers refused',str(e)=='refused malformed-identity-marker')
+    ck('broken markers keep old', open(p).read()==old)
+    # seat refusal answer + lying reply + status + eof fail closed
+    ref=render('shell refusal: stale-window hwnd:9','shell unchanged',1,4)
+    for name,reply,want in [
+        ('seat snapshot refusal',shell_reply(0,1,4,ref),'refused seat-snapshot stale-window hwnd:9'),
+        ('seat lying established',shell_reply(1,1,4,SNAP,established=1),'refused seat-malformed-reply'),
+        ('seat service mismatch',shell_reply(1,1,4,SNAP,service=85),'refused seat-service-mismatch want=86 got=85'),
+        ('seat status invalid',shell_reply(1,1,4,SNAP,status=-1073741811),'refused seat-status=0xc000000d')]:
+        fs=FakeSock([reply])
+        try: b.write_state_from_seat(p,fs,KW,True); ck(name+' refused',False)
+        except ValueError as e: ck(name+' refused',str(e)==want)
+    fs=FakeSock([])
+    try: b.write_state_from_seat(p,fs,KW,True); ck('seat eof refused',False)
+    except ValueError as e: ck('seat eof refused',str(e)=='refused seat-eof')
+    ck('all seat refusals keep old', open(p).read()==old)
+# sink output to seat: guest click/start/tray sent, linux/none not
+CLICK_OK=render('shell verb=click','click hwnd:100 route=guest-focus group=explorer rail_surface=1 focus-pending=1',1,4)
+fs=FakeSock([shell_reply(1,1,4,CLICK_OK)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,session={'session_id':1})
+ck('sink seat click sent', fs.sent_records()==['click|hwnd:100'])
+ck('sink seat click accepted line', out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 established=false' and ML in out)
+START_OK=render('shell verb=tray-click','tray-click tray:start route=guest-tray pending=1',1,4)
+fs=FakeSock([shell_reply(1,1,4,START_OK)])
+out=b.sink_to_seat(tm,'start route=x',fs)
+ck('sink seat start sent', fs.sent_records()==['tray-click|tray:start'] and out[-1].startswith('seat|svc86|accepted=1'))
+fs=FakeSock([])
+out=b.sink_to_seat(tm,'click linux:-a1- route=kwin-raise',fs)
+ck('sink linux click no seat traffic', fs.sent==[] and out[-1]=='seat|none established=false')
+fs=FakeSock([])
+out=b.sink_to_seat(tm,'click hwnd:999 route=guest-focus',fs)
+ck('sink stale no seat traffic', fs.sent==[] and out[0].startswith('refused stale'))
+fs=FakeSock([])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,session={'session_id':2})
+ck('sink armed mismatch no seat traffic', fs.sent==[] and out[0].startswith('refused session-mismatch'))
+ref=render('shell refusal: stale-window hwnd:100','shell unchanged',1,4)
+fs=FakeSock([shell_reply(0,1,4,ref)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
+ck('sink seat refusal no success claim', out==['refused seat-stale-window hwnd:100',ML])
+fs=FakeSock([])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
+ck('sink seat eof refusal only', out==['refused seat-eof',ML])
+# real loopback TCP: connect_seat + snapshot roundtrip
+srv=socket.socket(); srv.bind(('127.0.0.1',0)); srv.listen(1)
+addr='127.0.0.1:%d' % srv.getsockname()[1]
+def serve_once():
+    conn,_=srv.accept()
+    data=b''
+    while len(data)<8 or len(data)<8+struct.unpack('<II',data[:8])[1]:
+        chunk=conn.recv(4096)
+        if not chunk: break
+        data+=chunk
+    conn.sendall(shell_reply(1,1,4,SNAP)); conn.close(); srv.close()
+th=threading.Thread(target=serve_once); th.start()
+with b.connect_seat(addr) as sock:
+    res=b.seat_shell(sock,'snapshot')
+th.join(timeout=5)
+ck('loopback seat snapshot', res['accepted'] and res['wins']==1 and res['established'] is False)
+try: b.connect_seat('127.0.0.1:1',timeout=0.5); ck('seat unreachable refused',False)
+except ValueError as e: ck('seat unreachable refused',str(e).startswith('refused seat-unreachable'))
+try: b.connect_seat('nope'); ck('seat bad addr refused',False)
+except ValueError as e: ck('seat bad addr refused',str(e).startswith('refused seat-bad-addr'))
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)
