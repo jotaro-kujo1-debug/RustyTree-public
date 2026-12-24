@@ -44,6 +44,7 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          geometry-absent geometry-change modal=1 xdg_popup_grab \
          grab-deferred grab-change owner-minimized \
          check_seat_frames seat-svc87 pull-pixels torn-frame \
+         queue_seat_input registry-input verb=input \
          unknown-surface frame-source registry-frame-seat; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
@@ -570,6 +571,7 @@ PYEOF
     ok $? "svc87 deposit hwnd=7002 seq1 nonzero=3072 checksum=$LCK2"
     WAYLAND_DISPLAY=wh-test-$$ \
       RT_WINDOW_HOST_SEAT_ADDR="$LADDR" \
+      RT_WINDOW_HOST_POINTER_TEST=7001,10,12 \
       RT_FRAME_RELOAD_INTERVAL_MS=50 \
       timeout 20 ./build/wl_client 14000 > "$LT/client.log" 2>&1 &
     CPID=$!
@@ -583,6 +585,35 @@ PYEOF
     ok $? "live paint hwnd=7002 seq1 exact checksum=$LCK2"
     wait_grep "registry-frame unchanged hwnd=7001 seq=1 commits=1 unchanged=1 source=seat-svc87" "$LT/client.log"
     ok $? "unchanged seq1 hwnd=7001 no recommit"
+    # live input queue: labelled hook on focused 7001 queues
+    # svc87 verb2 under bound tuple, no pointer file; guest
+    # drain verb3 returns the exact record once, then empty.
+    wait_grep "registry-input queued source=test-hook hwnd=7001 seq=1 frame-seq=1 kind=2 x=10 y=12 code=0 flags=1 queued=1 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 verb2 input queued focused hwnd=7001 exact"
+    LADDR="$LADDR" LSID="$LSID" python3 - <<'PYEOF2'
+import os,socket,struct
+sid=os.environ['LSID'].encode()
+def exch(verb,extra=b''):
+  body=struct.pack('<4I',1,verb,1,len(sid))+sid+extra
+  host,port=os.environ['LADDR'].rsplit(':',1)
+  with socket.create_connection((host,int(port)),timeout=2) as sk:
+    sk.sendall(struct.pack('<II',87,len(body))+body)
+    hdr=b''
+    while len(hdr)<8: hdr+=sk.recv(8-len(hdr))
+    svc,ln=struct.unpack('<II',hdr); data=b''
+    while len(data)<ln: data+=sk.recv(ln-len(data))
+  assert svc==87 and struct.unpack('<i',data[:4])[0]==0, data
+  return data
+d=exch(3)
+assert b'frame-input verb=poll-input' in d, d
+assert b'input-record hwnd=7001 seq=1 kind=2 x=10 y=12 code=0 flags=1' in d, d
+assert struct.unpack('<I',d[4+16:4+20])[0]==1, d
+d=exch(3)
+assert struct.unpack('<I',d[4+16:4+20])[0]==0, d
+assert b'input-record' not in d, d
+print('poll-input drain exact once then empty')
+PYEOF2
+    ok $? "svc87 verb3 drain exact record once then empty"
     LCK3=$(deposit_frame 7001 2 70 ok)
     ok $? "svc87 deposit hwnd=7001 seq2 checksum=$LCK3"
     wait_grep "registry-frame committed hwnd=7001 seq=2 .*checksum=$LCK3 commits=2" "$LT/client.log"
@@ -615,9 +646,9 @@ PYEOF
     ok $? "logoff unarmed frame gate refused whole no paint"
     wait $CPID; rc=$?
     grep -E 'registry-' "$LT/client.log"
-    [ $rc = 0 ] && grep -Eq "registry-mode done checks=[0-9]+ windows=2 created=2 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=[0-9]+ frame-commits=3 frame-refused=2 pointer-records=0 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$LT/client.log" && \
-      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 source=seat-svc87 established=false" "$LT/client.log"
-    ok $? "live presenter summary exact pulls/commits/refused/unchanged"
+    [ $rc = 0 ] && grep -Eq "registry-mode done checks=[0-9]+ windows=2 created=2 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=[0-9]+ frame-commits=3 frame-refused=2 pointer-records=1 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$LT/client.log" && \
+      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 input-queued=1 input-refused=0 source=seat-svc87 established=false" "$LT/client.log"
+    ok $? "live presenter+input summary exact pulls/commits/refused/unchanged/queued"
     kill $LPID 2>/dev/null
   else
     echo "SKIP live presenter real-seat leg (no cargo)"
@@ -734,7 +765,7 @@ STUBEOF
   ok $? "torn pull exactly 1 commit no fake repaint"
   wait $CPID; rc=$?
   grep -E 'registry-' "$TT/client.log"
-  [ $rc = 0 ] && grep -q "registry-frame-seat done pulls=1 commits=1 refused=1 unchanged=1 source=seat-svc87 established=false" "$TT/client.log" && \
+  [ $rc = 0 ] && grep -q "registry-frame-seat done pulls=1 commits=1 refused=1 unchanged=1 input-queued=0 input-refused=0 source=seat-svc87 established=false" "$TT/client.log" && \
     grep -q "87 verb=4" "$TT/requests.txt" && \
     grep -q "87 verb=5" "$TT/requests.txt"
   ok $? "torn pull summary exact svc87 snapshot+pull on wire"

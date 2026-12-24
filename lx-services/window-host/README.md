@@ -370,3 +370,25 @@ commit -> screenshot of the real compositor window + histogram.
   originates svc87 frames live + input ring from
   real wl_pointer under same binding; guest/PC
   run Mikal exact yes.
+- Live input queue (2026-12-24): relevance plain --
+  seat ring owns shared truth; frames already pull
+  live from seat, so host pointer input must queue
+  back into the same ring, not a side file. In
+  live-seat mode (seat addr, no pixel dir) registry
+  pointer events (real wl_pointer + labelled hook)
+  queue svc87 verb 2 input under the bound tuple,
+  focused svc86 window only (client mirror + seat
+  enforcement), unarmed/unfocused/outside/no-frame
+  refuse exact zero seat traffic on local refusal,
+  seat refusal token exact, per-hwnd seq monotonic;
+  pointer file remains the sink in file modes only
+  (one sink). Guest drains verb 3 poll-input.
+  Test leg added: hook on focused 7001 queues
+  seq=1 kind=2 x=10 y=12, verb3 drain exact once
+  then empty, summary input-queued=1. Limits
+  exact: membrane, established=false, stub drain
+  is not guest input application, real wl_pointer
+  on KWin/PC unproven, not driver-ready, not
+  fully built. Next seam: guest agent originates
+  svc87 frames + applies drained input; guest/PC
+  run Mikal exact yes.

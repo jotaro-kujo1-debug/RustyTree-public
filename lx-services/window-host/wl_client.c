@@ -117,6 +117,18 @@
  * established=false always; stub seat is not a guest,
  * Weston headless is not KWin/PC.
  *
+ * Live input queue (2026-12-24): in that same live-seat
+ * mode, registry pointer events (real wl_pointer or the
+ * labelled test hook) queue svc87 verb 2 input over the
+ * seat wire under the bound tuple instead of appending
+ * to the pointer file (one sink; file modes unchanged).
+ * Focused svc86 window only, client mirror + seat-side
+ * enforcement; unarmed/unfocused/outside/no-frame refuse
+ * exact with zero seat traffic on local refusal, seat
+ * refusal token surfaced exact, seq per hwnd monotonic.
+ * Guest drains via verb 3 poll-input. Membrane,
+ * established=false; stub drain is not guest input.
+ *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
  * Usage: wl_client [--once] [timeout_ms]
@@ -227,6 +239,7 @@ struct client {
     uint32_t last_input_serial;
     int r_frame_commits, r_frame_refused;
     int r_frame_pulls, r_frame_unchanged;
+    int r_input_queued, r_input_refused;
     char frame_last_reason[48];
     int rsig_have, rsig_missing;
     ino_t rsig_ino; off_t rsig_size;
@@ -539,14 +552,23 @@ static unsigned reg_argb(struct regwin *w, long i) {
            ((unsigned)q[1] << 8) | q[2];
 }
 
+static const char *queue_seat_input(struct client *c,
+    struct regwin *w, unsigned long long seq, int kind,
+    int x, int y, int code, int flags, char *tok, size_t cap);
 static void record_reg_pointer(struct client *c,
                                struct regwin *w,
                                const char *source, int kind,
                                int x, int y, int code, int flags) {
+    int live = c->seat_addr && !c->pixel_dir;
     const char *reason = NULL;
     if (!w) reason = "unknown-window";
     else if (!w->have_frame) reason = "no-frame";
-    else if (!c->pointer_path) reason = "no-pointer-file";
+    else if (live && !c->bound_sid[0])
+        reason = "unarmed-session";
+    else if (live && !w->focused)
+        reason = "unfocused-window";
+    else if (!live && !c->pointer_path)
+        reason = "no-pointer-file";
     else if (x < 0 || x >= w->f_w || y < 0 || y >= w->f_h)
         reason = "outside-surface";
     if (reason) {
@@ -561,6 +583,35 @@ static void record_reg_pointer(struct client *c,
     if (w->next_input_seq < w->f_seq)
         w->next_input_seq = w->f_seq;
     unsigned long long seq = w->next_input_seq;
+    if (live) {
+        char tok[48] = "";
+        const char *qr = queue_seat_input(c, w, seq, kind,
+                                          x, y, code, flags,
+                                          tok, sizeof tok);
+        if (qr) {
+            c->ptr_refused++;
+            c->r_input_refused++;
+            printf("window-host: registry-input refused "
+                   "source=%s hwnd=%llu seq=%llu reason=%s "
+                   "queued=%d input-refused=%d "
+                   "source=seat-svc87 established=false\n",
+                   source, w->hwnd, seq,
+                   tok[0] ? tok : qr, c->r_input_queued,
+                   c->r_input_refused);
+            return;
+        }
+        w->next_input_seq = seq + 1;
+        c->ptr_records++;
+        c->r_input_queued++;
+        printf("window-host: registry-input queued "
+               "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+               "kind=%d x=%d y=%d code=%d flags=%d "
+               "queued=%d verb=input source=seat-svc87 "
+               "binding=bound established=false\n", source,
+               w->hwnd, seq, w->f_seq, kind, x, y, code,
+               flags, c->r_input_queued);
+        return;
+    }
     FILE *f = fopen(c->pointer_path, "a");
     if (!f || fprintf(f, "frame-pointer hwnd=%llu seq=%llu "
                       "kind=%d x=%d y=%d code=%d flags=%d "
@@ -1811,6 +1862,42 @@ static const char *frame_refusal_token(const char *text,
     buf[n] = 0;
     return buf;
 }
+/* svc87 verb 2 input queue: extra = hwnd/seq u64 +
+ * kind/x/y/code/flags/reserved u32 (vmci-seat
+ * encode_frame_input_request exact). NULL = seat
+ * accepted count=1 verb=input; else refusal reason,
+ * tok = seat refusal token when the seat answered. */
+static const char *queue_seat_input(struct client *c,
+        struct regwin *w, unsigned long long seq, int kind,
+        int x, int y, int code, int flags,
+        char *tok, size_t cap) {
+    unsigned char extra[40];
+    wr64le(extra, w->hwnd);
+    wr64le(extra + 8, seq);
+    wr32le(extra + 16, (unsigned)kind);
+    wr32le(extra + 20, (unsigned)x);
+    wr32le(extra + 24, (unsigned)y);
+    wr32le(extra + 28, (unsigned)code);
+    wr32le(extra + 32, (unsigned)flags);
+    wr32le(extra + 36, 0);
+    static char text[4096];
+    int accepted = 0;
+    unsigned count = 0;
+    const unsigned char *tail = NULL;
+    size_t tail_len = 0;
+    const char *reason = seat_frame_exchange(
+        c, 2, extra, sizeof extra, &accepted, &count,
+        text, sizeof text, &tail, &tail_len);
+    if (reason) return reason;
+    if (!accepted) {
+        frame_refusal_token(text, tok, cap);
+        return "seat-refused";
+    }
+    if (count != 1 ||
+        !strstr(text, "frame-input verb=input"))
+        return "seat-malformed-reply";
+    return NULL;
+}
 static void frame_refuse_global(struct client *c,
                                 const char *reason) {
     if (strcmp(c->frame_last_reason, reason) == 0) return;
@@ -2519,13 +2606,15 @@ int main(int argc, char **argv) {
     }
     if (erhook) {
         int consumed = 0;
-        if (!c.pointer_path ||
+        if ((!c.pointer_path &&
+             !(c.seat_addr && !c.pixel_dir)) ||
             sscanf(erhook, "%llu,%d,%d%n", &c.rhook_hwnd,
                    &c.rhook_x, &c.rhook_y, &consumed) != 3 ||
             consumed != (int)strlen(erhook) ||
             c.rhook_hwnd < 1) {
             die_plain("RT_WINDOW_HOST_POINTER_TEST bad (want "
-                      "hwnd,x,y and RT_FRAME_POINTER_FILE); "
+                      "hwnd,x,y and RT_FRAME_POINTER_FILE "
+                      "or live seat); "
                       "refusing");
             return 1;
         }
@@ -2695,11 +2784,14 @@ int main(int argc, char **argv) {
             if (!c.pixel_dir)
                 printf("window-host: registry-frame-seat "
                        "done pulls=%d commits=%d refused=%d "
-                       "unchanged=%d source=seat-svc87 "
+                       "unchanged=%d input-queued=%d "
+                       "input-refused=%d source=seat-svc87 "
                        "established=false\n",
                        c.r_frame_pulls, c.r_frame_commits,
                        c.r_frame_refused,
-                       c.r_frame_unchanged);
+                       c.r_frame_unchanged,
+                       c.r_input_queued,
+                       c.r_input_refused);
             if (c.seat_fd >= 0) close(c.seat_fd);
         }
         printf("window-host: registry-mode done checks=%d "
