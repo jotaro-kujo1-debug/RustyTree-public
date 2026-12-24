@@ -4,3 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
+
+# svc86 seat channel: host merge consumes guest shell
+# records over the same seat as fence/logon/clipboard
+# (own glue, no donor code).
+[dependencies]
+rt-vmci-seat = { path = "../vmci-seat" }

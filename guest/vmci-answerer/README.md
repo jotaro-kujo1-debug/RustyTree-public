@@ -425,6 +425,35 @@ the header. vsock/VMCI port **27351**.
   guest/PC clipboard proof
   (Mikal exact go-ahead). Not driver-ready, not fully
   built.
+- Service **86** shell-merge guest records (2026-12-23,
+  membrane): version 1 + one shell-merge record verbatim
+  (win|id|group|title|focused|surface, win-remove|id,
+  tray-add|id|tip, tray-update|id|tip, tray-remove|id) or
+  seat verbs snapshot/click|id/tray-click|id, <=4096
+  printable ASCII, bounded fields/counts. Relevance
+  plain: one Olive taskbar both sides use -- guest
+  window/tray truth (ManagedShell-shaped GroupedWindows +
+  NotificationArea, pattern credit only, no donor code)
+  crosses the same seat channel as fence/logon/clipboard
+  so the host merge consumes real guest records, not
+  recorded stand-ins; presenter paint boxes carry no
+  truth. Full guest mirror of host svc86: duplicate/
+  stale/unknown/zero-surface refused exact as shell-merge
+  Host::apply_guest, semantic refusals STATUS_OK
+  accepted=0, malformed STATUS_INVALID_PARAMETER empty
+  un-echoed, snapshot grouped taskbar + id-sorted lines,
+  click routes guest-focus/guest-tray. Response 24-byte
+  header (version, accepted, wins, tray, established=0,
+  text_len) + render byte-exact with Rust. Proof: harness
+  295 legs (269 + 26 svc86), cross_e2e shell leg (19
+  seat-session calls vs guest C), Rust-vs-C identical
+  sequence output diff clean, mingw PE32+ builds. Membrane
+  exact: stub/recorded agent feeds the state, not a real
+  guest ManagedShell agent, established=false always, no
+  real guest window/tray touched, guest run unproven.
+  Next seam: real ManagedShell agent in guest originates
+  records (Mikal exact yes for any guest run). Not
+  driver-ready, not fully built.
 - Anything else: `STATUS_NOT_IMPLEMENTED` (0xC0000002),
   fail closed. Malformed registry payload:
   `STATUS_INVALID_PARAMETER`.
@@ -500,7 +529,7 @@ validates descriptor + sequence guard; Win ops
 IDataObject (EnumFormatEtc, QueryGetData, GetData
 descriptor HGLOBAL / FileContents TYMED_ISTREAM
 sequential pull IStream + TYMED_HGLOBAL exact) via
-OleSetClipboard. Harness 269 legs, mingw PE32+ builds,
+OleSetClipboard. Harness 295 legs (incl. 26 svc86), mingw PE32+ builds,
 Wine scratch IDataObject run PASS except QueryGetData
 through Wine's clipboard proxy (exact limit). No guest/
 PC/Explorer proof; established=false.

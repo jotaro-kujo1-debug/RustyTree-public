@@ -19,8 +19,9 @@
 //! (no new collisions): 1 reg query, 2 reg set, 3 event signal,
 //! 4 event wait-check, 5 create-process, window 10-15, files
 //! 20-27, gpu 30-31, stdio 40-43, registry-deep 50-58, dotnet
-//! 60-63, reverse 101-103, seat block 70-85 (80 reg-enum, 81 fence-establish,
-//! 82 logon-arm, 83 logoff, 84 shutdown, 85 clipboard).
+//! 60-63, reverse 101-103, seat block 70-86 (80 reg-enum, 81 fence-establish,
+//! 82 logon-arm, 83 logoff, 84 shutdown, 85 clipboard,
+//! 86 shell-merge guest records).
 //! This crate adds SVC_SEAT_PING=70
 //! (channel liveness) and SVC_WINDOW_LIST=71 (guest window list
 //! for host composition) in the free 70-99 block.
@@ -987,6 +988,321 @@ pub fn answer_clipboard_with_state(
 }
 pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
     answer_clipboard_with_state(&mut ClipboardState::default(), payload)
+}
+/// Shell-merge guest records (seat arm): payload version
+/// u32=1 + one shell-merge record verbatim (the exact grammar
+/// lx-services/shell-merge Host::apply_guest consumes:
+/// win|id|group|title|focused|surface, win-remove|id,
+/// tray-add|id|tip, tray-update|id|tip, tray-remove|id), or
+/// the seat verbs snapshot (read merged guest truth back),
+/// click|id and tray-click|id (click-route: guest-focus /
+/// guest-tray, stale refused exact). Free id in seat block
+/// 70-99 after 85. Relevance, plain: one Olive taskbar both
+/// sides use -- guest window/tray truth (ManagedShell-shaped
+/// GroupedWindows + NotificationArea, pattern credit only,
+/// no donor code) must cross the same seat channel as
+/// fence/logon/clipboard so the host merge consumes real
+/// guest records, not recorded stand-ins; presenter paint
+/// boxes carry no truth. UE-V + NK arms + Wine Mono +
+/// fences, one root/session/shell/profile. Membrane: the
+/// answerer state is fed by a stub/recorded agent, not a
+/// real guest ManagedShell agent, so `established` is
+/// always 0 -- `accepted` is the membrane-acceptance
+/// signal, never a claim a real guest window or tray icon
+/// was touched. Semantic refusals mirror shell-merge
+/// apply_guest exact (duplicate-window, stale-window,
+/// duplicate-tray, stale-tray, unknown-record,
+/// rail-surface-zero, bad-surface) plus bounded-shape
+/// refusals (empty-id, empty-group, field-too-long,
+/// bad-focused, too-many-windows, too-many-tray); they
+/// travel as STATUS_OK with accepted=0 so the refusal
+/// record is not lost, state unchanged apart from the
+/// refused/gen counters. Malformed request (bad version/
+/// size, empty or non-printable-ASCII record) =
+/// STATUS_INVALID_PARAMETER + empty reply, no state
+/// touched, input never echoed. Response: 24-byte header
+/// (version, accepted 0/1, wins_count, tray_count,
+/// established 0, text_len) + render text, same shape as
+/// svc83-85. The guest C answerer speaks the same svc86
+/// wire byte-exact (cross_e2e Rust<->C); guest run
+/// unproven, no PC/VM touched.
+pub const SVC_SHELL: u32 = 86;
+pub const SHELL_VERSION: u32 = 1;
+pub const SHELL_MAX: usize = 4096;
+pub const SHELL_HDR_SIZE: usize = 24;
+pub const SHELL_MAX_WINS: usize = 128;
+pub const SHELL_MAX_TRAY: usize = 64;
+pub const SHELL_MAX_ID: usize = 64;
+pub const SHELL_MAX_GROUP: usize = 32;
+pub const SHELL_MAX_TITLE: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellResult {
+    pub accepted: bool,
+    pub wins: u32,
+    pub tray: u32,
+    /// Always false in the membrane (header field pinned 0).
+    pub established: bool,
+    pub text: String,
+}
+
+pub fn parse_shell_result(d: &[u8]) -> Option<ShellResult> {
+    if d.len() < SHELL_HDR_SIZE { return None; }
+    let f = |i: usize| u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != SHELL_VERSION || f(1) > 1 || f(4) != 0
+        || f(2) as usize > SHELL_MAX_WINS
+        || f(3) as usize > SHELL_MAX_TRAY
+        || d.len() != SHELL_HDR_SIZE + f(5) as usize
+    { return None; }
+    let (accepted, wins, tray) = (f(1) == 1, f(2), f(3));
+    let text = std::str::from_utf8(&d[SHELL_HDR_SIZE..]).ok()?.to_string();
+    // Header must agree with the render, membrane label
+    // included; a lying header fails closed.
+    // established=true is a lie in the membrane.
+    if !text.contains("shell established=false")
+        || !text.contains("membrane records only")
+        || !text.contains("no real ManagedShell agent or guest window touched")
+    { return None; }
+    if accepted && (!text.contains("shell verb=")
+        || text.contains("shell refusal"))
+    { return None; }
+    if !accepted && (!text.contains("shell refusal: ")
+        || text.contains("shell verb="))
+    { return None; }
+    // Wins/tray counts in the render must match the header.
+    let counts = text.lines()
+        .find(|l| l.starts_with("shell wins="))?;
+    let rest = counts.strip_prefix("shell wins=")?;
+    let (wins_text, rest) = rest.split_once(" tray=")?;
+    let (tray_text, _) = rest.split_once(" refused=")?;
+    if wins_text.parse::<u32>().ok()? != wins
+        || tray_text.parse::<u32>().ok()? != tray
+    { return None; }
+    Some(ShellResult {
+        accepted, wins, tray, established: false, text,
+    })
+}
+
+/// Encode one svc86 request: version + record verbatim.
+/// None = record cannot ride the wire (empty, oversize, or
+/// non-printable-ASCII), fail closed before sending.
+pub fn encode_shell_request(record: &str) -> Option<Vec<u8>> {
+    if record.is_empty() || record.len() + 4 > SHELL_MAX
+        || !record.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    { return None; }
+    let mut v = SHELL_VERSION.to_le_bytes().to_vec();
+    v.extend_from_slice(record.as_bytes());
+    Some(v)
+}
+
+#[derive(Clone, Debug)]
+struct ShellWin {
+    group: String, title: String, focused: bool, surface: u32,
+}
+
+/// Answerer state for svc86: merged guest window/tray truth
+/// as fed by the stub/recorded agent, persistent across
+/// calls so records -> snapshot -> click-route is one
+/// shell truth on one seat. Guest side only; Linux windows
+/// merge host-side in shell-merge, never here.
+#[derive(Default)]
+pub struct ShellState {
+    wins: std::collections::BTreeMap<String, ShellWin>,
+    tray: std::collections::BTreeMap<String, String>,
+    gen: u64,
+    refused: u64,
+}
+
+impl ShellState {
+    fn render(&self, head: &str, detail: &str) -> String {
+        format!(
+            "{head}\n{detail}\nshell wins={} tray={} refused={} gen={}\n\
+             shell established=false (membrane records only; \
+             no real ManagedShell agent or guest window touched, \
+             no guest agent, no PC/VM)\n",
+            self.wins.len(), self.tray.len(), self.refused, self.gen)
+    }
+    fn refuse(&mut self, reason: String) -> (bool, String) {
+        self.refused += 1;
+        let text = self.render(&format!("shell refusal: {reason}"), "shell unchanged");
+        (false, text)
+    }
+    fn snapshot_detail(&self) -> String {
+        // Grouped taskbar line mirrors shell-merge
+        // Host::taskbar exact (guest records only here),
+        // then one line per window/tray record, id-sorted.
+        let mut groups: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for (id, w) in &self.wins {
+            groups.entry(&w.group).or_default().push(id);
+        }
+        let g: Vec<String> = groups.iter()
+            .map(|(k, v)| format!("{k}:[{}]", v.join(","))).collect();
+        let t: Vec<&str> = self.tray.keys().map(|s| s.as_str()).collect();
+        let mut out = format!("taskbar groups={} tray=[{}] wins={}",
+            g.join(" "), t.join(","), self.wins.len());
+        for (id, w) in &self.wins {
+            out.push_str(&format!(
+                "\nwin {id} group={} title={} focused={} surface={}",
+                w.group, w.title, w.focused as u32, w.surface));
+        }
+        for (id, tip) in &self.tray {
+            out.push_str(&format!("\ntray {id} tip={tip}"));
+        }
+        out
+    }
+    /// Apply one record/verb; (accepted, render text).
+    /// Caller validated printable ASCII + bounds of the
+    /// whole record; field bounds refuse semantic here.
+    fn apply(&mut self, rec: &str) -> (bool, String) {
+        if rec == "snapshot" {
+            // Query only: gen/refused untouched.
+            let detail = self.snapshot_detail();
+            return (true, self.render("shell verb=snapshot", &detail));
+        }
+        self.gen += 1;
+        let f: Vec<&str> = rec.split('|').collect();
+        let id_ok = |id: &str| -> Option<&'static str> {
+            if id.is_empty() { Some("empty-id") }
+            else if id.len() > SHELL_MAX_ID { Some("field-too-long") }
+            else { None }
+        };
+        match f.as_slice() {
+            ["win", id, group, title, focused, surface] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if group.len() > SHELL_MAX_GROUP
+                    || title.len() > SHELL_MAX_TITLE
+                { return self.refuse("field-too-long".into()); }
+                if group.is_empty() {
+                    return self.refuse("empty-group".into());
+                }
+                if self.wins.contains_key(*id) {
+                    return self.refuse(format!("duplicate-window {id}"));
+                }
+                if *focused != "0" && *focused != "1" {
+                    return self.refuse("bad-focused".into());
+                }
+                // Decimal u32 exact: no sign, no spaces,
+                // no leading + (Rust parse would take +7;
+                // the C mirror must agree byte-exact).
+                let surf: u32 = if !surface.is_empty()
+                    && surface.bytes().all(|b| b.is_ascii_digit())
+                {
+                    match surface.parse() {
+                        Ok(v) => v,
+                        Err(_) => return self.refuse("bad-surface".into()),
+                    }
+                } else {
+                    return self.refuse("bad-surface".into());
+                };
+                if surf == 0 {
+                    return self.refuse("rail-surface-zero".into());
+                }
+                if self.wins.len() >= SHELL_MAX_WINS {
+                    return self.refuse("too-many-windows".into());
+                }
+                self.wins.insert(id.to_string(), ShellWin {
+                    group: group.to_string(), title: title.to_string(),
+                    focused: *focused == "1", surface: surf,
+                });
+                let detail = format!(
+                    "win-added {id} group={group} rail_surface={surf}");
+                (true, self.render("shell verb=win", &detail))
+            }
+            ["win-remove", id] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if self.wins.remove(*id).is_some() {
+                    let detail = format!("win-removed {id}");
+                    (true, self.render("shell verb=win-remove", &detail))
+                } else {
+                    self.refuse(format!("stale-window {id}"))
+                }
+            }
+            ["tray-add", id, tip] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if tip.len() > SHELL_MAX_TITLE {
+                    return self.refuse("field-too-long".into());
+                }
+                if self.tray.contains_key(*id) {
+                    return self.refuse(format!("duplicate-tray {id}"));
+                }
+                if self.tray.len() >= SHELL_MAX_TRAY {
+                    return self.refuse("too-many-tray".into());
+                }
+                self.tray.insert(id.to_string(), tip.to_string());
+                let detail = format!("tray-added {id}");
+                (true, self.render("shell verb=tray-add", &detail))
+            }
+            ["tray-update", id, tip] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if tip.len() > SHELL_MAX_TITLE {
+                    return self.refuse("field-too-long".into());
+                }
+                match self.tray.get_mut(*id) {
+                    Some(t) => {
+                        *t = tip.to_string();
+                        let detail = format!("tray-updated {id} tip={tip}");
+                        (true, self.render("shell verb=tray-update", &detail))
+                    }
+                    None => self.refuse(format!("stale-tray {id}")),
+                }
+            }
+            ["tray-remove", id] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if self.tray.remove(*id).is_some() {
+                    let detail = format!("tray-removed {id}");
+                    (true, self.render("shell verb=tray-remove", &detail))
+                } else {
+                    self.refuse(format!("stale-tray {id}"))
+                }
+            }
+            ["click", id] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                match self.wins.get(*id) {
+                    Some(w) => {
+                        let detail = format!(
+                            "click {id} route=guest-focus group={} \
+                             rail_surface={}", w.group, w.surface);
+                        (true, self.render("shell verb=click", &detail))
+                    }
+                    None => self.refuse(format!("stale-window {id}")),
+                }
+            }
+            ["tray-click", id] => {
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if self.tray.contains_key(*id) {
+                    let detail = format!("tray-click {id} route=guest-tray");
+                    (true, self.render("shell verb=tray-click", &detail))
+                } else {
+                    self.refuse(format!("stale-tray {id}"))
+                }
+            }
+            _ => self.refuse(format!("unknown-record {rec}")),
+        }
+    }
+}
+
+pub fn answer_shell_with_state(
+    st: &mut ShellState, payload: &[u8],
+) -> (i32, Vec<u8>) {
+    if payload.len() < 5 || payload.len() > SHELL_MAX
+        || u32::from_le_bytes(payload[..4].try_into().unwrap())
+            != SHELL_VERSION
+        || !payload[4..].iter().all(|b| (0x20..=0x7e).contains(b))
+    { return (STATUS_INVALID_PARAMETER, Vec::new()); }
+    // Printable ASCII checked above, so UTF-8 cannot fail.
+    let rec = std::str::from_utf8(&payload[4..]).unwrap();
+    let (accepted, text) = st.apply(rec);
+    let mut o = Vec::with_capacity(SHELL_HDR_SIZE + text.len());
+    for v in [SHELL_VERSION, accepted as u32,
+              st.wins.len() as u32, st.tray.len() as u32,
+              0, text.len() as u32]
+    { o.extend_from_slice(&v.to_le_bytes()); }
+    o.extend_from_slice(text.as_bytes());
+    (STATUS_OK, o)
+}
+pub fn answer_shell(payload: &[u8]) -> (i32, Vec<u8>) {
+    answer_shell_with_state(&mut ShellState::default(), payload)
 }
 pub const REG_ENUM_VERSION: u32 = 1;
 pub const REG_ENUM_HDR_SIZE: usize = 24;
@@ -2820,6 +3136,25 @@ impl SeatClient {
         parse_clipboard_result(&data).ok_or(SeatError::Truncated)
     }
 
+    /// Service 86: shell-merge guest record over the seat
+    /// frame. Payload is encode_shell_request output
+    /// (version + one shell-merge record / snapshot /
+    /// click-route verb verbatim); bad record shape fails
+    /// client-side, malformed or lying reply fails closed.
+    /// accepted=false is a real answer (refusal record in
+    /// text), not a transport error: caller must treat the
+    /// guest shell truth as unchanged. established is
+    /// always false in the membrane; no real ManagedShell
+    /// agent or guest window is touched by this call.
+    pub fn shell(&mut self, record: &str)
+        -> Result<ShellResult, SeatError>
+    {
+        let payload = encode_shell_request(record)
+            .ok_or(SeatError::GuestStatus(STATUS_INVALID_PARAMETER))?;
+        let data = self.call(SVC_SHELL, &payload)?;
+        parse_shell_result(&data).ok_or(SeatError::Truncated)
+    }
+
     pub fn ping(&mut self) -> Result<(), SeatError> {
         let data = self.call(SVC_SEAT_PING, b"rt-seat")?;
         if data == b"rt-seat" {
@@ -2857,7 +3192,9 @@ pub fn serve_connection(
 /// svc83 logoff, svc84 shutdown (same logon state, one session
 /// lifecycle), svc85 clipboard (seat-clipboard membrane state,
 /// bound to the one session+user that armed it), and
-/// svc81 fence-establish (plus svc70 ping echo), everything
+/// svc81 fence-establish, svc86 shell-merge guest records
+/// (stub/recorded agent state, established always false),
+/// plus svc70 ping echo, everything
 /// else STATUS_NOT_IMPLEMENTED. State persists across calls and
 /// across connections, so a second logon arm hits the
 /// single-session guard, any second fence-establish (same
@@ -2872,6 +3209,7 @@ pub struct StubNkSeat {
     pub logon: LogonArmState,
     pub fence: FenceEstablishState,
     pub clipboard: ClipboardState,
+    pub shell: ShellState,
 }
 
 impl StubNkSeat {
@@ -2883,6 +3221,9 @@ impl StubNkSeat {
             SVC_SHUTDOWN => answer_shutdown_with_state(&mut self.logon, payload),
             SVC_CLIPBOARD => {
                 answer_clipboard_with_state(&mut self.clipboard, payload)
+            }
+            SVC_SHELL => {
+                answer_shell_with_state(&mut self.shell, payload)
             }
             SVC_FENCE_ESTABLISH => {
                 answer_fence_establish_with_state(&mut self.fence, payload)

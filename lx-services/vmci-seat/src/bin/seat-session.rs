@@ -1,7 +1,8 @@
 //! Session lifecycle client for the NK logon arm seat:
-//! svc82 logon-arm, svc83 logoff, svc84 shutdown, and svc85
-//! clipboard against whatever seat answers at <addr>, plus a
-//! membrane stub seat server for container tests.
+//! svc82 logon-arm, svc83 logoff, svc84 shutdown, svc85
+//! clipboard, and svc86 shell-merge guest records against
+//! whatever seat answers at <addr>, plus a membrane stub
+//! seat server for container tests.
 //!
 //! Relevance, plain: UE-V + NK arms + Wine Mono + fences, one
 //! root/session/shell/profile. A real Windows Start Menu Log
@@ -25,10 +26,12 @@
 //!     --user <u> [--formats <a,b>] [--format <tok>]
 //!     [--generation <n>] [--ticket <n>] [--data-hex <hex>]
 //!     [--extra <key=value>]...
+//!   seat-session shell <addr> --record <shell-merge record>
 //!   seat-session serve-stub <addr>
 //!
-//! Exit codes exact: 0 = arm established / logoff, shutdown
-//! or clipboard verb accepted by the answerer, 2 = refused
+//! Exit codes exact: 0 = arm established / logoff, shutdown,
+//! clipboard verb or shell record accepted by the answerer,
+//! 2 = refused
 //! (answerer semantic refusal or bad request shape, nothing
 //! changed), 6 = seat unreachable / transport or malformed
 //! reply, including a svc85 STATUS_INVALID_PARAMETER for
@@ -51,6 +54,7 @@ const USAGE: &str = "usage: seat-session logon-arm <addr> --user <u> --domain <d
        seat-session clipboard <addr> --verb arm|advertise|clear|request|supply \
 --session <n> --user <u> [--formats <a,b>] [--format <tok>] \
 [--generation <n>] [--ticket <n>] [--data-hex <hex>] [--extra <key=value>]...\n\
+       seat-session shell <addr> --record <shell-merge record>\n\
        seat-session serve-stub <addr>";
 
 fn flag_val(args: &[String], i: &mut usize) -> Option<String> {
@@ -458,6 +462,107 @@ fn clipboard(args: &[String]) -> ExitCode {
     }
 }
 
+/// Exact refusal token for the summary line, classified from
+/// the answerer's own refusal text; anything unrecognized is
+/// seat-refused, never guessed finer.
+fn shell_reason(text: &str) -> &'static str {
+    if text.contains("shell refusal: duplicate-window") {
+        "duplicate-window"
+    } else if text.contains("shell refusal: stale-window") {
+        "stale-window"
+    } else if text.contains("shell refusal: duplicate-tray") {
+        "duplicate-tray"
+    } else if text.contains("shell refusal: stale-tray") {
+        "stale-tray"
+    } else if text.contains("shell refusal: unknown-record") {
+        "unknown-record"
+    } else if text.contains("shell refusal: rail-surface-zero") {
+        "rail-surface-zero"
+    } else if text.contains("shell refusal: bad-surface") {
+        "bad-surface"
+    } else if text.contains("shell refusal: bad-focused") {
+        "bad-focused"
+    } else if text.contains("shell refusal: empty-id") {
+        "empty-id"
+    } else if text.contains("shell refusal: empty-group") {
+        "empty-group"
+    } else if text.contains("shell refusal: field-too-long") {
+        "field-too-long"
+    } else if text.contains("shell refusal: too-many-windows") {
+        "too-many-windows"
+    } else if text.contains("shell refusal: too-many-tray") {
+        "too-many-tray"
+    } else {
+        "seat-refused"
+    }
+}
+
+/// svc86 shell-merge guest record against the seat at
+/// <addr>: one record per connection, guest/host state
+/// persistent across connections. Relevance, plain: one
+/// Olive taskbar both sides use -- guest window/tray truth
+/// (ManagedShell-shaped GroupedWindows + NotificationArea,
+/// pattern credit only) crosses the same seat channel as
+/// fence/logon/clipboard so the host merge consumes real
+/// guest records, not recorded stand-ins; membrane exact,
+/// the recorded record here is the stub agent payload,
+/// established=false always, no real ManagedShell agent
+/// or guest window touched.
+fn shell(args: &[String]) -> ExitCode {
+    let Some(addr) = args.first().cloned() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let mut record = String::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--record" => match flag_val(args, &mut i) {
+                Some(v) => record = v,
+                None => return ExitCode::from(2),
+            },
+            other => {
+                eprintln!("seat-session: unknown arg {other:?}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    if record.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    // Verb token only in the summary; the record itself is
+    // printed back solely inside the answerer's own render.
+    let verb = record.split('|').next().unwrap_or("").to_string();
+    let mut seat = match connect(&addr) {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    match seat.shell(&record) {
+        Ok(r) => {
+            println!(
+                "seat-session svc86 verb={} accepted={} established={} wins={} tray={} reason={}",
+                verb, r.accepted as u32, r.established as u32,
+                r.wins, r.tray,
+                if r.accepted { "none" } else { shell_reason(&r.text) }
+            );
+            for line in r.text.lines() {
+                println!("svc86: {line}");
+            }
+            if r.accepted {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+        Err(e) => {
+            eprintln!("seat-session: svc86 shell verb={verb}: {e:?} (fail closed)");
+            ExitCode::from(6)
+        }
+    }
+}
+
 fn serve_stub(args: &[String]) -> ExitCode {
     let Some(addr) = args.first().cloned() else {
         eprintln!("{USAGE}");
@@ -506,6 +611,7 @@ fn main() -> ExitCode {
         Some("logoff") => logoff(&args[1..]),
         Some("shutdown") => shutdown(&args[1..]),
         Some("clipboard") => clipboard(&args[1..]),
+        Some("shell") => shell(&args[1..]),
         Some("serve-stub") => serve_stub(&args[1..]),
         _ => {
             eprintln!("{USAGE}");

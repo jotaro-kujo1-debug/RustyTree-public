@@ -1506,3 +1506,139 @@ fn svc85_host_virtual_writer_and_staging_cleanup() {
     assert!(!st.clipboard.established());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn svc86_shell_records_snapshot_click_refusals() {
+    // Shell-merge guest records over svc86: recorded records
+    // (stub agent) -> snapshot reads merged guest truth back,
+    // click-route guest-focus/guest-tray, duplicate/stale/
+    // unknown/zero-surface refused exact mirroring
+    // shell-merge Host::apply_guest; established=false
+    // throughout, no real ManagedShell agent touched.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st, "snapshot");
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.wins, r.tray), (0, 0));
+    assert!(r.text.contains("taskbar groups= tray=[] wins=0"));
+    assert!(r.text.contains("gen=0"), "snapshot must not move gen");
+    for rec in [
+        "win|hwnd:1001|notepad|Untitled - Notepad|1|7",
+        "win|hwnd:1002|notepad|notes.txt - Notepad|0|8",
+        "win|hwnd:2001|explorer|Documents|0|9",
+        "tray-add|tray:simplewall|simplewall 3.8.7",
+        "tray-add|tray:volume|Volume",
+        "tray-update|tray:volume|Volume 40%",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted && !r.established, "{rec}: {}", r.text);
+    }
+    // Refusals exact, state unchanged, counters move.
+    for (rec, reason) in [
+        ("win|hwnd:1001|notepad|duplicate|0|10", "duplicate-window hwnd:1001"),
+        ("tray-add|tray:volume|dup", "duplicate-tray tray:volume"),
+        ("tray-update|tray:ghost|nope", "stale-tray tray:ghost"),
+        ("bogus|record", "unknown-record bogus|record"),
+        ("win|hwnd:3001|bad|ZeroSurface|0|0", "rail-surface-zero"),
+        ("win|hwnd:3002|bad|BadSurface|0|x", "bad-surface"),
+        ("win|hwnd:3003|bad|PlusSurface|0|+7", "bad-surface"),
+        ("win|hwnd:3004|bad|BadFocus|2|7", "bad-focused"),
+        ("win||bad|EmptyId|0|7", "empty-id"),
+        ("win|hwnd:3005||EmptyGroup|0|7", "empty-group"),
+        ("win-remove|hwnd:9999", "stale-window hwnd:9999"),
+        ("click|hwnd:9999", "stale-window hwnd:9999"),
+        ("tray-click|tray:ghost", "stale-tray tray:ghost"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(&format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!((r.wins, r.tray), (3, 2), "{rec} changed state");
+    }
+    let r = call(&mut st, "click|hwnd:1001");
+    assert!(r.accepted);
+    assert!(r.text.contains(
+        "click hwnd:1001 route=guest-focus group=notepad rail_surface=7"));
+    let r = call(&mut st, "tray-click|tray:volume");
+    assert!(r.accepted);
+    assert!(r.text.contains("tray-click tray:volume route=guest-tray"));
+    assert!(call(&mut st, "tray-remove|tray:simplewall").accepted);
+    let r = call(&mut st, "tray-remove|tray:simplewall");
+    assert!(!r.accepted && r.text.contains("stale-tray tray:simplewall"));
+    assert!(call(&mut st, "win-remove|hwnd:2001").accepted);
+    let r = call(&mut st, "win-remove|hwnd:2001");
+    assert!(!r.accepted && r.text.contains("stale-window hwnd:2001"));
+    let r = call(&mut st, "snapshot");
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.wins, r.tray), (2, 1));
+    assert!(r.text.contains(
+        "taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=2"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "win hwnd:1001 group=notepad title=Untitled - Notepad focused=1 surface=7"));
+    assert!(r.text.contains("tray tray:volume tip=Volume 40%"));
+    // 6 records + 13 refusals + 2 clicks + 2 removes +
+    // 2 stale removes = gen 25, refused 15; snapshots free.
+    assert!(r.text.contains("shell wins=2 tray=1 refused=15 gen=25"),
+        "{}", r.text);
+}
+
+#[test]
+fn svc86_shell_malformed_and_bounds_fail_closed() {
+    let mut st = ShellState::default();
+    // Bad version, empty record, non-printable, oversize:
+    // INVALID + empty reply, no state touched.
+    let mut bad = encode_shell_request("snapshot").unwrap();
+    bad[0] = 99;
+    assert_eq!(answer_shell_with_state(&mut st, &bad),
+        (STATUS_INVALID_PARAMETER, Vec::new()));
+    assert_eq!(answer_shell_with_state(&mut st, &1u32.to_le_bytes()),
+        (STATUS_INVALID_PARAMETER, Vec::new()));
+    let mut evil = 1u32.to_le_bytes().to_vec();
+    evil.extend_from_slice(b"win|hwnd:1|g|t\n|1|7");
+    assert_eq!(answer_shell_with_state(&mut st, &evil),
+        (STATUS_INVALID_PARAMETER, Vec::new()));
+    let big = encode_shell_request(&"x".repeat(SHELL_MAX));
+    assert!(big.is_none(), "oversize record must not encode");
+    assert!(encode_shell_request("").is_none());
+    assert!(encode_shell_request("win|hwnd:1|g|t\t|1|7").is_none());
+    let (status, data) = answer_shell_with_state(
+        &mut st, &encode_shell_request("snapshot").unwrap());
+    assert_eq!(status, STATUS_OK);
+    let r = parse_shell_result(&data).unwrap();
+    assert!(r.text.contains("shell wins=0 tray=0 refused=0 gen=0"),
+        "malformed touched state: {}", r.text);
+    // Field bounds refuse semantic, exact.
+    let long_id = format!("win|{}|g|t|1|7", "i".repeat(SHELL_MAX_ID + 1));
+    let (_, data) = answer_shell_with_state(
+        &mut st, &encode_shell_request(&long_id).unwrap());
+    let r = parse_shell_result(&data).unwrap();
+    assert!(!r.accepted && r.text.contains("shell refusal: field-too-long"));
+    // Lying header fails closed in the parser.
+    let (_, mut data) = answer_shell_with_state(
+        &mut st, &encode_shell_request("snapshot").unwrap());
+    data[16] = 1; // established=1 is a lie in the membrane
+    assert!(parse_shell_result(&data).is_none());
+    let (_, mut data) = answer_shell_with_state(
+        &mut st, &encode_shell_request("snapshot").unwrap());
+    data[8] = 3; // wins header disagrees with render
+    assert!(parse_shell_result(&data).is_none());
+    // Count caps refuse whole, never evict.
+    let mut st = ShellState::default();
+    for i in 0..SHELL_MAX_WINS {
+        let rec = format!("win|hwnd:{i}|g|t|0|{}", i + 1);
+        let (_, data) = answer_shell_with_state(
+            &mut st, &encode_shell_request(&rec).unwrap());
+        assert!(parse_shell_result(&data).unwrap().accepted);
+    }
+    let (_, data) = answer_shell_with_state(&mut st,
+        &encode_shell_request("win|hwnd:over|g|t|0|999").unwrap());
+    let r = parse_shell_result(&data).unwrap();
+    assert!(!r.accepted && r.text.contains("too-many-windows"));
+    assert_eq!(r.wins as usize, SHELL_MAX_WINS);
+}

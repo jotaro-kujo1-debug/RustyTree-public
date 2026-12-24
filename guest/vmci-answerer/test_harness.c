@@ -3749,6 +3749,139 @@ int main(void)
             clip_listener_stop(&vlst);
             clip_source_stop(&vsrc);
         }
+        /* Service 86 shell-merge guest records on the same
+         * guest state (own win/tray truth, independent of
+         * svc82/85). Header: ver, accepted, wins, tray,
+         * established=0, text_len. Render mirrors host
+         * svc86 byte for byte; stub/recorded agent only,
+         * no real ManagedShell agent or guest window. */
+        #define SHELL_CHECK(txt, acc, wins, tray, needle, name) \
+            do { n = 0; n += ARM_FRAME(SVC_SHELL, 1, txt); \
+                SERVE(); \
+                CHECK(rc == 0 && \
+                      resp_service(&m) == SVC_SHELL && \
+                      resp_status(&m) == STATUS_OK && \
+                      resp_u32(&m, 0) == 1 && \
+                      resp_u32(&m, 1) == (acc) && \
+                      resp_u32(&m, 2) == (wins) && \
+                      resp_u32(&m, 3) == (tray) && \
+                      resp_u32(&m, 4) == 0 && \
+                      m.out_len == 12 + 24 + resp_u32(&m, 5) && \
+                      OUT_HAS(needle) && \
+                      OUT_HAS("shell established=false " \
+                          "(membrane records only; no real " \
+                          "ManagedShell agent or guest window " \
+                          "touched, no guest agent, " \
+                          "no PC/VM)\n") && \
+                      !OUT_HAS("established=true"), name); \
+            } while (0)
+        SHELL_CHECK("snapshot", 1, 0, 0,
+                    "shell verb=snapshot\n"
+                    "taskbar groups= tray=[] wins=0\n"
+                    "shell wins=0 tray=0 refused=0 gen=0\n",
+                    "shell 86 snapshot empty established=false");
+        SHELL_CHECK("win|hwnd:1001|notepad|Untitled - Notepad|1|7",
+                    1, 1, 0,
+                    "shell verb=win\n"
+                    "win-added hwnd:1001 group=notepad "
+                    "rail_surface=7\n",
+                    "shell 86 win recorded established=false");
+        SHELL_CHECK("win|hwnd:1002|notepad|notes.txt - Notepad|0|8",
+                    1, 2, 0, "win-added hwnd:1002",
+                    "shell 86 second win grouped");
+        SHELL_CHECK("win|hwnd:2001|explorer|Documents|0|9",
+                    1, 3, 0, "win-added hwnd:2001",
+                    "shell 86 explorer win recorded");
+        SHELL_CHECK("tray-add|tray:simplewall|simplewall 3.8.7",
+                    1, 3, 1, "tray-added tray:simplewall",
+                    "shell 86 tray-add recorded");
+        SHELL_CHECK("tray-add|tray:volume|Volume",
+                    1, 3, 2, "tray-added tray:volume",
+                    "shell 86 tray volume recorded");
+        SHELL_CHECK("tray-update|tray:volume|Volume 40%",
+                    1, 3, 2,
+                    "tray-updated tray:volume tip=Volume 40%",
+                    "shell 86 tray-update recorded");
+        SHELL_CHECK("win|hwnd:1001|notepad|duplicate|0|10",
+                    0, 3, 2,
+                    "shell refusal: duplicate-window hwnd:1001\n",
+                    "shell 86 duplicate window refused");
+        SHELL_CHECK("tray-add|tray:volume|dup", 0, 3, 2,
+                    "shell refusal: duplicate-tray tray:volume\n",
+                    "shell 86 duplicate tray refused");
+        SHELL_CHECK("tray-update|tray:ghost|nope", 0, 3, 2,
+                    "shell refusal: stale-tray tray:ghost\n",
+                    "shell 86 stale tray-update refused");
+        SHELL_CHECK("bogus|record", 0, 3, 2,
+                    "shell refusal: unknown-record bogus|record\n",
+                    "shell 86 unknown record refused");
+        SHELL_CHECK("win|hwnd:3001|bad|ZeroSurface|0|0", 0, 3, 2,
+                    "shell refusal: rail-surface-zero\n",
+                    "shell 86 zero surface refused");
+        SHELL_CHECK("win|hwnd:3002|bad|BadSurface|0|+7", 0, 3, 2,
+                    "shell refusal: bad-surface\n",
+                    "shell 86 plus surface refused");
+        SHELL_CHECK("win|hwnd:3003|bad|BadFocus|2|7", 0, 3, 2,
+                    "shell refusal: bad-focused\n",
+                    "shell 86 bad focused refused");
+        SHELL_CHECK("win||bad|EmptyId|0|7", 0, 3, 2,
+                    "shell refusal: empty-id\n",
+                    "shell 86 empty id refused");
+        SHELL_CHECK("win|hwnd:3004||EmptyGroup|0|7", 0, 3, 2,
+                    "shell refusal: empty-group\n",
+                    "shell 86 empty group refused");
+        SHELL_CHECK("click|hwnd:1001", 1, 3, 2,
+                    "click hwnd:1001 route=guest-focus "
+                    "group=notepad rail_surface=7\n",
+                    "shell 86 click guest-focus route");
+        SHELL_CHECK("tray-click|tray:volume", 1, 3, 2,
+                    "tray-click tray:volume route=guest-tray\n",
+                    "shell 86 tray-click guest-tray route");
+        SHELL_CHECK("click|hwnd:9999", 0, 3, 2,
+                    "shell refusal: stale-window hwnd:9999\n",
+                    "shell 86 stale click refused");
+        SHELL_CHECK("tray-remove|tray:simplewall", 1, 3, 1,
+                    "tray-removed tray:simplewall",
+                    "shell 86 tray-remove recorded");
+        SHELL_CHECK("tray-remove|tray:simplewall", 0, 3, 1,
+                    "shell refusal: stale-tray tray:simplewall\n",
+                    "shell 86 stale tray-remove refused");
+        SHELL_CHECK("win-remove|hwnd:2001", 1, 2, 1,
+                    "win-removed hwnd:2001",
+                    "shell 86 win-remove recorded");
+        SHELL_CHECK("win-remove|hwnd:2001", 0, 2, 1,
+                    "shell refusal: stale-window hwnd:2001\n",
+                    "shell 86 stale win-remove refused");
+        SHELL_CHECK("snapshot", 1, 2, 1,
+                    "taskbar groups=notepad:[hwnd:1001,hwnd:1002] "
+                    "tray=[tray:volume] wins=2\n"
+                    "win hwnd:1001 group=notepad "
+                    "title=Untitled - Notepad focused=1 surface=7\n"
+                    "win hwnd:1002 group=notepad "
+                    "title=notes.txt - Notepad focused=0 surface=8\n"
+                    "tray tray:volume tip=Volume 40%\n"
+                    "shell wins=2 tray=1 refused=12 gen=22\n",
+                    "shell 86 snapshot merged truth exact");
+        /* Malformed: bad version + non-printable record =
+         * INVALID, empty reply, no state touched (snapshot
+         * counters below unchanged). */
+        n = 0;
+        n += ARM_FRAME(SVC_SHELL, 99, "snapshot");
+        {
+            static const uint8_t evil[] = {
+                1, 0, 0, 0, 'w', 'i', 'n', '|', 'x', '\n' };
+            n += build_frame(in + n, SVC_SHELL, evil,
+                             sizeof(evil));
+        }
+        SERVE();
+        CHECK(rc == 0 && m.out_len == 24 &&
+              resp_service(&m) == SVC_SHELL &&
+              resp_status(&m) == STATUS_INVALID_PARAMETER,
+              "shell 86 malformed INVALID no state");
+        SHELL_CHECK("snapshot", 1, 2, 1,
+                    "shell wins=2 tray=1 refused=12 gen=22\n",
+                    "shell 86 malformed left state untouched");
+        #undef SHELL_CHECK
         #undef CLIP_CHECK
         #undef END_CHECK
         #undef ARM_FRAME

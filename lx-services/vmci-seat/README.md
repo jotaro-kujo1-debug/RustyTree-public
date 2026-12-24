@@ -281,6 +281,48 @@ stale-generation files in the seat-owned dir only.
 43 tests (30 roundtrip + 10 tcp + 3 bin), cross_e2e
 portable PASS with host-virtual legs, established=0.
 
+Service 86 shell-merge guest records (2026-12-23, membrane):
+relevance -- one Olive taskbar both sides use; guest
+window/tray truth (ManagedShell-shaped GroupedWindows +
+NotificationArea, pattern credit only, no donor code) must
+cross the same seat channel as fence/logon/clipboard so the
+host merge consumes real guest records, not recorded
+stand-ins; presenter paint boxes carry no truth. Request
+version u32=1 + one shell-merge record verbatim
+(win|id|group|title|focused|surface, win-remove|id,
+tray-add|id|tip, tray-update|id|tip, tray-remove|id) or
+seat verbs snapshot (read merged guest truth back: grouped
+taskbar line + id-sorted win/tray lines), click|id,
+tray-click|id (guest-focus/guest-tray route, stale refused
+exact); <=4096 printable ASCII, bounded id/group/title
+(64/32/128) and counts (128 wins, 64 tray). Semantic
+refusals mirror shell-merge Host::apply_guest exact
+(duplicate-window, stale-window, duplicate-tray,
+stale-tray, unknown-record, rail-surface-zero,
+bad-surface) plus empty-id/empty-group/field-too-long/
+bad-focused/too-many-*; STATUS_OK accepted=0, state
+unchanged apart from refused/gen counters (snapshot
+query-only, gen untouched). Malformed (bad version/size,
+non-printable) = STATUS_INVALID_PARAMETER, empty reply,
+un-echoed. Response 24-byte header (version, accepted,
+wins, tray, established=0, text_len) + render, same shape
+svc83-85; parser cross-checks header vs render, lying
+established=1 fails closed. State in StubNkSeat beside
+svc81-85, persistent across connections. shell-merge host
+consumes svc86 beside its RTR1 recorded path (PASS=11:
+original 8 + seat_records_match/seat_snapshot/
+seat_click_routes; recorded records are the stub agent
+payload, labelled exact). Guest C answerer speaks svc86
+byte-exact (harness 295 legs, cross_e2e shell leg 19
+seat-session calls, Rust-vs-C output diff clean).
+Membrane exact: stub/recorded agent, not a real guest
+ManagedShell agent, established=false always, no real
+guest window/tray touched, no PC/VM/guest run. Next seam:
+real ManagedShell agent in guest originates the records;
+host snapshot/click then cross to the guest (Mikal exact
+yes for any guest run). 46 tests (32 roundtrip + 11 tcp +
+3 bin).
+
 ## Addressing (researched)
 
 - Linux host: `socket(AF_VSOCK=40, SOCK_STREAM, 0)`, connect to
@@ -319,7 +361,7 @@ portable PASS with host-virtual legs, established=0.
    then a registry query (service 1) must answer. Only then is
    this heart-backed; until then it is membrane.
 
-## TCP transport (svc81/svc82/svc83/svc84/svc85)
+## TCP transport (svc81/svc82/svc83/svc84/svc85/svc86)
 
 `SeatClient::connect_tcp(addr, timeout)` is the real socket
 transport for the seat frame: length-prefixed frames over a
@@ -327,14 +369,14 @@ TcpStream, connect/read/write bounded by the timeout, refusal
 = `SeatError::Refused`, short/corrupt/oversize frames and
 timeouts fail closed. `spawn_stub_nk_tcp()` / `serve_stub_nk_tcp()`
 run the stub NK arm seat (svc82 logon-arm + svc83 logoff +
-svc84 shutdown + svc85 clipboard + svc81 fence-establish +
-svc70 ping, state
+svc84 shutdown + svc85 clipboard + svc86 shell-merge
+guest records + svc81 fence-establish + svc70 ping, state
 persistent across connections) on 127.0.0.1 for container
 tests. Membrane exact:
 loopback socket + stub answerer is not PC, not vsock, not an
 NK guest; it proves the wire round-trip on the same framing
 shape as the proven PC TCP seat path. Tests:
-`tests/tcp_transport.rs` (10).
+`tests/tcp_transport.rs` (11).
 
 ## Sources
 

@@ -314,3 +314,34 @@ fn svc85_clipboard_one_tcp_seat() {
     assert!(r.accepted);
     assert_eq!((r.generation, r.formats_count), (2, 0));
 }
+
+#[test]
+fn svc86_shell_one_tcp_seat() {
+    // Shell-merge guest records over real TCP: recorded
+    // records on one connection, snapshot + click-route on
+    // the next (state persists, same seat), duplicate/stale
+    // refused exact; established false throughout, no real
+    // ManagedShell agent or guest window touched.
+    let (addr, _server) = spawn_stub_nk_tcp().unwrap();
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.shell("win|hwnd:1001|notepad|Untitled - Notepad|1|7").unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.wins, r.tray), (1, 0));
+    let r = client.shell("tray-add|tray:volume|Volume").unwrap();
+    assert!(r.accepted && !r.established);
+    let r = client.shell("win|hwnd:1001|notepad|dup|0|8").unwrap();
+    assert!(!r.accepted && r.text.contains("duplicate-window hwnd:1001"));
+    drop(client);
+    let mut client = SeatClient::connect_tcp(&addr, Duration::from_secs(2)).unwrap();
+    let r = client.shell("snapshot").unwrap();
+    assert!(r.accepted && !r.established);
+    assert_eq!((r.wins, r.tray), (1, 1));
+    assert!(r.text.contains(
+        "taskbar groups=notepad:[hwnd:1001] tray=[tray:volume] wins=1"));
+    let r = client.shell("click|hwnd:1001").unwrap();
+    assert!(r.accepted && r.text.contains("route=guest-focus"));
+    let r = client.shell("click|hwnd:9999").unwrap();
+    assert!(!r.accepted && r.text.contains("stale-window hwnd:9999"));
+    // Bad record shape fails client-side, never sent.
+    assert!(client.shell("win|hwnd:1|g|t\n|1|7").is_err());
+}

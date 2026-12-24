@@ -2522,6 +2522,516 @@ int seat_clipboard_host_stream_pull(
         index, offset, cap, out, out_len, eof);
 }
 
+/* ---- service 86: shell-merge guest records (seat arm,
+ * membrane) ----
+ *
+ * Relevance, plain: one Olive taskbar both sides use --
+ * guest window/tray truth (ManagedShell-shaped
+ * GroupedWindows + NotificationArea, pattern credit only,
+ * no donor code) must cross the same seat channel as
+ * fence/logon/clipboard so the host merge consumes real
+ * guest records, not recorded stand-ins; presenter paint
+ * boxes carry no truth. Guest mirror of host
+ * answer_shell_with_state (lx-services/vmci-seat svc86):
+ * payload version u32 LE (1) + one shell-merge record
+ * verbatim (win|id|group|title|focused|surface,
+ * win-remove|id, tray-add|id|tip, tray-update|id|tip,
+ * tray-remove|id) or seat verbs snapshot / click|id /
+ * tray-click|id. Semantic refusals mirror shell-merge
+ * Host::apply_guest exact (duplicate/stale/unknown/
+ * zero-surface) plus bounded-shape refusals, STATUS_OK
+ * accepted=0, state unchanged apart from refused/gen
+ * counters; snapshot is query-only (gen untouched).
+ * Malformed (bad version/size, empty/non-printable
+ * record) = STATUS_INVALID_PARAMETER, empty reply,
+ * un-echoed, no state touched. Response 24-byte header
+ * (version, accepted, wins_count, tray_count,
+ * established=0, text_len) + render text byte-exact
+ * with the Rust answerer. Membrane exact: state is fed
+ * by a stub/recorded agent, not a real guest
+ * ManagedShell agent, established=false always, no real
+ * guest window or tray icon touched, guest run unproven.
+ */
+struct shell_win_rec {
+    char id[SEAT_SHELL_MAX_ID + 1];
+    char group[SEAT_SHELL_MAX_GROUP + 1];
+    char title[SEAT_SHELL_MAX_TITLE + 1];
+    uint32_t focused;
+    uint32_t surface;
+};
+struct shell_tray_rec {
+    char id[SEAT_SHELL_MAX_ID + 1];
+    char tip[SEAT_SHELL_MAX_TITLE + 1];
+};
+/* Id-sorted (strcmp order, same as Rust BTreeMap<String>
+ * byte order for printable ASCII), persistent across
+ * frames/connections: one shell truth on one seat. */
+static struct shell_win_rec shell_wins[SEAT_SHELL_MAX_WINS];
+static uint32_t shell_nwins;
+static struct shell_tray_rec shell_tray[SEAT_SHELL_MAX_TRAY];
+static uint32_t shell_ntray;
+static uint64_t shell_gen, shell_refused;
+
+static int shell_field_eq(const char *f, size_t n, const char *s)
+{
+    return strlen(s) == n && memcmp(f, s, n) == 0;
+}
+static int shell_id_cmp(const char *id, size_t n, const char *stored)
+{
+    size_t m = strlen(stored), k = n < m ? n : m;
+    int c = memcmp(id, stored, k);
+    if (c != 0)
+        return c;
+    return n < m ? -1 : n > m ? 1 : 0;
+}
+static int shell_win_find(const char *id, size_t n, uint32_t *pos)
+{
+    uint32_t i;
+    for (i = 0; i < shell_nwins; i++) {
+        int c = shell_id_cmp(id, n, shell_wins[i].id);
+        if (c == 0) { *pos = i; return 1; }
+        if (c < 0) break;
+    }
+    *pos = i;
+    return 0;
+}
+static int shell_tray_find(const char *id, size_t n, uint32_t *pos)
+{
+    uint32_t i;
+    for (i = 0; i < shell_ntray; i++) {
+        int c = shell_id_cmp(id, n, shell_tray[i].id);
+        if (c == 0) { *pos = i; return 1; }
+        if (c < 0) break;
+    }
+    *pos = i;
+    return 0;
+}
+static void shell_copy(char *dst, const char *src, size_t n)
+{
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Render head + detail + counts + membrane label, same
+ * bytes as Rust ShellState::render. detail is built by
+ * the caller in a separate buffer. */
+static int shell_render(char *buf, size_t cap, size_t *len,
+                        const char *head, const char *detail)
+{
+    int ok = text_append_str(buf, cap, len, head) &&
+        text_append_str(buf, cap, len, "\n") &&
+        text_append_str(buf, cap, len, detail) &&
+        text_append_str(buf, cap, len, "\nshell wins=") &&
+        text_append_u32(buf, cap, len, shell_nwins) &&
+        text_append_str(buf, cap, len, " tray=") &&
+        text_append_u32(buf, cap, len, shell_ntray) &&
+        text_append_str(buf, cap, len, " refused=") &&
+        text_append_u64(buf, cap, len, shell_refused) &&
+        text_append_str(buf, cap, len, " gen=") &&
+        text_append_u64(buf, cap, len, shell_gen) &&
+        text_append_str(buf, cap, len,
+            "\nshell established=false (membrane records only; "
+            "no real ManagedShell agent or guest window touched, "
+            "no guest agent, no PC/VM)\n");
+    return ok;
+}
+
+static int32_t handle_shell(const uint8_t *payload,
+                            size_t payload_len,
+                            uint8_t *out, size_t out_cap,
+                            size_t *out_len)
+{
+    static char buf[70000];
+    static char detail[70000];
+    static char head[4400];
+    const char *rec;
+    size_t rlen, i, blen = 0, dlen = 0, hlen = 0;
+    const char *f[7];
+    size_t fl[7];
+    int nf = 0, accepted = 0, ok;
+    uint32_t pos;
+
+    if (payload_len < 5 || payload_len > SEAT_SHELL_MAX ||
+        get_u32le(payload) != SEAT_SHELL_VERSION)
+        return STATUS_INVALID_PARAMETER;
+    rec = (const char *)payload + 4;
+    rlen = payload_len - 4;
+    for (i = 0; i < rlen; i++)
+        if (rec[i] < 0x20 || rec[i] > 0x7e)
+            return STATUS_INVALID_PARAMETER;
+
+    /* Split on '|' (max 7 fields kept; more = unknown). */
+    f[0] = rec;
+    for (i = 0; i < rlen; i++) {
+        if (rec[i] == '|') {
+            if (nf < 7) {
+                fl[nf] = (size_t)(rec + i - f[nf]);
+                nf++;
+                if (nf < 7)
+                    f[nf] = rec + i + 1;
+            }
+        }
+    }
+    if (nf < 7) {
+        fl[nf] = (size_t)(rec + rlen - f[nf]);
+        nf++;
+    } else {
+        nf = 8; /* too many fields: unknown-record */
+    }
+
+#define SHELL_REFUSE(reason) do { \
+        shell_refused++; \
+        hlen = 0; \
+        ok = text_append_str(head, sizeof(head), &hlen, \
+                 "shell refusal: ") && \
+             text_append_str(head, sizeof(head), &hlen, reason); \
+        accepted = 0; \
+        dlen = 0; \
+        ok = ok && text_append_str(detail, sizeof(detail), \
+                 &dlen, "shell unchanged"); \
+    } while (0)
+#define SHELL_REFUSE_ID(prefix, idf, idn) do { \
+        shell_refused++; \
+        hlen = 0; \
+        ok = text_append_str(head, sizeof(head), &hlen, \
+                 "shell refusal: " prefix) && \
+             text_append(head, sizeof(head), &hlen, idf, idn); \
+        accepted = 0; \
+        dlen = 0; \
+        ok = ok && text_append_str(detail, sizeof(detail), \
+                 &dlen, "shell unchanged"); \
+    } while (0)
+#define SHELL_ACCEPT(verb) do { \
+        hlen = 0; \
+        ok = text_append_str(head, sizeof(head), &hlen, \
+                 "shell verb=" verb); \
+        accepted = 1; \
+    } while (0)
+#define SHELL_ID_BAD(idf, idn) \
+    ((idn) == 0 ? "empty-id" : \
+     (idn) > SEAT_SHELL_MAX_ID ? "field-too-long" : NULL)
+
+    ok = 1;
+    if (nf == 1 && shell_field_eq(f[0], fl[0], "snapshot")) {
+        /* Query only: gen/refused untouched. Grouped
+         * taskbar line mirrors shell-merge Host::taskbar
+         * exact (guest records only), then id-sorted
+         * window/tray lines. Groups sorted by name: walk
+         * wins in id order collecting group order by
+         * repeated min-scan (bounded 128, membrane). */
+        uint32_t gi, wi;
+        const char *done_group = NULL;
+        SHELL_ACCEPT("snapshot");
+        dlen = 0;
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "taskbar groups=");
+        for (gi = 0; gi < shell_nwins; gi++) {
+            const char *best = NULL;
+            int first_id = 1;
+            for (wi = 0; wi < shell_nwins; wi++) {
+                const char *g = shell_wins[wi].group;
+                if (done_group && strcmp(g, done_group) <= 0)
+                    continue;
+                if (!best || strcmp(g, best) < 0)
+                    best = g;
+            }
+            if (!best)
+                break;
+            if (done_group)
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen, " ");
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, best) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, ":[");
+            for (wi = 0; wi < shell_nwins; wi++) {
+                if (strcmp(shell_wins[wi].group, best) != 0)
+                    continue;
+                if (!first_id)
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen, ",");
+                first_id = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         shell_wins[wi].id);
+            }
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "]");
+            done_group = best;
+        }
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, " tray=[");
+        for (i = 0; i < shell_ntray; i++) {
+            if (i > 0)
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen, ",");
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, shell_tray[i].id);
+        }
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "] wins=") &&
+             text_append_u32(detail, sizeof(detail), &dlen,
+                 shell_nwins);
+        for (i = 0; i < shell_nwins; i++)
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "\nwin ") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_wins[i].id) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " group=") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_wins[i].group) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " title=") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_wins[i].title) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " focused=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     shell_wins[i].focused) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " surface=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     shell_wins[i].surface);
+        for (i = 0; i < shell_ntray; i++)
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "\ntray ") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_tray[i].id) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " tip=") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_tray[i].tip);
+    } else if (nf == 6 && shell_field_eq(f[0], fl[0], "win")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (fl[2] > SEAT_SHELL_MAX_GROUP ||
+                   fl[3] > SEAT_SHELL_MAX_TITLE) {
+            SHELL_REFUSE("field-too-long");
+        } else if (fl[2] == 0) {
+            SHELL_REFUSE("empty-group");
+        } else if (shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("duplicate-window ", f[1], fl[1]);
+        } else if (!(fl[4] == 1 &&
+                     (f[4][0] == '0' || f[4][0] == '1'))) {
+            SHELL_REFUSE("bad-focused");
+        } else {
+            uint64_t surf = 0;
+            int surf_ok = fl[5] > 0;
+            size_t k;
+            for (k = 0; k < fl[5] && surf_ok; k++) {
+                if (f[5][k] < '0' || f[5][k] > '9')
+                    surf_ok = 0;
+                else {
+                    surf = surf * 10 + (uint64_t)(f[5][k] - '0');
+                    if (surf > 0xffffffffull)
+                        surf_ok = 0;
+                }
+            }
+            if (!surf_ok) {
+                SHELL_REFUSE("bad-surface");
+            } else if (surf == 0) {
+                SHELL_REFUSE("rail-surface-zero");
+            } else if (shell_nwins >= SEAT_SHELL_MAX_WINS) {
+                SHELL_REFUSE("too-many-windows");
+            } else {
+                memmove(&shell_wins[pos + 1], &shell_wins[pos],
+                    (shell_nwins - pos) *
+                        sizeof(shell_wins[0]));
+                shell_copy(shell_wins[pos].id, f[1], fl[1]);
+                shell_copy(shell_wins[pos].group, f[2], fl[2]);
+                shell_copy(shell_wins[pos].title, f[3], fl[3]);
+                shell_wins[pos].focused =
+                    f[4][0] == '1' ? 1 : 0;
+                shell_wins[pos].surface = (uint32_t)surf;
+                shell_nwins++;
+                SHELL_ACCEPT("win");
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen, "win-added ") &&
+                     text_append(detail, sizeof(detail), &dlen,
+                         f[1], fl[1]) &&
+                     text_append_str(detail, sizeof(detail),
+                         &dlen, " group=") &&
+                     text_append(detail, sizeof(detail), &dlen,
+                         f[2], fl[2]) &&
+                     text_append_str(detail, sizeof(detail),
+                         &dlen, " rail_surface=") &&
+                     text_append_u32(detail, sizeof(detail),
+                         &dlen, (uint32_t)surf);
+            }
+        }
+    } else if (nf == 2 &&
+               shell_field_eq(f[0], fl[0], "win-remove")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (shell_win_find(f[1], fl[1], &pos)) {
+            memmove(&shell_wins[pos], &shell_wins[pos + 1],
+                (shell_nwins - pos - 1) *
+                    sizeof(shell_wins[0]));
+            shell_nwins--;
+            SHELL_ACCEPT("win-remove");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "win-removed ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]);
+        } else {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        }
+    } else if (nf == 3 &&
+               shell_field_eq(f[0], fl[0], "tray-add")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
+            SHELL_REFUSE("field-too-long");
+        } else if (shell_tray_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("duplicate-tray ", f[1], fl[1]);
+        } else if (shell_ntray >= SEAT_SHELL_MAX_TRAY) {
+            SHELL_REFUSE("too-many-tray");
+        } else {
+            memmove(&shell_tray[pos + 1], &shell_tray[pos],
+                (shell_ntray - pos) * sizeof(shell_tray[0]));
+            shell_copy(shell_tray[pos].id, f[1], fl[1]);
+            shell_copy(shell_tray[pos].tip, f[2], fl[2]);
+            shell_ntray++;
+            SHELL_ACCEPT("tray-add");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "tray-added ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]);
+        }
+    } else if (nf == 3 &&
+               shell_field_eq(f[0], fl[0], "tray-update")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
+            SHELL_REFUSE("field-too-long");
+        } else if (shell_tray_find(f[1], fl[1], &pos)) {
+            shell_copy(shell_tray[pos].tip, f[2], fl[2]);
+            SHELL_ACCEPT("tray-update");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "tray-updated ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " tip=") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[2], fl[2]);
+        } else {
+            SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
+        }
+    } else if (nf == 2 &&
+               shell_field_eq(f[0], fl[0], "tray-remove")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (shell_tray_find(f[1], fl[1], &pos)) {
+            memmove(&shell_tray[pos], &shell_tray[pos + 1],
+                (shell_ntray - pos - 1) *
+                    sizeof(shell_tray[0]));
+            shell_ntray--;
+            SHELL_ACCEPT("tray-remove");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "tray-removed ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]);
+        } else {
+            SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
+        }
+    } else if (nf == 2 && shell_field_eq(f[0], fl[0], "click")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_ACCEPT("click");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "click ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " route=guest-focus group=") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     shell_wins[pos].group) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " rail_surface=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     shell_wins[pos].surface);
+        } else {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        }
+    } else if (nf == 2 &&
+               shell_field_eq(f[0], fl[0], "tray-click")) {
+        const char *bad;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (shell_tray_find(f[1], fl[1], &pos)) {
+            SHELL_ACCEPT("tray-click");
+            dlen = 0;
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "tray-click ") &&
+                 text_append(detail, sizeof(detail), &dlen,
+                     f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " route=guest-tray");
+        } else {
+            SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
+        }
+    } else {
+        shell_gen++;
+        shell_refused++;
+        hlen = 0;
+        ok = text_append_str(head, sizeof(head), &hlen,
+                 "shell refusal: unknown-record ") &&
+             text_append(head, sizeof(head), &hlen, rec, rlen);
+        accepted = 0;
+        dlen = 0;
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "shell unchanged");
+    }
+#undef SHELL_REFUSE
+#undef SHELL_REFUSE_ID
+#undef SHELL_ACCEPT
+#undef SHELL_ID_BAD
+
+    if (!ok || !shell_render(buf, sizeof(buf), &blen,
+                             head, detail))
+        return STATUS_BUFFER_TOO_SMALL;
+    if (out_cap < SEAT_SHELL_HDR_SIZE + blen)
+        return STATUS_BUFFER_TOO_SMALL;
+    put_u32le(out, SEAT_SHELL_VERSION);
+    put_u32le(out + 4, accepted ? 1 : 0);
+    put_u32le(out + 8, shell_nwins);
+    put_u32le(out + 12, shell_ntray);
+    put_u32le(out + 16, 0);
+    put_u32le(out + 20, (uint32_t)blen);
+    memcpy(out + SEAT_SHELL_HDR_SIZE, buf, blen);
+    *out_len = SEAT_SHELL_HDR_SIZE + blen;
+    return STATUS_OK;
+}
+
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
                       size_t payload_len,
                       seat_reg_lookup_fn reg_lookup, void *reg_ctx,
@@ -3745,6 +4255,11 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
          * no callback, membrane records only. */
         return handle_clipboard(payload, payload_len,
                                 out, out_cap, out_len);
+    case SVC_SHELL:
+        /* Service 86: shell-merge guest records above;
+         * no callback, membrane records only. */
+        return handle_shell(payload, payload_len,
+                            out, out_cap, out_len);
     default:
         return STATUS_NOT_IMPLEMENTED;
     }

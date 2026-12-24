@@ -366,6 +366,46 @@
  *                      from an injected change source, no
  *                      real clipboard source wired yet,
  *                      guest run unproven.
+ *   86  SVC_SHELL     payload = version u32 LE (1) + one
+ *                      shell-merge record verbatim (<=4096
+ *                      total, printable ASCII):
+ *                      win|id|group|title|focused|surface,
+ *                      win-remove|id, tray-add|id|tip,
+ *                      tray-update|id|tip, tray-remove|id,
+ *                      or seat verbs snapshot (read merged
+ *                      guest truth back), click|id,
+ *                      tray-click|id (guest-focus /
+ *                      guest-tray route, stale refused).
+ *                      Relevance plain: one Olive taskbar
+ *                      both sides use -- guest window/tray
+ *                      truth (ManagedShell-shaped
+ *                      GroupedWindows + NotificationArea,
+ *                      pattern credit only, no donor code)
+ *                      crosses the same seat channel as
+ *                      fence/logon/clipboard so the host
+ *                      merge consumes real guest records,
+ *                      not recorded stand-ins; presenter
+ *                      paint boxes carry no truth. Full
+ *                      guest mirror of host svc86 state:
+ *                      duplicate/stale/unknown/zero-surface
+ *                      refused exact as shell-merge
+ *                      Host::apply_guest, bounded id/group/
+ *                      title and win/tray counts, semantic
+ *                      refusals STATUS_OK accepted=0 with
+ *                      refusal record, malformed (bad
+ *                      version/size, non-printable) =
+ *                      STATUS_INVALID_PARAMETER empty
+ *                      reply un-echoed no state touched.
+ *                      Response 24-byte header (version,
+ *                      accepted, wins_count, tray_count,
+ *                      established=0, text_len) + render
+ *                      text byte-exact with host
+ *                      parse_shell_result. Membrane exact:
+ *                      stub/recorded agent feeds the state,
+ *                      not a real guest ManagedShell
+ *                      agent, established=false always, no
+ *                      real guest window/tray touched,
+ *                      guest run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -522,6 +562,15 @@
 #define SEAT_CLIPBOARD_HDR_SIZE 24u
 #define SEAT_CLIPBOARD_MAX_FORMATS 8u
 #define SEAT_CLIPBOARD_MAX_RENDER 1048576u /* 1 MiB, host cap */
+#define SVC_SHELL 86u
+#define SEAT_SHELL_VERSION 1u
+#define SEAT_SHELL_MAX 4096u
+#define SEAT_SHELL_HDR_SIZE 24u
+#define SEAT_SHELL_MAX_WINS 128u
+#define SEAT_SHELL_MAX_TRAY 64u
+#define SEAT_SHELL_MAX_ID 64u
+#define SEAT_SHELL_MAX_GROUP 32u
+#define SEAT_SHELL_MAX_TITLE 128u
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u

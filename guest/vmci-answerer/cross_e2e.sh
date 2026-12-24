@@ -5,8 +5,9 @@
 # seat-session) talking to the real guest C core (seat_core.c)
 # over a real loopback TCP socket, svc82 logon-arm then svc81
 # fence-establish, plus the svc83 logoff / svc84 shutdown
-# session lifecycle and the svc85 clipboard state machine
-# against the same guest C state. The two
+# session lifecycle, the svc85 clipboard state machine,
+# and svc86 shell-merge guest records against the same
+# guest C state. The two
 # implementations were only ever tested against their own
 # stubs; this catches wire drift here instead of on Mikal's PC.
 #
@@ -38,7 +39,14 @@
 # clear increments generation and renders then refuse.
 # Membrane exact: established=false always, ends no NK
 # guest session, no real clipboard touched, guest run
-# unproven.
+# unproven. seat-session shell (separate connections,
+# guest state persistent): recorded shell-merge records
+# (stub agent payload) win/tray-add/tray-update accepted
+# established=0, duplicate/stale/unknown/zero-surface
+# refused exact, snapshot reads merged guest truth back
+# (grouped taskbar line), click/tray-click route
+# guest-focus/guest-tray, stale click refused. No real
+# ManagedShell agent or guest window touched.
 #
 # Membrane exact: container/Actions loopback, portable C core
 # with no Windows layer (seat_tcp_linux, NULL callbacks). Not
@@ -387,6 +395,51 @@ print((struct.pack("<I", 1) + bytes(d)).hex())')
     echo "PASS clipboard svc85 arm->advertise->request->supply->clear+virtual-stream+host-virtual established=false ($tag)"
 }
 
+
+check_shell() {
+    local tag="$1"
+    echo "== seat-session shell $ADDR ($tag: svc86 vs guest C) =="
+    session_leg 0 "seat-session svc86 verb=snapshot accepted=1 established=0 wins=0 tray=0 reason=none" \
+        shell "$ADDR" --record "snapshot"
+    session_leg 0 "seat-session svc86 verb=win accepted=1 established=0 wins=1 tray=0 reason=none" \
+        shell "$ADDR" --record "win|hwnd:1001|notepad|Untitled - Notepad|1|7"
+    session_leg 0 "svc86: win-added hwnd:1002 group=notepad rail_surface=8" \
+        shell "$ADDR" --record "win|hwnd:1002|notepad|notes.txt - Notepad|0|8"
+    session_leg 0 "seat-session svc86 verb=win accepted=1 established=0 wins=3 tray=0 reason=none" \
+        shell "$ADDR" --record "win|hwnd:2001|explorer|Documents|0|9"
+    session_leg 0 "seat-session svc86 verb=tray-add accepted=1 established=0 wins=3 tray=1 reason=none" \
+        shell "$ADDR" --record "tray-add|tray:simplewall|simplewall 3.8.7"
+    session_leg 0 "svc86: tray-added tray:volume" \
+        shell "$ADDR" --record "tray-add|tray:volume|Volume"
+    session_leg 0 "seat-session svc86 verb=tray-update accepted=1 established=0 wins=3 tray=2 reason=none" \
+        shell "$ADDR" --record "tray-update|tray:volume|Volume 40%"
+    session_leg 2 "seat-session svc86 verb=win accepted=0 established=0 wins=3 tray=2 reason=duplicate-window" \
+        shell "$ADDR" --record "win|hwnd:1001|notepad|duplicate|0|10"
+    session_leg 2 "reason=stale-tray" \
+        shell "$ADDR" --record "tray-update|tray:ghost|nope"
+    session_leg 2 "reason=unknown-record" \
+        shell "$ADDR" --record "bogus|record"
+    session_leg 2 "reason=rail-surface-zero" \
+        shell "$ADDR" --record "win|hwnd:3001|bad|ZeroSurface|0|0"
+    session_leg 0 "svc86: click hwnd:1001 route=guest-focus group=notepad rail_surface=7" \
+        shell "$ADDR" --record "click|hwnd:1001"
+    session_leg 0 "svc86: tray-click tray:volume route=guest-tray" \
+        shell "$ADDR" --record "tray-click|tray:volume"
+    session_leg 2 "reason=stale-window" \
+        shell "$ADDR" --record "click|hwnd:9999"
+    session_leg 0 "seat-session svc86 verb=tray-remove accepted=1 established=0 wins=3 tray=1 reason=none" \
+        shell "$ADDR" --record "tray-remove|tray:simplewall"
+    session_leg 2 "reason=stale-tray" \
+        shell "$ADDR" --record "tray-remove|tray:simplewall"
+    session_leg 0 "seat-session svc86 verb=win-remove accepted=1 established=0 wins=2 tray=1 reason=none" \
+        shell "$ADDR" --record "win-remove|hwnd:2001"
+    session_leg 2 "reason=stale-window" \
+        shell "$ADDR" --record "win-remove|hwnd:2001"
+    session_leg 0 "svc86: taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=2" \
+        shell "$ADDR" --record "snapshot"
+    echo "PASS shell svc86 records->snapshot->click established=false ($tag)"
+}
+
 start_server "$TMP/srv-rope.log"
 check_rope_refuses portable
 wait_server "$TMP/srv-rope.log"
@@ -402,6 +455,10 @@ stop_server "$TMP/srv-lifecycle.log"
 start_server "$TMP/srv-clipboard.log" "" 0
 check_clipboard portable
 stop_server "$TMP/srv-clipboard.log"
+
+start_server "$TMP/srv-shell.log" "" 0
+check_shell portable
+stop_server "$TMP/srv-shell.log"
 
 if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     echo "== Wine leg: mingw vmci-answerer.exe --tcp under Wine =="
@@ -433,6 +490,9 @@ if [ "${CROSS_E2E_WINE:-0}" = "1" ]; then
     start_server "$TMP/srv-wine-clipboard.log" "$TMP/vmci-answerer.exe" 0
     check_clipboard wine
     stop_server "$TMP/srv-wine-clipboard.log"
+    start_server "$TMP/srv-wine-shell.log" "$TMP/vmci-answerer.exe" 0
+    check_shell wine
+    stop_server "$TMP/srv-wine-shell.log"
 fi
 
-echo "PASS cross-e2e seat svc82+svc81+svc83+svc84+svc85 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off, no real clipboard touched)"
+echo "PASS cross-e2e seat svc82+svc81+svc83+svc84+svc85+svc86 Rust<->C established=false (membrane loopback; fence/logon NOT established, logoff/shutdown end no guest session, nothing powered off, no real clipboard touched, no real ManagedShell agent or guest window touched)"

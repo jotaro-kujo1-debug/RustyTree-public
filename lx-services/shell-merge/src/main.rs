@@ -1,4 +1,13 @@
 // shell-merge membrane: guest ManagedShell-shaped truth -> host merge.
+// Guest records cross two labelled paths side by side: the
+// original RTR1 recorded frames (PASS=8 proof, kept wired)
+// and svc86 over the real seat channel (rt-vmci-seat
+// StubNkSeat stub/recorded agent, established=false) --
+// one Olive taskbar both sides use, guest window/tray
+// truth over the same seat as fence/logon/clipboard so
+// the host merge consumes guest records, not recorded
+// stand-ins; presenter paint boxes carry no truth. Real
+// ManagedShell agent in guest is the next seam, unproven.
 // Own code. Pattern credit: ManagedShell (Apache-2.0, Cairo team/dremin)
 // GroupedWindows + NotificationArea; RetroBar/Open-Shell guest-visible
 // Olive shell; FreeRDP RAIL per-window surface records. No donor code.
@@ -140,6 +149,7 @@ fn main() {
         "win-remove|hwnd:2001",                          // stale refused
     ];
     let n = records.len();
+    let seat_records = records.clone();
     let guest = thread::spawn(move || {
         let mut s = TcpStream::connect(addr).unwrap();
         for (i, r) in records.iter().enumerate() {
@@ -184,6 +194,46 @@ fn main() {
     let focused: Vec<&str> = host.wins.values().filter(|w| w.focused).map(|w| w.id.as_str()).collect();
     check("focus_truth", focused == vec!["hwnd:1001"], format!("focused={focused:?}"));
     check("counters", host.refused == 9, format!("refused_total={} gen={}", host.refused, host.gen));
+    // svc86 seat leg: same recorded records (stub agent
+    // payload, labelled exact) over the real seat channel
+    // into the stub answerer state; host reads merged
+    // guest truth back via snapshot + click-route.
+    // established=false throughout: no real ManagedShell
+    // agent, no guest run, membrane only.
+    let (seat_addr, _seat_server) =
+        rt_vmci_seat::spawn_stub_nk_tcp().unwrap();
+    let mut seat = rt_vmci_seat::SeatClient::connect_tcp(
+        &seat_addr, std::time::Duration::from_secs(2)).unwrap();
+    let mut seat_accepted: Vec<bool> = Vec::new();
+    let mut seat_established_any = false;
+    for rec in &seat_records {
+        let r = seat.shell(rec).unwrap();
+        seat_accepted.push(r.accepted);
+        seat_established_any |= r.established;
+    }
+    let rtr1_accepted: Vec<bool> = results.iter()
+        .map(|r| !r.starts_with("refused")).collect();
+    check("seat_records_match",
+        seat_accepted == rtr1_accepted && !seat_established_any,
+        format!("svc86 accepted={seat_accepted:?} rtr1={rtr1_accepted:?} established=false"));
+    let snap = seat.shell("snapshot").unwrap();
+    check("seat_snapshot",
+        snap.accepted && !snap.established
+            && snap.wins == 2 && snap.tray == 1
+            && snap.text.contains(
+                "taskbar groups=notepad:[hwnd:1001,hwnd:1002] tray=[tray:volume] wins=2")
+            && snap.text.contains("tray tray:volume tip=Volume 40%"),
+        format!("svc86 wins={} tray={} established=false", snap.wins, snap.tray));
+    let sc1 = seat.shell("click|hwnd:1001").unwrap();
+    let sc2 = seat.shell("tray-click|tray:volume").unwrap();
+    let sc3 = seat.shell("click|hwnd:2001").unwrap();
+    check("seat_click_routes",
+        sc1.accepted && sc1.text.contains("route=guest-focus")
+            && sc1.text.contains("rail_surface=7")
+            && sc2.accepted && sc2.text.contains("route=guest-tray")
+            && !sc3.accepted && sc3.text.contains("stale-window hwnd:2001")
+            && !sc1.established && !sc2.established && !sc3.established,
+        "svc86 click guest-focus/tray + stale refused established=false".into());
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);
     if fail > 0 { std::process::exit(1); }
