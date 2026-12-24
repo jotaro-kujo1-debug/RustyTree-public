@@ -637,3 +637,25 @@ exe compiles, seat.js tray icon under bun matches
 Python exact. Membrane, established=false, QML
 unrendered, no PC/VM/guest run, not driver-ready,
 not fully built.
+
+Tray/task/menu icon paint resolution (2026-12-24 weave):
+relevance plain -- seat ring owns shared tray/task truth
+both sides paint, but host models painted raw win-<group>
+identity refs as Kirigami icon names; win-* is not a
+freedesktop name, so guest tray/task icons painted
+missing-icon on the Olive bar. Now paint_icon resolves
+win-<group> through the svc88 catalog app id=<group>
+when its icon-ref is paintable (not win-*, not '-'),
+else '-' (QML 'window' fallback, never a fake app
+icon); non-win refs pass exact; raw ref stays icon_ref
+in tray_buttons/tray_overflow/task_buttons/start_menu.
+seat.js mirrors exact in trayclock (app records now
+parsed there), tasks, and start (catalog fallback by
+group + paint). QML unchanged, already paints
+modelData.icon with '-' fallback. Proof container:
+plasma PASS=130 FAIL=0 (was 126), shell_bridge
+PASS=256 FAIL=0, seat.js tray/task/menu paint under
+bun matches Python exact. Membrane, established=false,
+QML unrendered, icon pixels still later seam (identity
+ref only), no PC/VM/guest run, not driver-ready, not
+fully built.

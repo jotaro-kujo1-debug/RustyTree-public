@@ -195,7 +195,11 @@ win|linux:d1|dolphin|Home|0|none
 established=false
 """)
 b5 = {x['id']: x for x in task_buttons(s5)}
-check('icon-explicit-wins', b5['hwnd:200']['icon'] == 'win-notepad'
+# Paint resolution (2026-12-24 weave): win-<group> identity
+# ref never paints raw (not a freedesktop name); catalog
+# paintable icon by group paints, raw stays icon_ref.
+check('icon-explicit-wins', b5['hwnd:200']['icon_ref'] == 'win-notepad'
+      and b5['hwnd:200']['icon'] == 'accessories-text-editor'
       and b5['hwnd:200']['pressed'] is True)
 check('icon-catalog-fallback',
       b5['hwnd:201']['icon'] == 'accessories-text-editor')
@@ -224,7 +228,8 @@ m6 = start_menu(s6)
 check('menu-start-only-name-order',
       [e['id'] for e in m6] == ['notepad', 'wordpad'])
 check('menu-icon-same-ref',
-      m6[0]['icon'] == 'win-notepad'
+      m6[0]['icon_ref'] == 'win-notepad'
+      and m6[0]['icon'] == '-'
       and m6[1]['icon'] == 'accessories-text-editor'
       and {x['id']: x for x in task_buttons(s6)}['hwnd:300']['icon']
           == m6[0]['icon'])
@@ -312,7 +317,7 @@ check('tray-markers-kept-in-state-not-painted',
       and not ({t['id'] for t in tray_buttons(s7)}
                & {'tray:identity', 'tray:profile', 'tray:start'}))
 check('tray-buttons-no-invented-pressed',
-      all(set(t) == {'id', 'title', 'icon'} for t in tray_buttons(s7)))
+      all(set(t) == {'id', 'title', 'icon', 'icon_ref'} for t in tray_buttons(s7)))
 s7b = parse_state('tray-add|tray:net|Network\n'
                   'tray-remove|tray:net\nestablished=false\n')
 check('tray-marker-click-refused',
@@ -393,9 +398,9 @@ s7f = parse_state('tray-add|tray:net|Network\n'
                   'established=false\n')
 check('tray-overflow-list-order-markers',
       tray_overflow(s7f) == [{'id': 'tray:hid', 'title': 'Hid',
-                              'icon': '-'},
+                              'icon': '-', 'icon_ref': '-'},
                              {'id': 'tray:hid2', 'title': 'Hid2',
-                              'icon': '-'}]
+                              'icon': '-', 'icon_ref': '-'}]
       and tray_hidden_count(s7f) == len(tray_overflow(s7f)) == 2
       and tray_overflow(s) == [])
 check('tray-overflow-click-routes',
@@ -432,11 +437,11 @@ s7g = parse_state('tray-add|tray:net|Network|icon:win-explorer\n'
                   'established=false\n')
 check('tray-icon-main-overflow-paint',
       tray_buttons(s7g) == [{'id': 'tray:net',
-                             'title': 'Network',
-                             'icon': 'win-explorer'}]
+                             'title': 'Network', 'icon': '-',
+                             'icon_ref': 'win-explorer'}]
       and tray_overflow(s7g) == [{'id': 'tray:hid',
-                                  'title': 'Hid',
-                                  'icon': 'win-simplewall'}]
+                                  'title': 'Hid', 'icon': '-',
+                                  'icon_ref': 'win-simplewall'}]
       and tray_click(s7g, 'tray:net')
           == 'tray-click|tray:net route=guest-focus'
       and tray_context(s7g, 'tray:net')
@@ -448,8 +453,9 @@ s7i = parse_state('tray-add|tray:net|Network|icon:win-explorer\n'
                   'tray-add|tray:net|Network|icon:-\n'
                   'established=false\n')
 check('tray-icon-keep-and-clear',
-      tray_buttons(s7h)[0]['icon'] == 'win-explorer'
-      and tray_buttons(s7i)[0]['icon'] == '-')
+      tray_buttons(s7h)[0]['icon_ref'] == 'win-explorer'
+      and tray_buttons(s7i)[0]['icon'] == '-'
+      and tray_buttons(s7i)[0]['icon_ref'] == '-')
 _bad_icon = 0
 for _bad in ('tray-add|tray:bad|Bad|icon:\n',
              'tray-add|tray:bad|Bad|icon: x\n',
@@ -463,7 +469,7 @@ for _bad in ('tray-add|tray:bad|Bad|icon:\n',
 check('tray-icon-malformed-refused', _bad_icon == 5)
 check('tray-js-icon-mirror',
       'icon:' in tray_js and 'found.icon' in tray_js
-      and 'icon: t.icon' in tray_js)
+      and 'paintIcon(state, t.icon' in tray_js)
 check('tray-qml-paints-icon',
       'Kirigami.Icon' in tray_qml
       and 'modelData.icon' in tray_qml)
@@ -584,5 +590,32 @@ check('tray-js-qml-context-mirror',
       and 'Seat.trayContext(' in tray_qml
       and 'Seat.trayOverflowContext(' in tray_qml
       and 'Qt.RightButton' in tray_qml)
+# Tray paint resolution end to end: catalog paintable icon
+# paints for win-<group>, identity-only catalog icon and
+# unknown group paint '-', non-win ref passes exact.
+s7j = parse_state(
+    'app|explorer|Explorer|system-file-manager|-|guest|guest|profile|save|1\n'
+    'app|simplewall|SimpleWall|win-simplewall|-|guest|guest|profile|save|1\n'
+    'tray-add|tray:net|Network|icon:win-explorer\n'
+    'tray-add|tray:fw|Firewall|hidden:1|icon:win-simplewall\n'
+    'tray-add|tray:unk|Unknown|icon:win-nosuchapp\n'
+    'tray-add|tray:vol|Volume|icon:audio-volume-high\n'
+    'established=false\n')
+check('tray-paint-resolves-catalog',
+      tray_buttons(s7j)[0]['icon'] == 'system-file-manager'
+      and tray_buttons(s7j)[0]['icon_ref'] == 'win-explorer')
+check('tray-paint-identity-only-dash',
+      tray_overflow(s7j)[0]['icon'] == '-'
+      and tray_overflow(s7j)[0]['icon_ref'] == 'win-simplewall'
+      and tray_buttons(s7j)[1]['icon'] == '-'
+      and tray_buttons(s7j)[1]['icon_ref'] == 'win-nosuchapp')
+check('tray-paint-nonwin-exact',
+      tray_buttons(s7j)[2]['icon'] == 'audio-volume-high')
+check('paint-js-mirrors',
+      all('function paintIcon(state, ref)' in open(
+          'lx-services/plasma-shell/%s/contents/code/seat.js' % d).read()
+          for d in ('org.rustytree.trayclock',
+                    'org.rustytree.tasks',
+                    'org.rustytree.start')))
 print(f'plasma-shell PASS={PASS} FAIL={FAIL}')
 sys.exit(1 if FAIL else 0)

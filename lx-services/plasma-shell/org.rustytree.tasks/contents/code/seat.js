@@ -2,7 +2,7 @@
 // established=false). QML thin over this; routing strings must
 // match weston_nest.click_route / start_route exactly.
 function parseState(text) {
-    var wins = [], tray = [], guestAwake = false, seen = {};
+    var wins = [], tray = [], apps = [], guestAwake = false, seen = {}, seenApp = {};
     var lines = text.split("\n");
     for (var i = 0; i < lines.length; i++) {
         var line = lines[i].trim();
@@ -35,11 +35,15 @@ function parseState(text) {
             tray.push({id: p[1], title: p[2],
                        hidden: p.length === 4
                            && p[3] === "hidden:1"});
+        } else if (p[0] === "app" && p.length === 10
+                && !seenApp[p[1]]) {
+            seenApp[p[1]] = true;
+            apps.push({id: p[1], icon: p[3]});
         } else if (p[0] === "guest") {
             guestAwake = p[1] === "awake";
         }
     }
-    return {windows: wins, tray: tray, guestAwake: guestAwake};
+    return {windows: wins, tray: tray, apps: apps, guestAwake: guestAwake};
 }
 function modalTarget(state, recordId) {
     // Modal descendant, recordId itself when no modal
@@ -183,6 +187,30 @@ function startRoute(state) {
 
 // Task buttons: top windows only; focused owned/popup
 // presses its owner's button (plasma_shell.py mirror).
+function paintIcon(state, ref) {
+    // plasma_shell.paint_icon mirror: win-<group> is guest
+    // identity, not a freedesktop name; resolve through
+    // catalog app id=<group> paintable icon, else "-"
+    // (QML window fallback). Non-win refs pass exact.
+    if (!ref || ref === "-") return "-";
+    if (ref.indexOf("win-") === 0) {
+        var group = ref.substring(4), apps = state.apps || [];
+        for (var i = 0; i < apps.length; i++)
+            if (apps[i].id === group) {
+                var ci = apps[i].icon || "-";
+                return ci !== "-"
+                    && ci.indexOf("win-") !== 0 ? ci : "-";
+            }
+        return "-";
+    }
+    return ref;
+}
+function catalogIcon(state, group) {
+    var apps = state.apps || [];
+    for (var i = 0; i < apps.length; i++)
+        if (apps[i].id === group) return apps[i].icon || "-";
+    return "-";
+}
 function taskButtons(state) {
     var pressedOwner = {}, out = [], i, w;
     for (i = 0; i < state.windows.length; i++) {
@@ -194,8 +222,11 @@ function taskButtons(state) {
     for (i = 0; i < state.windows.length; i++) {
         w = state.windows[i];
         if (w.kind !== "top") continue;
+        var rawIcon = w.icon && w.icon !== "-"
+            ? w.icon : catalogIcon(state, w.group);
         out.push({id: w.id, title: w.title, group: w.group,
-                  icon: w.icon || "-",
+                  icon_ref: rawIcon,
+                  icon: paintIcon(state, rawIcon),
                   pressed: (w.focused || !!pressedOwner[w.id])
                       && !w.minimized,
                   side: w.side});

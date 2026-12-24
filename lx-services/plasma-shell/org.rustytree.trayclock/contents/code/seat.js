@@ -18,7 +18,7 @@
 // absent re-add keeps, icon:- clears to "-"); main +
 // overflow paint icon, click/context unchanged.
 function parseState(text) {
-    var wins = [], tray = [], guestAwake = false, seen = {};
+    var wins = [], tray = [], apps = [], guestAwake = false, seen = {}, seenApp = {};
     var lines = text.split("\n");
     for (var i = 0; i < lines.length; i++) {
         var line = lines[i].trim();
@@ -83,11 +83,33 @@ function parseState(text) {
             tray = tray.filter(function (t) {
                 return t.id !== p[1];
             });
+        } else if (p[0] === "app" && p.length === 10
+                && !seenApp[p[1]]) {
+            seenApp[p[1]] = true;
+            apps.push({id: p[1], icon: p[3]});
         } else if (p[0] === "guest") {
             guestAwake = p[1] === "awake";
         }
     }
-    return {windows: wins, tray: tray, guestAwake: guestAwake};
+    return {windows: wins, tray: tray, apps: apps, guestAwake: guestAwake};
+}
+function paintIcon(state, ref) {
+    // plasma_shell.paint_icon mirror: win-<group> is guest
+    // identity, not a freedesktop name; resolve through
+    // catalog app id=<group> paintable icon, else "-"
+    // (QML window fallback). Non-win refs pass exact.
+    if (!ref || ref === "-") return "-";
+    if (ref.indexOf("win-") === 0) {
+        var group = ref.substring(4), apps = state.apps || [];
+        for (var i = 0; i < apps.length; i++)
+            if (apps[i].id === group) {
+                var ci = apps[i].icon || "-";
+                return ci !== "-"
+                    && ci.indexOf("win-") !== 0 ? ci : "-";
+            }
+        return "-";
+    }
+    return ref;
 }
 function trayButtons(state) {
     // plasma_shell.tray_buttons mirror: seat tray order,
@@ -100,7 +122,8 @@ function trayButtons(state) {
             && !t.hidden;
     }).map(function (t) {
         return {id: t.id, title: t.title,
-                icon: t.icon || "-"};
+                icon_ref: t.icon || "-",
+                icon: paintIcon(state, t.icon || "-")};
     });
 }
 function trayOverflow(state) {
@@ -112,7 +135,8 @@ function trayOverflow(state) {
             && t.id !== "tray:start";
     }).map(function (t) {
         return {id: t.id, title: t.title,
-                icon: t.icon || "-"};
+                icon_ref: t.icon || "-",
+                icon: paintIcon(state, t.icon || "-")};
     });
 }
 function trayHiddenCount(state) {

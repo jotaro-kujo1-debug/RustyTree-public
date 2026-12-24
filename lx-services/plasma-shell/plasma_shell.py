@@ -190,6 +190,27 @@ def parse_state(text):
                     for k,v in tray.items()],
             'guest_awake':guest_awake,'established':established}
 
+def paint_icon(state,ref):
+    """Paintable icon name for a seat icon-ref (2026-12-24
+    weave): win-<group> is guest identity truth, not a
+    freedesktop icon name -- Kirigami painting it raw shows
+    missing-icon. Resolve win-<group> through the svc88
+    catalog app with id=<group> when its icon-ref is itself
+    paintable (not win-* identity, not '-'); no catalog app
+    or identity-only catalog icon -> '-' (QML paints its
+    'window' fallback, never a fake app icon). Non-win refs
+    are already paintable names/paths, pass exact. Raw ref
+    stays in models as icon_ref; pixels remain later seam."""
+    if not ref or ref=='-': return '-'
+    if ref.startswith('win-'):
+        group=ref[4:]
+        for a in state.get('apps',[]):
+            if a['id']==group:
+                ci=a.get('icon_ref') or '-'
+                return ci if ci!='-' and not ci.startswith('win-') else '-'
+        return '-'
+    return ref
+
 def task_buttons(state):
     """Task widget model: merged buttons, pressed = focused.
     Owned/popup windows get no button (they paint under
@@ -200,7 +221,9 @@ def task_buttons(state):
                    and not hidden(state,w['id'])}
     icons={a['id']:a['icon_ref'] for a in state.get('apps',[])}
     return [{'id':w['id'],'label':w['title'],'group':w['group'],
-             'icon':w.get('icon_ref') or icons.get(w['group'],'-'),
+             'icon_ref':w.get('icon_ref') or icons.get(w['group'],'-'),
+             'icon':paint_icon(state,w.get('icon_ref')
+                                or icons.get(w['group'],'-')),
              'pressed':(w['focused'] or w['id'] in focused_owner)
                        and not w.get('minimized'),
              'side':w['side']} for w in state['windows']
@@ -216,7 +239,7 @@ def start_menu(state):
     pressed={b['group'] for b in task_buttons(state) if b['pressed']}
     running={w['group'] for w in state['windows']
              if w.get('kind','top')=='top'}
-    return [dict(e,icon=e['icon_ref'],
+    return [dict(e,icon=paint_icon(state,e['icon_ref']),
                  running=e['id'] in running,
                  pressed=e['id'] in pressed)
             for e in _catalog.menu_entries(state.get('apps',[]))]
@@ -402,7 +425,8 @@ def tray_buttons(state):
     and tray_click still routes them). No pressed/focus
     field exists on tray records, so none is invented."""
     return [{'id':t['id'],'title':t['title'],
-             'icon':t.get('icon','-')}
+             'icon_ref':t.get('icon','-'),
+             'icon':paint_icon(state,t.get('icon','-'))}
             for t in state['tray']
             if t['id'] not in TRAY_MARKERS
             and not t.get('hidden')]
@@ -414,7 +438,8 @@ def tray_overflow(state):
     hidden:1. Same {id,title,icon} shape as main row;
     empty list = no ^ button paints."""
     return [{'id':t['id'],'title':t['title'],
-             'icon':t.get('icon','-')}
+             'icon_ref':t.get('icon','-'),
+             'icon':paint_icon(state,t.get('icon','-'))}
             for t in state['tray']
             if t['id'] not in TRAY_MARKERS
             and t.get('hidden')]

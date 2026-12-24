@@ -73,6 +73,30 @@ function hidden(state, recordId) {
         cur = w.owner;
     }
 }
+function paintIcon(state, ref) {
+    // plasma_shell.paint_icon mirror: win-<group> is guest
+    // identity, not a freedesktop name; resolve through
+    // catalog app id=<group> paintable icon, else "-"
+    // (QML window fallback). Non-win refs pass exact.
+    if (!ref || ref === "-") return "-";
+    if (ref.indexOf("win-") === 0) {
+        var group = ref.substring(4), apps = state.apps || [];
+        for (var i = 0; i < apps.length; i++)
+            if (apps[i].id === group) {
+                var ci = apps[i].icon || "-";
+                return ci !== "-"
+                    && ci.indexOf("win-") !== 0 ? ci : "-";
+            }
+        return "-";
+    }
+    return ref;
+}
+function catalogIcon(state, group) {
+    var apps = state.apps || [];
+    for (var i = 0; i < apps.length; i++)
+        if (apps[i].id === group) return apps[i].icon || "-";
+    return "-";
+}
 function taskButtons(state) {
     // Top windows only; focused owned/popup presses its
     // owner's button (tasks seat.js / plasma_shell mirror).
@@ -86,8 +110,11 @@ function taskButtons(state) {
     for (i = 0; i < state.windows.length; i++) {
         w = state.windows[i];
         if (w.kind !== "top") continue;
+        var rawIcon = w.icon && w.icon !== "-"
+            ? w.icon : catalogIcon(state, w.group);
         out.push({id: w.id, title: w.title, group: w.group,
-                  icon: w.icon || "-",
+                  icon_ref: rawIcon,
+                  icon: paintIcon(state, rawIcon),
                   pressed: (w.focused || !!pressedOwner[w.id])
                       && !w.minimized,
                   side: w.side});
@@ -112,7 +139,8 @@ function menuEntries(state) {
             return x < y ? -1 : (x > y ? 1 : 0);
         })
         .map(function (a) {
-            return {id: a.id, label: a.name, icon: a.icon,
+            return {id: a.id, label: a.name, icon_ref: a.icon,
+                    icon: paintIcon(state, a.icon),
                     sides: a.sides, preferred: a.preferred,
                     running: !!running[a.id],
                     pressed: !!pressed[a.id]};
