@@ -59,11 +59,41 @@ the toggle explicitly on.
   guest-focus, Start host-menu + tray-click awake /
   power-on-available asleep, stale refused).
 
+## Crop/present (`crop_present.py`, tests 42 checks)
+
+- Frame source records `frame|seq|gen=..|source=wine-desktop|
+  dirty=..`: hidden Wine desktop is the ONLY crop source; a
+  second source is refused (`refused second-crop-source`) — that
+  is the tearing contract. Dirty rects must lie inside the
+  hidden desktop; desktop at/above screen size refused as the
+  black takeover before any frame exists.
+- `CropPresenter` over the existing `Pager` as-is: toggle must
+  be explicitly on (off by default; frame/present/inject all
+  refused while off); frame seq strictly increasing, stale seq
+  or stale layout generation refused whole and consumes nothing.
+- Present batches atomic, single-source, taskbar first, then
+  tray, then Start popup: every piece in a batch presents the
+  same frame seq; only dirty-intersecting pieces present (dirty
+  subrect clipped to the piece crop), clean/untouched pieces
+  never drawn; presenting demand-pages the piece in. Unknown,
+  icons, or screen-covering piece refuses the whole batch
+  before anything presents.
+- KWin piece shape `kwin_piece_shape()`: windowed argv/record
+  (`rustytree-kwin-piece --windowed --place .. --crop ..
+  --boss kwin --source wine-desktop`), not run. Icons refused
+  (KDE owns them); screen-covering placement refused.
+- Input injection records `inject|piece|kind|button|
+  explorer=x,y|gen=..|seq=..|route=explorer-input`: coords
+  mapped through `Pager.click` as-is; stale generation/seq,
+  bad button/kind, unknown/icons/out-of-piece refused, nothing
+  injected.
+
 ## Limits
 
-- No crop/present implementation: no Wine desktop frame capture,
-  no KWin piece windows created, no input injection into
-  Explorer. Geometry, paging, refusal, and routing membrane only.
+- No real crop/present implementation yet: no Wine desktop frame
+  capture, no KWin piece windows created, no input actually
+  injected into Explorer. Frame/present/inject records, seq and
+  generation discipline, and refusals only.
 - Genuine explorer.exe under Wine unproven here; win4wine needed
   151 Wine patches for XP shell — which patches the split needs
   is unknown until PC test together.
