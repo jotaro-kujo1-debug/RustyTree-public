@@ -20,6 +20,12 @@ PlasmoidItem {
     property string clickSink: "rustytree-shell-click"
     property var seatState: ({windows: [], tray: [], guestAwake: false})
     preferredRepresentation: compactRepresentation
+    function emitClick(record) {
+        exec.run(root.clickSink + " '" + record + "' 2>/dev/null || " +
+            "{ mkdir -p ~/.local/share/rustytree; " +
+            "printf '%s\\n' '" + record + "' >> " +
+            "~/.local/share/rustytree/clicks.log; }");
+    }
 
     Plasma5Support.DataSource {
         id: exec
@@ -48,8 +54,10 @@ PlasmoidItem {
         }
         MouseArea {
             anchors.fill: parent
-            onClicked: exec.run(root.clickSink + " '" +
-                                 Seat.startRoute(root.seatState) + "'")
+            onClicked: {
+                root.expanded = !root.expanded;
+                root.emitClick(Seat.startRoute(root.seatState));
+            }
         }
     }
     fullRepresentation: Rectangle {

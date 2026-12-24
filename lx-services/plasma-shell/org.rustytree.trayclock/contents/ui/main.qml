@@ -19,6 +19,12 @@ PlasmoidItem {
     property var seatState: ({windows: [], tray: [], guestAwake: false})
     property string clockText: ""
     preferredRepresentation: compactRepresentation
+    function emitClick(record) {
+        exec.run(root.clickSink + " '" + record + "' 2>/dev/null || " +
+            "{ mkdir -p ~/.local/share/rustytree; " +
+            "printf '%s\\n' '" + record + "' >> " +
+            "~/.local/share/rustytree/clicks.log; }");
+    }
 
     Plasma5Support.DataSource {
         id: exec
@@ -46,8 +52,8 @@ PlasmoidItem {
             delegate: PlasmaComponents.ToolButton {
                 required property var modelData
                 text: modelData.title
-                onClicked: exec.run(root.clickSink + " 'tray-click|" +
-                                     modelData.id + " route=guest-focus'")
+                onClicked: root.emitClick("tray-click|" +
+                    modelData.id + " route=guest-focus")
             }
         }
         PlasmaComponents.Label {

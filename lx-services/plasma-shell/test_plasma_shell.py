@@ -70,6 +70,14 @@ for pid in ('org.rustytree.start', 'org.rustytree.tasks',
           and 'import org.kde.plasma.plasmoid' in qml)
     check(f'{pid}-qml-olive-blacksafe', '#5e7c3a' in qml
           and '#7a8b4f' in qml and 'established=false' in qml)
+    check(f'{pid}-click-fallback-log',
+          'function emitClick(record)' in qml
+          and 'clicks.log' in qml and '2>/dev/null ||' in qml
+          and 'root.emitClick(' in qml)
+    if pid == 'org.rustytree.start':
+        check('start-click-toggles-expanded',
+              'root.expanded = !root.expanded' in qml
+              and 'fullRepresentation' in qml)
     check(f'{pid}-js-routing-parity',
           'route=kwin-raise' in js and 'route=guest-focus' in js
           and 'tray-click|tray:start' in js
