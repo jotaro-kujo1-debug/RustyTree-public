@@ -385,7 +385,17 @@
  *                      focused flags stay guest-originated,
  *                      a queued intent never fakes focus;
  *                      win/tray-remove purge pending for
- *                      the gone id). Guest agent drains
+ *                      the gone id). Snapshot ends with a
+ *                      `shell binding state=...` line: this
+ *                      seat's own svc82-armed record
+ *                      (unarmed / armed-record-incomplete
+ *                      session=<n> / armed sid+session+
+ *                      profile, established=false), so
+ *                      presenters fetch armed truth from
+ *                      the seat and an env copy cannot
+ *                      drift; byte-exact with Rust
+ *                      vmci-seat SnapshotBinding. Guest
+ *                      agent drains
  *                      via seat_shell_drain_intent below,
  *                      applies, next poll originates the
  *                      real new focus. Seat ring owns the

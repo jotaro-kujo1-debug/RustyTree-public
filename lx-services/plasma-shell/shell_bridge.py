@@ -344,6 +344,48 @@ _WIN_SNAP = re.compile(
     r'surface=(\d+)$')
 _TRAY_SNAP = re.compile(r'^tray (\S+) tip=(.*)$')
 
+def _parse_binding_line(line):
+    """One `shell binding state=...` snapshot line ->
+    ('unarmed',) | ('armed-record-incomplete', session) |
+    ('armed', sid, session, profile). Malformed refuses
+    whole (seat-bad-snapshot), established=false pinned."""
+    if line == 'shell binding state=unarmed established=false':
+        return ('unarmed',)
+    m = re.match(r'^shell binding state=armed-record-incomplete '
+                 r'session=([0-9]+) established=false$', line)
+    if m:
+        sess = m.group(1)
+        if int(sess) < 1 or (len(sess) > 1 and sess[0] == '0'):
+            raise ValueError('refused seat-bad-snapshot')
+        return ('armed-record-incomplete', int(sess))
+    prefix = 'shell binding state=armed sid='
+    suffix = ' established=false'
+    if line.startswith(prefix) and line.endswith(suffix):
+        rest = line[len(prefix):-len(suffix)]
+        sid, sep, rest = rest.partition(' session=')
+        sess, sep2, prof = rest.partition(' profile=')
+        if (sep and sep2 and _valid_sid(sid)
+                and sess.isdigit() and int(sess) >= 1
+                and not (len(sess) > 1 and sess[0] == '0')
+                and _valid_profile(prof)):
+            return ('armed', sid, int(sess), prof)
+    raise ValueError('refused seat-bad-snapshot')
+
+def snapshot_binding(text):
+    """Seat-fetched armed record from a svc86 snapshot:
+    None = no binding line (recorded/legacy snapshot, env
+    copy is the labelled fallback); else _parse_binding_line
+    tuple. Duplicate/malformed line refuses whole. Relevance
+    plain: seat ring owns shared truth; armed truth comes
+    from the seat's svc82 state, env copy cannot drift."""
+    found = None
+    for line in text.splitlines():
+        if line.startswith('shell binding '):
+            if found is not None:
+                raise ValueError('refused seat-bad-snapshot')
+            found = _parse_binding_line(line)
+    return found
+
 def snapshot_records(text):
     """svc86 snapshot render -> guest records for build_state.
     Fail closed whole: unknown line, duplicate id, non-hwnd
@@ -356,10 +398,21 @@ def snapshot_records(text):
         raise ValueError('refused seat-bad-snapshot')
     records, win_ids, tray_ids = [], set(), set()
     counts = None
+    seen_pending = seen_binding = False
     for line in lines[1:]:
         if line.startswith('taskbar groups='):
             continue
         if line.startswith('focus-pending count='):
+            seen_pending = True
+            continue
+        if line.startswith('shell binding '):
+            # Seat-side armed-record fetch line: validated
+            # exact here, consumed by snapshot_binding;
+            # never a guest record, paints nothing itself.
+            if not seen_pending or seen_binding or counts:
+                raise ValueError('refused seat-bad-snapshot')
+            seen_binding = True
+            _parse_binding_line(line)
             continue
         if line.startswith('shell wins='):
             m = re.match(r'^shell wins=(\d+) tray=(\d+) '
@@ -414,6 +467,22 @@ def _seat_state_text(sock, kwin_windows, guest_awake,
         raise SeatRefused('refused seat-snapshot %s'
                           % _seat_refusal_reason(result['text']))
     records = snapshot_records(result['text'])
+    # Seat-side armed-record fetch: seat svc82 truth is
+    # authority, env/armed copy must match exact or refuse
+    # armed-record-drift whole. No binding line = labelled
+    # env fallback (recorded/legacy snapshot only).
+    seat = snapshot_binding(result['text'])
+    if seat is not None:
+        if seat[0] == 'armed-record-incomplete':
+            raise ValueError('refused armed-record-incomplete')
+        if seat[0] == 'unarmed':
+            if armed is not None:
+                raise ValueError('refused armed-record-drift')
+        else:
+            seat_armed = (seat[1], seat[2], seat[3])
+            if armed is not None and tuple(armed) != seat_armed:
+                raise ValueError('refused armed-record-drift')
+            armed = seat_armed
     # binding gate inside build_state: armed mismatch refuses
     # whole before merge/publish, old state kept exact.
     text = build_state(records, kwin_windows, guest_awake,
@@ -433,16 +502,18 @@ def _seat_state_text(sock, kwin_windows, guest_awake,
 
 def write_state_from_seat(path, sock, kwin_windows, guest_awake,
                           catalog_records=(), session=None,
-                          armed=None):
+                          armed=None, binding_out=None):
     """Live writer: svc86 snapshot off the seat -> merged state
     publish. Refused snapshot, torn snapshot, broken identity
     markers, or armed-session mismatch/absent markers refuse
     whole and the old state file stays untouched. Absent
     markers with no armed session publish honest unbound.
     established=false always."""
-    text, _markers, _binding = _seat_state_text(
+    text, _markers, binding = _seat_state_text(
         sock, kwin_windows, guest_awake, catalog_records, session,
         armed=armed)
+    if binding_out is not None:
+        binding_out.append(binding)
     return _publish(path, text)
 
 # --- svc90 watcher tick: bounded poll around the seat writer ---
@@ -639,15 +710,16 @@ if __name__ == '__main__':
         elif '--write-seat' in args:
             # live writer: svc86 snapshot off seat -> state file
             kwin = json.load(open(_arg('--kwin')))
+            binding_out = []
             with connect_seat(_arg('--seat')) as sock:
                 armed = _armed()
                 write_state_from_seat(
                     _arg('--write-seat'), sock, kwin,
                     '--awake' in args, session=_session(),
-                    armed=armed)
+                    armed=armed, binding_out=binding_out)
             print('wrote %s binding=%s established=false'
                   % (_arg('--write-seat'),
-                     'bound' if armed else 'unbound'))
+                     binding_out[0] if binding_out else 'unbound'))
         elif '--watch-seat' in args:
             # svc90 watcher tick loop: bounded poll of the seat
             # writer; KWin JSON + capture-event file re-read per

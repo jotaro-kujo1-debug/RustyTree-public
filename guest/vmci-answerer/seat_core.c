@@ -2904,6 +2904,40 @@ static int32_t handle_shell(const uint8_t *payload,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
                  &dlen, "]");
+        /* Snapshot binding line: this seat's own svc82-armed
+         * record, byte-exact with Rust vmci-seat
+         * SnapshotBinding, so presenters fetch armed truth
+         * from the seat and an env copy cannot drift.
+         * established=false always (membrane). */
+        if (!logon_recorded)
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "\nshell binding state=unarmed "
+                            "established=false");
+        else if (!logon_recorded_sid[0] ||
+                 !logon_recorded_profile[0])
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "\nshell binding "
+                            "state=armed-record-incomplete "
+                            "session=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     logon_recorded_session) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " established=false");
+        else
+            ok = ok && text_append_str(detail, sizeof(detail),
+                     &dlen, "\nshell binding state=armed sid=") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     logon_recorded_sid) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " session=") &&
+                 text_append_u32(detail, sizeof(detail), &dlen,
+                     logon_recorded_session) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " profile=") &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     logon_recorded_profile) &&
+                 text_append_str(detail, sizeof(detail), &dlen,
+                     " established=false");
     } else if (nf == 6 && shell_field_eq(f[0], fl[0], "win")) {
         const char *bad;
         shell_gen++;

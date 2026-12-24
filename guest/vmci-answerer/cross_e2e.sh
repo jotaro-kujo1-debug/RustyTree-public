@@ -427,6 +427,8 @@ check_shell() {
         shell "$ADDR" --record "click|hwnd:1002"
     session_leg 0 "svc86: focus-pending count=2 ids=[focus:hwnd:1001,focus:hwnd:1002]" \
         shell "$ADDR" --record "snapshot"
+    session_leg 0 "svc86: shell binding state=unarmed established=false" \
+        shell "$ADDR" --record "snapshot"
     session_leg 0 "svc86: tray-click tray:volume route=guest-tray pending=2" \
         shell "$ADDR" --record "tray-click|tray:volume"
     session_leg 2 "reason=stale-window" \

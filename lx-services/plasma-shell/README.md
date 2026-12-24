@@ -217,3 +217,33 @@ run, not driver-ready, not fully built. Next seam: seat-side
 armed-record fetch (or snapshot binding line) so env copy
 cannot drift, then frame/input ring live presenter; guest
 agent originates markers live (Mikal exact yes).
+
+2026-12-23 seat-side armed-record fetch (membrane):
+relevance plain -- seat ring owns shared truth both sides
+paint into, one root/session/shell/profile; the armed
+record the bridge checks svc86 markers against must come
+from seat truth, not a driftable env copy. svc86 snapshot
+carries a `shell binding state=...` line from the seat's
+own svc82 state (vmci-seat SnapshotBinding, guest C
+mirror byte-exact). shell_bridge snapshot_binding parses
+it exact (duplicate/malformed/lying established refuses
+seat-bad-snapshot whole); seat writer + svc90 watcher
+resolve armed truth from it: seat armed binds with no env
+(binding=bound), env/armed copy mismatch refuses
+armed-record-drift, seat unarmed + env copy refuses
+armed-record-drift, armed-record-incomplete refuses
+whole, old state kept exact on every refusal. No binding
+line (recorded/legacy snapshot) = env copy labelled
+fallback as before. CLI --write-seat prints the resolved
+binding. Proof container: test_shell_bridge.py PASS=131
+FAIL=0 (122 + 9 seat-fetch legs); menu-launch 659 legs,
+vmci-seat cargo 35+12+3, guest C harness 336, cross_e2e
+portable, neighbours FAIL=0 (dwm-top README exact).
+Limits exact: membrane, established=false always;
+sink/click paths still gate on env copy (no snapshot
+fetch there yet), stub seat is not a guest, no KWin
+script/widget loaded, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: frame/input
+ring live presenter under the seat-fetched binding,
+sink-side seat fetch; guest agent originates markers
+live (Mikal exact yes).

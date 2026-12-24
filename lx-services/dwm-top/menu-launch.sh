@@ -1097,20 +1097,31 @@
 # One-user session binding gate (2026-12-23): relevance
 # plain -- seat ring owns shared truth both sides paint
 # into; presenter must not paint another user/session's
-# windows. Host orchestrator copies the svc82-armed
-# record (shell-merge taskbar_bound armed tuple shape)
-# into RT_ARMED_SID / RT_ARMED_SESSION / RT_ARMED_PROFILE.
-# None set = binding=unbound honest label on the listed
-# status, established=false, paint as before (not bound
-# truth, never faked). Any set: all three exact-shaped or
-# armed-record-incomplete; identity/profile markers must
-# match exact or refuse whole, no records, reason=
-# missing-identity-marker|sid-mismatch|session-mismatch|
-# missing-profile-marker|profile-mismatch (vmci-seat
-# shell_session_binding tokens), rc=2. Match =
-# binding=bound. Clicks consult the same gate first
-# (self --list-shell-taskbar) when any RT_ARMED_* is set:
-# refused gate = click refused same reason, unsent.
+# windows, and the armed record it checks against comes
+# from seat truth, not a driftable copy. The svc86
+# snapshot carries the seat-side armed-record fetch: a
+# `shell binding state=...` line from the seat's own
+# svc82 state (vmci-seat SnapshotBinding, guest C mirror
+# byte-exact). state=armed: markers bind against the
+# seat tuple (binding=bound, no env needed); an
+# RT_ARMED_SID/RT_ARMED_SESSION/RT_ARMED_PROFILE env
+# copy, if set, must equal the seat tuple exact or
+# refuse whole reason=armed-record-drift.
+# state=armed-record-incomplete refuses whole
+# armed-record-incomplete. state=unarmed: env copy set
+# = armed-record-drift, none set = binding=unbound
+# honest label, established=false, paint as before (not
+# bound truth, never faked). No binding line (recorded/
+# legacy snapshot only): env copy is the labelled
+# fallback, same checks as before. Partial/malformed
+# env = armed-record-incomplete; missing/mismatched
+# markers = missing-identity-marker|sid-mismatch|
+# session-mismatch|missing-profile-marker|
+# profile-mismatch (vmci-seat shell_session_binding
+# tokens), refuse whole rc=2 no records. Clicks consult
+# the same gate first (self --list-shell-taskbar)
+# always: refused gate = click refused same reason,
+# unsent (no-seat keeps the click no-seat rc=6 shape).
 # Membrane exact: stub/recorded svc86 agent, established=
 # false always, no real ManagedShell agent or guest window
 # touched, spawns nothing in every outcome.
@@ -2296,8 +2307,43 @@ if [ "$MODE" = list-shell-taskbar ]; then
         }
         next
       }
+      if (substr(line, 1, 14) == "shell binding ") {
+        # Seat-side armed-record fetch line, exact shapes
+        # only (header); malformed refuses whole snapshot.
+        if (stage != 25) bad(); stage = 26
+        if (line == "shell binding state=unarmed established=false") {
+          seatbind = "seat-armed-state|unarmed"
+        } else if (match(line, /^shell binding state=armed-record-incomplete session=[0-9]+ established=false$/)) {
+          bsess = substr(line, 53)
+          sub(/ established=false$/, "", bsess)
+          if (bsess + 0 < 1 || (length(bsess) > 1 && substr(bsess, 1, 1) == "0")) bad()
+          seatbind = "seat-armed-state|armed-record-incomplete|" bsess
+        } else if (substr(line, 1, 26) == "shell binding state=armed ") {
+          rest = substr(line, 27)
+          if (substr(rest, length(rest) - 17) != " established=false") bad()
+          rest = substr(rest, 1, length(rest) - 18)
+          if (substr(rest, 1, 4) != "sid=") bad()
+          rest = substr(rest, 5)
+          sp = index(rest, " session=")
+          if (sp == 0) bad()
+          bsid = substr(rest, 1, sp - 1)
+          rest = substr(rest, sp + 9)
+          sp = index(rest, " profile=")
+          if (sp == 0) bad()
+          bsess = substr(rest, 1, sp - 1)
+          bprof = substr(rest, sp + 9)
+          if (bsid !~ /^S-1-[0-9]+(-[0-9]+)+$/) bad()
+          if (bsess !~ /^[0-9]+$/ || bsess + 0 < 1) bad()
+          if (length(bsess) > 1 && substr(bsess, 1, 1) == "0") bad()
+          if (bprof == "" || length(bprof) > 128) bad()
+          if (bprof ~ /[|]/) bad()
+          if (substr(bprof, 1, 1) == " " || substr(bprof, length(bprof), 1) == " ") bad()
+          seatbind = "seat-armed|" bsid "|" bsess "|" bprof
+        } else bad()
+        next
+      }
       if (substr(line, 1, 11) == "shell wins=") {
-        if (stage != 25) bad(); stage = 3
+        if (stage != 25 && stage != 26) bad(); stage = 3
         if (!match(line, /^shell wins=[0-9]+ tray=[0-9]+ refused=[0-9]+ gen=[0-9]+$/)) bad()
         split(line, parts, " ")
         sub(/^wins=/, "", parts[2]); sub(/^tray=/, "", parts[3])
@@ -2362,6 +2408,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
         printf "tray|%s|%s\n", torder[i], ttip[torder[i]]
       }
       printf "pending|%d|%s\n", pcount, (pcount ? pids : "-")
+      if (seatbind != "") printf "%s\n", seatbind
       printf "groups=%d wins=%d tray=%d markers=%d pending=%d\n", ng, nw, realtray, markers, pcount
     }'); arc=$?
   if [ $arc -ne 0 ]; then
@@ -2370,14 +2417,20 @@ if [ "$MODE" = list-shell-taskbar ]; then
   fi
   COUNTS=$(printf '%s\n' "$RECORDS" | tail -1)
   BODY=$(printf '%s\n' "$RECORDS" | sed '$d')
-  # Session binding gate (header): armed record from env,
-  # markers from the validated snapshot body exact.
+  # Session binding gate (header): seat-fetched armed
+  # record is authority; env copy must match it exact or
+  # refuse armed-record-drift. No seat line = labelled
+  # env fallback (recorded/legacy snapshot only).
   BINDING=unbound
+  bind_refuse() {
+    echo "menu-launch status=shell-taskbar-refused reason=$1 spawned=0"
+    exit 2
+  }
+  SEATBIND=$(printf '%s\n' "$BODY" | sed -n 's/^seat-armed-state|//p' | head -1)
+  SEATARM=$(printf '%s\n' "$BODY" | sed -n 's/^seat-armed|//p' | head -1)
+  BODY=$(printf '%s\n' "$BODY" | awk '!/^seat-armed/')
+  ENVARM=""
   if [ -n "${RT_ARMED_SID:-}${RT_ARMED_SESSION:-}${RT_ARMED_PROFILE:-}" ]; then
-    bind_refuse() {
-      echo "menu-launch status=shell-taskbar-refused reason=$1 spawned=0"
-      exit 2
-    }
     [ -n "${RT_ARMED_SID:-}" ] && [ -n "${RT_ARMED_SESSION:-}" ] \
       && [ -n "${RT_ARMED_PROFILE:-}" ] \
       || bind_refuse armed-record-incomplete
@@ -2396,16 +2449,36 @@ if [ "$MODE" = list-shell-taskbar ]; then
       || bind_refuse armed-record-incomplete
     has_control "$RT_ARMED_PROFILE" \
       && bind_refuse armed-record-incomplete
+    ENVARM="$RT_ARMED_SID|$RT_ARMED_SESSION|$RT_ARMED_PROFILE"
+  fi
+  bind_markers() { # $1 sid $2 session $3 profile
     IDENT=$(printf '%s\n' "$BODY" | sed -n 's/^identity|//p' | head -1)
     [ -n "$IDENT" ] || bind_refuse missing-identity-marker
-    [ "${IDENT%|*}" = "$RT_ARMED_SID" ] || bind_refuse sid-mismatch
-    [ "${IDENT##*|}" = "$RT_ARMED_SESSION" ] \
-      || bind_refuse session-mismatch
+    [ "${IDENT%|*}" = "$1" ] || bind_refuse sid-mismatch
+    [ "${IDENT##*|}" = "$2" ] || bind_refuse session-mismatch
     PROF=$(printf '%s\n' "$BODY" | sed -n 's/^profile|//p' | head -1)
     [ -n "$PROF" ] || bind_refuse missing-profile-marker
-    [ "$PROF" = "$RT_ARMED_PROFILE" ] || bind_refuse profile-mismatch
+    [ "$PROF" = "$3" ] || bind_refuse profile-mismatch
     BINDING=bound
-  fi
+  }
+  case "$SEATBIND" in
+    unarmed)
+      [ -z "$ENVARM" ] || bind_refuse armed-record-drift ;;
+    armed-record-incomplete*)
+      bind_refuse armed-record-incomplete ;;
+    "")
+      if [ -n "$SEATARM" ]; then
+        [ -z "$ENVARM" ] || [ "$ENVARM" = "$SEATARM" ] \
+          || bind_refuse armed-record-drift
+        bind_markers "${SEATARM%%|*}" \
+          "$(printf '%s' "$SEATARM" | cut -d'|' -f2)" \
+          "${SEATARM#*|*|}"
+      elif [ -n "$ENVARM" ]; then
+        bind_markers "$RT_ARMED_SID" "$RT_ARMED_SESSION" \
+          "$RT_ARMED_PROFILE"
+      fi ;;
+    *) bind_refuse malformed-snapshot ;;
+  esac
   if [ -n "$BODY" ]; then printf '%s\n' "$BODY"; fi
   echo "menu-launch status=shell-taskbar-listed $COUNTS binding=$BINDING established=false spawned=0"
   exit 0
@@ -2422,15 +2495,17 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
   else
     SHELL_VERB=tray-click; SHELL_ROUTE=guest-tray
   fi
-  # Binding gate before routing a click (header): armed
-  # record set = snapshot markers must bind first, else
-  # refuse whole unsent with the gate's exact reason.
-  if [ -n "${RT_ARMED_SID:-}${RT_ARMED_SESSION:-}${RT_ARMED_PROFILE:-}" ]; then
-    GATE=$(sh "$0" --list-shell-taskbar 2>&1); grc=$?
-    if [ $grc -ne 0 ]; then
-      greason=$(printf '%s\n' "$GATE" | tail -1 \
-        | sed -n 's/.*status=shell-taskbar-refused reason=\([a-z-]*\).*/\1/p')
-      [ -n "$greason" ] || greason=malformed-snapshot
+  # Binding gate before routing a click (header): seat
+  # armed truth binds snapshot markers first, always --
+  # a seat-armed mismatch refuses whole unsent with the
+  # gate's exact reason even with no env copy. no-seat
+  # falls through to the click no-seat rc=6 shape below.
+  GATE=$(sh "$0" --list-shell-taskbar 2>&1); grc=$?
+  if [ $grc -ne 0 ]; then
+    greason=$(printf '%s\n' "$GATE" | tail -1 \
+      | sed -n 's/.*status=shell-taskbar-refused reason=\([a-z-]*\).*/\1/p')
+    [ -n "$greason" ] || greason=malformed-snapshot
+    if [ "$greason" != no-seat ]; then
       echo "menu-launch status=shell-click-refused reason=$greason id='$SHELL_ID' spawned=0"
       exit 2
     fi

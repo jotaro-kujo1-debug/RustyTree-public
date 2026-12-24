@@ -400,6 +400,57 @@ with tempfile.TemporaryDirectory() as d:
     except ValueError as e:
         ck('binding watch profile mismatch keeps old',
            str(e)=='refused profile-mismatch' and open(p).read()==old)
+    # seat-side armed-record fetch: snapshot binding line is
+    # authority; no env binds from seat, env drift refuses,
+    # unarmed+env drift, incomplete refuses, malformed line
+    # refuses whole; old state kept exact on every refusal.
+    def snap_bind(line):
+        return render('shell verb=snapshot',
+                      SNAP_DETAIL+'\n'+line,1,4)
+    armed_line=('shell binding state=armed sid=%s session=1 '
+                'profile=C:\\Users\\mikal established=false' % SID)
+    ck('snapshot binding armed parse',
+       b.snapshot_binding(snap_bind(armed_line))
+       ==('armed',SID,1,'C:\\Users\\mikal')
+       and b.snapshot_binding(SNAP) is None
+       and b.snapshot_binding(snap_bind(
+           'shell binding state=unarmed established=false'))
+           ==('unarmed',))
+    ck('snapshot binding records unchanged',
+       b.snapshot_records(snap_bind(armed_line))
+       ==b.snapshot_records(SNAP))
+    fs=FakeSock([shell_reply(1,1,4,snap_bind(armed_line))])
+    bout=[]
+    b.write_state_from_seat(p,fs,KW,True,binding_out=bout)
+    old=open(p).read()
+    ck('binding seat-fetched bound no env',
+       bout==['bound'] and 'tray:profile' in old)
+    fs=FakeSock([shell_reply(1,1,4,snap_bind(armed_line))])
+    t=b.watch_tick(p,fs,KW,True)
+    ck('binding seat-fetched watch bound', t['binding']=='bound')
+    for name,line,armed,want in [
+      ('env drift',armed_line,
+       ('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'),
+       'refused armed-record-drift'),
+      ('unarmed env drift',
+       'shell binding state=unarmed established=false',ARMED,
+       'refused armed-record-drift'),
+      ('incomplete',
+       'shell binding state=armed-record-incomplete session=1 '
+       'established=false',None,
+       'refused armed-record-incomplete'),
+      ('malformed line','shell binding state=armed sid=nope '
+       'session=1 profile=x established=false',None,
+       'refused seat-bad-snapshot'),
+      ('lying established',
+       'shell binding state=unarmed established=true',None,
+       'refused seat-bad-snapshot')]:
+        fs=FakeSock([shell_reply(1,1,4,snap_bind(line))])
+        try: b.write_state_from_seat(p,fs,KW,True,armed=armed)
+        except ValueError as e:
+            ck('binding seat fetch '+name+' keeps old',
+               str(e)==want and open(p).read()==old)
+        else: ck('binding seat fetch '+name+' keeps old',False)
     # CLI env copy shape (RT_ARMED_* like dwm-top): bound rc0,
     # mismatch/partial rc2 no intent lines
     import subprocess

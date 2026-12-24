@@ -1740,6 +1740,14 @@ fn svc86_records_bound_to_svc82_armed_session() {
         let r = parse_shell_result(&data).unwrap();
         assert!(r.accepted && !r.established, "{rec}: {}", r.text);
     }
+    fn snapshot_text(seat: &mut StubNkSeat) -> String {
+        let (status, data) = seat.handle(
+            SVC_SHELL, &encode_shell_request("snapshot").unwrap());
+        assert_eq!(status, STATUS_OK);
+        let r = parse_shell_result(&data).unwrap();
+        assert!(r.accepted && !r.established);
+        r.text
+    }
     fn markers(seat: &mut StubNkSeat, sid: &str, session: u32,
                profile: &str) {
         shell(seat, &format!(
@@ -1757,6 +1765,12 @@ fn svc86_records_bound_to_svc82_armed_session() {
     assert_eq!(bound.session, 1);
     assert_eq!(bound.profile, PROFILE);
     assert!(!bound.established);
+    // Snapshot binding line: seat serves its own svc82-armed
+    // record back so presenters fetch armed truth from the
+    // seat and an env copy cannot drift.
+    assert!(snapshot_text(&mut seat).contains(&format!(
+        "shell binding state=armed sid={SID} session=1 \
+         profile={PROFILE} established=false\n")));
     // Each mismatch refuses whole with its exact reason.
     for (sid, session, profile, reason) in [
         ("S-1-5-21-111-222-333-1002", 1, PROFILE, "sid-mismatch"),
@@ -1775,12 +1789,17 @@ fn svc86_records_bound_to_svc82_armed_session() {
     markers(&mut seat, SID, 1, PROFILE);
     assert_eq!(seat.shell_binding().unwrap_err(),
         "session-binding refused: unarmed-session");
+    assert!(snapshot_text(&mut seat).contains(
+        "shell binding state=unarmed established=false\n"));
     // Legacy arm without SID/profile cannot bind.
     let mut seat = StubNkSeat::default();
     arm(&mut seat, "", "");
     markers(&mut seat, SID, 1, PROFILE);
     assert_eq!(seat.shell_binding().unwrap_err(),
         "session-binding refused: armed-record-incomplete");
+    assert!(snapshot_text(&mut seat).contains(
+        "shell binding state=armed-record-incomplete \
+         session=1 established=false\n"));
     // Missing / malformed markers refuse whole.
     let mut seat = StubNkSeat::default();
     arm(&mut seat, SID, PROFILE);
@@ -1810,6 +1829,8 @@ fn svc86_records_bound_to_svc82_armed_session() {
     assert!(parse_logoff_result(&data).unwrap().logged_off);
     assert_eq!(seat.shell_binding().unwrap_err(),
         "session-binding refused: unarmed-session");
+    assert!(snapshot_text(&mut seat).contains(
+        "shell binding state=unarmed established=false\n"));
 }
 
 #[test]

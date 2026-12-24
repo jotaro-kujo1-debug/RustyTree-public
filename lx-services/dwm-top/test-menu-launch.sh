@@ -5395,13 +5395,26 @@ echo "$out" | grep -qF 'win hwnd:1001 group=notepad title=Untitled - Notepad foc
   && echo "$out" | grep -qF 'win hwnd:2001 group=explorer title=Documents focused=0'
 ok $? "shell guest focus truth unflipped by queued intents"
 
-# 334c one-user session binding gate in presenters:
-# armed record (RT_ARMED_* = svc82 record copy) matching
-# svc86 markers lists binding=bound and presenter paints
-# + clicks route; mismatch refuses whole (no records,
-# presenter REFUSED + exact reason, click unsent pending
-# unchanged); partial armed = armed-record-incomplete.
+# 334c one-user session binding gate in presenters, seat-
+# side armed-record fetch: snapshot binding line carries
+# the seat's own svc82 record; env copy (RT_ARMED_*) must
+# match it exact or armed-record-drift refuses whole (no
+# records, presenter REFUSED + exact reason, click unsent
+# pending unchanged); no env binds from seat truth alone;
+# partial env = armed-record-incomplete.
 ARM_SID='S-1-5-21-111-222-333-1001'
+out=$(RT_ARMED_SID="$ARM_SID" RT_ARMED_SESSION=1 \
+      RT_ARMED_PROFILE='C:\Users\mikal' \
+      RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=armed-record-drift spawned=0" ]
+ok $? "shell binding env copy vs unarmed seat refused armed-record-drift rc=2"
+"$SEAT_SESSION" logon-arm "$NKSEAT_ADDR" --user mikal \
+  --domain RUSTYTREE --secret-ref lsa:DefaultPassword \
+  --sid "$ARM_SID" --profile 'C:\Users\mikal' > /dev/null 2>&1; rc=$?
+ok $rc "shell binding svc82 arm with sid/profile recorded on seat"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 0 ] && echo "$out" | grep -q 'status=shell-taskbar-listed groups=7 wins=8 tray=6 markers=3 pending=4 binding=bound established=false'
+ok $? "shell binding seat-fetched armed record bound with no env copy"
 out=$(RT_ARMED_SID="$ARM_SID" RT_ARMED_SESSION=1 \
       RT_ARMED_PROFILE='C:\Users\mikal' \
       RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
@@ -5420,9 +5433,9 @@ echo "$out" | grep -E 'shelltaskbar|shell-|PASS|FAIL'
   && echo "$out" | grep -q "status=shell-window-clicked id='hwnd:2001' route=guest-focus" \
   && echo "$out" | grep -q 'torn=0'
 ok $? "shell binding bound presenter paints clicks route torn=0"
-for spec in 'S-1-5-21-111-222-333-1002 1 C:\Users\mikal sid-mismatch' \
-            'S-1-5-21-111-222-333-1001 2 C:\Users\mikal session-mismatch' \
-            'S-1-5-21-111-222-333-1001 1 C:\Users\other profile-mismatch'; do
+for spec in 'S-1-5-21-111-222-333-1002 1 C:\Users\mikal armed-record-drift' \
+            'S-1-5-21-111-222-333-1001 2 C:\Users\mikal armed-record-drift' \
+            'S-1-5-21-111-222-333-1001 1 C:\Users\other armed-record-drift'; do
   set -- $spec
   out=$(RT_ARMED_SID="$1" RT_ARMED_SESSION="$2" RT_ARMED_PROFILE="$3" \
         RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
@@ -5435,15 +5448,15 @@ out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1002' RT_ARMED_SESSION=1 \
       RT_MENU_LAUNCH_EXPECT_RC=0 RT_NK_SEAT_TCP="$NKSEAT_ADDR" \
       "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'shelltaskbar|shell_|PASS|FAIL'
-[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=refused .*reason=sid-mismatch .*selected_group='none'" \
+[ $rc = 0 ] && echo "$out" | grep -q "shelltaskbar state=refused .*reason=armed-record-drift .*selected_group='none'" \
   && echo "$out" | grep -q 'shell_launch_skipped reason=shell-refused spawned=0' \
   && echo "$out" | grep -q 'torn=0'
-ok $? "shell binding mismatch presenter REFUSED sid-mismatch no paint/route torn=0"
+ok $? "shell binding env drift presenter REFUSED armed-record-drift no paint/route torn=0"
 out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1002' RT_ARMED_SESSION=1 \
       RT_ARMED_PROFILE='C:\Users\mikal' \
       RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --shell-window-click 'hwnd:2001' 2>&1); rc=$?
-[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-click-refused reason=sid-mismatch id='hwnd:2001' spawned=0" ]
-ok $? "shell binding mismatch click refused sid-mismatch unsent rc=2"
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-click-refused reason=armed-record-drift id='hwnd:2001' spawned=0" ]
+ok $? "shell binding env drift click refused armed-record-drift unsent rc=2"
 out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1)
 echo "$out" | grep -qxF 'pending|4|focus:hwnd:1001,focus:hwnd:2001,focus:hwnd:4001,start:tray:start'
 ok $? "shell binding refused click left pending=4 unchanged"
@@ -5456,11 +5469,25 @@ stop_seat
 rm -rf "$PIN"; mv "$PIN.shellbak" "$PIN"
 stop_nkseat
 start_nkseat
+"$SEAT_SESSION" logon-arm "$NKSEAT_ADDR" --user mikal \
+  --domain RUSTYTREE --secret-ref lsa:DefaultPassword \
+  --sid 'S-1-5-21-111-222-333-1001' \
+  --profile 'C:\Users\mikal' > /dev/null 2>&1
 out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1001' RT_ARMED_SESSION=1 \
       RT_ARMED_PROFILE='C:\Users\mikal' \
       RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
 [ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=missing-identity-marker spawned=0" ]
 ok $? "shell binding armed empty snapshot refused missing-identity-marker rc=2"
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=missing-identity-marker spawned=0" ]
+ok $? "shell binding seat-armed no-env empty snapshot refused missing-identity-marker rc=2"
+stop_nkseat
+start_nkseat
+"$SEAT_SESSION" logon-arm "$NKSEAT_ADDR" --user mikal \
+  --domain RUSTYTREE --secret-ref lsa:DefaultPassword > /dev/null 2>&1
+out=$(RT_NK_SEAT_TCP="$NKSEAT_ADDR" ./menu-launch.sh --list-shell-taskbar 2>&1); rc=$?
+[ $rc = 2 ] && [ "$out" = "menu-launch status=shell-taskbar-refused reason=armed-record-incomplete spawned=0" ]
+ok $? "shell binding seat armed-record-incomplete refused whole rc=2"
 stop_nkseat
 
 # 335 shell mode without helper / bad flag refuses

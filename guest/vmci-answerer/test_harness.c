@@ -2196,6 +2196,19 @@ int main(void)
               OUT_HAS("logon-arm established=false (membrane stub NK") &&
               !OUT_HAS("logon-arm established=true"),
               "logon 82 happy recorded established=false");
+        /* Snapshot binding line: seat serves its own
+         * svc82-armed record back (presenter fetch, env
+         * copy cannot drift), byte-exact with Rust. */
+        n = 0; n += ARM_FRAME(SVC_SHELL, 1, "snapshot");
+        SERVE();
+        CHECK(rc == 0 && resp_service(&m) == SVC_SHELL &&
+              resp_status(&m) == STATUS_OK &&
+              resp_u32(&m, 1) == 1 && resp_u32(&m, 4) == 0 &&
+              OUT_HAS("shell binding state=armed "
+                  "sid=S-1-5-21-111-222-333-1001 session=1 "
+                  "profile=C:\\Users\\mikal "
+                  "established=false\n"),
+              "shell 86 snapshot binding armed seat record");
         /* 82 second arm: single-session guard from recorded
          * session, validate FAILED, established=false. */
         n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
@@ -3895,6 +3908,8 @@ int main(void)
                     "shell verb=snapshot\n"
                     "taskbar groups= tray=[] wins=0\n"
                     "focus-pending count=0 ids=[]\n"
+                    "shell binding state=unarmed "
+                    "established=false\n"
                     "shell wins=0 tray=0 refused=0 gen=0\n",
                     "shell 86 snapshot empty established=false");
         SHELL_CHECK("win|hwnd:1001|notepad|Untitled - Notepad|1|7",
@@ -3981,6 +3996,8 @@ int main(void)
                     "tray tray:volume tip=Volume 40%\n"
                     "focus-pending count=1 "
                     "ids=[focus:hwnd:1001]\n"
+                    "shell binding state=unarmed "
+                    "established=false\n"
                     "shell wins=2 tray=1 refused=12 gen=22\n",
                     "shell 86 snapshot merged truth exact");
         /* Malformed: bad version + non-printable record =

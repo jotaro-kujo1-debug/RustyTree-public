@@ -16,7 +16,7 @@
 //! Usage:
 //!   seat-session logon-arm <addr> --user <u> --domain <d>
 //!     --secret-ref lsa:DefaultPassword [--session <n>=1]
-//!     [--count <n>] [--force]
+//!     [--count <n>] [--force] [--sid <SID> --profile <dir>]
 //!   seat-session logoff <addr> --session <n>=1 --user <u>
 //!     [--force]
 //!   seat-session shutdown <addr> --session <n>=1 --user <u>
@@ -48,7 +48,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "usage: seat-session logon-arm <addr> --user <u> --domain <d> \
---secret-ref lsa:DefaultPassword [--session <n>=1] [--count <n>] [--force]\n\
+--secret-ref lsa:DefaultPassword [--session <n>=1] [--count <n>] [--force] \
+[--sid <SID> --profile <dir>]\n\
        seat-session logoff <addr> --session <n>=1 --user <u> [--force]\n\
        seat-session shutdown <addr> --session <n>=1 --user <u> [--force]\n\
        seat-session clipboard <addr> --verb arm|advertise|clear|request|supply \
@@ -103,6 +104,17 @@ fn logon_arm(args: &[String]) -> ExitCode {
                 None => return ExitCode::from(2),
             },
             "--force" => cfg.force_auto_logon = true,
+            // Expected identity binding carried on the arm;
+            // seat snapshot binding line serves it back to
+            // presenters (both or neither, nk-logon plan()).
+            "--sid" => match flag_val(args, &mut i) {
+                Some(v) => cfg.sid = v,
+                None => return ExitCode::from(2),
+            },
+            "--profile" => match flag_val(args, &mut i) {
+                Some(v) => cfg.profile = v,
+                None => return ExitCode::from(2),
+            },
             other => {
                 eprintln!("seat-session: unknown arg {other:?}\n{USAGE}");
                 return ExitCode::from(2);

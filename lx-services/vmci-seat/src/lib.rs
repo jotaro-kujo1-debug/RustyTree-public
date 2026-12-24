@@ -1128,8 +1128,46 @@ struct ShellWin {
 /// calls so records -> snapshot -> click-route is one
 /// shell truth on one seat. Guest side only; Linux windows
 /// merge host-side in shell-merge, never here.
+/// Seat-side armed record as carried on the svc86 snapshot
+/// binding line (2026-12-23): relevance plain -- seat ring
+/// owns shared truth both sides paint into; the armed tuple
+/// a presenter checks svc86 markers against must come from
+/// seat truth (svc82 state on this same seat), not a
+/// driftable env copy. Snapshot detail ends with exactly
+/// one line: `shell binding state=unarmed
+/// established=false`, `shell binding
+/// state=armed-record-incomplete session=<n>
+/// established=false`, or `shell binding state=armed
+/// sid=<SID> session=<n> profile=<profile>
+/// established=false` (profile last, may carry spaces).
+/// None on ShellState = no seat binding state attached
+/// (direct answer_shell / recorded snapshot): no line,
+/// presenter env copy is the labelled fallback there.
+/// Membrane: established=false always, stub seat only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotBinding {
+    Unarmed,
+    ArmedRecordIncomplete { session: u32 },
+    Armed { sid: String, session: u32, profile: String },
+}
+pub fn snapshot_binding(logon: &LogonArmState) -> SnapshotBinding {
+    match (logon.arm.armed_session,
+           logon.arm.armed_user.clone(),
+           logon.arm.armed_sid.clone(),
+           logon.arm.armed_profile.clone()) {
+        (Some(session), Some(_user), Some(sid), Some(profile)) =>
+            SnapshotBinding::Armed { sid, session, profile },
+        (Some(session), _, _, _) =>
+            SnapshotBinding::ArmedRecordIncomplete { session },
+        _ => SnapshotBinding::Unarmed,
+    }
+}
+
 #[derive(Default)]
 pub struct ShellState {
+    /// Armed record from the seat's own svc82 state,
+    /// refreshed by StubNkSeat on every svc86 call.
+    pub binding: Option<SnapshotBinding>,
     wins: std::collections::BTreeMap<String, ShellWin>,
     tray: std::collections::BTreeMap<String, String>,
     /// Pending host->guest intents, FIFO: ("focus", win id)
@@ -1181,6 +1219,20 @@ impl ShellState {
         out.push_str(&format!(
             "\nfocus-pending count={} ids=[{}]",
             self.pending.len(), ids.join(",")));
+        match &self.binding {
+            None => {}
+            Some(SnapshotBinding::Unarmed) => out.push_str(
+                "\nshell binding state=unarmed established=false"),
+            Some(SnapshotBinding::ArmedRecordIncomplete { session }) =>
+                out.push_str(&format!(
+                    "\nshell binding state=armed-record-incomplete \
+                     session={session} established=false")),
+            Some(SnapshotBinding::Armed { sid, session, profile }) =>
+                out.push_str(&format!(
+                    "\nshell binding state=armed sid={sid} \
+                     session={session} profile={profile} \
+                     established=false")),
+        }
         out
     }
     /// Queue one host->guest intent, deduped exact.
@@ -3972,6 +4024,11 @@ impl StubNkSeat {
                 answer_clipboard_with_state(&mut self.clipboard, payload)
             }
             SVC_SHELL => {
+                // Snapshot binding line carries this seat's
+                // own svc82-armed record; presenters fetch
+                // armed truth here, env copy cannot drift.
+                self.shell.binding =
+                    Some(snapshot_binding(&self.logon));
                 answer_shell_with_state(&mut self.shell, payload)
             }
             SVC_FRAME_INPUT => answer_frame_input_with_state(
