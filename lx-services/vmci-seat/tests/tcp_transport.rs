@@ -406,4 +406,16 @@ fn svc87_frame_input_one_tcp_seat() {
         SID, 1, FRAME_VERB_SNAPSHOT).unwrap()).unwrap();
     assert!(r.accepted && r.count == 1
         && r.text.contains("surface hwnd=7001"), "{}", r.text);
+    // Pull-pixels over the same TCP seat: bytes exact,
+    // drift refuses whole with no pixels.
+    let want_px = render_test_frame(64, 48, 1);
+    let r = client.frame_pull(&encode_frame_pull_request(
+        SID, 1, 7001, 1, frame_checksum(&want_px)).unwrap())
+        .unwrap();
+    assert!(r.accepted && !r.established
+        && r.pixels == want_px, "{}", r.text);
+    let r = client.frame_pull(&encode_frame_pull_request(
+        SID, 1, 7001, 1, 0xdeadbeef).unwrap()).unwrap();
+    assert!(!r.accepted && r.pixels.is_empty()
+        && r.text.contains("refusal: pixel-drift"), "{}", r.text);
 }

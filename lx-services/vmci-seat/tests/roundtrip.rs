@@ -2020,6 +2020,63 @@ fn svc87_frame_input_ring_bound_to_armed_session() {
         && r.text.contains("surface hwnd=7001 rail_surface=7001 seq=2")
         && r.text.contains("nonzero-pixels=3072")
         && r.text.contains("frames=2 duplicates=1"), "{}", r.text);
+    // Pull-pixels (verb 5): deposited bytes exact for the
+    // bound surface, seq/checksum named from the snapshot
+    // record; drift/unknown refuse whole, no fake pixels.
+    let want_px = render_test_frame(64, 48, 2);
+    let want_sum = frame_checksum(&want_px);
+    let pull = encode_frame_pull_request(
+        SID, 1, 7001, 2, want_sum).unwrap();
+    let (status, data) = seat.handle(SVC_FRAME_INPUT, &pull);
+    assert_eq!(status, STATUS_OK);
+    let r = parse_frame_pull_result(&data).unwrap();
+    assert!(r.accepted && !r.established && r.count == 1
+        && r.pixels == want_px
+        && r.text.contains("frame-input verb=pull-pixels")
+        && r.text.contains(&format!(
+            "pixels hwnd=7001 rail_surface=7001 seq=2 \
+             geometry=10,20 64x48 format=1 \
+             nonzero-pixels=3072 checksum={want_sum:08x} \
+             pixel-bytes=12288")), "{}", r.text);
+    // Generic parser refuses the binary tail whole.
+    assert!(parse_frame_input_result(&data).is_none());
+    // Torn/short/oversize tails refuse in the pull parser.
+    let mut torn = data.clone();
+    let last = torn.len() - 1;
+    torn[last] ^= 0xff;
+    assert!(parse_frame_pull_result(&torn).is_none());
+    assert!(parse_frame_pull_result(
+        &data[..data.len() - 100]).is_none());
+    let mut over = data.clone();
+    over.push(0);
+    assert!(parse_frame_pull_result(&over).is_none());
+    // Drift: stale seq, wrong checksum, unknown surface,
+    // wrong sid -- refused whole, empty pixels.
+    for (payload, reason) in [
+        (encode_frame_pull_request(SID, 1, 7001, 1, want_sum)
+            .unwrap(), "pixel-drift"),
+        (encode_frame_pull_request(SID, 1, 7001, 2, 0xdeadbeef)
+            .unwrap(), "pixel-drift"),
+        (encode_frame_pull_request(SID, 1, 7002, 2, want_sum)
+            .unwrap(), "unknown-surface"),
+        (encode_frame_pull_request(
+            "S-1-5-21-111-222-333-1002", 1, 7001, 2, want_sum)
+            .unwrap(), "sid-mismatch"),
+    ] {
+        let (status, data) =
+            seat.handle(SVC_FRAME_INPUT, &payload);
+        assert_eq!(status, STATUS_OK);
+        let r = parse_frame_pull_result(&data).unwrap();
+        assert!(!r.accepted && r.pixels.is_empty()
+            && r.text.contains(
+                &format!("refusal: {reason}")), "{}", r.text);
+    }
+    assert!(encode_frame_pull_request("nope", 1, 7001, 2, 1)
+        .is_none());
+    assert!(encode_frame_pull_request(SID, 0, 7001, 2, 1)
+        .is_none());
+    assert!(encode_frame_pull_request(SID, 1, 0, 2, 1)
+        .is_none());
     // Malformed structure: invalid parameter, empty reply.
     let (status, data) = seat.handle(SVC_FRAME_INPUT, &[9, 9, 9]);
     assert_eq!(status, STATUS_INVALID_PARAMETER);

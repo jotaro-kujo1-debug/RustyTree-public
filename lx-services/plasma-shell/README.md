@@ -326,3 +326,42 @@ built. Next seam: dwm_top pixel paint of svc87 surfaces
 (needs pixel pull/IVSHMEM-shaped path, no fake pixels);
 guest agent originates markers/frames live (Mikal exact
 yes).
+
+2026-12-23 dwm_top pixel paint of svc87 surfaces
+(membrane): relevance plain -- seat ring owns shared
+truth both sides paint into, one root/session/shell/
+profile; guest native window frames must actually paint
+host-side for the bound one-user session, not just
+surface metadata. svc87 verb 5 pull-pixels (vmci-seat):
+hwnd+seq+expected-checksum named from the snapshot
+record, reply header+render+deposited pixel bytes exact
+(bounded 61440), drift/unknown-surface refuse whole, no
+fake/zero pixels. shell_bridge frame_pixels_from_seat
+glues it under the same seat-fetched binding gate as the
+svc87 consumer (svc86 snapshot armed tuple, markers
+exact; armed-record-drift/unarmed/incomplete refuse
+before any svc87 traffic, env copy labelled env-fallback
+only on legacy snapshot, unbound never paints), then
+snapshot record + pull bound line + every record field +
+length/FNV-checksum/nonzero must match exact or refuse
+whole (pixel-drift / seat-bad-frame-pixels / seat-frame-
+<reason>). CLI --frame-pixels <hwnd> --seat --out writes
+an atomic header+raw pixel file; dwm_top RT_FRAME_PIXELS
+paints it (dwm-top README exact). Proof container:
+test_shell_bridge.py PASS=179 FAIL=0 (167 + 12 pull
+legs); real loopback stub seat e2e in dwm-top
+test-menu-launch.sh (svc82 arm + svc86 markers/focus +
+svc87 deposit 64x48 nonzero=3072, bridge pull bound
+source=seat, dwm_top painted_px=exact_px=3072, PPM
+pixel-read exact, env drift rc=2 no file); vmci-seat
+cargo 35+12+3; neighbours FAIL=0: plasma-shell 43,
+weston-nest 17, launch-split 29, profile-overlay 33,
+app-catalog 29. Limits exact: membrane, established=
+false always; one surface per pull, pixel file is the
+presenter handoff (no live IVSHMEM/Wayland/KWin paint),
+stub seat is not a guest, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: live presenter
+loop pulling/painting on frame seq change + input route
+from dwm_top pointer into svc87 queue under same binding;
+guest agent originates markers/frames live (Mikal exact
+yes).

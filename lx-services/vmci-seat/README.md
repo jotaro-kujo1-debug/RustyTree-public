@@ -467,3 +467,30 @@ not driver-ready, not fully built.
   http://jerryching.spdns.de/Software/Dial%20Up/VMware/VMware%20Workstation%2012%20Player%20for%20Windows%2064-bit/VMware%20Workstation%2012%20Player%20for%20Windows%2064-bit/VMCI%20Sockets%20Programming%20Guide.pdf
 - open-vm-tools asyncsocket VMCI listen shape:
   https://raw.githubusercontent.com/vmware/open-vm-tools/HEAD/open-vm-tools/lib/asyncsocket/asyncsocket.c
+
+## svc87 pull-pixels verb 5 (2026-12-23, membrane)
+
+Relevance plain: seat ring owns shared truth both sides
+paint into, one root/session/shell/profile; deposited
+guest frames must reach the host presenter as actual
+pixels for the bound session. Verb 5 pull-pixels:
+hwnd+seq+expected checksum from the snapshot record,
+same shell_session_binding gate + sid/session exact,
+reply 24-byte header + render (pull bound line + pixels
+line) + deposited bytes exact bounded
+FRAME_MAX_PIXEL_BYTES=61440. Seq/checksum drift =
+pixel-drift, no surface = unknown-surface, refused
+whole with empty pixels; parse_frame_pull_result
+revalidates geometry/format/length/FNV-checksum/nonzero
+exact (torn/short/oversize tail = None), generic
+parse_frame_input_result refuses accepted pull replies
+(binary tail). SeatClient::frame_pull added. Consumers:
+plasma-shell shell_bridge frame_pixels_from_seat +
+dwm_top paint (their READMEs exact). Tests: 35 roundtrip
++ 12 tcp + 3 bin, pull exact-bytes + drift/torn legs in
+roundtrip/tcp svc87 tests. established=false always,
+stub seat is not a guest, no real IVSHMEM/GPU/Wayland/
+KWin, no PC/VM/guest run, not driver-ready, not fully
+built. Next seam: live presenter pull/paint loop on seq
+change; guest agent originates frames live (Mikal exact
+yes).

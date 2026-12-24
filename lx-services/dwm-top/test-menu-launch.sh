@@ -5499,6 +5499,117 @@ out=$(RT_SHELL_TASKBAR=2 RT_MENU_LAUNCH_HELPER="$PWD/menu-launch.sh" "$TMP/dwm_t
 [ $rc = 1 ] && echo "$out" | grep -q 'RT_SHELL_TASKBAR 2 not 1'
 ok $? "RT_SHELL_TASKBAR=2 refuses rc=1"
 
+# svc87 frame pixel paint e2e (2026-12-23): real loopback
+# stub seat, svc82 arm + svc86 markers/focus + svc87 frame
+# deposit (known non-black 64x48 pattern), bridge pull
+# under seat-fetched binding writes pixel file, dwm_top
+# paints it exact (status + PPM pixel-read), env drift
+# refuses before svc87 with no file, torn/drift pixel
+# files paint REFUSED. Membrane, established=false.
+start_nkseat
+"$SEAT_SESSION" logon-arm "$NKSEAT_ADDR" --user mikal \
+  --domain RUSTYTREE --secret-ref lsa:DefaultPassword \
+  --sid 'S-1-5-21-111-222-333-1001' \
+  --profile 'C:\Users\mikal' > /dev/null 2>&1
+for rec in 'tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1' \
+           'tray-add|tray:profile|C:\Users\mikal' \
+           'win|hwnd:7001|notepad|notes - Notepad|1|7001'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+NKSEAT_ADDR="$NKSEAT_ADDR" python3 - <<'PYEOF'
+import os, socket, struct, sys
+sid=b'S-1-5-21-111-222-333-1001'
+px=bytearray()
+for y in range(48):
+    for x in range(64):
+        if x==0 or y==0 or x==63 or y==47:
+            b,g,r=32,128,64
+        elif y==1+(3%46):
+            b,g,r=255,255,255
+        else:
+            b,g,r=x*255//64,y*255//48,200
+        px+=bytes([b,g,r,255])
+h=0x811c9dc5
+for byte in px: h=((h^byte)*0x01000193)&0xffffffff
+body=(struct.pack('<4I',1,1,1,len(sid))+sid
+  +struct.pack('<QQ',7001,3)
+  +struct.pack('<8I',10,20,64,48,1,256,1,1)
+  +struct.pack('<QQQ',0,0,len(px))
+  +struct.pack('<II',h,0)
+  +struct.pack('<4I',0,0,64,48)+bytes(px))
+host,port=os.environ['NKSEAT_ADDR'].rsplit(':',1)
+with socket.create_connection((host,int(port)),timeout=2) as sk:
+    sk.sendall(struct.pack('<II',87,len(body))+body)
+    hdr=sk.recv(8); svc,ln=struct.unpack('<II',hdr)
+    data=b''
+    while len(data)<ln: data+=sk.recv(ln-len(data))
+assert svc==87 and struct.unpack('<i',data[:4])[0]==0, data
+assert b'nonzero-pixels=3072' in data, data
+print('deposit checksum=%08x' % h)
+PYEOF
+ok $? "svc87 frame deposit 64x48 nonzero=3072 on stub seat"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-pixels 7001 \
+      --out "$TMP/frame.pixels" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'frame-pixels|hwnd:7001|rail=7001|seq=3|geometry=10,20 64x48|format=1|nonzero=3072|checksum=[0-9a-f]*|pixel-bytes=12288 binding=bound source=seat established=false' \
+  && [ -f "$TMP/frame.pixels" ]
+ok $? "bridge pull-pixels bound source=seat pixel file written"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/frame.pixels" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepixels|presenter|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'framepixels state=painted hwnd=7001 rail=7001 seq=3 geometry=10,20 64x48 format=1 nonzero=3072 .*pixel_bytes=12288 binding=bound source=seat painted_px=3072 exact_px=3072 diff_px=3072 .*reason=none established=false' \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "dwm_top paints pulled svc87 pixels exact 3072 torn=0"
+python3 - "$TMP/frame.ppm" <<'PYEOF'
+import sys
+raw=open(sys.argv[1],'rb').read()
+hdr=b'P6\n640 480\n255\n'
+assert raw.startswith(hdr), raw[:20]
+px=raw[len(hdr):]
+def at(x,y):
+    i=(y*640+x)*3; return tuple(px[i:i+3])
+assert at(10,20)==(64,128,32), at(10,20)      # border BGRA 32,128,64
+assert at(42,44)==(200,127,127), at(42,44)    # center gradient
+assert at(11,24)==(255,255,255), at(11,24)    # seq bar y=20+4
+print('ppm pixel-read corner/center/seqbar exact')
+PYEOF
+ok $? "PPM pixel-read corner center seq-bar exact RGB"
+rm -f "$TMP/frame-drift-out.pixels"
+out=$(RT_ARMED_SID='S-1-5-21-111-222-333-1002' \
+      RT_ARMED_SESSION=1 RT_ARMED_PROFILE='C:\Users\mikal' \
+      python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-pixels 7001 \
+      --out "$TMP/frame-drift-out.pixels" 2>&1); rc=$?
+echo "$out"
+[ $rc = 2 ] && [ "$out" = 'refused armed-record-drift' ] \
+  && [ ! -e "$TMP/frame-drift-out.pixels" ]
+ok $? "bridge pull env drift rc=2 armed-record-drift no file"
+python3 - "$TMP/frame.pixels" "$TMP" <<'PYEOF'
+import sys
+raw=open(sys.argv[1],'rb').read()
+open(sys.argv[2]+'/frame-torn.pixels','wb').write(raw[:len(raw)-100])
+bad=bytearray(raw); bad[-1]^=255
+open(sys.argv[2]+'/frame-drift.pixels','wb').write(bad)
+PYEOF
+for spec in 'frame-torn torn-pixel-file' 'frame-drift pixel-drift'; do
+  set -- $spec
+  out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/$1.pixels" \
+        "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+  echo "$out" | grep -E 'framepixels|PASS|FAIL'
+  [ $rc = 0 ] && echo "$out" | grep -q "framepixels state=refused .*reason=$2 established=false" \
+    && echo "$out" | grep -q 'torn=0'
+  ok $? "dwm_top $2 pixel file REFUSED no paint torn=0"
+done
+out=$(RT_FRAME_PIXELS=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_PIXEL_FILE unset; refusing'
+ok $? "RT_FRAME_PIXELS=1 without pixel file refuses rc=1"
+out=$(RT_FRAME_PIXELS=2 RT_FRAME_PIXEL_FILE="$TMP/frame.pixels" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_PIXELS 2 not 1'
+ok $? "RT_FRAME_PIXELS=2 refuses rc=1"
+stop_nkseat
+
 # 336 regression after shell legs: baseline intent-only
 out=$("$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 echo "$out" | grep -E 'startmenu|presenter|PASS|FAIL'

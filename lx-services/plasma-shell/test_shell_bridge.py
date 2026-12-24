@@ -659,6 +659,111 @@ except ValueError as e:
     ck('frame input bad event zero traffic',
        str(e)=='refused bad-input-event' and fs.sent==[])
 else: ck('frame input bad event zero traffic',False)
+# svc87 pull-pixels consumer: deposited bytes exact under
+# seat-fetched binding; drift/torn/unknown refuse whole,
+# zero svc87 traffic on binding refusal, no fake pixels.
+PX=bytes((i*7+3)%256 or 1 for i in range(64*48*4))
+PX_SUM='%08x' % b.frame_checksum(PX)
+SURF_PX=SURF.replace('checksum=deadbeef','checksum='+PX_SUM)
+FRAME_SNAP_PX=FRAME_SNAP.replace(SURF,SURF_PX)
+PULL_DETAIL=('pull bound sid=%s session=1 '
+  'profile=C:\\Users\\mikal established=false\n'
+  'pixels hwnd=7001 rail_surface=7001 seq=3 '
+  'geometry=10,20 64x48 format=1 nonzero-pixels=3072 '
+  'checksum=%s pixel-bytes=12288' % (SID,PX_SUM))
+def pull_reply(accepted,count,text,tail=b''):
+    hdr=struct.pack('<6I',1,accepted,5,0,count,len(text))
+    body=struct.pack('<i',0)+hdr+text.encode()+tail
+    return struct.pack('<II',87,len(body))+body
+PULL_OK=frame_render('frame-input verb=pull-pixels',
+                     PULL_DETAIL)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,4,1,FRAME_SNAP_PX),
+             pull_reply(1,1,PULL_OK,PX)])
+out=b.frame_pixels_from_seat(fs,7001)
+ck('frame pixels seat-fetched bound exact bytes',
+   out['binding']=='bound' and out['binding_source']=='seat'
+   and out['established'] is False and out['pixels']==PX
+   and out['surface']['checksum']==PX_SUM
+   and 'pixel-bytes=12288' in out['lines'][0]
+   and sent_svcs(fs)==[86,87,87])
+ck('frame pixels pull wire verb5 seq/checksum exact',
+   struct.unpack('<4I',sent_frame_payload(fs)[:16])
+       ==(1,5,1,len(SID))
+   and struct.unpack('<QQII',
+       sent_frame_payload(fs)[16+len(SID):])
+       ==(7001,3,int(PX_SUM,16),0))
+ck('frame pull encode bad none',
+   b.encode_frame_pull_request('nope',1,7001,3,1) is None
+   and b.encode_frame_pull_request(SID,1,0,3,1) is None
+   and b.encode_frame_pull_request(SID,1,7001,0,1) is None)
+# binding refusal: zero svc87 traffic
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+try: b.frame_pixels_from_seat(
+        fs,7001,armed=('S-1-5-21-100-200-300-1002',1,
+                       'C:\\Users\\mikal'))
+except ValueError as e:
+    ck('frame pixels env drift refused no svc87',
+       str(e)=='refused armed-record-drift'
+       and sent_svcs(fs)==[86])
+else: ck('frame pixels env drift refused no svc87',False)
+# reply faults refuse whole: torn tail, short tail,
+# oversize tail, bound drift, record drift, seat refusal,
+# unknown surface (snapshot only, no pull sent)
+for name,replies,want in [
+  ('torn tail',[shell_reply(1,1,4,SNAP_ARMED),
+     frame_reply(1,4,1,FRAME_SNAP_PX),
+     pull_reply(1,1,PULL_OK,PX[:-1]+bytes([PX[-1]^255]))],
+   'refused seat-bad-frame-pixels'),
+  ('short tail',[shell_reply(1,1,4,SNAP_ARMED),
+     frame_reply(1,4,1,FRAME_SNAP_PX),
+     pull_reply(1,1,PULL_OK,PX[:100])],
+   'refused seat-bad-frame-pixels'),
+  ('oversize tail',[shell_reply(1,1,4,SNAP_ARMED),
+     frame_reply(1,4,1,FRAME_SNAP_PX),
+     pull_reply(1,1,PULL_OK,PX+b'\0')],
+   'refused seat-bad-frame-pixels'),
+  ('bound drift',[shell_reply(1,1,4,SNAP_ARMED),
+     frame_reply(1,4,1,FRAME_SNAP_PX),
+     pull_reply(1,1,PULL_OK.replace(
+         'profile=C:\\Users\\mikal',
+         'profile=C:\\Users\\other'),PX)],
+   'refused armed-record-drift'),
+  ('record drift',[shell_reply(1,1,4,SNAP_ARMED),
+     frame_reply(1,4,1,FRAME_SNAP_PX),
+     pull_reply(1,1,PULL_OK.replace(
+         'geometry=10,20','geometry=11,20'),PX)],
+   'refused pixel-drift'),
+  ('seat pixel-drift',[shell_reply(1,1,4,SNAP_ARMED),
+     frame_reply(1,4,1,FRAME_SNAP_PX),
+     pull_reply(0,0,frame_render(
+         'frame-input refusal: pixel-drift',
+         'frame-input unchanged'))],
+   'refused seat-frame-pixel-drift')]:
+    fs=FakeSock(replies)
+    try: b.frame_pixels_from_seat(fs,7001)
+    except ValueError as e:
+        ck('frame pixels '+name+' refused whole',
+           str(e)==want)
+    else: ck('frame pixels '+name+' refused whole',False)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,4,1,FRAME_SNAP_PX)])
+try: b.frame_pixels_from_seat(fs,9999)
+except ValueError as e:
+    ck('frame pixels unknown surface no pull sent',
+       str(e)=='refused unknown-surface'
+       and sent_svcs(fs)==[86,87])
+else: ck('frame pixels unknown surface no pull sent',False)
+# pixel file: header exact + raw bytes, atomic replace
+with tempfile.TemporaryDirectory() as d:
+    fp=os.path.join(d,'frame.pixels')
+    hdr=b.write_frame_pixel_file(fp,out)
+    raw=open(fp,'rb').read()
+    ck('frame pixel file header+bytes exact',
+       raw==hdr.encode()+b'\n'+PX
+       and hdr.startswith('rt-frame-pixels hwnd=7001 ')
+       and hdr.endswith('binding=bound source=seat '
+                        'established=false'))
 # sink-side seat fetch: click sink resolves armed tuple from
 # svc86 snapshot binding line before gating (same
 # snapshot_binding helper as writer/frame paths). Seat armed

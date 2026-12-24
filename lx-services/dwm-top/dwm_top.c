@@ -869,6 +869,52 @@ static int intent_shell_start = 0; /* guest Start intent */
  * for that seq, never current globals (torn=1 race). */
 static unsigned char gen_shell_focus[NFRAMES + 1];
 
+/* svc87 frame pixel paint (2026-12-23): relevance plain
+ * -- seat ring owns shared truth both sides paint into,
+ * one root/session/shell/profile; guest native window
+ * frames must actually paint host-side for the bound
+ * one-user session, not just surface metadata. The
+ * bridge (plasma-shell shell_bridge.py
+ * frame_pixels_from_seat, seat-fetched armed tuple gate
+ * exact) pulls deposited bytes via svc87 verb 5 and
+ * writes a header+raw pixel file; this presenter
+ * revalidates header/length/checksum/nonzero exact
+ * before painting into the existing framebuffer shape
+ * (over desktop/icons, under menu/taskbar). Torn/drift/
+ * malformed file = REFUSED panel, never fake pixels.
+ * Membrane: stub seat is not a guest, no Wayland/KWin
+ * surface, established=false always. */
+#define FRAME_PIXEL_MAX 61440 /* vmci-seat FRAME_MAX_PIXEL_BYTES */
+static int frame_mode = 0;
+static int frame_state = 0; /* 0 painted, 1 refused */
+static char frame_reason[64] = "";
+static unsigned long long frame_hwnd = 0, frame_rail = 0;
+static unsigned long long frame_seq = 0;
+static int frame_x = 0, frame_y = 0, frame_w = 0, frame_h = 0;
+static int frame_format = 0;
+static long frame_nonzero = 0, frame_pixel_bytes = 0;
+static unsigned frame_checksum = 0;
+static char frame_source[16] = "";
+static unsigned char frame_pixels[FRAME_PIXEL_MAX];
+static unsigned frame_px_color(long i)
+{
+    const unsigned char *q = frame_pixels + i * 4;
+    if (frame_format == 1) /* BGRA8 */
+        return ((unsigned)q[2] << 16) | ((unsigned)q[1] << 8) | q[0];
+    return ((unsigned)q[0] << 16) | ((unsigned)q[1] << 8) | q[2];
+}
+static long frame_visible_px(void)
+{
+    long n = 0;
+    for (int dy = 0; dy < frame_h; dy++)
+        for (int dx = 0; dx < frame_w; dx++) {
+            int x = frame_x + dx, y = frame_y + dy;
+            if (x >= 0 && x < W && y >= 0 && y < H - 40)
+                n++;
+        }
+    return n;
+}
+
 /* Start Menu pinned state: filled from helper
  * --list-start-pinned before the writer thread starts,
  * read-only afterwards. Panel above the menu so menu
@@ -2228,6 +2274,7 @@ static void draw_label_clip(unsigned *fb, int x, int y, const char *t,
 #define SUPPRESS_SP 4
 #define SUPPRESS_REC 8
 #define SUPPRESS_SHELL 16
+#define SUPPRESS_FRAME 32
 static void compose(unsigned *fb, unsigned s, int menu, int submenu,
                     int docsubmenu, int picsubmenu, int mussubmenu,
                     int vidsubmenu, int dwnsubmenu,
@@ -2268,6 +2315,28 @@ static void compose(unsigned *fb, unsigned s, int menu, int submenu,
                 draw_label_clip(fb, tx + 4, ty + 46,
                                 desk_entries[i], TILE_CLIP, 0xd8e6c0);
             }
+        }
+    }
+    if (frame_mode && !(suppress & SUPPRESS_FRAME)) {
+        /* svc87 guest surface pixels, clipped to the
+         * desktop area above the taskbar; menu/taskbar
+         * still overlay. Refused = REFUSED + reason. */
+        if (frame_state != 0) {
+            rect(fb, 8, 8, 240, 64, 0x141c0c);
+            rect(fb, 8, 8, 240, 2, 0x6b7c3f);
+            rect(fb, 8, 70, 240, 2, 0x6b7c3f);
+            draw_label(fb, 16, 18, "REFUSED", 0xd8e6c0);
+            draw_label_clip(fb, 16, 38, frame_reason, 28,
+                            0xd8e6c0);
+        } else {
+            for (int dy = 0; dy < frame_h; dy++)
+                for (int dx = 0; dx < frame_w; dx++) {
+                    int x = frame_x + dx, y = frame_y + dy;
+                    if (x >= 0 && x < W && y >= 0 &&
+                        y < H - 40)
+                        fb[y * W + x] = frame_px_color(
+                            (long)dy * frame_w + dx);
+                }
         }
     }
     if (menu) { /* two-column Olive start menu, dark, no white */
@@ -4343,6 +4412,86 @@ static void load_shell(const char *helper)
     }
 }
 
+static void load_frame_pixels(const char *path)
+{
+    static unsigned char buf[FRAME_PIXEL_MAX + 1024];
+    frame_state = 1;
+    snprintf(frame_reason, sizeof frame_reason,
+             "malformed-pixel-file");
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(frame_reason, sizeof frame_reason,
+                 "missing-pixel-file");
+        return;
+    }
+    size_t used = fread(buf, 1, sizeof buf, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if (extra != EOF) {
+        snprintf(frame_reason, sizeof frame_reason,
+                 "torn-pixel-file");
+        return;
+    }
+    unsigned char *nl = memchr(buf, '\n',
+                               used < 512 ? used : 512);
+    if (!nl)
+        return;
+    *nl = 0;
+    char sumhex[16] = "";
+    int consumed = 0;
+    if (sscanf((char *)buf,
+               "rt-frame-pixels hwnd=%llu rail=%llu "
+               "seq=%llu geometry=%d,%d %dx%d format=%d "
+               "nonzero=%ld checksum=%8[0-9a-f] "
+               "pixel-bytes=%ld binding=bound source=%15s "
+               "established=false%n",
+               &frame_hwnd, &frame_rail, &frame_seq,
+               &frame_x, &frame_y, &frame_w, &frame_h,
+               &frame_format, &frame_nonzero, sumhex,
+               &frame_pixel_bytes, frame_source,
+               &consumed) != 12 ||
+        consumed != (int)strlen((char *)buf) ||
+        strlen(sumhex) != 8 ||
+        (strcmp(frame_source, "seat") != 0 &&
+         strcmp(frame_source, "env-fallback") != 0) ||
+        frame_hwnd < 1 || frame_rail < 1 || frame_seq < 1 ||
+        frame_x < -1024 || frame_x > 1024 ||
+        frame_y < -1024 || frame_y > 1024 ||
+        frame_w < 1 || frame_w > 1024 ||
+        frame_h < 1 || frame_h > 1024 ||
+        (frame_format != 1 && frame_format != 2) ||
+        frame_pixel_bytes != (long)frame_w * frame_h * 4 ||
+        frame_pixel_bytes > FRAME_PIXEL_MAX ||
+        frame_nonzero < 0 ||
+        frame_nonzero > (long)frame_w * frame_h)
+        return;
+    frame_checksum = (unsigned)strtoul(sumhex, NULL, 16);
+    size_t hdr = (size_t)(nl - buf) + 1;
+    if (used != hdr + (size_t)frame_pixel_bytes) {
+        snprintf(frame_reason, sizeof frame_reason,
+                 "torn-pixel-file");
+        return;
+    }
+    memcpy(frame_pixels, buf + hdr, (size_t)frame_pixel_bytes);
+    unsigned h = 0x811c9dc5u;
+    long nonzero = 0;
+    for (long i = 0; i < frame_pixel_bytes; i++) {
+        h ^= frame_pixels[i];
+        h *= 0x01000193u;
+    }
+    for (long i = 0; i < frame_pixel_bytes; i += 4)
+        if (frame_pixels[i] || frame_pixels[i + 1] ||
+            frame_pixels[i + 2])
+            nonzero++;
+    if (h != frame_checksum || nonzero != frame_nonzero) {
+        snprintf(frame_reason, sizeof frame_reason,
+                 "pixel-drift");
+        return;
+    }
+    frame_state = 0;
+    frame_reason[0] = 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *out = argc > 1 ? argv[1] : "dwm-top.ppm";
@@ -4869,6 +5018,24 @@ int main(int argc, char **argv)
         load_shell(helper);
     }
 
+    const char *eframe = getenv("RT_FRAME_PIXELS");
+    if (eframe) {
+        if (strcmp(eframe, "1") != 0) {
+            fprintf(stderr, "RT_FRAME_PIXELS %s not 1\n",
+                    eframe);
+            return 1;
+        }
+        const char *epath = getenv("RT_FRAME_PIXEL_FILE");
+        if (!epath || !*epath) {
+            fprintf(stderr, "RT_FRAME_PIXELS=1 but "
+                            "RT_FRAME_PIXEL_FILE unset; "
+                            "refusing\n");
+            return 1;
+        }
+        frame_mode = 1;
+        load_frame_pixels(epath);
+    }
+
     pthread_t th;
     if (pthread_create(&th, NULL, writer, NULL) != 0) {
         perror("pthread_create");
@@ -4898,6 +5065,8 @@ int main(int argc, char **argv)
     long rec_restored_diff_px = -1;
     long clock_px = -1, clock_diff_px = -1, clock_text_px = -1;
     long shell_px = -1, shell_diff_px = -1, shell_text_px = -1;
+    long frame_px = -1, frame_diff_px = -1, frame_exact_px = -1;
+    long frame_text_px = -1;
     long shell_restored_diff_px = -1;
     unsigned last_gen = 0;
     int64_t deadline = now_ns() + period;
@@ -4963,6 +5132,58 @@ int main(int argc, char **argv)
                             clock_text_px++;
                     }
                 }
+        }
+        if (frame_mode && gen == NFRAMES && frame_px < 0) {
+            /* svc87 pixels distinct from the same final
+             * seq suppressed; painted region pixel-read
+             * exact against the pulled bytes (shell
+             * identity strip overlap excluded exact). */
+            static unsigned noframe[W * H];
+            compose(noframe, gen, gen_menu[gen],
+                    gen_submenu[gen], gen_doc[gen],
+                    gen_pic[gen], gen_mus[gen], gen_vid[gen],
+                    gen_dwn[gen], gen_cfg[gen], gen_srch[gen],
+                    gen_hlp[gen], gen_run[gen], gen_loff[gen],
+                    gen_shut[gen], SUPPRESS_FRAME,
+                    gen_clock[gen], gen_shell_focus[gen]);
+            frame_px = frame_diff_px = frame_exact_px = 0;
+            frame_text_px = 0;
+            if (frame_state != 0) {
+                for (int j = 8; j < 72; j++)
+                    for (int i = 8; i < 248; i++) {
+                        if (front[j * W + i] !=
+                            noframe[j * W + i]) {
+                            frame_diff_px++;
+                            if (front[j * W + i])
+                                frame_px++;
+                            if (front[j * W + i] == 0xd8e6c0)
+                                frame_text_px++;
+                        }
+                    }
+            } else {
+                for (int dy = 0; dy < frame_h; dy++)
+                    for (int dx = 0; dx < frame_w; dx++) {
+                        int x = frame_x + dx;
+                        int y = frame_y + dy;
+                        if (x < 0 || x >= W || y < 0 ||
+                            y >= H - 40)
+                            continue;
+                        if (shell_mode &&
+                            (shell_sid[0] || shell_profile[0]) &&
+                            x >= PIN_X0 &&
+                            x < PIN_X0 + PIN_MAX * PIN_STEP - 4 &&
+                            y >= H - 56 && y < H - 42)
+                            continue;
+                        frame_px++;
+                        if (front[y * W + x] ==
+                            frame_px_color(
+                                (long)dy * frame_w + dx))
+                            frame_exact_px++;
+                        if (front[y * W + x] !=
+                            noframe[y * W + x])
+                            frame_diff_px++;
+                    }
+            }
         }
         if (shell_mode && gen == NFRAMES && shell_px < 0) {
             /* grouped buttons + tray tiles (or REFUSED
@@ -5541,6 +5762,22 @@ int main(int argc, char **argv)
                shell_profile[0] ? shell_profile : "none",
                shell_pending_count, shell_pending_ids,
                shell_binding);
+    if (frame_mode)
+        printf("framepixels state=%s hwnd=%llu rail=%llu "
+               "seq=%llu geometry=%d,%d %dx%d format=%d "
+               "nonzero=%ld checksum=%08x pixel_bytes=%ld "
+               "binding=bound source=%s painted_px=%ld "
+               "exact_px=%ld diff_px=%ld text_px=%ld "
+               "reason=%s established=false\n",
+               frame_state ? "refused" : "painted",
+               frame_hwnd, frame_rail, frame_seq,
+               frame_x, frame_y, frame_w, frame_h,
+               frame_format, frame_nonzero, frame_checksum,
+               frame_pixel_bytes,
+               frame_source[0] ? frame_source : "none",
+               frame_px, frame_exact_px, frame_diff_px,
+               frame_text_px,
+               frame_state ? frame_reason : "none");
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "
@@ -6611,7 +6848,13 @@ int main(int argc, char **argv)
                                              SHELL_TRAY_TILE_W *
                                              SHELL_TRAY_TILE_H
                                        : 0) &&
-             clock_text_px > 0 && tray_clicks >= 1;
+             clock_text_px > 0 && tray_clicks >= 1 &&
+             (!frame_mode ||
+              (frame_state != 0
+                   ? frame_diff_px > 0 && frame_text_px > 0
+                   : frame_px == frame_visible_px() &&
+                     frame_px > 0 &&
+                     frame_exact_px == frame_px));
     printf("%s\n", ok ? "PASS tear-free paced present" : "FAIL");
     return ok ? 0 : 1;
 }

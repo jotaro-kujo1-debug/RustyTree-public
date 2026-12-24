@@ -748,15 +748,22 @@ def sink_to_seat(state_text, click_record, sock, session=None,
 # svc86 identity/profile markers must match that tuple exact,
 # then svc87 snapshot/input rides with that sid/session and
 # the reply's bound line must equal the tuple exact or the
-# whole result refuses. Membrane exact: surface records are
-# presenter metadata (geometry/nonzero/checksum), pixels stay
-# in the seat presenter -- no pixel pull verb, no Wayland/KWin
-# surface painted here; established=false always, stub seat is
-# not a guest, no PC/VM/guest run (Mikal exact yes only).
+# whole result refuses. Pixel pull (2026-12-23, dwm_top
+# paint seam): verb 5 pull-pixels returns the deposited
+# bytes exact for one surface named by hwnd+seq+checksum
+# from the snapshot record; frame_pixels_from_seat checks
+# bound line, record fields, length, FNV checksum and
+# nonzero count exact or refuses whole (pixel-drift /
+# seat-bad-frame-pixels, no fake/zero pixels ever), and
+# the CLI writes them atomically as a header+raw pixel
+# file dwm_top paints. Membrane exact: no Wayland/KWin
+# surface painted here; established=false always, stub
+# seat is not a guest, no PC/VM/guest run (exact yes).
 SVC_FRAME_INPUT = 87
 FRAME_INPUT_VERSION = 1
 FRAME_VERB_INPUT = 2
 FRAME_VERB_SNAPSHOT = 4
+FRAME_VERB_PULL_PIXELS = 5
 FRAME_MAX_DIM = 1024
 FRAME_MAX_PIXEL_BYTES = 61440
 FRAME_MAX_SURFACES = 128
@@ -826,7 +833,10 @@ def parse_frame_input_result(data):
         return None
     f = struct.unpack('<6I', data[:SHELL_HDR_SIZE])
     if (f[0] != FRAME_INPUT_VERSION or f[1] > 1
-            or not 1 <= f[2] <= 4 or f[3] != 0
+            or not 1 <= f[2] <= 5 or f[3] != 0
+            # accepted pull-pixels has a binary tail;
+            # parse_frame_pull_result owns those exact
+            or (f[1] == 1 and f[2] == FRAME_VERB_PULL_PIXELS)
             or len(data) != SHELL_HDR_SIZE + f[5]):
         return None
     try:
@@ -1026,6 +1036,237 @@ def frame_surfaces_from_seat(sock, armed=None):
             'queued_input': queued, 'established': False,
             'lines': lines}
 
+def encode_frame_pull_request(sid, session, hwnd, seq,
+                              checksum):
+    """Mirror vmci-seat encode_frame_pull_request: name the
+    surface by hwnd+seq+checksum from its snapshot record,
+    so drift refuses seat-side. None = cannot ride wire."""
+    if (not _valid_sid(sid) or not isinstance(session, int)
+            or isinstance(session, bool) or session < 1
+            or not isinstance(hwnd, int)
+            or isinstance(hwnd, bool)
+            or not 1 <= hwnd <= 0xffffffffffffffff
+            or not isinstance(seq, int)
+            or isinstance(seq, bool)
+            or not 1 <= seq <= 0x7fffffffffffffff
+            or not isinstance(checksum, int)
+            or isinstance(checksum, bool)
+            or not 0 <= checksum <= 0xffffffff):
+        return None
+    return (_frame_common(FRAME_VERB_PULL_PIXELS, sid, session)
+            + struct.pack('<QQII', hwnd, seq, checksum, 0))
+
+def frame_checksum(pixels):
+    """Mirror vmci-seat frame_checksum (FNV-1a32) exact."""
+    h = 0x811c9dc5
+    for byte in pixels:
+        h = ((h ^ byte) * 0x01000193) & 0xffffffff
+    return h
+
+_PIXELS_LINE = re.compile(
+    r'^pixels hwnd=(\d+) rail_surface=(\d+) seq=(\d+) '
+    r'geometry=(-?\d+),(-?\d+) (\d+)x(\d+) format=(\d+) '
+    r'nonzero-pixels=(\d+) checksum=([0-9a-f]{8}) '
+    r'pixel-bytes=(\d+)$')
+
+def parse_frame_pull_result(data):
+    """Mirror vmci-seat parse_frame_pull_result exactly:
+    header + render text + pixel tail; accepted tail must
+    match the render geometry/format/nonzero/checksum/
+    pixel-bytes exact (bounded), refusals carry no tail.
+    None = torn/short/oversize/drifted/lying reply."""
+    if len(data) < SHELL_HDR_SIZE:
+        return None
+    f = struct.unpack('<6I', data[:SHELL_HDR_SIZE])
+    if (f[0] != FRAME_INPUT_VERSION or f[1] > 1
+            or f[2] != FRAME_VERB_PULL_PIXELS or f[3] != 0
+            or len(data) < SHELL_HDR_SIZE + f[5]):
+        return None
+    try:
+        text = data[SHELL_HDR_SIZE:
+                    SHELL_HDR_SIZE + f[5]].decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    pixels = data[SHELL_HDR_SIZE + f[5]:]
+    if ('frame-input established=false' not in text
+            or 'membrane pattern/container payload only'
+            not in text
+            or 'no real Windows window' not in text):
+        return None
+    accepted = f[1] == 1
+    if not accepted:
+        if (f[4] != 0 or pixels
+                or 'frame-input refusal: ' not in text
+                or 'frame-input verb=' in text):
+            return None
+        return {'accepted': False, 'verb': f[2],
+                'count': f[4], 'established': False,
+                'text': text, 'pixels': b''}
+    if (f[4] != 1
+            or 'frame-input verb=pull-pixels' not in text
+            or 'frame-input refusal' in text):
+        return None
+    m = None
+    for line in text.splitlines():
+        mm = _PIXELS_LINE.match(line)
+        if mm:
+            if m is not None:
+                return None
+            m = mm
+    if m is None:
+        return None
+    (hwnd, rail, seq, x, y, w, h, fmt, nonzero,
+     checksum, pixel_bytes) = m.groups()
+    w, h, fmt = int(w), int(h), int(fmt)
+    nonzero, pixel_bytes = int(nonzero), int(pixel_bytes)
+    if (w < 1 or h < 1 or w > FRAME_MAX_DIM
+            or h > FRAME_MAX_DIM or fmt not in (1, 2)
+            or pixel_bytes != w * h * 4
+            or pixel_bytes > FRAME_MAX_PIXEL_BYTES
+            or len(pixels) != pixel_bytes
+            or '%08x' % frame_checksum(pixels) != checksum
+            or sum(1 for i in range(0, len(pixels), 4)
+                   if pixels[i] or pixels[i + 1]
+                   or pixels[i + 2]) != nonzero):
+        return None
+    return {'accepted': True, 'verb': f[2], 'count': f[4],
+            'established': False, 'text': text,
+            'pixels': pixels,
+            'surface': {'hwnd': int(hwnd),
+                        'rail_surface': int(rail),
+                        'seq': int(seq), 'x': int(x),
+                        'y': int(y), 'w': w, 'h': h,
+                        'format': fmt,
+                        'nonzero_pixels': nonzero,
+                        'checksum': checksum}}
+
+def seat_frame_pull(sock, payload):
+    """One svc87 pull-pixels record -> result dict.
+    Transport/status/malformed/lying reply raises
+    SeatRefused whole; accepted=false returned as-is."""
+    if payload is None:
+        raise SeatRefused('refused seat-bad-frame-record')
+    try:
+        sock.sendall(struct.pack('<II', SVC_FRAME_INPUT,
+                                 len(payload)) + payload)
+        service, length = struct.unpack(
+            '<II', _recv_exact(sock, 8))
+        if service != SVC_FRAME_INPUT:
+            raise SeatRefused(
+                'refused seat-service-mismatch want=87 got=%d'
+                % service)
+        if length > MAX_FRAME:
+            raise SeatRefused('refused seat-oversize-frame')
+        body = _recv_exact(sock, length) if length else b''
+    except SeatRefused:
+        raise
+    except OSError as e:
+        raise SeatRefused('refused seat-unreachable %s'
+                          % (e.strerror or e))
+    if len(body) < 4:
+        raise SeatRefused('refused seat-malformed-reply')
+    status = struct.unpack('<i', body[:4])[0]
+    if status != STATUS_OK:
+        raise SeatRefused('refused seat-status=0x%08x'
+                          % (status & 0xffffffff))
+    result = parse_frame_pull_result(body[4:])
+    if result is None:
+        raise SeatRefused('refused seat-bad-frame-pixels')
+    return result
+
+def frame_pixels_from_seat(sock, hwnd, armed=None):
+    """Live pixel pull under the seat-fetched binding:
+    svc86 snapshot resolves the armed tuple (drift /
+    unarmed / incomplete refuse before any svc87 traffic),
+    svc87 snapshot names the surface record, verb 5 pulls
+    its bytes; bound line + every record field + length/
+    checksum/nonzero must match exact or refuse whole.
+    Unbound never paints; established=false always."""
+    if (not isinstance(hwnd, int) or isinstance(hwnd, bool)
+            or hwnd < 1):
+        raise ValueError('refused bad-hwnd')
+    armed, source = _resolve_frame_binding(sock, armed)
+    result = seat_frame_input(
+        sock, encode_frame_poll_request(
+            armed[0], armed[1], FRAME_VERB_SNAPSHOT))
+    if not result['accepted']:
+        raise SeatRefused('refused seat-frame-%s'
+                          % _frame_refusal_reason(result['text']))
+    if result['verb'] != FRAME_VERB_SNAPSHOT:
+        raise SeatRefused('refused seat-malformed-reply')
+    surfaces, _queued = parse_frame_snapshot(result['text'],
+                                             armed)
+    if result['count'] != len(surfaces):
+        raise ValueError('refused seat-bad-frame-snapshot')
+    record = [s for s in surfaces if s['hwnd'] == hwnd]
+    if len(record) != 1:
+        raise ValueError('refused unknown-surface')
+    record = record[0]
+    pulled = seat_frame_pull(
+        sock, encode_frame_pull_request(
+            armed[0], armed[1], hwnd, record['seq'],
+            int(record['checksum'], 16)))
+    if not pulled['accepted']:
+        raise SeatRefused('refused seat-frame-%s'
+                          % _frame_refusal_reason(pulled['text']))
+    want_bound = ('pull bound sid=%s session=%d '
+                  'profile=%s established=false' % armed)
+    if want_bound not in pulled['text'].splitlines():
+        raise ValueError('refused armed-record-drift')
+    got = pulled['surface']
+    if any(got[k] != record[k] for k in
+           ('hwnd', 'rail_surface', 'seq', 'x', 'y', 'w', 'h',
+            'format', 'nonzero_pixels', 'checksum')):
+        raise ValueError('refused pixel-drift')
+    lines = [
+        'frame-pixels|hwnd:%d|rail=%d|seq=%d|geometry=%d,%d '
+        '%dx%d|format=%d|nonzero=%d|checksum=%s|'
+        'pixel-bytes=%d binding=bound source=%s '
+        'established=false'
+        % (record['hwnd'], record['rail_surface'],
+           record['seq'], record['x'], record['y'],
+           record['w'], record['h'], record['format'],
+           record['nonzero_pixels'], record['checksum'],
+           len(pulled['pixels']), source)]
+    return {'binding': 'bound', 'binding_source': source,
+            'armed': armed, 'surface': record,
+            'pixels': pulled['pixels'],
+            'established': False, 'lines': lines}
+
+def write_frame_pixel_file(path, pulled):
+    """Atomic header+raw pixel file for dwm_top paint.
+    Header names the bound surface record exact; dwm_top
+    revalidates length/checksum/nonzero before painting,
+    so a torn/drifted file paints REFUSED, never pixels."""
+    s = pulled['surface']
+    if pulled.get('established') is not False \
+            or pulled.get('binding') != 'bound':
+        raise ValueError('refused pixel-drift')
+    header = ('rt-frame-pixels hwnd=%d rail=%d seq=%d '
+              'geometry=%d,%d %dx%d format=%d nonzero=%d '
+              'checksum=%s pixel-bytes=%d binding=bound '
+              'source=%s established=false\n'
+              % (s['hwnd'], s['rail_surface'], s['seq'],
+                 s['x'], s['y'], s['w'], s['h'], s['format'],
+                 s['nonzero_pixels'], s['checksum'],
+                 len(pulled['pixels']),
+                 pulled['binding_source']))
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix='.frame-pixels.',
+                               suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(header.encode('ascii'))
+            fh.write(pulled['pixels'])
+            fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
+    return header.strip()
+
 def route_frame_input_to_seat(sock, hwnd, seq, kind, x, y,
                               code, flags, armed=None):
     """Host input -> svc87 queue for the focused bound window
@@ -1175,6 +1416,20 @@ if __name__ == '__main__':
             with connect_seat(_arg('--seat')) as sock:
                 out = frame_surfaces_from_seat(
                     sock, armed=_armed())
+            for line in out['lines']:
+                print(line)
+        elif '--frame-pixels' in args:
+            # 'hwnd' + --seat + --out: pull deposited pixels
+            # under seat-fetched binding, write pixel file
+            # for dwm_top paint; refusal writes nothing.
+            try:
+                hwnd = int(_arg('--frame-pixels'))
+            except ValueError:
+                raise ValueError('refused bad-hwnd')
+            with connect_seat(_arg('--seat')) as sock:
+                out = frame_pixels_from_seat(
+                    sock, hwnd, armed=_armed())
+            write_frame_pixel_file(_arg('--out'), out)
             for line in out['lines']:
                 print(line)
         elif '--frame-input' in args:

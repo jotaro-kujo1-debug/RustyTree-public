@@ -1526,7 +1526,14 @@ pub fn shell_session_binding(
 /// x/y/code/flags (svc74 shape), reserved u32=0; queued
 /// only for the focused bound window. Verb 3 poll-input:
 /// guest drains queued input records. Verb 4 snapshot:
-/// presenter surfaces + queue counts. Every verb binds
+/// presenter surfaces + queue counts. Verb 5 pull-pixels
+/// (2026-12-23, dwm_top pixel paint seam): hwnd u64, seq
+/// u64, expected checksum u32, reserved u32=0; reply is
+/// the 24-byte header + render text + the deposited
+/// pixel bytes exact (bounded FRAME_MAX_PIXEL_BYTES),
+/// only when seq/checksum equal the surface record exact
+/// (drift/unknown refuse whole, no fake/zero pixels).
+/// Every verb binds
 /// first: shell_session_binding(logon, shell) must pass
 /// and the record sid/session must equal the armed
 /// record, else refused whole exact, no session-0
@@ -1551,6 +1558,7 @@ pub const FRAME_VERB_FRAME: u32 = 1;
 pub const FRAME_VERB_INPUT: u32 = 2;
 pub const FRAME_VERB_POLL_INPUT: u32 = 3;
 pub const FRAME_VERB_SNAPSHOT: u32 = 4;
+pub const FRAME_VERB_PULL_PIXELS: u32 = 5;
 pub const FRAME_FORMAT_BGRA8: u32 = 1;
 pub const FRAME_FORMAT_RGBA8: u32 = 2;
 pub const FRAME_PAYLOAD_INLINE: u32 = 1;
@@ -1684,6 +1692,27 @@ pub fn encode_frame_poll_request(
     Some(frame_common(verb, sid, session))
 }
 
+/// Encode one svc87 pull-pixels record: the presenter
+/// asks for the deposited bytes of one surface, naming
+/// the seq/checksum it saw in the snapshot record, so a
+/// surface that moved on refuses instead of painting
+/// stale/drifted pixels. None = cannot ride the wire.
+pub fn encode_frame_pull_request(
+    sid: &str, session: u32, hwnd: u64, seq: u64,
+    checksum: u32,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || hwnd == 0 || seq == 0
+    { return None; }
+    let mut v = frame_common(
+        FRAME_VERB_PULL_PIXELS, sid, session);
+    v.extend_from_slice(&hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    v.extend_from_slice(&checksum.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    Some(v)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameInputResult {
     pub accepted: bool,
@@ -1701,7 +1730,11 @@ pub fn parse_frame_input_result(
     let f = |i: usize|
         u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
     if f(0) != FRAME_INPUT_VERSION || f(1) > 1
-        || !(FRAME_VERB_FRAME..=FRAME_VERB_SNAPSHOT).contains(&f(2))
+        || !(FRAME_VERB_FRAME..=FRAME_VERB_PULL_PIXELS)
+            .contains(&f(2))
+        // Accepted pull-pixels replies carry a binary pixel
+        // tail; parse_frame_pull_result owns those exact.
+        || (f(1) == 1 && f(2) == FRAME_VERB_PULL_PIXELS)
         || f(3) != 0
         || d.len() != FRAME_INPUT_HDR_SIZE + f(5) as usize
     { return None; }
@@ -1720,6 +1753,98 @@ pub fn parse_frame_input_result(
     { return None; }
     Some(FrameInputResult {
         accepted, verb, count, established: false, text,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramePullResult {
+    pub accepted: bool,
+    pub count: u32,
+    /// Always false in the membrane.
+    pub established: bool,
+    pub text: String,
+    /// Deposited pixel bytes exact; empty on refusal.
+    pub pixels: Vec<u8>,
+}
+
+/// Parse one svc87 pull-pixels reply exact: header +
+/// render text + pixel tail. Accepted replies must name
+/// geometry/format/nonzero/checksum/pixel-bytes in the
+/// render and the tail must match all of them exact
+/// (length, FNV checksum, nonzero count, bounded), else
+/// None -- torn/short/oversize/drifted pixels never
+/// reach a presenter. Refusals carry no tail.
+pub fn parse_frame_pull_result(
+    d: &[u8],
+) -> Option<FramePullResult> {
+    if d.len() < FRAME_INPUT_HDR_SIZE { return None; }
+    let f = |i: usize|
+        u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != FRAME_INPUT_VERSION || f(1) > 1
+        || f(2) != FRAME_VERB_PULL_PIXELS || f(3) != 0
+        || d.len() < FRAME_INPUT_HDR_SIZE + f(5) as usize
+    { return None; }
+    let (accepted, count) = (f(1) == 1, f(4));
+    let text = std::str::from_utf8(
+        &d[FRAME_INPUT_HDR_SIZE
+           ..FRAME_INPUT_HDR_SIZE + f(5) as usize])
+        .ok()?.to_string();
+    let pixels = &d[FRAME_INPUT_HDR_SIZE + f(5) as usize..];
+    if !text.contains("frame-input established=false")
+        || !text.contains("membrane pattern/container payload only")
+        || !text.contains("no real Windows window")
+    { return None; }
+    if !accepted {
+        if count != 0 || !pixels.is_empty()
+            || !text.contains("frame-input refusal: ")
+            || text.contains("frame-input verb=")
+        { return None; }
+        return Some(FramePullResult {
+            accepted, count, established: false,
+            text, pixels: Vec::new(),
+        });
+    }
+    if count != 1
+        || !text.contains("frame-input verb=pull-pixels")
+        || text.contains("frame-input refusal")
+    { return None; }
+    // pixels line fields must describe the tail exact.
+    let line = text.lines().find(
+        |l| l.starts_with("pixels hwnd="))?;
+    let field = |key: &str| -> Option<&str> {
+        line.split(' ').find_map(
+            |t| t.strip_prefix(key))
+    };
+    let toks: Vec<&str> = line.split(' ').collect();
+    let gi = toks.iter().position(
+        |t| t.starts_with("geometry="))?;
+    let (_x, _y) = toks[gi]
+        .strip_prefix("geometry=")?.split_once(',')?;
+    let (w, h) = toks.get(gi + 1)?.split_once('x')?;
+    let (w, h): (u32, u32) =
+        (w.parse().ok()?, h.parse().ok()?);
+    let format: u32 = field("format=")?.parse().ok()?;
+    let nonzero: u64 =
+        field("nonzero-pixels=")?.parse().ok()?;
+    let checksum = u32::from_str_radix(
+        field("checksum=")?, 16).ok()?;
+    let pixel_bytes: usize =
+        field("pixel-bytes=")?.parse().ok()?;
+    if w == 0 || h == 0 || w > FRAME_MAX_DIM
+        || h > FRAME_MAX_DIM
+        || !matches!(format,
+            FRAME_FORMAT_BGRA8 | FRAME_FORMAT_RGBA8)
+        || pixel_bytes != (w as usize) * (h as usize) * 4
+        || pixel_bytes > FRAME_MAX_PIXEL_BYTES
+        || pixels.len() != pixel_bytes
+        || frame_checksum(pixels) != checksum
+        || pixels.chunks_exact(4)
+            .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+            .count() as u64 != nonzero
+    { return None; }
+    Some(FramePullResult {
+        accepted, count, established: false,
+        text, pixels: pixels.to_vec(),
     })
 }
 
@@ -1805,6 +1930,7 @@ impl FrameInputState {
             FRAME_VERB_FRAME => "frame",
             FRAME_VERB_INPUT => "input",
             FRAME_VERB_POLL_INPUT => "poll-input",
+            FRAME_VERB_PULL_PIXELS => "pull-pixels",
             _ => "snapshot",
         };
         let text = self.render(
@@ -1845,7 +1971,7 @@ pub fn answer_frame_input_with_state(
         (u32le(0), u32le(4), u32le(8), u32le(12))
     else { return bad };
     if version != FRAME_INPUT_VERSION
-        || !(FRAME_VERB_FRAME..=FRAME_VERB_SNAPSHOT)
+        || !(FRAME_VERB_FRAME..=FRAME_VERB_PULL_PIXELS)
             .contains(&verb)
         || sid_len == 0 || sid_len > 128
         || payload.len() < 16 + sid_len as usize
@@ -1862,6 +1988,7 @@ pub fn answer_frame_input_with_state(
     let body_ok = match verb {
         FRAME_VERB_FRAME => body.len() >= 80,
         FRAME_VERB_INPUT => body.len() == 40,
+        FRAME_VERB_PULL_PIXELS => body.len() == 24,
         _ => body.is_empty(),
     };
     if !body_ok { return bad; }
@@ -2059,6 +2186,41 @@ pub fn answer_frame_input_with_state(
                 if lines.is_empty() { String::new() }
                 else { format!("\n{}", lines.join("\n")) });
             st.accept(verb, drained.len() as u32, &detail)
+        }
+        FRAME_VERB_PULL_PIXELS => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            let (want_checksum, reserved) =
+                (bu32(16), bu32(20));
+            if hwnd == 0 || seq == 0 || reserved != 0 {
+                return bad;
+            }
+            let Some(s) =
+                st.presenter.surfaces.get(&hwnd) else {
+                return st.refuse(verb, "unknown-surface");
+            };
+            if seq != s.seq || want_checksum != s.checksum {
+                return st.refuse(verb, "pixel-drift");
+            }
+            let (nonzero, _, _, _) =
+                st.presenter.pixel_read(hwnd).unwrap();
+            let detail = format!(
+                "pull bound sid={} session={} \
+                 profile={} established=false\n\
+                 pixels hwnd={hwnd} \
+                 rail_surface={} seq={seq} \
+                 geometry={},{} {}x{} format={} \
+                 nonzero-pixels={nonzero} \
+                 checksum={:08x} pixel-bytes={}",
+                bound.sid, bound.session, bound.profile,
+                s.rail_surface, s.x, s.y, s.w, s.h,
+                s.format, s.checksum, s.pixels.len());
+            let text = st.render(
+                "frame-input verb=pull-pixels", &detail);
+            let (status, mut reply) =
+                frame_input_reply(true, verb, 1, &text);
+            reply.extend_from_slice(
+                &st.presenter.surfaces[&hwnd].pixels);
+            (status, reply)
         }
         _ => {
             let mut lines = vec![format!(
@@ -3945,6 +4107,20 @@ impl SeatClient {
         { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
         let data = self.call(SVC_FRAME_INPUT, payload)?;
         parse_frame_input_result(&data).ok_or(SeatError::Truncated)
+    }
+
+    /// svc87 pull-pixels record: deposited pixel bytes
+    /// for one bound surface, seq/checksum exact or the
+    /// answerer refuses whole. established=false always.
+    pub fn frame_pull(&mut self, payload: &[u8])
+        -> Result<FramePullResult, SeatError>
+    {
+        if payload.len() < 17 || payload.len() > FRAME_INPUT_MAX
+            || u32::from_le_bytes(payload[..4].try_into().unwrap())
+                != FRAME_INPUT_VERSION
+        { return Err(SeatError::GuestStatus(STATUS_INVALID_PARAMETER)); }
+        let data = self.call(SVC_FRAME_INPUT, payload)?;
+        parse_frame_pull_result(&data).ok_or(SeatError::Truncated)
     }
 
     pub fn ping(&mut self) -> Result<(), SeatError> {
