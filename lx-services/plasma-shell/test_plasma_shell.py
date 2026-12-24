@@ -315,6 +315,13 @@ check('tray-buttons-no-invented-pressed',
       all(set(t) == {'id', 'title'} for t in tray_buttons(s7)))
 s7b = parse_state('tray-add|tray:net|Network\n'
                   'tray-remove|tray:net\nestablished=false\n')
+check('tray-marker-click-refused',
+      tray_click(s7, 'tray:identity')
+          == 'refused marker-tray tray:identity'
+      and tray_click(s7, 'tray:profile')
+          == 'refused marker-tray tray:profile'
+      and tray_click(s7, 'tray:net')
+          == 'tray-click|tray:net route=guest-focus')
 check('tray-removed-click-stale',
       tray_buttons(s7b) == []
       and tray_click(s7b, 'tray:net')
@@ -330,6 +337,7 @@ check('tray-js-current-format-mirror',
       and 'function trayButtons(state)' in tray_js
       and 'function trayClick(state, trayId)' in tray_js
       and 'refused stale-tray' in tray_js
+      and 'refused marker-tray' in tray_js
       and 'tray:identity' in tray_js)
 check('tray-qml-paints-buttons-route',
       'Seat.trayButtons(root.seatState)' in tray_qml

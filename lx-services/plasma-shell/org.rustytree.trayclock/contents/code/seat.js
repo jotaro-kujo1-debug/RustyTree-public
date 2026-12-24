@@ -59,7 +59,10 @@ function trayButtons(state) {
     });
 }
 function trayClick(state, trayId) {
-    // plasma_shell.tray_click mirror: stale refuses whole.
+    // plasma_shell.tray_click mirror: markers/stale refuse.
+    if (trayId === "tray:identity"
+            || trayId === "tray:profile")
+        return "refused marker-tray " + trayId;
     for (var i = 0; i < state.tray.length; i++)
         if (state.tray[i].id === trayId)
             return "tray-click|" + trayId + " route=guest-focus";

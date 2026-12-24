@@ -63,6 +63,7 @@ ck('guest click carries markers', b.sink(tm,'click hwnd:100 route=guest-focus')[
 ck('linux click carries markers', ML in b.sink(tm,'click linux:-a1- route=kwin-raise'))
 ck('start carries markers', ML in b.sink(tm,'start route=x'))
 ck('tray click carries markers', ML in b.sink(tm,'tray-click|tray:net'))
+ck('tray marker click refused whole', b.sink(tm,'tray-click|tray:identity')==['refused marker-tray tray:identity'])
 ck('absent markers unbound not fake', b.sink(t,'click hwnd:100 route=guest-focus')[1]=='session|unbound binding=unbound established=false')
 ck('launch carries markers', b.sink(tm,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[1]==ML)
 ck('launch session bound intent', '|1|auto-preferred established=false' in b.sink(tm,'launch steam',session={'session_id':1,'profile_ref':'profile:mikal'})[0])

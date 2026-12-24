@@ -216,6 +216,12 @@ int shell_agent_win_read(void *ctx,
 int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd)
 {
     (void)ctx;
+    if (kind == SHELL_AGENT_INTENT_TRAY)
+        /* No owner hwnd/uID/callback originated with the
+         * tray record yet: cannot post the Shell_NotifyIcon
+         * callback, fail closed exact, never fake delivery.
+         * Next seam: tray origination carries owner. */
+        return -1;
     if (kind == SHELL_AGENT_INTENT_START) {
         if (!FindWindowA("Shell_TrayWnd", NULL))
             return -1;

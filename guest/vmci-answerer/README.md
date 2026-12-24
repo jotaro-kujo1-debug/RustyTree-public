@@ -497,8 +497,11 @@ the header. vsock/VMCI port **27351**.
   back through the seat to the guest, no KDE
   flash/marker fallback, one root/session/shell in the
   ring-between-rings plan. svc86 click|id queues a
-  pending focus intent and tray-click|tray:start a start
-  intent in seat state (deduped, cap 16,
+  pending focus intent, tray-click|tray:start a start
+  intent and tray-click|<icon> a kind-7 tray intent
+  (identity/profile markers refuse marker-tray; Win32
+  tray apply fails closed until origination carries
+  owner hwnd/callback) in seat state (deduped, cap 16,
   intent-queue-full refused whole, snapshot
   focus-pending line exact, win/tray-remove purge
   pending; focused flags stay guest-originated, a queued

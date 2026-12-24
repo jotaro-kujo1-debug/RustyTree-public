@@ -310,7 +310,8 @@ impl Host {
             ["tray-remove", id] => {
                 if self.tray.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
-                        !(*k == "start" && i == id));
+                        !((*k == "start" || *k == "tray")
+                          && i == id));
                     Ok(format!("tray-removed {id}"))
                 }
                 else { self.refused += 1; Err(format!("stale-tray {id}")) }
@@ -525,10 +526,15 @@ impl Host {
         }
     }
     fn tray_click(&mut self, id: &str) -> Result<String, String> {
-        if self.tray.contains_key(id) {
+        if id == "tray:identity" || id == "tray:profile" {
+            // Session markers are truth, not icons.
+            self.refused += 1;
+            Err(format!("marker-tray {id}"))
+        } else if self.tray.contains_key(id) {
+            // Non-start icon queues tray intent (kind 7).
             let pending = if id == "tray:start" {
                 self.queue_intent("start", id)?
-            } else { self.pending.len() };
+            } else { self.queue_intent("tray", id)? };
             Ok(format!("tray-click {id} route=guest-tray pending={pending}"))
         }
         else { self.refused += 1; Err(format!("stale-tray {id}")) }
@@ -741,20 +747,25 @@ fn main() {
     let fc = h2.click_route("hwnd:7002").unwrap();
     let fc2 = h2.click_route("hwnd:7002").unwrap();
     let st = h2.tray_click("tray:start").unwrap();
+    let tc = h2.tray_click("tray:volume").unwrap();
+    let marker = h2.tray_click("tray:identity").unwrap_err();
     let stale = h2.click_route("hwnd:9999").unwrap_err();
     check("focus_pending_sync",
         fc.contains("route=guest-focus")
             && fc.contains("focus-pending=1")
             && fc2.contains("focus-pending=1")
             && st.contains("pending=2")
+            && tc.contains("pending=3")
+            && marker.contains("marker-tray")
             && stale.contains("stale")
             && h2.wins["hwnd:7002"].focused
             && !h2.wins["hwnd:7001"].focused
             && h2.taskbar().contains(
-                "focus-pending count=2 ids=[focus:hwnd:7002,start:tray:start]"),
+                "focus-pending count=3 ids=[focus:hwnd:7002,start:tray:start,tray:tray:volume]"),
         format!("{fc} | {fc2} | {st} | {}", h2.taskbar()));
     h2.apply_guest("win-remove|hwnd:7002").unwrap();
     h2.apply_guest("tray-remove|tray:start").unwrap();
+    h2.apply_guest("tray-remove|tray:volume").unwrap();
     check("pending_purged_on_remove",
         h2.pending.is_empty() && !h2.guest_start()
             && h2.taskbar().contains("focus-pending count=0 ids=[]"),

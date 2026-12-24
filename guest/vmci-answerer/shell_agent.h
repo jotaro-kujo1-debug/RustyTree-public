@@ -197,6 +197,12 @@ void shell_agent_init(struct shell_agent *a);
  * ShowWindow SW_MINIMIZE / PostMessage WM_CLOSE, next
  * poll originates min truth / win-remove, never faked
  * seat-side (app may refuse close; that truth stands).
+ * Kind 7 tray: id "tray:<icon>" (never start/identity/
+ * profile markers); tray origination carries no owner
+ * hwnd/callback yet, so the Win32 apply fails closed
+ * -1 exact until it does -- the click reaches the guest
+ * agent and is logged, never silently dropped seat-side
+ * and never faked as delivered.
  * Anything else refuses whole, apply fn never called.
  * Win32 apply in shell_agent_win.c, unproven in a real
  * guest; portable core here is harness-proven. */
@@ -206,6 +212,7 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_RESTORE 4
 #define SHELL_AGENT_INTENT_MINIMIZE 5
 #define SHELL_AGENT_INTENT_CLOSE 6
+#define SHELL_AGENT_INTENT_TRAY 7
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd);
 int shell_agent_apply_intent(int kind, const char *id,

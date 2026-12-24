@@ -327,9 +327,10 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
 
     out="$("$SESSION" shell "$WADDR" --record \
         "tray-click|tray:identity" 2>&1)"; rc=$?
-    [ $rc = 0 ] && printf '%s' "$out" | grep -q \
-      "accepted=1 established=0"
-    leg "wine identity marker click routes" $?
+    [ $rc = 2 ] && printf '%s' "$out" | grep -q \
+      "accepted=0" && printf '%s' "$out" | grep -q \
+      "marker-tray"
+    leg "wine identity marker click refused" $?
 
     # Classic task menu apply, real Wine window: host
     # task-minimize/task-close queue kinds 5/6, agent

@@ -541,3 +541,23 @@ refusal shape as click/tray/task intents; guest agent
 already drains/applies kind 3. test_shell_bridge
 PASS=246 FAIL=0 (was 244), plasma-shell PASS=107.
 Membrane, established=false, no PC/VM/guest run.
+
+Tray icon click intent (2026-12-24 weave): relevance plain --
+one Olive tray both sides paint; a host click on a guest tray
+icon was accepted route=guest-tray by the seat and silently
+dropped (no intent queued), so the guest never saw it. Now
+tray-click|<icon> queues a kind-7 tray intent in seat state
+(vmci-seat Rust + shell-merge + guest C seat_core byte-exact,
+deduped, tray-remove purges, snapshot ids=[...,tray:<id>]),
+guest agent drains it (shell_agent_apply_intent kind 7,
+markers/bad ids never reach apply); identity/profile marker
+clicks refuse marker-tray at plasma_shell/trayclock seat.js/
+seat/sink whole. Win32 tray apply fails closed -1 exact:
+tray origination carries no owner hwnd/uID/callback yet, so
+delivery is not faked -- next seam is tray origination
+carrying owner. Proof container: plasma-shell PASS=108
+(was 107), shell_bridge PASS=247 (was 246), vmci-seat cargo
+39+12+3, shell-merge PASS=24, guest C harness 393 PASS
+(was 392) RESULT PASS all, mingw guest exe compiles.
+Membrane, established=false, QML unrendered, no PC/VM/guest
+run, not driver-ready, not fully built.

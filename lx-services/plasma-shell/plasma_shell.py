@@ -310,6 +310,11 @@ def start_button(state,expanded=False):
             'route':start_route(state)}
 
 def tray_click(state,tray_id):
+    # Identity/profile markers are session truth, not
+    # icons: click refuses whole, never forwards (seat
+    # mirrors marker-tray; guest kind 7 tray intent).
+    if tray_id in ('tray:identity','tray:profile'):
+        return f"refused marker-tray {tray_id}"
     if tray_id not in {t['id'] for t in state['tray']}:
         return f"refused stale-tray {tray_id}"
     return f"tray-click|{tray_id} route=guest-focus"

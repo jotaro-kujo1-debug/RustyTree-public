@@ -897,9 +897,11 @@ int seat_shell_apply(const char *record);
  * kind 4 restore first when the click target chain
  * is minimized), dismiss|id (kind 3 dismiss, popup
  * id), task-minimize|id (kind 5 minimize) /
- * task-close|id (kind 6 close), or
+ * task-close|id (kind 6 close),
  * tray-click|tray:start (kind 2 start, id =
- * "tray:start"), FIFO. Returns kind >0 with id copied
+ * "tray:start"), or tray-click|<icon id> (kind 7
+ * tray; identity/profile markers refuse marker-tray),
+ * FIFO. Returns kind >0 with id copied
  * NUL-terminated into id_out, 0 when none pending, -1
  * bad args (NULL/short cap; queue untouched). In-process
  * only, never on the wire: the host cannot drain its own

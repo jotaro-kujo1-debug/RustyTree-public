@@ -2648,7 +2648,8 @@ static uint32_t shell_ntray;
  * its next poll. Focused flags are guest truth only. */
 struct shell_pending_rec {
     uint32_t kind; /* 1 focus, 2 start, 3 dismiss,
-                     * 4 restore, 5 minimize, 6 close */
+                     * 4 restore, 5 minimize, 6 close,
+                     * 7 tray icon click */
     char id[SEAT_SHELL_MAX_ID + 1];
 };
 static struct shell_pending_rec
@@ -3146,7 +3147,9 @@ static int32_t handle_shell(const uint8_t *payload,
                      : shell_pending[i].kind == 4
                          ? "restore:"
                      : shell_pending[i].kind == 5
-                         ? "minimize:" : "close:") &&
+                         ? "minimize:"
+                     : shell_pending[i].kind == 6
+                         ? "close:" : "tray:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3450,6 +3453,7 @@ static int32_t handle_shell(const uint8_t *payload,
                     sizeof(shell_tray[0]));
             shell_ntray--;
             shell_purge_pending(2, f[1], fl[1]);
+            shell_purge_pending(7, f[1], fl[1]);
             SHELL_ACCEPT("tray-remove");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -3756,11 +3760,20 @@ static int32_t handle_shell(const uint8_t *payload,
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
+        } else if (shell_field_eq(f[1], fl[1],
+                       "tray:identity") ||
+                   shell_field_eq(f[1], fl[1],
+                       "tray:profile")) {
+            /* Session markers are truth, not icons. */
+            SHELL_REFUSE_ID("marker-tray ", f[1], fl[1]);
         } else if (shell_tray_find(f[1], fl[1], &pos)) {
+            /* Non-start icon queues kind 7 tray intent
+             * for the guest agent to drain; before this
+             * the click was accepted and dropped. */
             int npend = shell_field_eq(f[1], fl[1],
                             "tray:start")
                 ? shell_queue_intent(2, f[1], fl[1])
-                : (int)shell_npending;
+                : shell_queue_intent(7, f[1], fl[1]);
             if (npend < 0) {
                 SHELL_REFUSE("intent-queue-full");
             } else {

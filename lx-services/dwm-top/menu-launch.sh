@@ -2352,6 +2352,14 @@ if [ "$MODE" = list-shell-taskbar ]; then
               if (!(substr(parr[k], 9) in seenwin)) bad()
             } else if (substr(parr[k], 1, 8) == "restore:") {
               if (!(substr(parr[k], 9) in seenwin)) bad()
+            } else if (substr(parr[k], 1, 9) == "minimize:") {
+              if (!(substr(parr[k], 10) in seenwin)) bad()
+            } else if (substr(parr[k], 1, 6) == "close:") {
+              if (!(substr(parr[k], 7) in seenwin)) bad()
+            } else if (substr(parr[k], 1, 5) == "tray:") {
+              tid = substr(parr[k], 6)
+              if (!(tid in seentray)) bad()
+              if (tid == "tray:start" || tid == "tray:identity" || tid == "tray:profile") bad()
             } else if (parr[k] != "start:tray:start") bad()
             else if (!("tray:start" in seentray)) bad()
           }
@@ -2646,7 +2654,7 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
       case "$reason" in
-        stale-window|stale-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|seat-refused) ;;
+        stale-window|stale-tray|marker-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|seat-refused) ;;
         *) reason=seat-refused ;;
       esac
       echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"

@@ -1006,7 +1006,10 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// no KDE flash/marker fallback; one root/session/shell
 /// in the ring-between-rings plan. click|id therefore
 /// queues a pending focus intent (tray-click|tray:start
-/// queues a start intent) in this state, deduped, capped
+/// queues a start intent, tray-click|<icon> a tray intent
+/// kind 7 -- before 2026-12-24 it was accepted and
+/// dropped; identity/profile markers refuse marker-tray)
+/// in this state, deduped, capped
 /// SHELL_MAX_PENDING, intent-queue-full refused whole;
 /// snapshot carries the pending line exact. Focused flags
 /// here stay guest-originated truth only -- a queued
@@ -1279,8 +1282,8 @@ pub struct ShellState {
     wins: std::collections::BTreeMap<String, ShellWin>,
     tray: std::collections::BTreeMap<String, String>,
     /// Pending host->guest intents, FIFO: ("focus", win id)
-    /// from click|id, ("start", "tray:start") from
-    /// tray-click|tray:start. Guest drains in-process.
+    /// from click|id, ("start", "tray:start") / ("tray",
+    /// icon id) from tray-click|id. Guest drains in-process.
     pending: std::collections::VecDeque<(&'static str, String)>,
     gen: u64,
     refused: u64,
@@ -1646,7 +1649,8 @@ impl ShellState {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if self.tray.remove(*id).is_some() {
                     self.pending.retain(|(k, i)|
-                        !(*k == "start" && i == id));
+                        !((*k == "start" || *k == "tray")
+                          && i == id));
                     let detail = format!("tray-removed {id}");
                     (true, self.render("shell verb=tray-remove", &detail))
                 } else {
@@ -1861,11 +1865,19 @@ impl ShellState {
             }
             ["tray-click", id] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
-                if self.tray.contains_key(*id) {
+                if *id == "tray:identity"
+                    || *id == "tray:profile" {
+                    // Session markers are truth, not icons.
+                    self.refuse(format!("marker-tray {id}"))
+                } else if self.tray.contains_key(*id) {
+                    // Non-start icon click queues a tray
+                    // intent (guest kind 7) the guest agent
+                    // drains; before this it was accepted
+                    // and silently dropped.
                     let queued = if *id == "tray:start" {
                         self.queue_intent("start", id)
                     } else {
-                        Ok(self.pending.len())
+                        self.queue_intent("tray", id)
                     };
                     match queued {
                         Ok(n) => {

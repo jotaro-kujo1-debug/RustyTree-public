@@ -175,6 +175,8 @@ static int fake_shell_apply_fn(void *ctx, int kind,
     a->last_hwnd = hwnd;
     if (kind == SHELL_AGENT_INTENT_START)
         return a->fs->ident.start_present ? 0 : -1;
+    if (kind == SHELL_AGENT_INTENT_TRAY)
+        return 0; /* recorded above; no fake delivery */
     if (kind == SHELL_AGENT_INTENT_MINIMIZE) {
         for (i = 0; i < a->fs->nwins; i++)
             if (a->fs->wins[i].hwnd == hwnd) {
@@ -3999,8 +4001,8 @@ int main(void)
                     "shell 86 click queues focus intent");
         SHELL_CHECK("tray-click|tray:volume", 1, 3, 2,
                     "tray-click tray:volume route=guest-tray "
-                    "pending=1\n",
-                    "shell 86 tray-click guest-tray route");
+                    "pending=2\n",
+                    "shell 86 tray-click queues tray intent");
         SHELL_CHECK("click|hwnd:9999", 0, 3, 2,
                     "shell refusal: stale-window hwnd:9999\n",
                     "shell 86 stale click refused");
@@ -4024,8 +4026,8 @@ int main(void)
                     "win hwnd:1002 group=notepad "
                     "title=notes.txt - Notepad focused=0 surface=8\n"
                     "tray tray:volume tip=Volume 40%\n"
-                    "focus-pending count=1 "
-                    "ids=[focus:hwnd:1001]\n"
+                    "focus-pending count=2 "
+                    "ids=[focus:hwnd:1001,tray:tray:volume]\n"
                     "shell binding state=unarmed "
                     "established=false\n"
                     "shell wins=2 tray=1 refused=12 gen=22\n",
@@ -4159,16 +4161,16 @@ int main(void)
                         "click hwnd:7002 "
                         "route=guest-focus "
                         "group=explorer rail_surface=7002 "
-                        "focus-pending=2\n",
+                        "focus-pending=3\n",
                         "shell agent window click queues");
             SHELL_CHECK("tray-click|tray:start", 0, 4, 3,
                         "shell refusal: stale-tray "
                         "tray:start\n",
                         "shell agent gone start stale refused");
-            SHELL_CHECK("tray-click|tray:identity", 1, 4, 3,
-                        "tray-click tray:identity "
-                        "route=guest-tray pending=2\n",
-                        "shell agent identity marker clickable");
+            SHELL_CHECK("tray-click|tray:identity", 0, 4, 3,
+                        "shell refusal: marker-tray "
+                        "tray:identity\n",
+                        "shell agent identity marker refused");
             /* Fail-closed identity/source legs: counting
              * sink proves zero records sent. */
             {
@@ -4328,6 +4330,14 @@ int main(void)
                       "shell drain bad args queue untouched");
                 kind = seat_shell_drain_intent(intent_id,
                                                sizeof(intent_id));
+                CHECK(kind == SHELL_AGENT_INTENT_TRAY &&
+                      strcmp(intent_id, "tray:volume") == 0 &&
+                      shell_agent_apply_intent(kind,
+                          intent_id, fake_shell_apply_fn,
+                          &fa) == 0 && fa.last_kind == 7,
+                      "shell drain tray intent kind 7 exact");
+                kind = seat_shell_drain_intent(intent_id,
+                                               sizeof(intent_id));
                 CHECK(kind == 1 &&
                       strcmp(intent_id, "hwnd:7002") == 0 &&
                       seat_shell_drain_intent(intent_id,
@@ -4339,7 +4349,15 @@ int main(void)
                           fake_shell_apply_fn, &fa) == -1 &&
                       shell_agent_apply_intent(9, "hwnd:1",
                           fake_shell_apply_fn, &fa) == -1 &&
-                      fa.calls == 0,
+                      shell_agent_apply_intent(7,
+                          "tray:identity",
+                          fake_shell_apply_fn, &fa) == -1 &&
+                      shell_agent_apply_intent(7,
+                          "tray:start",
+                          fake_shell_apply_fn, &fa) == -1 &&
+                      shell_agent_apply_intent(7, "tray:",
+                          fake_shell_apply_fn, &fa) == -1 &&
+                      fa.calls == 1,
                       "shell apply bad intent never calls");
                 /* fs back to ag prev identity; focus is
                  * 7002, host clicks 7001. */

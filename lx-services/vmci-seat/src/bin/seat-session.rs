@@ -497,6 +497,8 @@ fn shell_reason(text: &str) -> &'static str {
         "stale-window"
     } else if text.contains("shell refusal: duplicate-tray") {
         "duplicate-tray"
+    } else if text.contains("shell refusal: marker-tray") {
+        "marker-tray"
     } else if text.contains("shell refusal: stale-tray") {
         "stale-tray"
     } else if text.contains("shell refusal: unknown-record") {

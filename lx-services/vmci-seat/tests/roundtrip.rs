@@ -1567,7 +1567,7 @@ fn svc86_shell_records_snapshot_click_refusals() {
     let r = call(&mut st, "tray-click|tray:volume");
     assert!(r.accepted);
     assert!(r.text.contains(
-        "tray-click tray:volume route=guest-tray pending=1"));
+        "tray-click tray:volume route=guest-tray pending=2"));
     assert!(call(&mut st, "tray-remove|tray:simplewall").accepted);
     let r = call(&mut st, "tray-remove|tray:simplewall");
     assert!(!r.accepted && r.text.contains("stale-tray tray:simplewall"));
@@ -1586,7 +1586,7 @@ fn svc86_shell_records_snapshot_click_refusals() {
     // Pending focus intent exact; guest focus truth
     // unflipped by the queued host click.
     assert!(r.text.contains(
-        "focus-pending count=1 ids=[focus:hwnd:1001]"), "{}", r.text);
+        "focus-pending count=2 ids=[focus:hwnd:1001,tray:tray:volume]"), "{}", r.text);
     // 6 records + 13 refusals + 2 clicks + 2 removes +
     // 2 stale removes = gen 25, refused 15; snapshots free.
     assert!(r.text.contains("shell wins=2 tray=1 refused=15 gen=25"),
@@ -1621,11 +1621,22 @@ fn svc86_shell_focus_intent_queue_sync() {
         "dedup exact: {}", r.text);
     let r = call(&mut st, "tray-click|tray:start");
     assert!(r.accepted && r.text.contains("pending=2"));
+    // Non-start icon click queues tray intent (kind 7),
+    // deduped; markers refuse marker-tray whole.
+    assert!(call(&mut st, "tray-add|tray:volume|Volume").accepted);
+    let r = call(&mut st, "tray-click|tray:volume");
+    assert!(r.accepted && r.text.contains("pending=3"), "{}", r.text);
+    let r = call(&mut st, "tray-click|tray:volume");
+    assert!(r.accepted && r.text.contains("pending=3"),
+        "tray dedup exact: {}", r.text);
+    let r = call(&mut st, "tray-click|tray:identity");
+    assert!(!r.accepted && r.text.contains(
+        "shell refusal: marker-tray tray:identity"), "{}", r.text);
     let r = call(&mut st, "click|hwnd:9999");
     assert!(!r.accepted && r.text.contains("stale-window"));
     let r = call(&mut st, "snapshot");
     assert!(r.text.contains(
-        "focus-pending count=2 ids=[focus:hwnd:7002,start:tray:start]"),
+        "focus-pending count=3 ids=[focus:hwnd:7002,start:tray:start,tray:tray:volume]"),
         "{}", r.text);
     assert!(r.text.contains(
         "win hwnd:7001 group=notepad title=agent notes - Notepad focused=1"));
@@ -1634,6 +1645,7 @@ fn svc86_shell_focus_intent_queue_sync() {
     // Remove purges pending intents for the gone ids.
     assert!(call(&mut st, "win-remove|hwnd:7002").accepted);
     assert!(call(&mut st, "tray-remove|tray:start").accepted);
+    assert!(call(&mut st, "tray-remove|tray:volume").accepted);
     let r = call(&mut st, "snapshot");
     assert!(r.text.contains("focus-pending count=0 ids=[]"),
         "{}", r.text);

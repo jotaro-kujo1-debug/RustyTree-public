@@ -429,7 +429,7 @@ check_shell() {
         shell "$ADDR" --record "snapshot"
     session_leg 0 "svc86: shell binding state=unarmed established=false" \
         shell "$ADDR" --record "snapshot"
-    session_leg 0 "svc86: tray-click tray:volume route=guest-tray pending=2" \
+    session_leg 0 "svc86: tray-click tray:volume route=guest-tray pending=3" \
         shell "$ADDR" --record "tray-click|tray:volume"
     session_leg 2 "reason=stale-window" \
         shell "$ADDR" --record "click|hwnd:9999"

@@ -450,7 +450,7 @@ static int shell_sink(void *ctx, const char *record)
 }
 
 /* Drain + apply pending host->guest focus/start/
- * dismiss/restore/minimize/close intents queued by
+ * dismiss/restore/minimize/close/tray intents queued by
  * svc86 click/tray-click/dismiss/task-minimize/
  * task-close, then poll
  * so the real new guest focus originates back into the

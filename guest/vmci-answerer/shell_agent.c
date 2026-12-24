@@ -481,6 +481,20 @@ int shell_agent_apply_intent(int kind, const char *id,
             return -1;
         return apply_fn(apply_ctx, kind, 0);
     }
+    if (kind == SHELL_AGENT_INTENT_TRAY) {
+        if (strncmp(id, "tray:", 5) != 0 || !id[5] ||
+            strcmp(id, "tray:start") == 0 ||
+            strcmp(id, "tray:identity") == 0 ||
+            strcmp(id, "tray:profile") == 0)
+            return -1;
+        for (p = id + 5; *p; p++)
+            if (!((*p >= 'a' && *p <= 'z') ||
+                  (*p >= 'A' && *p <= 'Z') ||
+                  (*p >= '0' && *p <= '9') ||
+                  *p == '.' || *p == '_' || *p == '-'))
+                return -1;
+        return apply_fn(apply_ctx, kind, 0);
+    }
     if (kind != SHELL_AGENT_INTENT_FOCUS &&
         kind != SHELL_AGENT_INTENT_DISMISS &&
         kind != SHELL_AGENT_INTENT_RESTORE &&

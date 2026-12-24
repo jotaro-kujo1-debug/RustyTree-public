@@ -30,8 +30,10 @@ void shell_agent_win_init(struct shell_agent_win *w,
  * reported exact -1, never faked) or open the guest
  * Start menu (Shell_TrayWnd present + VK_LWIN tap),
  * dismiss/restore, minimize (SW_MINIMIZE verified
- * IsIconic) and close (WM_CLOSE posted only, app may
- * refuse; next poll originates the truth).
+ * IsIconic), close (WM_CLOSE posted only, app may
+ * refuse; next poll originates the truth) and tray
+ * icon click (kind 7: fails closed -1 until tray
+ * origination carries owner hwnd/callback).
  * Unproven in a real guest, membrane exact. */
 int shell_agent_win_apply(void *ctx, int kind,
                           uint64_t hwnd);
