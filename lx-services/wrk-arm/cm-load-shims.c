@@ -16,10 +16,16 @@
  *    (share 0, so a second load of the same file fails
  *    STATUS_SHARING_VIOLATION and real CmLoadKey's
  *    already-loaded check decides), allocate CMHIVE,
- *    HvInitializeHive HINIT_FILE primary-only (no .LOG,
- *    FileTypes=0, same membrane limit as prior lanes:
- *    crash recovery via log is NOT proven), per-hive file
- *    callbacks keyed off FileHandles[PRIMARY], security
+ *    HvInitializeHive HINIT_FILE primary-only (FileType=0;
+ *    crash recovery via log is NOT proven), plus a real
+ *    "<hive>.LOG" file opened CREATE_ALWAYS beside the
+ *    hive copy into FileHandles[LOG] (donor loaded hives
+ *    carry a log handle; real CmpOverwriteHive in the
+ *    move/compress lane writes the compressed hive to
+ *    the log before the primary and fails
+ *    STATUS_REGISTRY_IO_FAILED without it -- the log is
+ *    truncated on open and never replayed here), per-hive
+ *    file callbacks keyed off FileHandles[type], security
  *    cache build (rt_cm_security_init), FileUserName
  *    capture for the already-loaded compare, hive-list
  *    insert. Missing file -> STATUS_OBJECT_NAME_NOT_FOUND,
@@ -124,10 +130,10 @@ ULONG rt_cm_load_hive_list_count(void) {
     return n;
 }
 
-/* ---- per-hive file callbacks (primary + external;
+/* ---- per-hive file callbacks (primary + log + external;
  * external is the CmDumpKey/CmSaveKey target handle) ---- */
 static HANDLE rt_hive_file(PHHIVE hive, ULONG type) {
-    if (type >= HFILE_TYPE_MAX || type == HFILE_TYPE_LOG)
+    if (type >= HFILE_TYPE_MAX)
         return NULL;
     return ((PCMHIVE)hive)->FileHandles[type];
 }
@@ -252,6 +258,27 @@ NTSTATUS CmpCmdHiveOpen(POBJECT_ATTRIBUTES file_attrs,
     memset(cmhive, 0, sizeof(CMHIVE));
     rt_cm_init_cmhive(cmhive);
     cmhive->FileHandles[HFILE_TYPE_PRIMARY] = file;
+    /* Real log handle beside the hive copy (see header):
+     * "<path>.LOG", CREATE_ALWAYS, exclusive like primary.
+     * Failure is honest REGISTRY_IO_FAILED, never a fake
+     * handle; CmpCmdHiveClose closes it with the rest. */
+    if (chars + 5 < 512) {
+        WCHAR log_path[512];
+        HANDLE log_file;
+        for (i = 0; i < chars; i++) log_path[i] = path[i];
+        log_path[chars] = '.'; log_path[chars + 1] = 'L';
+        log_path[chars + 2] = 'O'; log_path[chars + 3] = 'G';
+        log_path[chars + 4] = 0;
+        log_file = CreateFileW(log_path, 0xC0000000UL, 0, 0,
+                               2, 0x80, 0);
+        if (log_file == (HANDLE)-1) {
+            CloseHandle(file);
+            ExFreePoolWithTag(cmhive->ViewLock, 0x4d5452);
+            ExFreePoolWithTag(cmhive, 0x4d5452);
+            return STATUS_REGISTRY_IO_FAILED;
+        }
+        cmhive->FileHandles[HFILE_TYPE_LOG] = log_file;
+    }
     status = HvInitializeHive(&cmhive->Hive, HINIT_FILE, 0, 0,
                               NULL, rt_hive_alloc, rt_hive_free,
                               rt_hive_setsize, rt_hive_write,
@@ -260,6 +287,8 @@ NTSTATUS CmpCmdHiveOpen(POBJECT_ATTRIBUTES file_attrs,
     if (!NT_SUCCESS(status)) {
         if (!(cmhive->Hive.HiveFlags & HIVE_HAS_BEEN_FREED))
             HvFreeHive(&cmhive->Hive);
+        if (cmhive->FileHandles[HFILE_TYPE_LOG])
+            CloseHandle(cmhive->FileHandles[HFILE_TYPE_LOG]);
         CloseHandle(file);
         ExFreePoolWithTag(cmhive->ViewLock, 0x4d5452);
         ExFreePoolWithTag(cmhive, 0x4d5452);
@@ -267,6 +296,8 @@ NTSTATUS CmpCmdHiveOpen(POBJECT_ATTRIBUTES file_attrs,
     }
     if (!rt_cm_security_init(cmhive)) {
         HvFreeHive(&cmhive->Hive);
+        if (cmhive->FileHandles[HFILE_TYPE_LOG])
+            CloseHandle(cmhive->FileHandles[HFILE_TYPE_LOG]);
         CloseHandle(file);
         ExFreePoolWithTag(cmhive->ViewLock, 0x4d5452);
         ExFreePoolWithTag(cmhive, 0x4d5452);

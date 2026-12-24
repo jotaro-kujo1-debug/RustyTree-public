@@ -404,12 +404,19 @@ LOUD(CmpInsertKeyHash)
 LOUD(CmpRemoveKeyHash)
 LOUD(CmpSearchForOpenSubKeys)
 #endif
+#ifndef RT_CM_MOVE_REAL
+/* Move/compress lane defines RT_CM_MOVE_REAL and links the
+ * own cmsubs.c helpers in cm-move-shims.c (real CmMoveKey /
+ * CmCompressKey reach them). */
 LOUD(CmpCleanUpKCBCacheTable)
+#endif
 #ifndef RT_CM_SECURITY_REAL
 LOUD(CmpDestroySecurityCache)
 #endif
+#ifndef RT_CM_MOVE_REAL
 LOUD(CmpRebuildKcbCache)
 LOUD(CmpSearchKeyControlBlockTree)
+#endif
 
 #ifndef RT_CM_SECURITY_REAL
 PVOID __imp_RtlAddAccessAllowedAce = (PVOID)rt_loud;

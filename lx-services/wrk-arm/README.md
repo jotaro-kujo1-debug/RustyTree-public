@@ -15,10 +15,76 @@ enumerate/delete, query/flush, value set/query (all classes),
 registry callbacks (CmRegisterCallbackEx arm), rename, notify
 (CmNotifyChangeKey), key security, load/unload key, save/
 restore key (CmSaveKey/CmRestoreKey/CmDumpKey),
-save-merged-keys, query-multiple-value, and now
-set-information-key (last-write-time + user flags).
+save-merged-keys, query-multiple-value,
+set-information-key (last-write-time + user flags), and
+now move/compress (NtCompactKeys/NtCompressKey).
 
-## Set-information-key closure (this lane)
+## Move/compress closure (this lane)
+
+Relevance, plain words: registry truth is core to one
+root/session/shell/profile — UE-V profile hive and
+fence profile need real NT registry semantics answered
+by our arm, not stubs; move/compress are remaining cm
+verbs.
+
+Real `CmMoveKey` + `CmCompressKey` (cmapi.o, linked by
+the value/query lanes but never exercised; both have
+real donor bodies, unlike declaration-only
+`CmReplaceKey`/`CmRenameValueKey`), own
+NtCompactKeys/NtCompressKey-shaped wrappers in
+`cm-move-shims.c`, proof in `cm-move-test.c`, build/run
+`build-cm-move.sh`. Own cmsubs.c helpers the real
+bodies call (`CmpRebuildKcbCache`,
+`CmpCleanUpKCBCacheTable`,
+`CmpSearchKeyControlBlockTree`; cmsubs.o duplicates
+proven shims and cannot link) plus real
+`CmpDoFileSetSize` (was a return-0 stub; compress
+shrink truncation needs it), convert-list init in
+`rt_cm_init_cmhive`, and a real `<hive>.LOG` handle in
+the load shim (real `CmpOverwriteHive` writes the log
+before the primary; log truncated on open, never
+replayed — crash recovery still not proven).
+
+Proven (container Wine, SYSTEM + DEFAULT hive copies
+only): compact moves a stable key (values, 5000 B big
+value checksum, subkey) to a new cell at/past donor
+GrowOffset, exact via same body and reopened path;
+two-key compact moves both to distinct new cells; root
+in array `STATUS_INVALID_PARAMETER` recorded while the
+other key still moves; volatile compact SUCCESS no-op
+cell unchanged (deleted before flush — volatile
+persistence across reopen not proven, donor cmchek
+clearing not linked); deleted/different-hive pre-scan
+`STATUS_KEY_DELETED`/`STATUS_INVALID_PARAMETER`,
+nothing moves; count 0 SUCCESS, huge count/NULL
+array/NULL/wrong-type entry
+`STATUS_INVALID_PARAMETER`, UserMode
+`STATUS_PRIVILEGE_NOT_HELD` even count 0 (donor
+privilege-first). Compress: mounted DEFAULT bloated
+to 692224 B stable, bloat deleted (free bins 643072,
+over 25% level), real `CmCompressKey` shrinks stable
+length to 49152, keeper exact via pre-existing body
+and reopened path, file truncated to 53248 B exact;
+second compress real `HvAutoCompressCheck` no-op
+SUCCESS length unchanged; non-root
+`STATUS_INVALID_PARAMETER`, deleted
+`STATUS_KEY_DELETED` (wins over non-root), UserMode
+`STATUS_PRIVILEGE_NOT_HELD` (wins over NULL),
+NULL/wrong-type `STATUS_INVALID_PARAMETER`; master
+SYSTEM root below compress level no-op SUCCESS length
+unchanged (donor order: autocompress check before
+master rejection). Create 142 checks, verify (fresh
+process, reopen + remount) 53 checks, both PASS.
+Regression: setinfo 101+20, multi 145+119, merged
+189+131, save/restore 157+58, load/unload 65+26 PASS.
+
+Not proven: symlink-key compact rejection, master
+hive at/over compress level rejection arm, .LOG crash
+recovery, volatile persistence across reopen, real
+token/privilege checks (KernelMode membrane stand-in),
+PC/NK guest behaviour, UE-V itself.
+
+## Set-information-key closure (previous lane)
 
 Relevance, plain words: registry truth is core to one
 root/session/shell/profile — UE-V profile hive
@@ -132,7 +198,7 @@ stand-in), PC/NK guest behaviour, UE-V itself.
 
 ## Next seam
 
-`CmMoveKey` + `CmCompressKey` (real bodies in
+`CmLockKcbForWrite` (NtLockRegistryKey; real body in
 already-linked cmapi.o, unexercised).
 Note: `CmReplaceKey` and
 `CmRenameValueKey` are declaration-only in the WRK donor

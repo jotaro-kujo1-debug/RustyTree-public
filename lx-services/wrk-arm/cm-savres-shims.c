@@ -20,10 +20,12 @@
  *    rejects, CMHIVE alloc + rt_cm_init_cmhive,
  *    FileHandles[PRIMARY/LOG/EXTERNAL] capture, real
  *    HvInitializeHive with per-hive file callbacks keyed
- *    off FileHandles[type] (PRIMARY and EXTERNAL both
- *    real; LOG rejected, primary-only membrane, no .LOG
- *    crash recovery -- same labelled limit as prior
- *    lanes), security-cache init (rt_cm_security_init
+ *    off FileHandles[type] (PRIMARY, LOG and EXTERNAL all
+ *    real file I/O on the captured handle; .LOG crash
+ *    recovery still NOT proven -- the load lane truncates
+ *    the log on open and never replays it, but real
+ *    CmpOverwriteHive writes it during compress),
+ *    security-cache init (rt_cm_security_init
  *    for file hives so copied security cells resolve in
  *    the real cache; CmpInitSecurityCache only for the
  *    volatile temp hive, matching donor), hive-list
@@ -83,7 +85,7 @@ ULONG rt_cm_savres_init_hive_calls(void) {
     return rt_init_hive_calls;
 }
 
-/* ---- per-hive file callbacks (primary + external) ---- */
+/* ---- per-hive file callbacks (primary + log + external) ---- */
 static HANDLE rt_file_for(PHHIVE hive, ULONG type) {
     if (type >= HFILE_TYPE_MAX) return NULL;
     return ((PCMHIVE)hive)->FileHandles[type];
@@ -100,7 +102,7 @@ BOOLEAN CmpFileSetSize(PHHIVE hive, ULONG type, ULONG size,
                        ULONG old_size) {
     HANDLE file = rt_file_for(hive, type);
     (void)old_size;
-    if (!file || type == HFILE_TYPE_LOG) return FALSE;
+    if (!file) return FALSE;
     if (SetFilePointer(file, (long)size, 0, 0) == 0xFFFFFFFF)
         return FALSE;
     return SetEndOfFile(file) ? TRUE : FALSE;
@@ -110,7 +112,7 @@ BOOLEAN CmpFileWrite(PHHIVE hive, ULONG type,
                      PULONG offset) {
     HANDLE file = rt_file_for(hive, type);
     ULONG i;
-    if (!file || type == HFILE_TYPE_LOG) return FALSE;
+    if (!file) return FALSE;
     for (i = 0; i < count; i++) {
         unsigned long wrote = 0;
         if (SetFilePointer(file, (long)array[i].FileOffset, 0,
@@ -129,7 +131,7 @@ BOOLEAN CmpFileRead(PHHIVE hive, ULONG type, PULONG offset,
                     PVOID buffer, ULONG length) {
     HANDLE file = rt_file_for(hive, type);
     unsigned long got = 0;
-    if (!file || type == HFILE_TYPE_LOG) return FALSE;
+    if (!file) return FALSE;
     if (SetFilePointer(file, (long)*offset, 0, 0) == 0xFFFFFFFF)
         return FALSE;
     if (!ReadFile(file, buffer, length, &got, 0) ||
@@ -142,7 +144,7 @@ BOOLEAN CmpFileFlush(PHHIVE hive, ULONG type,
                      PLARGE_INTEGER offset, ULONG length) {
     HANDLE file = rt_file_for(hive, type);
     (void)offset; (void)length;
-    if (!file || type == HFILE_TYPE_LOG) return FALSE;
+    if (!file) return FALSE;
     return FlushFileBuffers(file) ? TRUE : FALSE;
 }
 

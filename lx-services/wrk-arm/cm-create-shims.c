@@ -82,6 +82,10 @@ VOID rt_cm_init_cmhive(PCMHIVE cmhive) {
     InitializeListHead(&cmhive->LRUViewListHead);
     InitializeListHead(&cmhive->PinViewListHead);
     InitializeListHead(&cmhive->TrustClassEntry);
+    /* Donor cminit.c init; real CmCompressKey walks/inserts
+     * these remap lists (move/compress lane). */
+    InitializeListHead(&cmhive->KcbConvertListHead);
+    InitializeListHead(&cmhive->KnodeConvertListHead);
     for (i = 0; i < CmpSecHashTableSize; i++)
         InitializeListHead(&cmhive->SecurityHash[i]);
 }

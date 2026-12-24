@@ -35,7 +35,10 @@ STUB0(CmpDereferenceHiveViewWithLock)
 #ifndef RT_CM_LOAD_REAL
 STUB0(CmpDestroyHiveViewList)
 #endif
-STUB0(CmpDoFileSetSize) STUB0(CmpFileWriteThroughCache)
+#ifndef RT_CM_MOVE_REAL
+STUB0(CmpDoFileSetSize)
+#endif
+STUB0(CmpFileWriteThroughCache)
 STUB0(CmpFreeCmView) STUB0(CmpLogError) STUB0(CmpMapCmView)
 STUB0(CmpMapThisBin) STUB0(CmpPinCmView) STUB0(CmpPrefetchHiveFile)
 #ifndef RT_CM_SECURITY_REAL
