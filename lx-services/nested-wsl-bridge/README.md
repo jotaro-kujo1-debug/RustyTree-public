@@ -30,3 +30,14 @@ ring is bytearray not IVSHMEM BAR2, no custom WSL kernel, no
 interop handler, no live guest/WSL/Fedora run.
 Next: guest forwarder service + WSL client run between guest and
 WSL (allowed 2026-12-24), then host ring reader on real IVSHMEM.
+
+## dotnet_sandwich.py — .NET sandwich channel (membrane)
+
+Kinds 4-9 added to the RTNW record: registry ask/answer (4/5),
+UE-V apply/capture (6/7), managed callback invocation/result (8/9).
+Host Mono asks, guest genuine .NET answers (labelled in-memory stub
+here); callback is guest event -> host Mono delegate, the mono-split
+reverse-callback shape. Session/seq/checksum/torn/oversize/malformed
+refuse whole, nothing written. C# twin:
+`lx-services/mono-split/SandwichChannel.cs`, golden frames byte-exact
+in `test_dotnet_sandwich.py`. Membrane only, established=false.

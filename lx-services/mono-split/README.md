@@ -33,3 +33,18 @@ still owns what Linux would only fake.
 
 Next piece: .NET-to-.NET agent over the seat with this callback
 channel, then RAIL window from the guest agent.
+
+## SandwichChannel.cs — .NET-to-.NET sandwich channel (membrane)
+
+Next piece above, wired as membrane: `SandwichChannel.cs` is the C#
+twin of `lx-services/nested-wsl-bridge/dotnet_sandwich.py`. One RTNW
+frame format (bridge record discipline: session binding, seq,
+FNV checksum, 64KiB cap, torn/drift/oversize/replay refuse whole,
+nothing written), kinds 4-9 carrying registry ask/answer, UE-V
+settings package apply/capture, and managed callback invocation.
+Host asks, guest answers. Guest-authority side is a labelled
+in-memory stub in both languages — not genuine guest .NET, not Wine
+proof, not PC. Golden frames in the Python test are byte-exact; the
+C# selftest asserts the same bytes. Run: `./build-sandwich.sh`
+(Wine Mono csc, same throwaway-prefix pattern as build.sh).
+established=false, not driver-ready, not fully built.

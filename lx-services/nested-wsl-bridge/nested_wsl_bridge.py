@@ -14,6 +14,11 @@ import socket, struct, sys
 
 MAGIC = b"RTNW"; VER = 1; MAX_PAYLOAD = 65536
 KIND_INTEROP_CALL, KIND_INTEROP_RESULT, KIND_SEAT = 1, 2, 3
+# .NET sandwich kinds (dotnet_sandwich.py / mono-split SandwichChannel.cs):
+# host asks, guest answers; callback is guest event -> host Mono delegate.
+KIND_REG_ASK, KIND_REG_ANSWER = 4, 5
+KIND_UEV_APPLY, KIND_UEV_CAPTURE = 6, 7
+KIND_CALLBACK, KIND_CALLBACK_RESULT = 8, 9
 VSOCK_CID_HOST = 2          # guest Windows, from WSL side
 VSOCK_PORT = 40001          # ours; WSL itself uses 50000s
 HDR = struct.Struct("<4sBBHQI")  # magic ver kind session seq payload_len
@@ -27,7 +32,7 @@ def fnv1a(data: bytes) -> int:
     return h
 
 def encode(kind, session, seq, payload: bytes) -> bytes:
-    if kind not in (1, 2, 3): raise ValueError("bad kind")
+    if kind not in (1, 2, 3, 4, 5, 6, 7, 8, 9): raise ValueError("bad kind")
     if len(payload) > MAX_PAYLOAD: raise ValueError("payload too large")
     body = HDR.pack(MAGIC, VER, kind, session, seq, len(payload)) + payload
     return body + struct.pack("<I", fnv1a(body))
