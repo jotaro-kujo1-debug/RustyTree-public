@@ -218,6 +218,129 @@ class GuestInteropCache:
         return "".join(out).encode()
 
 
+class FedoraCachePuller:
+    """Fedora-side puller consuming kind-12 cache-served rows into
+    host/seat truth (membrane, established=false).
+
+    Mirror of GuestInteropCache envelope, fail closed: epoch is
+    adopted explicitly (adopt_epoch resets truth; a served epoch
+    other than the adopted one refuses whole, stale or newer --
+    resync is a decision, never silent), head regression refuses,
+    every row LSN must sit in (applied, head], rows strictly
+    sorted by (lsn, key) as the guest emits, no duplicate key in
+    one served record, header-only served is valid only at
+    head == applied (a head beyond the rows is a push ack or
+    drift, not truth), established must read false. Apply is
+    atomic: all validation first, truth untouched on refusal.
+    applied advances to head only after rows land; LSN gaps are
+    accepted (head jump labels them), replays refuse.
+    Stream-facing: pull_request() emits the kind-11 frame,
+    feed_bytes() buffers split/coalesced kind-12 frames off a
+    stream transport, pull_once(sock) is the exact-read form.
+    Served seq must strictly increase (replay refuse)."""
+    established = False
+    def __init__(self, session):
+        self.session = session
+        self.epoch, self.applied, self.truth = 0, 0, {}
+        self.seq, self.last_served_seq, self.refused = 0, 0, 0
+        self._buf = b""
+    def adopt_epoch(self, epoch):
+        if epoch == 0: raise ValueError("puller epoch zero")
+        if epoch < self.epoch: raise ValueError("puller stale epoch")
+        self.epoch, self.applied, self.truth = epoch, 0, {}
+    def pull_request(self) -> bytes:
+        if self.epoch == 0: raise ValueError("puller no epoch adopted")
+        self.seq += 1
+        body = f"epoch={self.epoch} since={self.applied}\n"
+        return encode(KIND_CACHE_PULL, self.session, self.seq,
+                      body.encode())
+    def apply_served(self, payload: bytes) -> int:
+        try:
+            return self._apply(payload)
+        except ValueError:
+            self.refused += 1
+            raise
+    def _apply(self, payload: bytes) -> int:
+        try: text = payload.decode("ascii")
+        except UnicodeDecodeError: raise ValueError("served not ascii")
+        lines = text.split("\n")
+        m = _re.fullmatch(
+            r"epoch=([0-9]+) head=([0-9]+) established=false", lines[0])
+        if not m: raise ValueError("served header")
+        epoch, head = int(m.group(1)), int(m.group(2))
+        if self.epoch == 0: raise ValueError("puller no epoch adopted")
+        if epoch != self.epoch: raise ValueError("served epoch drift")
+        if head < self.applied: raise ValueError("served head regression")
+        rows = []
+        for line in lines[1:]:
+            if line == "": continue
+            parts = line.split("\t")
+            if len(parts) != 3 or not parts[0].isdigit() \
+                    or not _CACHE_KEY.match(parts[1]) \
+                    or not parts[2] or len(parts[2]) > 4096 \
+                    or not all(32 <= ord(c) < 127 for c in parts[2]):
+                raise ValueError("served row")
+            rows.append((int(parts[0]), parts[1], parts[2]))
+        if len({k for _, k, _ in rows}) != len(rows):
+            raise ValueError("served dup key")
+        if rows != sorted(rows, key=lambda r: (r[0], r[1])):
+            raise ValueError("served unsorted")
+        for lsn, _, _ in rows:
+            if lsn <= self.applied: raise ValueError("served stale lsn")
+            if lsn > head: raise ValueError("served lsn beyond head")
+        if head > self.applied and (not rows or rows[-1][0] != head):
+            raise ValueError("served head beyond rows")
+        if head == self.applied and rows:
+            raise ValueError("served rows at applied head")
+        if len(set(self.truth) | {k for _, k, _ in rows}) > CACHE_MAX_KEYS:
+            raise ValueError("puller truth full")
+        # All validation done; apply atomically.
+        for lsn, k, v in rows: self.truth[k] = (lsn, v)
+        self.applied = head
+        return len(rows)
+    def feed_bytes(self, chunk: bytes):
+        """Stream intake: buffer split frames, apply coalesced
+        frames in order. Returns applied-row counts per frame."""
+        self._buf += chunk
+        out = []
+        while len(self._buf) >= HDR.size:
+            magic, ver, kind, session, seq, plen = HDR.unpack_from(self._buf)
+            if magic != MAGIC or ver != VER or plen > MAX_PAYLOAD:
+                self.refused += 1
+                raise ValueError("served stream header drift")
+            end = HDR.size + plen + 4
+            if len(self._buf) < end: break
+            raw, self._buf = self._buf[:end], self._buf[end:]
+            try:
+                kind, session, seq, payload = decode(raw)
+                if kind != KIND_CACHE_SERVED:
+                    raise ValueError("served stream bad kind")
+                if session != self.session:
+                    raise ValueError("served stream session drift")
+                if seq <= self.last_served_seq:
+                    raise ValueError("served stream seq replay")
+            except ValueError:
+                self.refused += 1
+                raise
+            out.append(self.apply_served(payload))
+            self.last_served_seq = seq
+        return out
+    def pull_once(self, sock) -> int:
+        sock.sendall(self.pull_request())
+        head = b""
+        while len(head) < HDR.size:
+            c = sock.recv(HDR.size - len(head))
+            if not c: raise ConnectionError("closed")
+            head += c
+        plen = HDR.unpack(head)[5]
+        if plen > MAX_PAYLOAD: raise ValueError("served payload too large")
+        rest = b""
+        while len(rest) < plen + 4:
+            c = sock.recv(plen + 4 - len(rest))
+            if not c: raise ConnectionError("closed")
+            rest += c
+        return self.feed_bytes(head + rest)[0]
+
 class HostRingReader:
     """Host Fedora reader over IVSHMEM ring bytes. established=false."""
     established = False

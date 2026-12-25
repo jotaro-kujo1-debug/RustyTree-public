@@ -36,12 +36,27 @@ cache kinds only when a cache is wired; refused record writes no
 ring bytes and consumes no LSN. Stream split/coalesce covered.
 Test: `test_interop_cache.py` PASS=22.
 
+Fedora puller (2026-12-24): `FedoraCachePuller` consumes kind-12
+served rows into host/seat truth. Epoch adopted explicitly
+(adopt resets; served epoch other than adopted refuses whole,
+stale or newer -- resync is a decision, never silent), head
+regression / replay LSN / LSN beyond head / head beyond rows
+(push ack is not truth) / unsorted / dup key / established=true
+all refuse whole atomically, truth untouched. applied advances
+to head only after rows land; LSN gaps accepted. Stream intake
+buffers split frames, applies coalesced frames in order, served
+seq strictly increasing; `pull_once(sock)` exact-read form.
+Test: `test_fedora_puller.py` PASS=31 (unit + split/coalesce +
+e2e WSL push -> guest cache -> Fedora pull through forwarder).
+
 Limits: stub transport, python forwarder model not guest service,
 ring is bytearray not IVSHMEM BAR2, no custom WSL kernel, no
-interop handler, cache is in-memory python model (no guest
-service, no persistence), no live guest/WSL/Fedora run.
+interop handler, cache and puller truth are in-memory python
+models (no guest service, no persistence, puller not yet wired
+to seat/plasma-shell paint), no live guest/WSL/Fedora run.
 Next: guest forwarder service + WSL client run between guest and
-WSL (allowed 2026-12-24), then host ring reader on real IVSHMEM.
+WSL (allowed 2026-12-24), puller truth into seat paint, then host
+ring reader on real IVSHMEM.
 
 ## dotnet_sandwich.py — .NET sandwich channel (membrane)
 
