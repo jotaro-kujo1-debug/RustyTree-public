@@ -25,9 +25,21 @@ kind interop-call/result/seat, session, seq, FNV checksum,
 `HostRingReader` (established=false).
 Test: `test_nested_wsl_bridge.py` loopback socketpair stub e2e.
 
+Interop cache (2026-12-24): kinds 10 push / 11 pull / 12 served.
+WSL pushes changed state (`epoch=<n> lsn=<n>` header, `key\tvalue`
+rows), guest `GuestInteropCache` serves, Fedora pulls since-LSN
+(served header `epoch=<e> head=<h> established=false`, rows
+`lsn\tkey\tvalue`). Same envelope semantics as svc86 seat: strictly
+increasing LSN per epoch, duplicate/stale refuse whole atomically,
+newer epoch resets, gap labelled by head jump. Forwarder routes
+cache kinds only when a cache is wired; refused record writes no
+ring bytes and consumes no LSN. Stream split/coalesce covered.
+Test: `test_interop_cache.py` PASS=22.
+
 Limits: stub transport, python forwarder model not guest service,
 ring is bytearray not IVSHMEM BAR2, no custom WSL kernel, no
-interop handler, no live guest/WSL/Fedora run.
+interop handler, cache is in-memory python model (no guest
+service, no persistence), no live guest/WSL/Fedora run.
 Next: guest forwarder service + WSL client run between guest and
 WSL (allowed 2026-12-24), then host ring reader on real IVSHMEM.
 
