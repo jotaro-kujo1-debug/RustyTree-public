@@ -60,6 +60,27 @@ clears tombstones, dup set+delete in one batch refuses whole.
 Test: `test_cache_tombstone.py` PASS=16 (guest + puller + e2e
 WSL set -> pull -> delete -> host truth key gone).
 
+Cache full resync (2026-12-24): guest pull `epoch=0 since=0`
+is discovery/snapshot, serving full retained state with a
+`snapshot=1` header marker (since != 0 or empty cache refuses).
+Puller marks truth stale on a newer-epoch served frame, head
+regression at the adopted epoch (guest restart, same epoch
+numbering), or head beyond served rows (uncovered LSN gap),
+refusing that frame whole; while stale, delta frames and
+`pull_request()` refuse, so no delta lands on stale state.
+`begin_resync()` marks stale explicitly (transport drop: the
+guest refuses a foreign-epoch pull with no reply, the drop is
+the signal), `resync_request()`/`resync_once(sock)` pull the
+snapshot. Only a snapshot frame is accepted while stale,
+validated whole (epoch not older than adopted, rows in
+[1, head], last row covers head, tombstones excluded) and
+swapped atomically -- keys absent from the snapshot drop, a
+refused snapshot leaves stale truth untouched and stale set,
+unsolicited snapshot refuses. Bootstrap with no epoch adopted
+is a resync; `adopt_epoch` stays the operator resync and
+clears stale. Test: `test_cache_resync.py` PASS=24 (guest +
+puller + e2e epoch bump through forwarder).
+
 Limits: stub transport, python forwarder model not guest service,
 ring is bytearray not IVSHMEM BAR2, no custom WSL kernel, no
 interop handler, cache and puller truth are in-memory python

@@ -170,12 +170,20 @@ class GuestInteropCache:
     resurrects, epoch reset clears tombstones with the rows.
     Push ack is the served header alone. Pull against an empty
     cache, a foreign epoch, or since > head refuses (drift).
+    Resync/discovery pull is epoch=0 since=0: serves the full
+    retained state with a snapshot=1 header marker, so a puller
+    that lost the epoch (guest restart / epoch bump) can learn
+    the current epoch and rebuild truth from scratch instead of
+    applying deltas onto stale state. epoch=0 with since != 0
+    refuses; snapshot against an empty cache refuses.
     """
     established = False
     def __init__(self):
         self.epoch, self.head, self.rows = 0, 0, {}
-    def _head_line(self):
-        return f"epoch={self.epoch} head={self.head} established=false\n"
+    def _head_line(self, snapshot=False):
+        mark = " snapshot=1" if snapshot else ""
+        return (f"epoch={self.epoch} head={self.head} "
+                f"established=false{mark}\n")
     def push(self, payload: bytes) -> bytes:
         try: text = payload.decode("ascii")
         except UnicodeDecodeError: raise ValueError("cache push not ascii")
@@ -214,9 +222,13 @@ class GuestInteropCache:
         if not m: raise ValueError("cache pull header")
         epoch, since = int(m.group(1)), int(m.group(2))
         if self.epoch == 0: raise ValueError("cache empty")
-        if epoch != self.epoch: raise ValueError("cache epoch drift")
+        snapshot = epoch == 0
+        if snapshot and since != 0:
+            raise ValueError("cache snapshot since nonzero")
+        if not snapshot and epoch != self.epoch:
+            raise ValueError("cache epoch drift")
         if since > self.head: raise ValueError("cache since beyond head")
-        out = [self._head_line()]
+        out = [self._head_line(snapshot)]
         for k in sorted(self.rows, key=lambda k: (self.rows[k][0], k)):
             lsn, v = self.rows[k]
             if lsn > since:
@@ -246,23 +258,53 @@ class FedoraCachePuller:
     Stream-facing: pull_request() emits the kind-11 frame,
     feed_bytes() buffers split/coalesced kind-12 frames off a
     stream transport, pull_once(sock) is the exact-read form.
-    Served seq must strictly increase (replay refuse)."""
+    Served seq must strictly increase (replay refuse).
+
+    Full resync: a served epoch newer than adopted, a head
+    regression at the adopted epoch (guest restarted under the
+    same epoch numbering), or a head beyond the served rows
+    (LSN gap the guest did not cover) marks truth stale and
+    still refuses that frame whole. While stale, delta served
+    frames and pull_request() refuse -- no delta lands on
+    stale state. begin_resync() marks stale explicitly (e.g.
+    transport dropped; the guest refuses a foreign-epoch pull
+    with no reply, so the drop itself is the signal).
+    resync_request() emits the epoch=0 since=0 discovery pull;
+    only a snapshot=1 served frame is accepted while stale,
+    validated whole (epoch not older than adopted, rows in
+    [1, head], head covered by the last row, tombstones
+    excluded) and swapped in atomically: keys absent from the
+    snapshot are dropped, a refused snapshot leaves the stale
+    truth untouched and stale still set. An unsolicited
+    snapshot (not stale) refuses. adopt_epoch() remains the
+    explicit operator resync and clears stale. Bootstrap with
+    no epoch adopted is a resync: snapshot teaches the epoch."""
     established = False
     def __init__(self, session):
         self.session = session
         self.epoch, self.applied, self.truth = 0, 0, {}
         self.seq, self.last_served_seq, self.refused = 0, 0, 0
+        self.stale = False
         self._buf = b""
     def adopt_epoch(self, epoch):
         if epoch == 0: raise ValueError("puller epoch zero")
         if epoch < self.epoch: raise ValueError("puller stale epoch")
         self.epoch, self.applied, self.truth = epoch, 0, {}
+        self.stale = False
+    def begin_resync(self):
+        self.stale = True
     def pull_request(self) -> bytes:
         if self.epoch == 0: raise ValueError("puller no epoch adopted")
+        if self.stale: raise ValueError("puller stale, resync required")
         self.seq += 1
         body = f"epoch={self.epoch} since={self.applied}\n"
         return encode(KIND_CACHE_PULL, self.session, self.seq,
                       body.encode())
+    def resync_request(self) -> bytes:
+        self.stale = True
+        self.seq += 1
+        return encode(KIND_CACHE_PULL, self.session, self.seq,
+                      b"epoch=0 since=0\n")
     def apply_served(self, payload: bytes) -> int:
         try:
             return self._apply(payload)
@@ -274,12 +316,11 @@ class FedoraCachePuller:
         except UnicodeDecodeError: raise ValueError("served not ascii")
         lines = text.split("\n")
         m = _re.fullmatch(
-            r"epoch=([0-9]+) head=([0-9]+) established=false", lines[0])
+            r"epoch=([0-9]+) head=([0-9]+) established=false"
+            r"( snapshot=1)?", lines[0])
         if not m: raise ValueError("served header")
         epoch, head = int(m.group(1)), int(m.group(2))
-        if self.epoch == 0: raise ValueError("puller no epoch adopted")
-        if epoch != self.epoch: raise ValueError("served epoch drift")
-        if head < self.applied: raise ValueError("served head regression")
+        snapshot = m.group(3) is not None
         rows = []
         for line in lines[1:]:
             if line == "": continue
@@ -294,10 +335,41 @@ class FedoraCachePuller:
             raise ValueError("served dup key")
         if rows != sorted(rows, key=lambda r: (r[0], r[1])):
             raise ValueError("served unsorted")
+        if snapshot:
+            if not self.stale:
+                raise ValueError("served snapshot unsolicited")
+            if epoch == 0 or epoch < self.epoch:
+                raise ValueError("served snapshot stale epoch")
+            for lsn, _, _ in rows:
+                if lsn < 1 or lsn > head:
+                    raise ValueError("served snapshot lsn range")
+            if head == 0 and rows:
+                raise ValueError("served snapshot rows at head zero")
+            if head > 0 and (not rows or rows[-1][0] != head):
+                raise ValueError("served snapshot head beyond rows")
+            fresh = {k: (lsn, v) for lsn, k, v in rows if v}
+            if len(fresh) > CACHE_MAX_KEYS:
+                raise ValueError("puller truth full")
+            # All validation done; swap atomically, dropping
+            # every key the snapshot does not carry.
+            self.epoch, self.applied, self.truth = epoch, head, fresh
+            self.stale = False
+            return len(rows)
+        if self.stale:
+            raise ValueError("served delta while stale")
+        if self.epoch == 0: raise ValueError("puller no epoch adopted")
+        if epoch > self.epoch:
+            self.stale = True
+            raise ValueError("served epoch drift")
+        if epoch != self.epoch: raise ValueError("served epoch drift")
+        if head < self.applied:
+            self.stale = True
+            raise ValueError("served head regression")
         for lsn, _, _ in rows:
             if lsn <= self.applied: raise ValueError("served stale lsn")
             if lsn > head: raise ValueError("served lsn beyond head")
         if head > self.applied and (not rows or rows[-1][0] != head):
+            self.stale = True  # LSN gap the guest did not cover
             raise ValueError("served head beyond rows")
         if head == self.applied and rows:
             raise ValueError("served rows at applied head")
@@ -340,7 +412,11 @@ class FedoraCachePuller:
             self.last_served_seq = seq
         return out
     def pull_once(self, sock) -> int:
-        sock.sendall(self.pull_request())
+        return self._once(sock, self.pull_request())
+    def resync_once(self, sock) -> int:
+        return self._once(sock, self.resync_request())
+    def _once(self, sock, frame) -> int:
+        sock.sendall(frame)
         head = b""
         while len(head) < HDR.size:
             c = sock.recv(HDR.size - len(head))
