@@ -69,7 +69,7 @@ class WslVsockClient:
     def cache_push(self, epoch, lsn, rows):
         self.seq += 1
         body = f"epoch={epoch} lsn={lsn}\n" + "".join(
-            f"{k}\t{v}\n" for k, v in rows)
+            f"{k}\t{'' if v is None else v}\n" for k, v in rows)
         self.sock.sendall(encode(KIND_CACHE_PUSH, self.session,
                                  self.seq, body.encode()))
         return self._recv(KIND_CACHE_SERVED)
@@ -163,6 +163,11 @@ class GuestInteropCache:
       pull:   "epoch=<n> since=<n>\n"
       served: "epoch=<e> head=<h> established=false\n"
               rows "lsn\tkey\tvalue\n" (lsn > since, sorted)
+    Empty value is a tombstone (delete): previously refused, so
+    it cannot collide with real data. The tombstone is retained
+    at its LSN so pull-since serves the delete to a puller that
+    already holds the key; a later set at a higher LSN
+    resurrects, epoch reset clears tombstones with the rows.
     Push ack is the served header alone. Pull against an empty
     cache, a foreign epoch, or since > head refuses (drift).
     """
@@ -184,10 +189,10 @@ class GuestInteropCache:
             if line == "": continue
             parts = line.split("\t")
             if len(parts) != 2 or not _CACHE_KEY.match(parts[0]) \
-                    or not parts[1] or len(parts[1]) > 4096 \
+                    or len(parts[1]) > 4096 \
                     or not all(32 <= ord(c) < 127 for c in parts[1]):
                 raise ValueError("cache push row")
-            rows.append((parts[0], parts[1]))
+            rows.append((parts[0], parts[1] or None))  # empty = tombstone
         if not rows: raise ValueError("cache push empty")
         if len({k for k, _ in rows}) != len(rows):
             raise ValueError("cache push dup key")
@@ -214,7 +219,8 @@ class GuestInteropCache:
         out = [self._head_line()]
         for k in sorted(self.rows, key=lambda k: (self.rows[k][0], k)):
             lsn, v = self.rows[k]
-            if lsn > since: out.append(f"{lsn}\t{k}\t{v}\n")
+            if lsn > since:
+                out.append(f"{lsn}\t{k}\t{'' if v is None else v}\n")
         return "".join(out).encode()
 
 
@@ -233,7 +239,10 @@ class FedoraCachePuller:
     drift, not truth), established must read false. Apply is
     atomic: all validation first, truth untouched on refusal.
     applied advances to head only after rows land; LSN gaps are
-    accepted (head jump labels them), replays refuse.
+    accepted (head jump labels them), replays refuse. A served
+    row with empty value is a tombstone: the key is removed
+    from truth (unknown key is a no-op, applied still advances
+    -- the delete was ordered by its LSN, not by prior state).
     Stream-facing: pull_request() emits the kind-11 frame,
     feed_bytes() buffers split/coalesced kind-12 frames off a
     stream transport, pull_once(sock) is the exact-read form.
@@ -277,7 +286,7 @@ class FedoraCachePuller:
             parts = line.split("\t")
             if len(parts) != 3 or not parts[0].isdigit() \
                     or not _CACHE_KEY.match(parts[1]) \
-                    or not parts[2] or len(parts[2]) > 4096 \
+                    or len(parts[2]) > 4096 \
                     or not all(32 <= ord(c) < 127 for c in parts[2]):
                 raise ValueError("served row")
             rows.append((int(parts[0]), parts[1], parts[2]))
@@ -292,10 +301,15 @@ class FedoraCachePuller:
             raise ValueError("served head beyond rows")
         if head == self.applied and rows:
             raise ValueError("served rows at applied head")
-        if len(set(self.truth) | {k for _, k, _ in rows}) > CACHE_MAX_KEYS:
+        resulting = (set(self.truth)
+                     | {k for _, k, v in rows if v}) \
+            - {k for _, k, v in rows if not v}
+        if len(resulting) > CACHE_MAX_KEYS:
             raise ValueError("puller truth full")
         # All validation done; apply atomically.
-        for lsn, k, v in rows: self.truth[k] = (lsn, v)
+        for lsn, k, v in rows:
+            if v: self.truth[k] = (lsn, v)
+            else: self.truth.pop(k, None)  # tombstone
         self.applied = head
         return len(rows)
     def feed_bytes(self, chunk: bytes):

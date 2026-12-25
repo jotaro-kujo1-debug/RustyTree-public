@@ -49,6 +49,17 @@ seq strictly increasing; `pull_once(sock)` exact-read form.
 Test: `test_fedora_puller.py` PASS=31 (unit + split/coalesce +
 e2e WSL push -> guest cache -> Fedora pull through forwarder).
 
+Cache tombstones (2026-12-24): empty value = delete (grammar
+previously refused, so no collision with real data). Guest
+retains the tombstone at its LSN so pull-since serves the
+delete to a puller already holding the key; puller removes it
+from host truth atomically, unknown-key delete is a no-op with
+applied still advancing, later set resurrects, epoch reset
+clears tombstones, dup set+delete in one batch refuses whole.
+`WslVsockClient.cache_push` takes None as the delete value.
+Test: `test_cache_tombstone.py` PASS=16 (guest + puller + e2e
+WSL set -> pull -> delete -> host truth key gone).
+
 Limits: stub transport, python forwarder model not guest service,
 ring is bytearray not IVSHMEM BAR2, no custom WSL kernel, no
 interop handler, cache and puller truth are in-memory python
