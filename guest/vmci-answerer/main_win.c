@@ -459,7 +459,7 @@ static int shell_sink(void *ctx, const char *record)
  * never applied by a stopped agent, never faked. */
 static void shell_agent_drain_intents(void)
 {
-    char id[65];
+    char id[97];
     int kind;
     uint64_t ohwnd = 0;
     uint32_t ouid = 0, ocb = 0, over = 0;
@@ -475,53 +475,19 @@ static void shell_agent_drain_intents(void)
         int arc = kind == SHELL_AGENT_INTENT_LAUNCH
             ? shell_agent_apply_launch(&shell_ag, id,
                   shell_agent_win_launch, NULL)
+            : (kind == SHELL_AGENT_INTENT_PIN ||
+               kind == SHELL_AGENT_INTENT_UNPIN)
+            ? shell_agent_apply_pin(&shell_ag, kind, id,
+                  shell_agent_win_pin, NULL)
+            : kind == SHELL_AGENT_INTENT_JUMP
+            ? shell_agent_apply_jump(&shell_ag, id,
+                  shell_agent_win_jump, NULL)
             : shell_agent_apply_intent_ex(kind, id,
                   ohwnd, ouid, ocb, over,
                   shell_agent_win_apply, NULL);
         printf("shell agent intent kind=%d id=%s "
                "applied=%d established=false\n",
                kind, id, arc == 0);
-        fflush(stdout);
-    }
-}
-
-/* Drain + apply queued svc87 verb-2 input (host
- * wl_pointer/wl_keyboard) guest-side: the seat ring
- * owns the queued truth, this agent is the guest arm
- * that lands it in the focused guest window through
- * the existing svc74 SendInput layer. Binding drift
- * (rc=-2) or a target that lost focus since queueing
- * never applies (seat_frame_input_drain refuses/drops
- * exact); an inject failure is logged exact and stops
- * the drain, never faked. Agent off = input stays
- * queued exact (svc87 snapshot shows it). Membrane,
- * established=false; guest run only on Mikal exact
- * yes. */
-static void shell_agent_drain_input(void)
-{
-    struct seat_input_event ev;
-    uint64_t seq;
-    int rc;
-    if (!shell_ag_on)
-        return;
-    while ((rc = seat_frame_input_drain(&ev, &seq)) == 1) {
-        uint32_t injected = 0;
-        int32_t st = input_win_inject(NULL, &ev, &injected);
-        printf("shell agent input hwnd=%llu seq=%llu "
-               "kind=%u code=%u flags=%u applied=%d "
-               "injected=%u status=%ld "
-               "established=false\n",
-               (unsigned long long)ev.hwnd,
-               (unsigned long long)seq, ev.kind, ev.code,
-               ev.flags, st == STATUS_OK && injected > 0,
-               injected, (long)st);
-        fflush(stdout);
-        if (st != STATUS_OK)
-            return;
-    }
-    if (rc == -2) {
-        printf("shell agent input drain refused "
-               "binding-drift established=false\n");
         fflush(stdout);
     }
 }
@@ -533,17 +499,17 @@ static void shell_agent_poll_now(const char *when)
     if (!shell_ag_on)
         return;
     shell_agent_drain_intents();
-    shell_agent_drain_input();
     rc = shell_agent_poll(&shell_ag, shell_agent_win_read,
                           &shell_ag_win, shell_sink, NULL,
                           &res);
     printf("shell agent poll %s rc=%d originated=%u "
            "refused=%u skipped=%u clipped=%u "
-           "launch=%u launch_skipped=%u "
+           "launch=%u launch_skipped=%u pins=%u "
            "established=false\n",
            when, rc, res.originated, res.refused,
            res.skipped, res.clipped,
-           res.launch_registered, res.launch_skipped);
+           res.launch_registered, res.launch_skipped,
+           res.pins_registered);
     fflush(stdout);
 }
 

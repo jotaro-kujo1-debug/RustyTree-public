@@ -569,32 +569,6 @@ the header. vsock/VMCI port **27351**.
   `test_shell_agent.sh` — fixture origination -> Rust
   stub seat -> presenter validation chain (+ Wine leg
   when present).
-- Service **87** frame/input ring guest leg (2026-12-24,
-  membrane): full guest mirror of host svc87 (verbs
-  1 frame / 2 input / 3 poll-input / 4 snapshot /
-  5 pull-pixels, binding gate svc82-armed sid/session/
-  profile = svc86 tray identity/profile markers =
-  record sid/session, refused whole exact, stale/
-  duplicate/torn/unfocused exact, render byte-exact
-  with Rust parse_frame_input_result/pull). Relevance
-  plain: seat ring owns shared input truth both sides
-  paint into under one bound session; host
-  wl_pointer/wl_keyboard verb-2 input queued only into
-  the Rust stub before, never reaching the guest.
-  Guest agent drains queued input in-process
-  (`seat_frame_input_drain`, binding drift refused,
-  stale-focus dropped never applied) and `main_win.c`
-  applies it through the svc74 SendInput layer between
-  connections, agent opt-in exact. Proof container:
-  harness 405 legs (35 svc87), cross_e2e svc87 leg
-  Rust<->C, test_shell_agent PASS=26 (Wine: bound
-  keyboard queue -> drain -> SendInput applied=1 into
-  real Wine notepad, queue empty), mingw PE32+ builds.
-  Membrane exact: pattern frames only, no real
-  IVSHMEM/GPU, established=false always, no PC/VM/
-  guest run. Next seam: guest agent originates svc87
-  frames live; guest run Mikal exact yes. Not
-  driver-ready, not fully built.
 - `win_list.c` — real window lister (service 71) + surface lister (72).
 - `spawn_win.c` — real process spawner (service 5).
 - `event_win.c` — real named manual-reset events (services 3/4).
@@ -609,7 +583,7 @@ the header. vsock/VMCI port **27351**.
 - `reg_win.c` — real registry lookup/set/enumerate (services 1/2/80).
 - `test_harness.c` — Linux harness, fake registry map.
 - `seat_tcp_linux.c` — portable loopback TCP wrapper around
-  `seat_core.c` (NULL callbacks; 70/81/82/83/84/85/86/87 answer,
+  `seat_core.c` (NULL callbacks; 70/81/82/83/84/85 answer,
   rest NOT_IMPLEMENTED) for container/Actions cross-impl
   E2E.
 - `cross_e2e.sh` — Rust rope/probe/seat-session <-> guest C
@@ -721,3 +695,207 @@ unknown id applied=0 no window, launched window
 closed), mingw guest exe compiles (-lshell32
 -luuid added). Membrane, established=false, no real
 guest run, not driver-ready, not fully built.
+
+Task menu Maximize (2026-12-24 weave): guest agent
+originates maximized truth (IsZoomed, top only) as
+svc86 win 13-field trailing max:0|1 whenever grab/min/
+max record rides, flip re-originates remove+add;
+seat_core queues task-maximize as pending kind 12
+(already-minimized/already-maximized/bad-maximized
+refuse whole, win-remove purges, snapshot max=1 +
+ids maximize:...); agent drains/applies kind 12
+ShowWindow SW_MAXIMIZE verified IsZoomed exact, next
+poll originates max:1, never faked. Proof container:
+guest C harness 488 PASS RESULT PASS all, cross_e2e
+Rust<->C PASS, mingw guest exe compiles. Membrane,
+established=false, no real guest run, not
+driver-ready, not fully built.
+
+Task menu Restore-from-maximized (2026-12-24 weave):
+seat_core queues task-restore as pending kind 13
+(min or max guest truth required, neither
+not-restorable / owned / stale / marker refuse whole,
+win-remove purges, snapshot ids task-restore:...);
+agent drains/applies kind 13 ShowWindow SW_RESTORE
+verified not-IsZoomed and not-IsIconic, next poll
+originates clearing max/min truth (max flip
+re-originates remove+add, no max:1), never faked.
+Proof container: guest C harness 507 PASS RESULT
+PASS all, cross_e2e Rust<->C PASS, mingw guest exe
+compiles. Membrane, established=false, no real
+guest run, not driver-ready, not fully built.
+
+Tray tooltip (2026-12-24 weave): relevance plain --
+one Olive taskbar both sides paint into; a guest tray
+icon's hover text is guest truth the host tray must
+show exact, never the exe label dressed as tooltip.
+shell_agent_tray tooltip from Explorer TrayItem
+szIconText only (empty = none, tip label keeps its exe
+fallback), core sanitize ('|' -> '/', control -> '?',
+trim, lone '-' none) originates trailing
+|tooltip:<text|-> always after icon on real-icon
+tray-add/update, change/clear updates exact.
+seat_core mirrors svc86 tooltip parse/snapshot/detail
+exact Rust vmci-seat (bad-tray-tooltip whole, markers
+refuse, absent keeps, tooltip:- clears, snapshot
+tooltip= last). Proof container: guest C harness 518
+PASS (was 507), test_shell_agent PASS=48 incl Wine,
+cross_e2e Rust<->C PASS, mingw guest exe compiles.
+Membrane, established=false, no real guest run, not
+driver-ready, not fully built.
+
+Window attention/flashing (2026-12-24 weave):
+relevance plain -- one Olive taskbar both sides paint
+into; a guest app flashing its taskbar button
+(FlashWindowEx / SetForegroundWindow denied) is guest
+attention truth the host button must show, or the user
+never sees the guest wants him. Research Microsoft
+Learn RegisterShellHookWindow (HSHELL_FLASH lParam =
+window that needs to be flashed, message id from
+RegisterWindowMessage("SHELLHOOK")) + FLASHWINFO
+(flashing stops on foreground):
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registershellhookwindow
+shell_agent_win hidden shell-hook window pumps
+HSHELL_FLASH into a hwnd set, cleared on
+WINDOWACTIVATED/RUDEAPPACTIVATED/WINDOWDESTROYED +
+foreground prune; registration failure originates
+none, never invented. Agent core originates trailing
+|flash:1 after |max:0|1 (14-field win, top+unfocused
+only, focused/owned flashing refuses whole poll,
+clear re-originates remove+add without it).
+seat_core mirrors svc86 flash parse/snapshot/detail
+exact Rust vmci-seat (bad-flashing whole, snapshot
+flash=1). Proof container: guest C harness 527 PASS
+(was 518), test_shell_agent PASS=49 incl Wine (hook
+window created under Wine, poll lands; no real flash
+observed there), cross_e2e Rust<->C PASS, mingw guest
+exe compiles. Membrane, established=false, no real
+guest run, not driver-ready, not fully built.
+
+Task-button tooltip (2026-12-24 weave): relevance
+plain -- one Olive taskbar both sides paint into;
+hovering a guest window's host task button shows that
+window's real full title from guest seat truth, never
+stale/marker/exe-label. Agent core always carries
+trailing |tooltip:<text|-> on win records (top only
+text = sanitized/trimmed full title, owned/popup and
+empty/lone-"-" titles tooltip:- explicit none, never
+exe/group; title change/clear re-originates
+remove+add). seat_core mirrors svc86 parse/snapshot/
+detail exact Rust vmci-seat (absent old-record none,
+malformed/misplaced/non-top bad-win-tooltip whole,
+snapshot tooltip= last). Proof container: guest C
+harness 535 PASS (was 527), test_shell_agent
+PASS=50 incl Wine (was 49; presenter validates
+tooltip snapshot exact), cross_e2e Rust<->C PASS,
+mingw guest exe compiles.
+Membrane, established=false, no real guest run, not
+driver-ready, not fully built.
+
+Tray icon pixels (2026-12-24 weave): relevance plain --
+seat ring owns shared truth both sides paint into;
+guest tray icons painted from win-<exe> catalog
+icon-ref show wrong art when the real tray icon
+differs, so real guest pixels cross the seat.
+Trailing |px:<-|16:<2048 lowercase hex>> after icon,
+before tooltip on real-icon tray-add/update: exactly
+16x16 BGRA top-down row-major, 1024 bytes (32x32
+hex/base64 exceeds the 4096 svc86 record cap, so 16
+only), '-' none, absent keeps, px:- clears, markers
+refuse, malformed/dimension/length mismatch refuses
+bad-tray-px whole, snapshot px= before tooltip=,
+icon-ref stays fallback identity, pixels never
+fabricated. shell_agent_tray px always carried;
+shell_agent_tray_px_from_bgra converts an HICON-like
+16x16 BGRA buffer (stride padding skipped, other
+shapes refuse whole). Explorer TrayItem hIcon is an
+Explorer-process handle, so enumeration alone cannot
+extract: px stays empty (px:-) until an in-Explorer/
+owner helper feeds the buffer, labelled exact.
+seat_core mirrors svc86 px parse/snapshot/detail
+exact Rust vmci-seat. Proof container: guest C
+harness 560 PASS RESULT PASS all (synthesized BGRA
+pattern), test_shell_agent PASS=26 FAIL=0 SKIP=1
+(Wine leg skipped, mingw guest exe cross-compiles),
+cross_e2e Rust<->C PASS. Membrane, established=false,
+no real guest HICON/guest run, not driver-ready,
+not fully built.
+
+Pinned / quick-launch origination (2026-12-24):
+shell_agent_win enumerates the real per-user pinned
+folder (%AppData%\Microsoft\Internet Explorer\Quick
+Launch\User Pinned\TaskBar .lnk files, name-sorted
+order; Taskband registry order not parsed yet)
+beside Start Programs, core merges Start+pinned
+duplicates, originates pin-add/update/remove after
+identity/profile markers; kind 14/15 pin/unpin
+creates/deletes the real pinned shortcut
+(shell_agent_win_pin), next poll re-originates
+truth. seat_core mirrors svc86 pin grammar/snapshot
+exact. Proof container: guest harness RESULT PASS
+all (574 PASS), test_shell_agent PASS=56 FAIL=0
+(Wine leg included), mingw guest exe compiles.
+Membrane, established=false, no real guest run,
+not driver-ready, not fully built.
+
+Guest toast origination (2026-12-24 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into; a guest notification is shell
+truth, so the guest arm originates it in the exact
+host grammar the plasma toast stack already paints,
+never a host-only notification list, under one
+root/session/shell/profile. shell_agent core takes
+toast truth from its source (id toast:<slug>, owner
+hwnd, title), validates slug/owner-current-top/
+title/cap-8/dup whole-poll fail-closed, originates
+toast-remove before owner win-remove and toast-add
+(re-add updates in place) after windows +
+identity/profile markers + pins. seat_core svc86
+accepts toast-add/toast-remove exact (bad-toast/
+bad-toast-owner/stale-toast/too-many-toasts,
+win-remove cascades owned toasts), snapshot
+`toasts [id@owner,...]` stack order + per-toast
+title lines; Rust vmci-seat + shell-merge mirror
+exact, shell_bridge snapshot_records emits
+toast-add records into shell-state, menu-launch
+presenter validates + lists toast lines.
+Win32 source is the notification-listener seam:
+balloon/toast windows do not expose the owning app
+hwnd and UserNotificationListener needs package
+identity + consent, so shell_agent_win honestly
+originates zero toasts until a listener with owner
+truth feeds the set, labelled exact, never an
+invented owner. Proof container: guest harness
+592 PASS FAIL=0 (was 574), test_shell_agent
+PASS=37 FAIL=0 SKIP=1 (Wine absent this container,
+mingw guest exe cross-compiles), vmci-seat 52+12+3
+(was 51+12+3), shell-merge PASS=42 (was 41),
+plasma 296/0, shell_bridge 380/0 (was 378),
+weston-nest 31/0. Membrane, established=false,
+QML unrendered, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam:
+nested-wsl puller truth to seat/plasma Olive
+paint. (Taskbar middle/shift-click new-instance
+completed host-side same night: pinned middle +
+Shift+right menu classification, plasma 299/0.)
+
+Taskbar Jump List origination (2026-12-24 weave):
+guest shell agent originates jump-add/jump-remove
+per-app pinned/recent/task destinations after
+identity/profile markers (cap 64, order 0..15,
+re-add updates in place, bad section/dup key refuse
+whole poll); seat_core svc86 mirror + snapshot
+jumps segment/pipe lines; host jump| queues kind
+16 by key only, shell_agent_apply_jump executes the
+originated target (Win32 ShellExecuteA), stale key
+refuses fn uncalled. Win32 source honestly zero:
+AutomaticDestinations are per-AppUserModelID-hash
+compound files, no proven catalog app-id mapping
+yet, labelled exact. Proof container: harness 605
+PASS FAIL=0, test_shell_agent PASS=69 FAIL=0
+SKIP=0 (Wine leg ran, jumps [] in wine snapshot),
+vmci-seat 53+12+3, shell-merge 43/0, plasma 312/0,
+shell_bridge 383/0, weston-nest 32/0. Membrane,
+established=false, QML unrendered, no PC/VM/guest
+run, not driver-ready, not fully built. Next seam:
+nested-wsl puller truth to seat/plasma Olive paint.

@@ -125,6 +125,72 @@ ck('snapshot tray hidden record exact',
        SNAP.replace('tray tray:net tip=Network',
                     'tray tray:net tip=Network hidden=1'))
    and 'tray-add|tray:net|Network' in b.snapshot_records(SNAP))
+# Guest toast origination (2026-12-24): seat snapshot
+# toasts segment + title lines become toast-add records
+# exact; segment/line mismatch or dangling owner
+# refuses whole snapshot.
+SNAP_TOAST=SNAP.replace(
+  'focus-pending count=0 ids=[]',
+  'pinned []\n'
+  'toasts [toast:save@hwnd:100]\n'
+  'toast toast:save owner=hwnd:100 title=Saved\n'
+  'focus-pending count=0 ids=[]')
+ck('snapshot toast record exact',
+   'toast-add|toast:save|hwnd:100|Saved'
+   in b.snapshot_records(SNAP_TOAST))
+def _snap_refused(txt):
+    try:
+        b.snapshot_records(txt); return False
+    except ValueError:
+        return True
+ck('snapshot toast mismatch refused',
+   _snap_refused(SNAP_TOAST.replace(
+       'title=Saved','title=Saved').replace(
+       'toasts [toast:save@hwnd:100]',
+       'toasts [toast:dl@hwnd:100]'))
+   and _snap_refused(SNAP_TOAST.replace(
+       'toast:save@hwnd:100','toast:save@hwnd:999')
+       .replace('owner=hwnd:100','owner=hwnd:999')))
+# Jump List (2026-12-24): snapshot jumps segment +
+# pipe lines become jump-add records exact, mismatch
+# refuses whole; sink recomputes key-only click and
+# queues svc86 jump| intent, forged target refuses.
+SNAP_JUMP=SNAP_TOAST.replace(
+  'focus-pending count=0 ids=[]',
+  'jumps [wordpad:recent:0,wordpad:task:0]\n'
+  'jump wordpad|recent|0|notes.rtf|C:\\Users\\mikal\\notes.rtf\n'
+  'jump wordpad|task|0|New document|/new\n'
+  'focus-pending count=0 ids=[]')
+ck('snapshot jump records exact',
+   'jump-add|wordpad|recent|0|notes.rtf|'
+   'C:\\Users\\mikal\\notes.rtf'
+   in b.snapshot_records(SNAP_JUMP)
+   and 'jump-add|wordpad|task|0|New document|/new'
+   in b.snapshot_records(SNAP_JUMP))
+ck('snapshot jump mismatch refused',
+   _snap_refused(SNAP_JUMP.replace(
+       'jumps [wordpad:recent:0,wordpad:task:0]',
+       'jumps [wordpad:recent:0]'))
+   and _snap_refused(SNAP_JUMP.replace(
+       'jump wordpad|task|0|New document|/new',
+       'jump wordpad|task|1|New document|/new')))
+_jstate=b.build_state(
+  ['tray-add|tray:identity|sid=%s session=1' % SID,
+   'tray-add|tray:profile|C:\\Users\\mikal',
+   'win|hwnd:100|wordpad|notes - WordPad|1|rail:1',
+   'jump-add|wordpad|recent|0|notes.rtf|'
+   'C:\\Users\\mikal\\notes.rtf'],[],True)
+ck('jump sink svc86 intent exact',
+   b.sink(_jstate,
+          'jump wordpad recent 0 route=guest-jump')[-1]
+   == 'svc86 jump|wordpad|recent|0'
+   and b.sink(_jstate,
+              'jump wordpad recent 9 route=guest-jump')[0]
+   == 'refused stale-jump wordpad recent 9'
+   and b.sink(_jstate,
+              'jump wordpad recent 0 route=guest-jump '
+              'target=C:\\evil')[0].startswith(
+              'refused bad-jump-record'))
 ck('snapshot icon records exact',
    b.snapshot_records(SNAP.replace('surface=1','surface=1 icon=win-explorer'))[0]
    .endswith('|-|top|0|-|0|0|win-explorer'))
@@ -151,6 +217,131 @@ ck('tray record icon roundtrip',
    and b._tray_record({'id': 'tray:start', 'title': 'Start',
                        'hidden': False, 'icon': '-'})
    == 'tray-add|tray:start|Start')
+# Tray tooltip (2026-12-24): snapshot tooltip= last with
+# spaces exact, record carries |tooltip: trailing,
+# marker tooltip snapshot refuses whole.
+ck('snapshot tray tooltip record exact',
+   'tray-add|tray:net|Network|icon:win-explorer'
+   '|tooltip:Network connected 40%'
+   in b.snapshot_records(SNAP.replace(
+       'tray tray:net tip=Network',
+       'tray tray:net tip=Network icon=win-explorer'
+       ' tooltip=Network connected 40%'))
+   and 'tray-add|tray:net|Network|hidden:1'
+   '|tooltip:Net tip'
+   in b.snapshot_records(SNAP.replace(
+       'tray tray:net tip=Network',
+       'tray tray:net tip=Network hidden=1'
+       ' tooltip=Net tip')))
+try:
+    b.snapshot_records(SNAP.replace(
+        'tray tray:start tip=Start',
+        'tray tray:start tip=Start tooltip=Start'))
+    ck('snapshot tray marker tooltip refused', False)
+except ValueError:
+    ck('snapshot tray marker tooltip refused', True)
+ck('tray record tooltip roundtrip',
+   b._tray_record({'id': 'tray:net', 'title': 'Network',
+                   'hidden': True, 'icon': 'win-explorer',
+                   'tooltip': 'Network connected'})
+   == 'tray-add|tray:net|Network|hidden:1'
+      '|icon:win-explorer|tooltip:Network connected'
+   and b._tray_record({'id': 'tray:net', 'title': 'Network',
+                       'hidden': False, 'icon': '-',
+                       'tooltip': '-'})
+   == 'tray-add|tray:net|Network')
+# Tray px pixels (2026-12-24): snapshot px= before
+# tooltip= exact, record carries |px: before
+# |tooltip:, marker/malformed px snapshot refuses.
+_px = '16:' + '00112233' * 256
+ck('snapshot tray px record exact',
+   'tray-add|tray:net|Network|icon:win-explorer'
+   '|px:' + _px + '|tooltip:Network connected 40%'
+   in b.snapshot_records(SNAP.replace(
+       'tray tray:net tip=Network',
+       'tray tray:net tip=Network icon=win-explorer'
+       ' px=' + _px + ' tooltip=Network connected 40%'))
+   and 'tray-add|tray:net|Network|hidden:1|px:' + _px
+   in b.snapshot_records(SNAP.replace(
+       'tray tray:net tip=Network',
+       'tray tray:net tip=Network hidden=1 px=' + _px)))
+_bad_snap_px = 0
+for _snap in (SNAP.replace(
+        'tray tray:start tip=Start',
+        'tray tray:start tip=Start px=' + _px),
+        SNAP.replace('tray tray:net tip=Network',
+                     'tray tray:net tip=Network px=16:zz'),
+        SNAP.replace('tray tray:net tip=Network',
+                     'tray tray:net tip=Network px=-')):
+    try:
+        b.snapshot_records(_snap)
+    except ValueError:
+        _bad_snap_px += 1
+ck('snapshot tray px marker/malformed refused',
+   _bad_snap_px == 3)
+ck('tray record px roundtrip',
+   b._tray_record({'id': 'tray:net', 'title': 'Network',
+                   'hidden': True, 'icon': 'win-explorer',
+                   'px': _px,
+                   'tooltip': 'Network connected'})
+   == 'tray-add|tray:net|Network|hidden:1'
+      '|icon:win-explorer|px:' + _px
+      + '|tooltip:Network connected'
+   and b._tray_record({'id': 'tray:net', 'title': 'Network',
+                       'hidden': False, 'icon': '-',
+                       'px': '-', 'tooltip': '-'})
+   == 'tray-add|tray:net|Network')
+# Window attention/flashing (2026-12-24): snapshot
+# flash=1 after max= -> state record field 15
+# |flash:1 exact (max:0 carried when not maximized);
+# focused/owned flash snapshot refuses whole.
+ck('snapshot win flash record exact',
+   b.snapshot_records(SNAP.replace(
+       'focused=0 surface=1', 'focused=0 surface=1 flash=1'))[0]
+   .endswith('|-|top|0|-|0|0|-|max:0|flash:1')
+   and b.snapshot_records(SNAP.replace(
+       'focused=0 surface=1',
+       'focused=0 surface=1 max=1 flash=1'))[0]
+   .endswith('|-|top|0|-|0|0|-|max:1|flash:1'))
+_bad_snap_flash = 0
+for _snap in (SNAP.replace('focused=0 surface=1',
+                           'focused=1 surface=1 flash=1'),
+              SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 owner=hwnd:99'
+                           ' kind=owned flash=1')):
+    try:
+        b.snapshot_records(_snap)
+    except ValueError:
+        _bad_snap_flash += 1
+ck('snapshot win flash contradiction refused',
+   _bad_snap_flash == 2)
+# Task-button tooltip (2026-12-24): snapshot
+# tooltip=<full title> last -> state record trailing
+# |tooltip:<text> exact; owned/malformed tooltip
+# snapshot refuses whole.
+ck('snapshot win tooltip record exact',
+   b.snapshot_records(SNAP.replace(
+       'focused=0 surface=1',
+       'focused=0 surface=1 tooltip=Untitled - Notepad'))[0]
+   .endswith('|tooltip:Untitled - Notepad')
+   and b.snapshot_records(SNAP.replace(
+       'focused=0 surface=1',
+       'focused=0 surface=1 flash=1 tooltip=ping'))[0]
+   .endswith('|flash:1|tooltip:ping'))
+_bad_snap_wtt = 0
+for _snap in (SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 owner=hwnd:99'
+                           ' kind=owned tooltip=X'),
+              SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 tooltip=-'),
+              SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 tooltip= x')):
+    try:
+        b.snapshot_records(_snap)
+    except ValueError:
+        _bad_snap_wtt += 1
+ck('snapshot win tooltip contradiction refused',
+   _bad_snap_wtt == 3)
 class FakeSock:
     def __init__(self,replies): self.replies=list(replies); self.sent=[]; self.buf=b''
     def sendall(self,data): self.sent.append(data)
@@ -308,13 +499,13 @@ with tempfile.TemporaryDirectory() as d:
 CLICK_OK=render('shell verb=click','click hwnd:100 route=guest-focus group=explorer rail_surface=1 focus-pending=1',1,4)
 fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,session={'session_id':1})
-ck('sink seat click sent', fs.sent_records()==['snapshot','click|hwnd:100'])
-ck('sink seat click accepted line', out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 established=false' and ML in out
+ck('sink seat click sent', fs.sent_records()==['snapshot','env|host|1|1|click|hwnd:100'])
+ck('sink seat click accepted line', out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 env=host:1:1 established=false' and ML in out
    and 'binding-source|legacy-unbound established=false' in out)
 START_OK=render('shell verb=tray-click','tray-click tray:start route=guest-tray pending=1',1,4)
 fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,START_OK)])
 out=b.sink_to_seat(tm,'start route=x',fs)
-ck('sink seat start sent', fs.sent_records()==['snapshot','tray-click|tray:start'] and out[-1].startswith('seat|svc86|accepted=1'))
+ck('sink seat start sent', fs.sent_records()==['snapshot','env|host|1|1|tray-click|tray:start'] and out[-1].startswith('seat|svc86|accepted=1'))
 fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click linux:-a1- route=kwin-raise',fs)
 ck('sink linux click snapshot only', fs.sent_records()==['snapshot'] and out[-1]=='seat|none established=false')
@@ -622,7 +813,7 @@ ck('binding sink seat mismatch no click sent',
 fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,armed=ARMED)
 ck('binding sink seat bound sent',
-   fs.sent_records()==['snapshot','click|hwnd:100']
+   fs.sent_records()==['snapshot','env|host|1|1|click|hwnd:100']
    and MLB in out and out[-1].startswith('seat|svc86|accepted=1')
    and 'binding-source|env-fallback established=false' in out)
 # svc87 frame/input consumer under seat-fetched binding:
@@ -985,6 +1176,94 @@ with tempfile.TemporaryDirectory() as d:
     except ValueError as e:
         ck('presenter bad ticks refused', 'bad-ticks' in str(e))
     else: ck('presenter bad ticks refused',False)
+    # keyboard hop: frame-key kind=4 records route into
+    # svc87 queue under same binding; bad VK/flags/hwnd/
+    # marker records queue nothing, count refused exact
+    kf=os.path.join(d,'key.txt')
+    KEY_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=21 kind=4 x=0 y=0 code=65 '
+        'flags=1 queued=1',queued=1)
+    open(kf,'w').write(
+        'frame-key hwnd=7001 seq=21 kind=4 x=0 y=0 '
+        'code=65 flags=1 established=false\n'
+        'frame-key hwnd=7001 seq=22 kind=4 x=0 y=0 '
+        'code=0 flags=1 established=false\n'
+        'frame-key hwnd=7001 seq=23 kind=4 x=0 y=0 '
+        'code=65 flags=3 established=false\n'
+        'frame-key hwnd=9999 seq=24 kind=4 x=0 y=0 '
+        'code=65 flags=2 established=false\n'
+        'frame-key hwnd=7001 seq=25 kind=4 x=0 y=0 '
+        'code=65 flags=2 established=true\n')
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,KEY_OK)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,key_file=kf)
+    ck('presenter key queued bad-key unqueued exact',
+       out['input_queued']==1
+       and out['input_refused']==4
+       and 'input-queued=1|input-refused=4' in out['lines'][0]
+       and sent_svcs(fs)==[86,87,86,87,87,86,87])
+    # key file missing refuses tick input, queues nothing
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,FRAME_SNAP_PX),
+                 shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,FRAME_SNAP_PX),
+                 pull_reply(1,1,PULL_OK,PX)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,
+                         key_file=kf+'.missing')
+    ck('presenter key-file missing refused exact',
+       out['input_queued']==0
+       and out['input_refused']==1
+       and 'key-file-missing' in out['lines'][0])
+    # wheel hop: frame-wheel kind=3 signed delta routes
+    # into svc87 queue under same binding (delta rides
+    # wire as u32 bits); zero/oversize/hwnd/marker
+    # records queue nothing, count refused exact
+    wf=os.path.join(d,'wheel.txt')
+    WHEEL_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=31 kind=3 x=32 y=24 '
+        'code=4294967176 flags=0 queued=1',queued=1)
+    open(wf,'w').write(
+        'frame-wheel hwnd=7001 seq=31 kind=3 x=32 y=24 '
+        'code=-120 flags=0 established=false\n'
+        'frame-wheel hwnd=7001 seq=32 kind=3 x=32 y=24 '
+        'code=0 flags=0 established=false\n'
+        'frame-wheel hwnd=7001 seq=33 kind=3 x=32 y=24 '
+        'code=12001 flags=0 established=false\n'
+        'frame-wheel hwnd=9999 seq=34 kind=3 x=32 y=24 '
+        'code=120 flags=0 established=false\n'
+        'frame-wheel hwnd=7001 seq=35 kind=3 x=32 y=24 '
+        'code=120 flags=0 established=true\n')
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,WHEEL_OK)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,wheel_file=wf)
+    ck('presenter wheel queued bad-wheel unqueued exact',
+       out['input_queued']==1
+       and out['input_refused']==4
+       and 'input-queued=1|input-refused=4' in out['lines'][0]
+       and sent_svcs(fs)==[86,87,86,87,87,86,87])
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,FRAME_SNAP_PX),
+                 shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,FRAME_SNAP_PX),
+                 pull_reply(1,1,PULL_OK,PX)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,
+                         wheel_file=wf+'.missing')
+    ck('presenter wheel-file missing refused exact',
+       out['input_queued']==0
+       and out['input_refused']==1
+       and 'wheel-file-missing' in out['lines'][0])
 # sink-side seat fetch: click sink resolves armed tuple from
 # svc86 snapshot binding line before gating (same
 # snapshot_binding helper as writer/frame paths). Seat armed
@@ -1000,16 +1279,16 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
 ck('sink seat-fetched bound no env sent',
-   fs.sent_records()==['snapshot','click|hwnd:100']
+   fs.sent_records()==['snapshot','env|host|1|1|click|hwnd:100']
    and MLB in out
    and 'binding-source|seat established=false' in out
    and out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 '
-                 'established=false')
+                 'env=host:1:1 established=false')
 fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,1,4,START_OK)])
 out=b.sink_to_seat(tm,'tray-click|tray:start',fs,armed=ARMED)
 ck('sink seat-fetched env equal tray sent',
-   fs.sent_records()==['snapshot','tray-click|tray:start']
+   fs.sent_records()==['snapshot','env|host|1|1|tray-click|tray:start']
    and MLB in out
    and 'binding-source|seat established=false' in out)
 # popup dismiss intent reaches the seat (was seat|none:
@@ -1021,23 +1300,23 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,3,4,DISMISS_OK)])
 out=b.sink_to_seat(tgm,'dismiss hwnd:102',fs,armed=ARMED)
 ck('sink seat dismiss sent',
-   fs.sent_records()==['snapshot','dismiss|hwnd:102']
+   fs.sent_records()==['snapshot','env|host|1|1|dismiss|hwnd:102']
    and 'binding-source|seat established=false' in out
    and out[-1]=='seat|svc86|accepted=1|wins=3|tray=4 '
-                 'established=false')
+                 'env=host:1:1 established=false')
 fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(0,3,4,render(
                  'shell refusal: not-grabbed hwnd:102',
                  'shell unchanged',3,4))])
 out=b.sink_to_seat(tgm,'dismiss hwnd:102',fs,armed=ARMED)
 ck('sink seat dismiss refusal honest',
-   fs.sent_records()==['snapshot','dismiss|hwnd:102']
+   fs.sent_records()==['snapshot','env|host|1|1|dismiss|hwnd:102']
    and out[0]=='refused seat-not-grabbed hwnd:102')
 fs=FakeSock([shell_reply(1,1,4,SNAP_UNARMED),
              shell_reply(1,1,4,CLICK_OK)])
 out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs)
 ck('sink seat unarmed honest unbound sent',
-   fs.sent_records()==['snapshot','click|hwnd:100']
+   fs.sent_records()==['snapshot','env|host|1|1|click|hwnd:100']
    and ML in out
    and 'binding-source|seat-unarmed established=false' in out)
 for name,snap,armed,click,want in [
@@ -1141,7 +1420,7 @@ with tempfile.TemporaryDirectory() as d:
     ck('sink cli seat-fetched bound rc0', r.returncode==0
        and MLB in r.stdout
        and 'binding-source|seat established=false' in r.stdout
-       and got==['snapshot','click|hwnd:100'])
+       and got==['snapshot','env|host|1|1|click|hwnd:100'])
     got=[]
     addr,th=serve_replies([shell_reply(1,1,4,SNAP_ARMED)],got)
     env=dict(env,RT_ARMED_SID='S-1-5-21-100-200-300-1002',
@@ -1158,6 +1437,330 @@ with tempfile.TemporaryDirectory() as d:
     ck('sink cli env drift rc2 no click', r.returncode==2
        and r.stdout.strip()=='refused armed-record-drift'
        and got==['snapshot'])
+# svc91 association/launch resolver over the seat: host asks,
+# seat answer is the only assoc/side truth consumed. Local
+# state below deliberately carries a conflicting txt->steam
+# assoc; seat stub owns txt->notepad and must win. Nothing
+# launches; established=false always.
+APPS91=b.catalog.parse_records([
+  'app|notepad|Notepad|notepad|-|guest|guest|profile:mikal|save:notepad|1',
+  'app|paint|Paint|paint|-|host+guest|guest|profile:mikal|save:paint|1'])
+ASSOCS91=[{'id':'notepad','ext':'txt','priority':10,
+           'enabled':True,'mime':'text/plain'},
+          {'id':'paint','ext':'png','priority':10,
+           'enabled':True,'mime':'image/png'},
+          {'id':'notepad','ext':'xyz','priority':10,
+           'enabled':False,'mime':'text/plain'}]
+STUB91=b.AssocResolveStub(ARMED,APPS91,ASSOCS91,True,
+                          'profile:mikal')
+def assoc_reply(stub,armed=ARMED,filename='note.txt',
+                side='auto'):
+    payload=b.encode_assoc_request(armed,filename,side)
+    return stub.handle_frame(91,payload)
+ck('assoc encode bad none',
+   b.encode_assoc_request(None,'note.txt') is None
+   and b.encode_assoc_request(ARMED,'note.txt','sideways') is None
+   and b.encode_assoc_request(ARMED,'a|b.txt') is None
+   and b.encode_assoc_request(ARMED,'') is None)
+res=b.parse_assoc_result(
+    STUB91.handle(b.encode_assoc_request(ARMED,'my note.txt')),
+    ARMED,'my note.txt')
+ck('assoc stub direct accepted bound',
+   res['accepted'] and res['established'] is False
+   and res['assoc_line']=='assoc|txt|notepad|text/plain '
+       'established=false'
+   and res['intent']['side']=='guest'
+   and res['intent']['session_id']=='1')
+t91=b.build_state(GM,KW,True,catalog_records=CAT,
+                  assoc_records=['assoc|steam|txt|99|1|text/plain'])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             assoc_reply(STUB91,filename='my note.txt')])
+out=b.sink_to_seat(t91,'open-file my note.txt',fs)
+ck('assoc seat answer wins over local list',
+   out[0]=='assoc|txt|notepad|text/plain established=false'
+   and out[1].startswith('svc89 launch|notepad|guest|warm-guest|')
+   and out[2]==MLB and out[3]=='file|my note.txt'
+   and out[-2]=='binding-source|seat established=false'
+   and out[-1]=='seat|svc91|accepted=1 established=false'
+   and sent_svcs(fs)==[86,91])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             assoc_reply(STUB91,filename='thing.zzz')])
+out=b.sink_to_seat(t91,'open-file thing.zzz',fs)
+ck('assoc seat unknown refusal exact',
+   out==['refused unknown-extension zzz',MLB]
+   and sent_svcs(fs)==[86,91])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             assoc_reply(STUB91,filename='old.xyz')])
+ck('assoc seat disabled refusal exact',
+   b.sink_to_seat(t91,'open-file old.xyz',fs)
+   ==['refused disabled-extension xyz',MLB])
+STUB91_ASLEEP=b.AssocResolveStub(ARMED,APPS91,ASSOCS91,False,
+                                 'profile:mikal')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             assoc_reply(STUB91_ASLEEP)])
+ck('assoc guest-only asleep seat refusal',
+   b.sink_to_seat(t91,'open-file note.txt',fs)[0]
+   .startswith('refused guest-asleep'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             assoc_reply(STUB91_ASLEEP,filename='shot.png')])
+out=b.sink_to_seat(t91,'open-file shot.png',fs)
+ck('assoc demand asleep seat instant host file argv',
+   '|paint|host|instant-local|' in out[1]
+   and 'auto-host-guest-asleep' in out[1]
+   and '--file' in out[4] and 'shot.png' in out[4])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             assoc_reply(STUB91,side='local')])
+ck('assoc explicit local guest-only seat refusal',
+   b.sink_to_seat(t91,'open-file note.txt side=local',fs)[0]
+   .startswith('refused side-unavailable'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_UNARMED)])
+out=b.sink_to_seat(t91,'open-file note.txt',fs)
+ck('assoc unarmed seat refuses zero svc91',
+   out==['refused unarmed-session'] and sent_svcs(fs)==[86])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(t91,'open-file note.txt',fs,
+                   armed=(SID,1,'C:\\Users\\other'))
+ck('assoc env drift refuses zero svc91',
+   out==['refused armed-record-drift'] and sent_svcs(fs)==[86])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tm_other,'open-file note.txt',fs)
+ck('assoc state marker mismatch zero svc91',
+   out==['refused profile-mismatch'] and sent_svcs(fs)==[86])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(t91,'open-file note.txt',fs,
+                   session={'session_id':2})
+ck('assoc session mismatch zero svc91',
+   out[0].startswith('refused session-mismatch')
+   and sent_svcs(fs)==[86])
+# lying/torn svc91 replies refuse whole, no decision consumed
+good91=assoc_reply(STUB91)
+body91=good91[8:]
+lying91=struct.pack('<II',91,len(body91))+body91[:4] \
+    +struct.pack('<6I',1,1,1,0,1,
+                 struct.unpack('<6I',body91[4:28])[5]) \
+    +body91[28:]
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),lying91])
+ck('assoc lying established refused',
+   b.sink_to_seat(t91,'open-file note.txt',fs)
+   ==['refused seat-malformed-reply',MLB])
+torn91=good91.replace(b'profile=C:\\Users\\mikal',
+                      b'profile=C:\\Users\\other')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),torn91])
+ck('assoc torn bound line refused',
+   b.sink_to_seat(t91,'open-file note.txt',fs)
+   ==['refused seat-malformed-reply',MLB])
+# stub-side gates direct: drift + unarmed answer refusals
+res=b.parse_assoc_result(
+    STUB91.handle(b.encode_assoc_request(
+        (SID,1,'C:\\Users\\other'),'note.txt')),
+    (SID,1,'C:\\Users\\other'),'note.txt')
+ck('assoc stub drift refusal',
+   res['accepted'] is False
+   and res['reason']=='armed-record-drift')
+STUB91_UNARMED=b.AssocResolveStub(None,APPS91,ASSOCS91,True,
+                                  'profile:mikal')
+res=b.parse_assoc_result(
+    STUB91_UNARMED.handle(
+        b.encode_assoc_request(ARMED,'note.txt')),
+    ARMED,'note.txt')
+ck('assoc stub unarmed refusal',
+   res['accepted'] is False
+   and res['reason']=='unarmed-session')
+# real loopback: svc86 snapshot + svc91 stub answerer e2e
+srv=socket.socket(); srv.setsockopt(
+    socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+srv.bind(('127.0.0.1',0)); srv.listen(1)
+addr='127.0.0.1:%d' % srv.getsockname()[1]
+def serve91():
+    conn,_=srv.accept(); buf=b''
+    for _ in range(2):
+        while len(buf)<8 or len(buf)<8+struct.unpack(
+                '<II',buf[:8])[1]:
+            chunk=conn.recv(4096)
+            if not chunk: break
+            buf+=chunk
+        svc,ln=struct.unpack('<II',buf[:8])
+        frame,buf=buf[:8+ln],buf[8+ln:]
+        if svc==86:
+            conn.sendall(shell_reply(1,1,4,SNAP_ARMED))
+        else:
+            conn.sendall(STUB91.handle_frame(svc,frame[8:]))
+    conn.close(); srv.close()
+th=threading.Thread(target=serve91); th.start()
+with b.connect_seat(addr) as sock:
+    out=b.sink_to_seat(t91,'open-file note.txt',sock)
+th.join(timeout=5)
+ck('assoc loopback seat e2e',
+   out[0]=='assoc|txt|notepad|text/plain established=false'
+   and out[-1]=='seat|svc91|accepted=1 established=false')
+# svc92 rt-slice placement over the seat: host asks, seat
+# answer is the only placement truth consumed. Local state
+# below deliberately carries notepad as host-only; seat stub
+# owns notepad guest-only + paint managed + calc host-only
+# and must win. Nothing launches/copies; established=false.
+APPS92=b.catalog.parse_records([
+  'app|notepad|Notepad|notepad|-|guest|guest|profile:mikal|save:notepad|1',
+  'app|paint|Paint|paint|-|host+guest|guest|profile:mikal|save:paint|1',
+  'app|calc|Calc|calc|-|host|host|profile:mikal|save:calc|1',
+  'app|orphan|Orphan|orphan|-|guest|guest|profile:mikal|save:orphan|1'])
+SLICES92={'notepad':'slice:notepad@catalog','paint':'slice:paint@catalog',
+          'calc':'slice:calc@catalog'}
+STUB92=b.SlicePlaceStub(ARMED,APPS92,SLICES92,True,'profile:mikal')
+def place_reply(stub,armed=ARMED,app_id='notepad',side='auto'):
+    return stub.handle_frame(92,b.encode_place_request(armed,app_id,side))
+ck('place encode bad none',
+   b.encode_place_request(None,'notepad') is None
+   and b.encode_place_request(ARMED,'notepad','sideways') is None
+   and b.encode_place_request(ARMED,'a|b') is None
+   and b.encode_place_request(ARMED,'') is None)
+res=b.parse_place_result(
+    STUB92.handle(b.encode_place_request(ARMED,'notepad')),
+    ARMED,'notepad')
+ck('place stub direct guest-warm bound',
+   res['accepted'] and res['established'] is False
+   and res['placement']=='guest-warm'
+   and res['root']=='profile:mikal/save:notepad'
+   and res['slice_source']=='slice:notepad@catalog'
+   and 'link=junction:notepad->profile:mikal/save:notepad'
+       in res['placement_line'])
+t92=b.build_state(GM,KW,True,catalog_records=[
+  'app|notepad|Notepad|notepad|-|host|host|profile:other|save:other|1'])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),place_reply(STUB92)])
+out=b.sink_to_seat(t92,'place notepad',fs)
+ck('place seat answer wins over local list',
+   out[0].startswith('svc89 launch|notepad|guest|warm-guest|')
+   and out[1].startswith('svc92 place|notepad|guest-warm|guest|')
+   and out[2]==MLB
+   and out[-2]=='binding-source|seat established=false'
+   and out[-1]=='seat|svc92|accepted=1 established=false'
+   and sent_svcs(fs)==[86,92])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92,app_id='calc')])
+out=b.sink_to_seat(t92,'place calc',fs)
+ck('place host-local symlink one root',
+   '|calc|host|instant-local|' in out[0]
+   and out[1].startswith('svc92 place|calc|host-local|host|')
+   and 'link=symlink:calc->profile:mikal/save:calc' in out[1])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92,app_id='paint',side='local')])
+out=b.sink_to_seat(t92,'place paint side=local',fs)
+ck('place managed explicit host',
+   '|paint|host|instant-local|' in out[0]
+   and out[1].startswith('svc92 place|paint|managed|host|'))
+STUB92_ASLEEP=b.SlicePlaceStub(ARMED,APPS92,SLICES92,False,
+                               'profile:mikal')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92_ASLEEP,app_id='paint')])
+out=b.sink_to_seat(t92,'place paint',fs)
+ck('place managed asleep instant host still managed',
+   'auto-host-guest-asleep' in out[0]
+   and out[1].startswith('svc92 place|paint|managed|host|'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92_ASLEEP)])
+ck('place guest-only asleep seat refusal',
+   b.sink_to_seat(t92,'place notepad',fs)[0]
+   .startswith('refused guest-asleep'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92,app_id='orphan')])
+ck('place no slice source seat refusal',
+   b.sink_to_seat(t92,'place orphan',fs)
+   ==['refused no-slice-source orphan',MLB])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92,app_id='nope')])
+ck('place unknown app seat refusal',
+   b.sink_to_seat(t92,'place nope',fs)[0]
+   .startswith('refused stale-app'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             place_reply(STUB92,side='local')])
+ck('place explicit local guest-only seat refusal',
+   b.sink_to_seat(t92,'place notepad side=local',fs)[0]
+   .startswith('refused side-unavailable'))
+fs=FakeSock([shell_reply(1,1,4,SNAP_UNARMED)])
+out=b.sink_to_seat(t92,'place notepad',fs)
+ck('place unarmed seat refuses zero svc92',
+   out==['refused unarmed-session'] and sent_svcs(fs)==[86])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(t92,'place notepad',fs,
+                   armed=(SID,1,'C:\\Users\\other'))
+ck('place env drift refuses zero svc92',
+   out==['refused armed-record-drift'] and sent_svcs(fs)==[86])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tm_other,'place notepad',fs)
+ck('place state marker mismatch zero svc92',
+   out==['refused profile-mismatch'] and sent_svcs(fs)==[86])
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(t92,'place notepad',fs,session={'session_id':2})
+ck('place session mismatch zero svc92',
+   out[0].startswith('refused session-mismatch')
+   and sent_svcs(fs)==[86])
+ck('place local sink no local placement',
+   b.sink(t92,'place notepad')[0]
+   .startswith('refused unknown-click'))
+# lying/torn svc92 replies refuse whole, no placement consumed
+good92=place_reply(STUB92)
+body92=good92[8:]
+lying92=struct.pack('<II',92,len(body92))+body92[:4] \
+    +struct.pack('<6I',1,1,1,0,1,
+                 struct.unpack('<6I',body92[4:28])[5]) \
+    +body92[28:]
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),lying92])
+ck('place lying established refused',
+   b.sink_to_seat(t92,'place notepad',fs)
+   ==['refused seat-malformed-reply',MLB])
+torn92=good92.replace(b'root=profile:mikal/save:notepad',
+                      b'root=profile:other/save:notepad')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),torn92])
+ck('place torn root refused',
+   b.sink_to_seat(t92,'place notepad',fs)
+   ==['refused seat-malformed-reply',MLB])
+torn92=good92.replace(b'|guest-warm|guest|',b'|host-local|guest|')
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),torn92])
+ck('place placement side lie refused',
+   b.sink_to_seat(t92,'place notepad',fs)
+   ==['refused seat-malformed-reply',MLB])
+# stub-side gates direct: drift + unarmed answer refusals
+res=b.parse_place_result(
+    STUB92.handle(b.encode_place_request(
+        (SID,1,'C:\\Users\\other'),'notepad')),
+    (SID,1,'C:\\Users\\other'),'notepad')
+ck('place stub drift refusal',
+   res['accepted'] is False
+   and res['reason']=='armed-record-drift')
+STUB92_UNARMED=b.SlicePlaceStub(None,APPS92,SLICES92,True,
+                                'profile:mikal')
+res=b.parse_place_result(
+    STUB92_UNARMED.handle(b.encode_place_request(ARMED,'notepad')),
+    ARMED,'notepad')
+ck('place stub unarmed refusal',
+   res['accepted'] is False
+   and res['reason']=='unarmed-session')
+# real loopback: svc86 snapshot + svc92 stub answerer e2e
+srv=socket.socket(); srv.setsockopt(
+    socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+srv.bind(('127.0.0.1',0)); srv.listen(1)
+addr='127.0.0.1:%d' % srv.getsockname()[1]
+def serve92():
+    conn,_=srv.accept(); buf=b''
+    for _ in range(2):
+        while len(buf)<8 or len(buf)<8+struct.unpack(
+                '<II',buf[:8])[1]:
+            chunk=conn.recv(4096)
+            if not chunk: break
+            buf+=chunk
+        svc,ln=struct.unpack('<II',buf[:8])
+        frame,buf=buf[:8+ln],buf[8+ln:]
+        if svc==86:
+            conn.sendall(shell_reply(1,1,4,SNAP_ARMED))
+        else:
+            conn.sendall(STUB92.handle_frame(svc,frame[8:]))
+    conn.close(); srv.close()
+th=threading.Thread(target=serve92); th.start()
+with b.connect_seat(addr) as sock:
+    out=b.sink_to_seat(t92,'place notepad',sock)
+th.join(timeout=5)
+ck('place loopback seat e2e',
+   out[1].startswith('svc92 place|notepad|guest-warm|guest|')
+   and out[-1]=='seat|svc92|accepted=1 established=false')
 # Classic task-button menu sink (2026-12-24): route
 # recomputed from state, linux kwin scripts, guest
 # Restore rides svc86 click to modal target, guest
@@ -1169,6 +1772,7 @@ GT=['win|hwnd:500|notepad|notes|0|500|-|top|0|-|0|0|-',
     'win|hwnd:503|wordpad|doc|0|503|-|top|0|-|0|1|-',
     'win|hwnd:600|notepad|old|0|600|-|top|0|-|0|1|-',
     'win|hwnd:601|notepad|Save|0|601|hwnd:600|owned|1|-|0|0|-',
+    'win|hwnd:504|wordpad|max|0|504|-|top|0|-|0|0|-|max:1',
     'tray-add|tray:identity|sid=%s session=1' % SID,
     'tray-add|tray:profile|C:\\Users\\mikal',
     'tray-add|tray:start|Start']
@@ -1180,23 +1784,39 @@ ck('task sink guest minimize intent',
 ck('task sink guest close intent',
    b.sink(tt,'task close hwnd:503 route=guest-close')[-1]
    == 'svc86 task-close|hwnd:503')
-ck('task sink restore rides click modal',
+ck('task sink restore minimized intent modal',
    b.sink(tt,'task restore hwnd:600 route=guest-restore modal=hwnd:601 restore=[hwnd:600]')
    == ['task restore hwnd:600 route=guest-restore modal=hwnd:601 restore=[hwnd:600]',
-       ML, 'svc86-click|hwnd:601'])
+       ML, 'svc86 task-restore|hwnd:600'])
+ck('task sink restore maximized intent',
+   b.sink(tt,'task restore hwnd:504 route=guest-restore')
+   == ['task restore hwnd:504 route=guest-restore',
+       ML, 'svc86 task-restore|hwnd:504'])
 ck('task sink route not trusted',
    b.sink(tt,'task close hwnd:500 route=guest-close')
    == ['refused modal-open modal=hwnd:501']
    and b.sink(tt,'task minimize hwnd:503 route=guest-minimize')
    == ['refused already-minimized hwnd:503']
    and b.sink(tt,'task restore hwnd:500 route=guest-restore')
-   == ['refused not-minimized hwnd:500']
+   == ['refused not-restorable hwnd:500']
+   and b.sink(tt,'task restore hwnd:999 route=guest-restore')
+   == ['refused stale-window hwnd:999']
+   and b.sink(tt,'task restore tray:identity route=guest-restore')
+   == ['refused stale-window tray:identity']
+   and b.sink(tt,'task frobnicate hwnd:504 route=x')
+   == ['refused bad-task-action frobnicate']
    and b.sink(tt,'task close hwnd:501 route=guest-close')
    == ['refused not-task-window hwnd:501']
    and b.sink(tt,'task close hwnd:999 route=guest-close')
    == ['refused stale-window hwnd:999']
-   and b.sink(tt,'task maximize hwnd:500 route=x')
-   == ['refused bad-task-action maximize'])
+   and b.sink(tt,'task maximize hwnd:503 route=x')
+   == ['refused already-minimized hwnd:503']
+   and b.sink(tt,'task maximize hwnd:504 route=x')
+   == ['refused already-maximized hwnd:504'])
+ck('task sink guest maximize intent',
+   b.sink(tt,'task maximize hwnd:500 route=guest-maximize modal=hwnd:501')
+   == ['task maximize hwnd:500 route=guest-maximize modal=hwnd:501',
+       ML, 'svc86 task-maximize|hwnd:500'])
 ck('task sink linux kwin scripts',
    b.sink(tt,'task minimize linux:-a1- route=kwin-minimize')[2]
        == 'kwin-minimize-script'
@@ -1205,14 +1825,16 @@ ck('task sink linux kwin scripts',
    and 'closeWindow()'
        in b.sink(tt,'task close linux:-a1- route=kwin-close')[3]
    and 'workspace.activeWindow = w'
-       in b.sink(tt,'task restore linux:-a1- route=kwin-restore')[3])
+       in b.sink(tt,'task restore linux:-a1- route=kwin-restore')[3]
+   and 'setMaximize(true, true)'
+       in b.sink(tt,'task maximize linux:-a1- route=kwin-maximize')[3])
 TASK_MIN_OK=render('shell verb=task-minimize',
   'task-minimize hwnd:500 route=guest-minimize minimize-pending=1',5,3)
 fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,5,3,TASK_MIN_OK)])
 out=b.sink_to_seat(tt,'task minimize hwnd:500 route=guest-minimize modal=hwnd:501',fs)
 ck('task seat minimize sent bound',
-   fs.sent_records()==['snapshot','task-minimize|hwnd:500']
+   fs.sent_records()==['snapshot','env|host|1|1|task-minimize|hwnd:500']
    and 'binding-source|seat established=false' in out
    and out[-1].startswith('seat|svc86|accepted=1'))
 TASK_CLOSE_OK=render('shell verb=task-close',
@@ -1221,8 +1843,31 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,5,3,TASK_CLOSE_OK)])
 out=b.sink_to_seat(tt,'task close hwnd:503 route=guest-close',fs,armed=ARMED)
 ck('task seat close sent bound',
-   fs.sent_records()==['snapshot','task-close|hwnd:503']
+   fs.sent_records()==['snapshot','env|host|1|1|task-close|hwnd:503']
    and out[-1].startswith('seat|svc86|accepted=1'))
+TASK_MAX_OK=render('shell verb=task-maximize',
+  'task-maximize hwnd:500 route=guest-maximize maximize-pending=1',6,3)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,6,3,TASK_MAX_OK)])
+out=b.sink_to_seat(tt,'task maximize hwnd:500 route=guest-maximize modal=hwnd:501',fs)
+ck('task seat maximize sent bound',
+   fs.sent_records()==['snapshot','env|host|1|1|task-maximize|hwnd:500']
+   and out[-1].startswith('seat|svc86|accepted=1'))
+TASK_RES_OK=render('shell verb=task-restore',
+  'task-restore hwnd:504 route=guest-restore task-restore-pending=1',6,3)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,6,3,TASK_RES_OK)])
+out=b.sink_to_seat(tt,'task restore hwnd:504 route=guest-restore',fs)
+ck('task seat restore sent bound',
+   fs.sent_records()==['snapshot','env|host|1|1|task-restore|hwnd:504']
+   and 'binding-source|seat established=false' in out
+   and out[-1].startswith('seat|svc86|accepted=1'))
+ck('snapshot max record field14',
+   b.snapshot_records(render('shell verb=snapshot',
+     'taskbar groups=wordpad:[hwnd:504] tray=[] wins=1\n'
+     'win hwnd:504 group=wordpad title=max focused=1 surface=504 max=1\n'
+     'focus-pending count=0 ids=[]',1,0))
+   == ['win|hwnd:504|wordpad|max|1|504|-|top|0|-|0|0|-|max:1'])
 fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
 out=b.sink_to_seat(tt,'task close hwnd:503 route=guest-close',fs,
                    armed=('S-1-5-21-100-200-300-1002',1,'C:\\Users\\mikal'))
@@ -1240,7 +1885,6 @@ ck('task seat linux close seat none',
    fs.sent_records()==['snapshot']
    and 'seat|none established=false' in out
    and 'kwin-close-script' in out)
-
 # Tray right-click context (2026-12-24): sink routes +
 # forwards svc86 tray-context under bound gate; marker/
 # start/stale refuse whole, nothing sent.
@@ -1254,7 +1898,7 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,5,4,CTX_OK)])
 out=b.sink_to_seat(tm,'tray-context|tray:net',fs,armed=ARMED)
 ck('tray context seat sent bound',
-   fs.sent_records()==['snapshot','tray-context|tray:net']
+   fs.sent_records()==['snapshot','env|host|1|1|tray-context|tray:net']
    and out[-1].startswith('seat|svc86|accepted=1'))
 # Tray double-click (2026-12-24): sink routes +
 # forwards svc86 tray-dblclick under bound gate;
@@ -1269,7 +1913,7 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,5,4,DBL_OK)])
 out=b.sink_to_seat(tm,'tray-dblclick|tray:net',fs,armed=ARMED)
 ck('tray dblclick seat sent bound',
-   fs.sent_records()==['snapshot','tray-dblclick|tray:net']
+   fs.sent_records()==['snapshot','env|host|1|1|tray-dblclick|tray:net']
    and out[-1].startswith('seat|svc86|accepted=1'))
 # Tray middle-click (2026-12-24): sink routes +
 # forwards svc86 tray-middleclick under bound gate;
@@ -1284,7 +1928,7 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,5,4,MID_OK)])
 out=b.sink_to_seat(tm,'tray-middleclick|tray:net',fs,armed=ARMED)
 ck('tray middleclick seat sent bound',
-   fs.sent_records()==['snapshot','tray-middleclick|tray:net']
+   fs.sent_records()==['snapshot','env|host|1|1|tray-middleclick|tray:net']
    and out[-1].startswith('seat|svc86|accepted=1'))
 # Start right-click choose-side (2026-12-24): guest
 # choice emits svc86 launch intent + sink_to_seat
@@ -1314,7 +1958,7 @@ fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
              shell_reply(1,1,4,LAUNCH_OK)])
 out=b.sink_to_seat(tm,'launch notepad side=guest',fs,armed=ARMED)
 ck('launch guest seat sent bound',
-   fs.sent_records()==['snapshot','launch|notepad|guest']
+   fs.sent_records()==['snapshot','env|host|1|1|launch|notepad|guest']
    and 'binding-source|seat established=false' in out
    and out[-1].startswith('seat|svc86|accepted=1'))
 fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
@@ -1328,5 +1972,696 @@ out=b.sink_to_seat(tm,'launch notepad side=guest',fs,
 ck('launch armed drift sends nothing',
    out==['refused armed-record-drift']
    and fs.sent_records()==['snapshot'])
+# Task-button middle-click / Shift-click new instance
+# (2026-12-24): guest emits existing svc86 launch
+# intent (kind 11, guest registry authority), linux
+# rides svc89 explicit host, route recomputed (widget
+# app claim never trusted), stale/owned/stale-app
+# refuse whole, seat forwarding bound exact.
+ck('task new instance guest svc86 launch',
+   b.sink(tm,'task-new-instance hwnd:100 route=guest-launch app=explorer')
+   == ['task-new-instance hwnd:100 route=guest-launch app=explorer',
+       ML, 'svc86 launch|explorer|guest']
+   and b.sink(tm,'task-new-instance hwnd:100 route=host-launch app=steam')[-1]
+       == 'svc86 launch|explorer|guest')
+ck('task new instance refusals',
+   b.sink(tm,'task-new-instance hwnd:999 route=guest-launch app=x')
+       == ['refused stale-window hwnd:999']
+   and b.sink(tt,'task-new-instance hwnd:501 route=guest-launch app=notepad')
+       == ['refused not-task-window hwnd:501']
+   and b.sink(tm,'task-new-instance linux:-a1- route=host-launch app=dolphin')
+       == ['refused stale-app dolphin'])
+tni=b.build_state(GM,KW,True,catalog_records=CAT+[
+    'app|dolphin|Dolphin|dolphin|-|host|host|profile:mikal|save:dolphin|1'])
+ck('task new instance linux host launch',
+   b.sink(tni,'task-new-instance linux:-a1- route=host-launch app=dolphin')[0]
+       == 'task-new-instance linux:-a1- route=host-launch app=dolphin'
+   and b.sink(tni,'task-new-instance linux:-a1- route=host-launch app=dolphin')[2]
+       .startswith('svc89 launch|dolphin|host|instant-local|')
+   and not any(x.startswith('svc86 launch|')
+               for x in b.sink(tni,'task-new-instance linux:-a1- route=host-launch app=dolphin')))
+NI_OK=render('shell verb=launch',
+  'launch explorer side=guest route=guest-launch pending=1',1,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             shell_reply(1,1,4,NI_OK)])
+out=b.sink_to_seat(tm,'task-new-instance hwnd:100 route=guest-launch app=explorer',fs,armed=ARMED)
+ck('task new instance seat sent bound',
+   fs.sent_records()==['snapshot','env|host|1|1|launch|explorer|guest']
+   and 'binding-source|seat established=false' in out
+   and out[-1].startswith('seat|svc86|accepted=1'))
+# Clock/calendar click (2026-12-24): host-calendar
+# toggle exact awake/asleep, no svc86 guest intent,
+# bad record shapes refuse whole, seat path sends
+# snapshot only and says seat|none exact.
+tclk=b.build_state(G,KW,True)
+tcla=b.build_state(G,KW,False)
+ck('clock click open host-calendar',
+   b.sink(tclk,'clock-click route=host-calendar open=1')
+   == ['clock-click route=host-calendar open=1',
+       'session|unbound binding=unbound established=false',
+       'host-calendar'])
+ck('clock click close asleep host-calendar',
+   b.sink(tcla,'clock-click route=host-calendar open=0')[-1]
+   == 'host-calendar'
+   and not any(x.startswith('svc86')
+               for x in b.sink(
+                   tcla,'clock-click route=host-calendar open=0')))
+ck('clock bad records refused',
+   all(b.sink(tclk,r)[0].startswith(
+           'refused bad-clock-record')
+       for r in ('clock-click',
+                 'clock-click route=host-calendar open=2',
+                 'clock-click route=guest-calendar open=1',
+                 'clock-click route=host-calendar open=1 x',
+                 'clock-click|tray:start',
+                 'clock-click open=1 route=host-calendar')))
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'clock-click route=host-calendar open=1',fs)
+ck('clock seat none snapshot only',
+   fs.sent_records()==['snapshot']
+   and out[-1]=='seat|none established=false'
+   and 'host-calendar' in out)
+# Clock right-click (2026-12-24): host taskbar menu
+# toggle + Adjust date/time / Taskbar settings host
+# routes exact awake/asleep, no svc86 guest intent,
+# bad/marker/mismatched records refuse whole, seat
+# path sends snapshot only seat|none.
+ck('clock context open host-taskbar-menu',
+   b.sink(tclk,'clock-context route=host-taskbar-menu open=1')
+   == ['clock-context route=host-taskbar-menu open=1',
+       'session|unbound binding=unbound established=false',
+       'host-taskbar-menu'])
+ck('clock context close asleep host',
+   b.sink(tcla,'clock-context route=host-taskbar-menu open=0')[-1]
+   == 'host-taskbar-menu'
+   and not any(x.startswith('svc86') for x in b.sink(
+       tcla,'clock-context route=host-taskbar-menu open=0')))
+ck('clock menu adjust host-datetime argv',
+   b.sink(tclk,'clock-menu adjust-date-time route=host-datetime')
+   == ['clock-menu adjust-date-time route=host-datetime',
+       'session|unbound binding=unbound established=false',
+       'host-datetime',
+       'argv ["systemsettings", "kcm_clock"]']
+   and not any(x.startswith('svc86') for x in b.sink(
+       tclk,'clock-menu adjust-date-time route=host-datetime')))
+ck('clock menu taskbar asleep host surface',
+   b.sink(tcla,'clock-menu taskbar-settings route=host-taskbar-settings')[-2:]
+   == ['host-taskbar-settings',
+       'surface plasmoid-configure '
+       'org.rustytree.tasks']
+   and not any(x.startswith('argv') for x in b.sink(
+       tcla,'clock-menu taskbar-settings '
+            'route=host-taskbar-settings'))
+   and not any(x.startswith('svc86') for x in b.sink(
+       tcla,'clock-menu taskbar-settings route=host-taskbar-settings')))
+ck('clock context/menu bad records refused',
+   all(b.sink(tclk,r)[0].startswith(
+           'refused bad-clock-record')
+       for r in ('clock-context',
+                 'clock-context route=host-taskbar-menu open=2',
+                 'clock-context route=guest-taskbar-menu open=1',
+                 'clock-context route=host-taskbar-menu open=1 x',
+                 'clock-context|tray:start',
+                 'clock-menu adjust-date-time',
+                 'clock-menu adjust-date-time route=guest-datetime',
+                 'clock-menu adjust-date-time route=host-taskbar-settings',
+                 'clock-menu taskbar-settings route=host-taskbar-settings x')))
+ck('clock menu marker/bad action refused',
+   b.sink(tclk,'clock-menu tray:start route=host-datetime')[0]
+       == 'refused marker-clock tray:start'
+   and b.sink(tclk,'clock-menu lock-taskbar route=host-datetime')[0]
+       == 'refused bad-clock-action lock-taskbar')
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'clock-menu adjust-date-time route=host-datetime',fs)
+ck('clock menu seat none argv host side',
+   fs.sent_records()==['snapshot']
+   and out[-1]=='seat|none established=false'
+   and 'host-datetime' in out
+   and 'argv ["systemsettings", "kcm_clock"]' in out)
+# Taskbar empty-area right-click (2026-12-24):
+# toggle host menu, Show the desktop expands to
+# existing verbs exact (guest svc86 task-minimize,
+# linux KWin minimize script), Taskbar settings host
+# token no guest intent, malformed/stale-target/
+# marker/unbacked records refuse whole, seat path
+# forwards guest minimizes in order / seat|none for
+# host-only.
+ck('taskbar context open host-taskbar-menu',
+   b.sink(tclk,'taskbar-context route=host-taskbar-menu open=1')
+   == ['taskbar-context route=host-taskbar-menu open=1',
+       'session|unbound binding=unbound established=false',
+       'host-taskbar-menu'])
+ck('taskbar settings host surface no guest intent',
+   b.sink(tcla,'taskbar-menu taskbar-settings route=host-taskbar-settings')
+   == ['taskbar-menu taskbar-settings route=host-taskbar-settings',
+       'session|unbound binding=unbound established=false',
+       'host-taskbar-settings',
+       'surface plasmoid-configure '
+       'org.rustytree.tasks'])
+tbar=b.build_state(
+  ['win|hwnd:100|explorer|Home|0|rail:1',
+   'win|hwnd:101|notepad|min|0|101|-|top|0|-|0|1'],KW,True)
+out=b.sink(tbar,'taskbar-menu show-desktop route=seat-show-desktop '
+           'targets=[hwnd:100,linux:-a1-,linux:-b2-]')
+ck('taskbar show-desktop expands existing verbs',
+   out[0]=='taskbar-menu show-desktop route=seat-show-desktop '
+           'targets=[hwnd:100,linux:-a1-,linux:-b2-]'
+   and 'svc86 task-minimize|hwnd:100' in out
+   and 'svc86 task-minimize|hwnd:101' not in out
+   and out.count('kwin-minimize-script')==2
+   and sum('w.minimized = true' in x for x in out)==2)
+ck('taskbar bad/stale/marker/unbacked refused',
+   all(b.sink(tbar,r)[0].startswith(
+           'refused bad-taskbar-record')
+       for r in ('taskbar-context',
+                 'taskbar-context route=host-taskbar-menu open=2',
+                 'taskbar-context route=guest-taskbar-menu open=1',
+                 'taskbar-context|tray:start',
+                 'taskbar-menu show-desktop route=seat-show-desktop '
+                 'targets=[hwnd:999]',
+                 'taskbar-menu show-desktop route=host-show-desktop '
+                 'targets=[hwnd:100,linux:-a1-,linux:-b2-]',
+                 'taskbar-menu taskbar-settings '
+                 'route=host-taskbar-settings x'))
+   and b.sink(tbar,'taskbar-menu tray:start '
+              'route=host-taskbar-settings')[0]
+       == 'refused marker-taskbar tray:start'
+   and all(b.sink(tbar,'taskbar-menu '+a+' route=x')[0]
+           == 'refused bad-taskbar-action '+a
+           for a in ('cascade-windows','tile-windows',
+                     'task-manager')))
+ck('taskbar show-desktop none refused',
+   b.sink(b.build_state([],[],False),
+          'taskbar-menu show-desktop route=seat-show-desktop '
+          'targets=[]')[0]
+   == 'refused no-windows-to-minimize')
+fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'taskbar-menu show-desktop '
+                   'route=seat-show-desktop '
+                   'targets=[hwnd:100,linux:-a1-,linux:-b2-]',fs)
+ck('taskbar show-desktop seat forwards guest minimize',
+   fs.sent_records()==['snapshot','env|host|1|1|task-minimize|hwnd:100']
+   and out[-1].startswith('seat|svc86|accepted=1'))
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'taskbar-menu taskbar-settings '
+                   'route=host-taskbar-settings',fs)
+ck('taskbar settings seat none surface host side',
+   fs.sent_records()==['snapshot']
+   and out[-1]=='seat|none established=false'
+   and 'host-taskbar-settings' in out
+   and 'surface plasmoid-configure '
+       'org.rustytree.tasks' in out
+   and not any(x.startswith('argv') for x in out))
+
+# seat envelope epoch/LSN (2026-12-24 minimal interop):
+# sink allocates host lsn from seat snapshot truth,
+# replay refuses at seat, malformed envelope lines
+# refuse snapshot whole.
+ENV_DETAIL=(SNAP_DETAIL+'\n'+ARMED_LINE
+  +'\nshell envelope host epoch=7 lsn=41 established=false'
+  +'\nshell envelope guest epoch=3 lsn=9 established=false')
+SNAP_ENV=render('shell verb=snapshot',ENV_DETAIL,1,4)
+ck('envelope snapshot parse exact',
+   b.snapshot_envelope(SNAP_ENV)=={'host':(7,41),'guest':(3,9)}
+   and b.snapshot_records(SNAP_ENV)==b.snapshot_records(SNAP))
+ck('envelope absent legacy empty',
+   b.snapshot_envelope(SNAP)=={})
+for name,bad in [
+  ('envelope dup origin',SNAP_ENV.replace(
+     'shell envelope guest','shell envelope host')),
+  ('envelope guest before host',render(
+     'shell verb=snapshot',SNAP_DETAIL+'\n'+ARMED_LINE
+     +'\nshell envelope guest epoch=3 lsn=9 established=false'
+     +'\nshell envelope host epoch=7 lsn=41 established=false',1,4)),
+  ('envelope leading zero',SNAP_ENV.replace('epoch=7','epoch=07')),
+  ('envelope zero lsn',SNAP_ENV.replace('lsn=41','lsn=0')),
+  ('envelope established lie',SNAP_ENV.replace(
+     'lsn=41 established=false','lsn=41 established=true'))]:
+    try: b.snapshot_records(bad); ck(name+' refused',False)
+    except ValueError: ck(name+' refused',True)
+ck('envelope record grammar',
+   b.envelope_record('host',7,42,'click|hwnd:100')
+     =='env|host|7|42|click|hwnd:100'
+   and b.envelope_record('host',0,1,'click|x') is None
+   and b.envelope_record('host',1,1,'snapshot') is None
+   and b.envelope_record('host',1,1,'env|host|1|1|click|x') is None
+   and b.envelope_record('bogus',1,1,'click|x') is None)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ENV),
+             shell_reply(1,1,4,CLICK_OK)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,
+                   armed=ARMED)
+ck('envelope sink allocates next host lsn',
+   fs.sent_records()==['snapshot',
+                       'env|host|7|42|click|hwnd:100']
+   and out[-1]=='seat|svc86|accepted=1|wins=1|tray=4 '
+                 'env=host:7:42 established=false')
+ref=render('shell refusal: duplicate-lsn host epoch=7 lsn=42',
+           'shell unchanged',1,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ENV),
+             shell_reply(0,1,4,ref)])
+out=b.sink_to_seat(tm,'click hwnd:100 route=guest-focus',fs,
+                   armed=ARMED)
+ck('envelope replay refusal honest no success',
+   out==['refused seat-duplicate-lsn host epoch=7 lsn=42',MLB])
+
+
+# Pinned / quick-launch truth (2026-12-24): guest pin
+# records ride build_state, snapshot pinned line ->
+# pin-add records exact, sink pin/unpin recomputes and
+# emits svc86 intent, sink_to_seat forwards enveloped.
+tp=b.build_state(GM+['pin-add|steam|1','pin-add|notepad|0'],
+                 KW,True,catalog_records=CAT)
+ck('pinned state records ride',
+   'pin-add|notepad|0' in tp and 'pin-add|steam|1' in tp
+   and [e['id'] for e in
+        b.plasma_shell.pinned_buttons(
+            b.plasma_shell.parse_state(tp))]
+       == ['notepad','steam'])
+ck('sink unpin svc86 intent',
+   b.sink(tp,'unpin notepad')
+       == ['unpin notepad',ML,'svc86 unpin|notepad'])
+ck('sink pin already refused',
+   b.sink(tp,'pin notepad')
+       == ['refused already-pinned notepad'])
+tp2=b.build_state(GM,KW,True,catalog_records=CAT)
+ck('sink pin svc86 intent',
+   b.sink(tp2,'pin steam')
+       == ['pin steam',ML,'svc86 pin|steam']
+   and b.sink(tp2,'pin steam extra')
+       == ['refused bad-pin-record pin steam extra']
+   and b.sink(tp2,'unpin steam')
+       == ['refused not-pinned steam'])
+ck('sink pin no markers refused',
+   b.sink(tc,'pin steam')
+       == ['refused missing-identity-marker'])
+# Task-button Pin/Unpin (2026-12-24): sink recomputes
+# from the window group, expands to existing svc86
+# pin|/unpin| intent; linux window pins guest row.
+ck('sink task pin svc86 intent',
+   b.sink(tp2,'task pin linux:-a1- route=guest-pin app=dolphin')
+       == ['refused stale-app dolphin'])
+tp3=b.build_state(GM+['win|hwnd:200|steam|Steam|0|200',
+                      'win|hwnd:201|notepad|notes|0|201',
+                      'pin-add|notepad|0'],
+                  [{'internalId':'{c9}','caption':'notes',
+                    'resourceClass':'steam','active':False}],
+                  True,catalog_records=CAT)
+ck('sink task unpin guest window svc86',
+   b.sink(tp3,'task unpin hwnd:201 route=guest-unpin app=notepad')
+       == ['task unpin hwnd:201 route=guest-unpin app=notepad',
+           ML,'svc86 unpin|notepad'])
+ck('sink task pin guest+linux window svc86',
+   b.sink(tp3,'task pin hwnd:200 route=guest-pin app=steam')
+       == ['task pin hwnd:200 route=guest-pin app=steam',ML,
+           'svc86 pin|steam']
+   and b.sink(tp3,'task pin linux:-c9- route=guest-pin app=steam')
+       == ['task pin linux:-c9- route=guest-pin app=steam',ML,
+           'svc86 pin|steam']
+   and b.sink(tp3,'task pin hwnd:999 route=guest-pin app=steam')
+       == ['refused stale-window hwnd:999'])
+SNAP_PIN=SNAP.replace('focus-pending count=0 ids=[]',
+    'pinned [notepad@0,steam@2]\n'
+    'focus-pending count=1 ids=[unpin:steam]')
+ck('snapshot pinned records exact',
+   b.snapshot_records(SNAP_PIN)[-2:]
+       == ['pin-add|notepad|0','pin-add|steam|2'])
+for name,bad in [
+  ('snapshot pinned dup id',SNAP_PIN.replace(
+     'steam@2','notepad@2')),
+  ('snapshot pinned dup order',SNAP_PIN.replace(
+     'steam@2','steam@0')),
+  ('snapshot pinned out of order',SNAP_PIN.replace(
+     'notepad@0,steam@2','steam@2,notepad@0')),
+  ('snapshot pinned bad id',SNAP_PIN.replace(
+     'notepad@0','Bad@0')),
+  ('snapshot pinned leading zero',SNAP_PIN.replace(
+     'steam@2','steam@02')),
+  ('snapshot pinned dup line',SNAP_PIN.replace(
+     'focus-pending','pinned []\nfocus-pending'))]:
+    try: b.snapshot_records(bad); ck(name+' refused',False)
+    except ValueError: ck(name+' refused',True)
+PIN_OK=render('shell verb=unpin',
+    'unpin notepad route=guest-unpin pending=1',1,4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_PIN),
+             shell_reply(1,1,4,PIN_OK)])
+out=b.sink_to_seat(tp,'unpin notepad',fs)
+ck('sink seat unpin enveloped sent',
+   fs.sent_records()==['snapshot',
+                       'env|host|1|1|unpin|notepad']
+   and out[-1].startswith('seat|svc86|accepted=1'))
+
+# Alt-Tab mru (2026-12-24): writer carries observed
+# focus history across publishes, closed drops, corrupt
+# prior refuses whole; sink recomputes exact, expands
+# to existing svc86-click / kwin raise, seat forwards
+# enveloped; stale claim refuses, zero seat traffic.
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, 'shell-state.txt')
+    b.write_state(p, G, KW, True)
+    ck('mru bootstrap focused linux',
+       'mru|linux:-a1-\n' in open(p).read())
+    kw_off = [dict(k, active=False) for k in KW]
+    g_foc = ['win|hwnd:100|explorer|Home|1|rail:1',
+             'tray-add|tray:net|Network']
+    b.write_state(p, g_foc, kw_off, True)
+    ck('mru guest focus heads, prior survivor next',
+       'mru|hwnd:100|linux:-a1-\n' in open(p).read())
+    kw_b = [dict(k, active=(k['internalId'] == '{b2}'))
+            for k in KW]
+    b.write_state(p, ['tray-add|tray:net|Network'], kw_b,
+                  True)
+    ck('mru closed window drops',
+       'mru|linux:-b2-|linux:-a1-\n' in open(p).read())
+    with open(p, 'w') as f:
+        f.write('bogus|x\n')
+    try:
+        b.write_state(p, G, KW, True)
+        ck('mru corrupt prior refused', False)
+    except ValueError:
+        ck('mru corrupt prior refused',
+           open(p).read() == 'bogus|x\n')
+ATB = ('win|linux:a|dolphin|Home|0|none\n'
+       'win|hwnd:100|notepad|notes|1|100\n'
+       'win|hwnd:200|steam|Steam|0|200\n'
+       'mru|hwnd:100|linux:a|hwnd:200\n'
+       'guest|awake\nestablished=false\n')
+ck('alt-tab sink linux kwin raise',
+   b.sink(ATB, 'alt-tab steps=1 target=linux:a '
+               'route=kwin-raise')[0]
+   == 'alt-tab steps=1 target=linux:a route=kwin-raise'
+   and any('activeWindow' in l for l in b.sink(
+       ATB, 'alt-tab steps=1 target=linux:a '
+            'route=kwin-raise')))
+ck('alt-tab sink guest svc86-click',
+   b.sink(ATB, 'alt-tab steps=2 target=hwnd:200 '
+               'route=guest-focus')[-1]
+   == 'svc86-click|hwnd:200')
+ck('alt-tab sink stale claim refused',
+   b.sink(ATB, 'alt-tab steps=1 target=hwnd:200 '
+               'route=guest-focus')
+   == ['refused bad-alt-tab-record alt-tab steps=1 '
+       'target=hwnd:200 route=guest-focus']
+   and b.sink(ATB, 'alt-tab steps=01 target=linux:a '
+                   'route=kwin-raise')[0].startswith(
+       'refused bad-alt-tab-record')
+   and b.sink(ATB, 'alt-tab steps=3 target=hwnd:100 '
+                   'route=guest-focus')
+   == ['refused alt-tab-current hwnd:100'])
+CLICK_OK = render('shell verb=click',
+                  'click hwnd:200 route=guest-focus '
+                  'pending=1', 1, 4)
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(1, 1, 4, CLICK_OK)])
+out = b.sink_to_seat(ATB, 'alt-tab steps=2 '
+                     'target=hwnd:200 route=guest-focus',
+                     fs)
+ck('alt-tab seat enveloped click sent',
+   fs.sent_records() == ['snapshot',
+                         'env|host|1|1|click|hwnd:200']
+   and out[-1].startswith('seat|svc86|accepted=1'))
+fs = FakeSock([shell_reply(1, 1, 4, SNAP)])
+out = b.sink_to_seat(ATB, 'alt-tab steps=1 '
+                     'target=hwnd:200 route=guest-focus',
+                     fs)
+ck('alt-tab seat stale claim no click sent',
+   fs.sent_records() == ['snapshot']
+   and out[0].startswith('refused bad-alt-tab-record'))
+
+# Start recent/frequent writer (2026-12-24): bootstrap
+# counts running start apps once, still-running never
+# recounts, close+reappear recounts and heads, new
+# app heads, catalog-shrink drops, corrupt prior
+# refuses whole old file untouched.
+CATR = ['app|dolphin|Dolphin|dolphin|-|host|host|profile|save|1',
+        'app|explorer|Explorer|win-explorer|-|guest|guest|profile|save|1',
+        'app|brave|Brave|brave|-|host|host|profile|save|1']
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, 'shell-state.txt')
+    b.write_state(p, G, KW, True, catalog_records=CATR)
+    ck('recent bootstrap running counted once',
+       'recent|explorer:1|dolphin:1|brave:1\n'
+       in open(p).read())
+    b.write_state(p, G, KW, True, catalog_records=CATR)
+    ck('recent still-running never recounts',
+       'recent|explorer:1|dolphin:1|brave:1\n'
+       in open(p).read())
+    kw_no_brave = [k for k in KW
+                   if k['resourceClass'] != 'brave']
+    b.write_state(p, G, kw_no_brave, True,
+                  catalog_records=CATR)
+    ck('recent closed stays in history',
+       'recent|explorer:1|dolphin:1|brave:1\n'
+       in open(p).read())
+    b.write_state(p, G, KW, True, catalog_records=CATR)
+    ck('recent reappear recounts and heads',
+       'recent|brave:2|explorer:1|dolphin:1\n'
+       in open(p).read())
+    b.write_state(p, G, KW, True,
+                  catalog_records=CATR[:2])
+    ck('recent catalog-shrink drops',
+       'recent|explorer:1|dolphin:1\n'
+       in open(p).read())
+    with open(p, 'w') as f:
+        f.write('bogus|x\n')
+    try:
+        b.write_state(p, G, KW, True,
+                      catalog_records=CATR)
+        ck('recent corrupt prior refused', False)
+    except ValueError:
+        ck('recent corrupt prior refused',
+           open(p).read() == 'bogus|x\n')
+ck('recent no catalog no line',
+   'recent|' not in b.build_state(G, KW, True))
+ck('recent saturates 9999',
+   'recent|dolphin:9999\n' in b.build_state(
+       [], KW[:1], True, catalog_records=CATR,
+       prior_recent=(('dolphin', 9999),),
+       prior_groups=()))
+# Frequent paint feed (2026-12-24): the one recent
+# line the writer emits is the whole Frequent truth;
+# plasma_shell.start_frequent over built state orders
+# uses-desc, ties recent, and the Start QML paints it
+# (Seat.menuFrequent) hidden during search.
+import plasma_shell as _ps
+_freq_state = _ps.parse_state(b.build_state(
+    [], [], True, catalog_records=CATR,
+    prior_recent=(('explorer', 2), ('dolphin', 5),
+                  ('brave', 5)),
+    prior_groups=()))
+ck('frequent writer-state order',
+   [e['id'] for e in _ps.start_frequent(_freq_state)]
+   == ['dolphin', 'brave', 'explorer']
+   and [e['id'] for e in _ps.start_recent(_freq_state)]
+   == ['explorer', 'dolphin', 'brave'])
+_start_qml = open(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    'org.rustytree.start/contents/ui/main.qml')).read()
+ck('pinned qml paints seat truth',
+   'text: "Pinned"' in _start_qml
+   and '? Seat.menuPinned(root.seatState) : []'
+       in _start_qml
+   and _start_qml.index('text: "Pinned"')
+       < _start_qml.index('text: "Recent"'))
+ck('frequent qml paints seat truth',
+   'text: "Frequent"' in _start_qml
+   and '? Seat.menuFrequent(root.seatState) : []'
+       in _start_qml)
+# All Programs paint feed (2026-12-24): expanded is
+# widget-local, so the writer state is unchanged --
+# start_all_programs over built state collapses to
+# no catalog rows, expands to start_menu exact, and
+# the Start QML paints the disclosure row.
+ck('all-programs writer-state expand-collapse',
+   _ps.start_all_programs(_freq_state)['entries'] == []
+   and _ps.start_all_programs(_freq_state)['count'] == 3
+   and [e['id'] for e in _ps.start_all_programs(
+       _freq_state, True)['entries']]
+       == [e['id'] for e in _ps.start_menu(_freq_state)]
+   and [e['id'] for e in _ps.start_all_programs(
+       _freq_state, False, 'brave')['entries']]
+       == ['brave'])
+ck('all-programs qml paints seat truth',
+   '"All Programs"' in _start_qml
+   and 'Seat.menuAllPrograms(root.seatState,' in _start_qml
+   and 'root.allPrograms = !root.allPrograms' in _start_qml)
+
+
+# Drag-reorder task buttons (2026-12-24): sink
+# recomputes exact, persist writes task-order seat
+# truth into the state file atomic, refusal leaves
+# it untouched, writer carries order across
+# publishes (closed drops, new paints after),
+# seat path sends no click (no guest verb faked).
+DRAG = ('task-reorder linux:-b2- index=0 '
+        'route=seat-task-order '
+        'order=[linux:-b2-,hwnd:100,linux:-a1-]')
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, 'shell-state.txt')
+    b.write_state(p, G, KW, True)
+    ck('task-order bootstrap no line',
+       'task-order|' not in open(p).read())
+    out = b.persist_task_order(p, DRAG)
+    ck('task-order persist accepted lines',
+       out[0] == DRAG
+       and out[-1] == 'task-order|linux:-b2-|hwnd:100'
+                      '|linux:-a1-')
+    ck('task-order persisted in state file',
+       'task-order|linux:-b2-|hwnd:100|linux:-a1-\n'
+       in open(p).read()
+       and [x['id'] for x in b.plasma_shell.task_buttons(
+           b.plasma_shell.parse_state(open(p).read()))]
+       == ['linux:-b2-', 'hwnd:100', 'linux:-a1-'])
+    before = open(p).read()
+    out = b.persist_task_order(
+        p, 'task-reorder linux:-b2- index=1 '
+           'route=seat-task-order '
+           'order=[linux:-a1-,linux:-b2-,hwnd:100]')
+    ck('task-order stale claim refused file untouched',
+       out[0].startswith(
+           'refused bad-task-order-record')
+       and open(p).read() == before)
+    out = b.persist_task_order(
+        p, 'task-reorder linux:-b2- index=0 '
+           'route=seat-task-order '
+           'order=[linux:-b2-,hwnd:100,linux:-a1-]')
+    ck('task-order own-slot refused file untouched',
+       out == ['refused task-order-unchanged linux:-b2-']
+       and open(p).read() == before)
+    b.write_state(p, G, KW, True)
+    ck('task-order writer carries across publish',
+       'task-order|linux:-b2-|hwnd:100|linux:-a1-\n'
+       in open(p).read())
+    kw_no_brave = [k for k in KW
+                   if k['resourceClass'] != 'brave']
+    b.write_state(p, G, kw_no_brave, True)
+    ck('task-order closed window drops',
+       'task-order|hwnd:100|linux:-a1-\n'
+       in open(p).read())
+    b.write_state(p, G, KW, True)
+    ck('task-order new window not added to line',
+       'task-order|hwnd:100|linux:-a1-\n'
+       in open(p).read()
+       and [x['id'] for x in b.plasma_shell.task_buttons(
+           b.plasma_shell.parse_state(open(p).read()))]
+       == ['hwnd:100', 'linux:-a1-', 'linux:-b2-'])
+ck('task-order sink bad shapes refused',
+   b.sink(ATB, 'task-reorder linux:a index=01 '
+               'route=seat-task-order '
+               'order=[linux:a]')[0].startswith(
+       'refused bad-task-order-record')
+   and b.sink(ATB, 'task-reorder hwnd:999 index=0 '
+                   'route=seat-task-order '
+                   'order=[hwnd:999]') ==
+   ['refused stale-window hwnd:999'])
+fs = FakeSock([shell_reply(1, 1, 4, SNAP)])
+out = b.sink_to_seat(
+    ATB, 'task-reorder hwnd:200 index=0 '
+         'route=seat-task-order '
+         'order=[hwnd:200,linux:a,hwnd:100]', fs)
+ck('task-order seat sends no click',
+   fs.sent_records() == ['snapshot']
+   and out[-1] == 'seat|none established=false'
+   and 'task-order|hwnd:200|linux:a|hwnd:100' in out)
+
+# Toast click-through (2026-12-24): sink recomputes
+# raise-only route, expands existing focus path +
+# toast-remove seat line, persist drops the toast-add
+# line atomic, refusal leaves file untouched, writer
+# merges guest toast records, seat sends svc86-click.
+TOAST = ('win|hwnd:100|notepad|notes|1|100\n'
+         'win|linux:a|dolphin|Home|0|none\n'
+         'toast-add|toast:save|hwnd:100|Saved\n'
+         'toast-add|toast:dl|linux:a|Download done\n'
+         'guest|awake\nestablished=false\n')
+out = b.sink(TOAST, 'toast-click|toast:save')
+ck('toast-sink-guest-focus-no-toggle',
+   out[0] == 'toast-click|toast:save owner=hwnd:100 '
+             'route=guest-focus'
+   and 'svc86-click|hwnd:100' in out
+   and 'toast-remove|toast:save' in out
+   and not any('minimize' in l for l in out))
+out = b.sink(TOAST, 'toast-click|toast:dl')
+ck('toast-sink-linux-kwin-raise',
+   out[0].endswith('route=kwin-raise')
+   and 'kwin-raise-script' in out
+   and 'toast-remove|toast:dl' in out)
+out = b.sink(TOAST, 'toast-dismiss|toast:save')
+ck('toast-sink-dismiss-no-raise',
+   out[0] == 'toast-dismiss|toast:save route=seat-toast'
+   and out[-1] == 'toast-remove|toast:save'
+   and not any(l.startswith('svc86') for l in out))
+ck('toast-sink-stale-refused',
+   b.sink(TOAST, 'toast-click|toast:x')
+   == ['refused stale-toast toast:x']
+   and b.sink(TOAST, 'toast-dismiss|toast:x')
+   == ['refused stale-toast toast:x'])
+ck('toast-writer-merges-guest-record',
+   'toast-add|toast:save|hwnd:100|Saved' in b.build_state(
+       ['win|hwnd:100|notepad|notes|1|100',
+        'toast-add|toast:save|hwnd:100|Saved'], [], True))
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, 'shell-state.txt')
+    open(p, 'w').write(TOAST)
+    out = b.persist_toast_remove(p, 'toast-click|toast:save')
+    ck('toast-click-persist-removes',
+       'svc86-click|hwnd:100' in out
+       and 'toast:save' not in open(p).read()
+       and 'toast:dl' in open(p).read())
+    before = open(p).read()
+    out = b.persist_toast_remove(p, 'toast-click|toast:save')
+    ck('toast-stale-persist-file-untouched',
+       out == ['refused stale-toast toast:save']
+       and open(p).read() == before)
+    out = b.persist_toast_remove(p, 'toast-dismiss|toast:dl')
+    ck('toast-dismiss-persist-removes',
+       out[-1] == 'toast-remove|toast:dl'
+       and 'toast-add' not in open(p).read())
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(1, 1, 4, CLICK_OK)])
+out = b.sink_to_seat(TOAST, 'toast-click|toast:save', fs)
+ck('toast-seat-sends-svc86-click',
+   fs.sent_records() == ['snapshot',
+                         'env|host|1|1|click|hwnd:100']
+   and out[-1].startswith('seat|svc86|accepted=1'))
+
+
+# svc89 route-badge writer (2026-12-24): presenter
+# lines in guest_records paint into state, catalog
+# shrink/side-withdrawn clears that badge only,
+# malformed/duplicate refuses whole (old file kept),
+# sink dispatch of the badged side is would-run only.
+RB_G = GM + ['route-badge|notepad|host|instant-local',
+             'route-badge|steam|guest|warm-guest']
+rb_t = b.build_state(RB_G, [], True, catalog_records=CAT)
+rb_s = b.plasma_shell.parse_state(rb_t)
+ck('route-badge writer paints',
+   'route-badge|notepad|host|instant-local' in rb_t
+   and {e['id']: e['route_badge']
+        for e in b.plasma_shell.start_menu(rb_s)}
+   == {'notepad': 'host', 'steam': 'guest'})
+ck('route-badge shrink clears paint',
+   'route-badge|steam' not in b.build_state(
+       RB_G, [], True, catalog_records=CAT[:1])
+   and 'route-badge|notepad|host|instant-local'
+   in b.build_state(RB_G, [], True,
+                    catalog_records=CAT[:1]))
+for name, bad in [('malformed', 'route-badge|notepad|host'),
+                  ('wrong-mode',
+                   'route-badge|notepad|host|warm-guest'),
+                  ('duplicate',
+                   'route-badge|notepad|guest|warm-guest')]:
+    try:
+        b.build_state(RB_G + [bad], [], True,
+                      catalog_records=CAT)
+        ck('route-badge refuse ' + name, False)
+    except ValueError:
+        ck('route-badge refuse ' + name, True)
+rb_out = b.sink(rb_t, 'launch notepad side=host')
+ck('route-badge dispatch would-run only',
+   rb_out[0].startswith('svc89 launch|notepad|host|')
+   and rb_out[2].startswith('argv ["rt-host-launch"')
+   and not any(x.startswith('svc86 launch')
+               for x in rb_out))
+
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

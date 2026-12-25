@@ -21,7 +21,103 @@
 void shell_agent_win_init(struct shell_agent_win *w,
                           uint32_t session_override)
 {
+    memset(w, 0, sizeof(*w));
     w->session_override = session_override;
+}
+
+/* Window attention/flashing (2026-12-24): a guest app
+ * flashing its taskbar button (FlashWindowEx, or
+ * SetForegroundWindow denied -- Microsoft Learn
+ * RegisterShellHookWindow: HSHELL_FLASH lParam is
+ * the window that needs to be flashed, message id
+ * from RegisterWindowMessage("SHELLHOOK")) must
+ * cross the seat or the host Olive button never
+ * shows attention. Hidden top-level hook window on
+ * the agent thread, messages pumped non-blocking
+ * each poll; set cleared on HSHELL_WINDOWACTIVATED
+ * / RUDEAPPACTIVATED / WINDOWDESTROYED (flashing
+ * stops on foreground). Registration failure leaves
+ * the set empty: flashing originates none, labelled
+ * exact, never invented. Guest run unproven. */
+static void flash_set(struct shell_agent_win *w,
+                      uint64_t hwnd, int on)
+{
+    uint32_t i;
+    for (i = 0; i < w->nflashing; i++)
+        if (w->flashing[i] == hwnd)
+            break;
+    if (on) {
+        if (i == w->nflashing &&
+            w->nflashing < 128)
+            w->flashing[w->nflashing++] = hwnd;
+    } else if (i < w->nflashing) {
+        w->flashing[i] = w->flashing[--w->nflashing];
+    }
+}
+static int flash_has(struct shell_agent_win *w,
+                     uint64_t hwnd)
+{
+    uint32_t i;
+    for (i = 0; i < w->nflashing; i++)
+        if (w->flashing[i] == hwnd)
+            return 1;
+    return 0;
+}
+static LRESULT CALLBACK flash_wndproc(HWND hwnd,
+                                      UINT msg,
+                                      WPARAM wp,
+                                      LPARAM lp)
+{
+    struct shell_agent_win *w =
+        (struct shell_agent_win *)(uintptr_t)
+        GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    if (w && msg == w->hook_msg && lp) {
+        if (wp == HSHELL_FLASH)
+            flash_set(w, (uint64_t)(uintptr_t)lp, 1);
+        else if (wp == HSHELL_WINDOWACTIVATED ||
+                 wp == HSHELL_RUDEAPPACTIVATED ||
+                 wp == HSHELL_WINDOWDESTROYED)
+            flash_set(w, (uint64_t)(uintptr_t)lp, 0);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+static void flash_pump(struct shell_agent_win *w)
+{
+    MSG msg;
+    if (!w->hook_tried) {
+        WNDCLASSA wc;
+        HWND hwnd;
+        w->hook_tried = 1;
+        w->hook_msg =
+            RegisterWindowMessageA("SHELLHOOK");
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = flash_wndproc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.lpszClassName = "RustyTreeShellHook";
+        RegisterClassA(&wc); /* may already exist */
+        hwnd = w->hook_msg ? CreateWindowExA(
+            0, wc.lpszClassName, "", WS_POPUP,
+            0, 0, 0, 0, NULL, NULL, wc.hInstance,
+            NULL) : NULL;
+        if (hwnd) {
+            SetWindowLongPtrA(hwnd, GWLP_USERDATA,
+                              (LONG_PTR)(uintptr_t)w);
+            if (RegisterShellHookWindow(hwnd))
+                w->hook_hwnd =
+                    (uint64_t)(uintptr_t)hwnd;
+            else
+                DestroyWindow(hwnd);
+        }
+    }
+    if (!w->hook_hwnd)
+        return;
+    while (PeekMessageA(&msg, (HWND)(uintptr_t)
+                        w->hook_hwnd, 0, 0,
+                        PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
 }
 
 static int read_identity(struct shell_agent_win *w,
@@ -81,6 +177,7 @@ struct enum_ctx {
     uint32_t cap;
     uint32_t count; /* may exceed cap: overflow signal */
     HWND foreground;
+    struct shell_agent_win *agent; /* flashing set */
 };
 
 static void group_of(DWORD pid, char *group, size_t cap)
@@ -167,6 +264,16 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
     win->grab = win->kind == SHELL_AGENT_KIND_POPUP &&
         GetCapture() == hwnd;
     win->minimized = IsIconic(hwnd) != 0;
+    /* Maximized truth: IsZoomed exact, top only
+     * (owned/popup never originate max). */
+    win->maximized = win->kind == SHELL_AGENT_KIND_TOP &&
+        IsZoomed(hwnd) != 0;
+    /* Flashing truth: HSHELL_FLASH set, top +
+     * unfocused only (foreground clears it). */
+    win->flashing = win->kind == SHELL_AGENT_KIND_TOP &&
+        !win->focused && c->agent &&
+        flash_has(c->agent,
+                  (uint64_t)(uintptr_t)hwnd);
     /* Geometry truth: real guest rect or none exact
      * (has_geom=0), never a guessed placement. */
     {
@@ -360,6 +467,11 @@ struct launch_ctx {
     struct shell_agent_launch *launch;
     uint32_t cap;
     uint32_t count; /* may exceed cap: overflow count */
+    /* Pinned walk (2026-12-24): entries resolved
+     * from the pinned folder carry pinned=1 and
+     * pin_order = name-sorted shortcut index. */
+    int pinned;
+    uint32_t pin_order;
 };
 
 static void resolve_lnk(const char *lnk_path,
@@ -402,6 +514,8 @@ static void resolve_lnk(const char *lnk_path,
         goto out; /* counted overflow, core skips exact */
     ent = &lc->launch[lc->count - 1];
     memset(ent, 0, sizeof(*ent));
+    ent->pinned = lc->pinned;
+    ent->pin_order = lc->pin_order;
     snprintf(ent->name, sizeof(ent->name), "%s", name);
     snprintf(ent->target, sizeof(ent->target), "%s",
              expanded);
@@ -465,6 +579,77 @@ static void walk_programs(const char *dir, int depth,
     FindClose(find);
 }
 
+/* Pinned folder (2026-12-24): %AppData%\Microsoft\
+ * Internet Explorer\Quick Launch\User Pinned\
+ * TaskBar holds one .lnk per taskbar pin (order
+ * metadata lives in the Taskband registry key, not
+ * parsed yet -- order here is name-sorted shortcut
+ * order, labelled exact in shell_agent.h). Flat
+ * folder, cap 64 names, sorted before resolving so
+ * order is deterministic. Missing folder = zero
+ * pins, honest (fresh profile). */
+static int pinned_folder(char *out, size_t cap)
+{
+    char appdata[MAX_PATH];
+    if (SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL,
+                         SHGFP_TYPE_CURRENT,
+                         appdata) != S_OK)
+        return -1;
+    if (snprintf(out, cap,
+            "%s\\Microsoft\\Internet Explorer"
+            "\\Quick Launch\\User Pinned\\TaskBar",
+            appdata) >= (int)cap)
+        return -1;
+    return 0;
+}
+static int cmp_names(const void *a, const void *b)
+{
+    return _stricmp((const char *)a, (const char *)b);
+}
+static void read_pinned(struct launch_ctx *lc)
+{
+    char dir[MAX_PATH], pattern[MAX_PATH];
+    static char names[64][MAX_PATH];
+    uint32_t n = 0, i;
+    WIN32_FIND_DATAA fd;
+    HANDLE find;
+    if (pinned_folder(dir, sizeof(dir)) != 0)
+        return;
+    if (snprintf(pattern, sizeof(pattern), "%s\\*.lnk",
+                 dir) >= (int)sizeof(pattern))
+        return;
+    find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (fd.dwFileAttributes &
+                FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        if (n < 64)
+            snprintf(names[n], MAX_PATH, "%s",
+                     fd.cFileName);
+        n++;
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+    if (n > 64)
+        n = 64; /* order cap exact, rest unpinned here */
+    qsort(names, n, MAX_PATH, cmp_names);
+    lc->pinned = 1;
+    for (i = 0; i < n; i++) {
+        char path[MAX_PATH], name[MAX_PATH];
+        size_t len = strlen(names[i]);
+        if (snprintf(path, sizeof(path), "%s\\%s",
+                     dir, names[i]) >= (int)sizeof(path))
+            continue;
+        snprintf(name, sizeof(name), "%s", names[i]);
+        if (len > 4)
+            name[len - 4] = '\0';
+        lc->pin_order = i;
+        resolve_lnk(path, name, lc);
+    }
+    lc->pinned = 0;
+}
+
 static void read_launch(struct shell_agent_launch *launch,
                         uint32_t launch_cap,
                         uint32_t *nlaunch)
@@ -477,6 +662,8 @@ static void read_launch(struct shell_agent_launch *launch,
     lc.launch = launch;
     lc.cap = launch_cap;
     lc.count = 0;
+    lc.pinned = 0;
+    lc.pin_order = 0;
     *nlaunch = 0;
     hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
@@ -488,6 +675,7 @@ static void read_launch(struct shell_agent_launch *launch,
                              dir) == S_OK)
             walk_programs(dir, 0, &lc);
     }
+    read_pinned(&lc);
     if (hr == S_OK)
         CoUninitialize();
     *nlaunch = lc.count;
@@ -509,6 +697,112 @@ int shell_agent_win_launch(
     return (INT_PTR)rc > 32 ? 0 : -1;
 }
 
+int shell_agent_win_pin(
+    void *ctx, int kind,
+    const struct shell_agent_launch *launch)
+{
+    char dir[MAX_PATH], path[MAX_PATH];
+    (void)ctx;
+    if (!launch || !launch->id[0] ||
+        pinned_folder(dir, sizeof(dir)) != 0)
+        return -1;
+    if (kind == SHELL_AGENT_INTENT_PIN) {
+        IShellLinkA *link = NULL;
+        IPersistFile *file = NULL;
+        WCHAR wide[MAX_PATH];
+        int rc = -1;
+        if (!launch->target[0])
+            return -1;
+        SHCreateDirectoryExA(NULL, dir, NULL);
+        if (snprintf(path, sizeof(path), "%s\\%s.lnk",
+                dir, launch->name[0] ? launch->name
+                                     : launch->id)
+                >= (int)sizeof(path))
+            return -1;
+        if (CoCreateInstance(&CLSID_ShellLink, NULL,
+                CLSCTX_INPROC_SERVER, &IID_IShellLinkA,
+                (void **)&link) != S_OK)
+            return -1;
+        if (link->lpVtbl->QueryInterface(
+                link, &IID_IPersistFile,
+                (void **)&file) == S_OK &&
+            link->lpVtbl->SetPath(link,
+                launch->target) == S_OK &&
+            (!launch->args[0] ||
+             link->lpVtbl->SetArguments(
+                 link, launch->args) == S_OK) &&
+            (!launch->workdir[0] ||
+             link->lpVtbl->SetWorkingDirectory(
+                 link, launch->workdir) == S_OK) &&
+            MultiByteToWideChar(CP_ACP, 0, path, -1,
+                                wide, MAX_PATH) != 0 &&
+            file->lpVtbl->Save(file, wide, TRUE) == S_OK)
+            rc = 0;
+        if (file)
+            file->lpVtbl->Release(file);
+        if (link)
+            link->lpVtbl->Release(link);
+        return rc;
+    }
+    if (kind == SHELL_AGENT_INTENT_UNPIN) {
+        /* Delete the pinned .lnk matching by shortcut
+         * name, else by resolved target basename
+         * group == app id (stale-pin shape). */
+        char pattern[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        HANDLE find;
+        if (snprintf(pattern, sizeof(pattern),
+                "%s\\*.lnk", dir) >= (int)sizeof(pattern))
+            return -1;
+        find = FindFirstFileA(pattern, &fd);
+        if (find == INVALID_HANDLE_VALUE)
+            return -1;
+        do {
+            char name[MAX_PATH];
+            size_t len = strlen(fd.cFileName);
+            int match = 0;
+            snprintf(name, sizeof(name), "%s",
+                     fd.cFileName);
+            if (len > 4)
+                name[len - 4] = '\0';
+            if (launch->name[0] &&
+                _stricmp(name, launch->name) == 0)
+                match = 1;
+            if (!match && launch->target[0]) {
+                struct shell_agent_launch one[1];
+                struct launch_ctx lc;
+                memset(&lc, 0, sizeof(lc));
+                lc.launch = one;
+                lc.cap = 1;
+                if (snprintf(path, sizeof(path),
+                        "%s\\%s", dir, fd.cFileName)
+                        < (int)sizeof(path)) {
+                    resolve_lnk(path, name, &lc);
+                    if (lc.count == 1 &&
+                        _stricmp(one[0].target,
+                                 launch->target) == 0)
+                        match = 1;
+                }
+            }
+            if (match) {
+                int rc;
+                if (snprintf(path, sizeof(path),
+                        "%s\\%s", dir, fd.cFileName)
+                        >= (int)sizeof(path)) {
+                    FindClose(find);
+                    return -1;
+                }
+                rc = DeleteFileA(path) ? 0 : -1;
+                FindClose(find);
+                return rc;
+            }
+        } while (FindNextFileA(find, &fd));
+        FindClose(find);
+        return -1;
+    }
+    return -1;
+}
+
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
@@ -517,22 +811,45 @@ int shell_agent_win_read(void *ctx,
                          uint32_t tray_cap, uint32_t *ntray,
                          struct shell_agent_launch *launch,
                          uint32_t launch_cap,
-                         uint32_t *nlaunch)
+                         uint32_t *nlaunch,
+                         struct shell_agent_toast *toast,
+                         uint32_t toast_cap,
+                         uint32_t *ntoast,
+                         struct shell_agent_jump *jump,
+                         uint32_t jump_cap,
+                         uint32_t *njump)
 {
     struct shell_agent_win *w = ctx;
     struct enum_ctx c;
+    (void)toast;
+    (void)toast_cap;
+    (void)jump;
+    (void)jump_cap;
     *nwins = 0;
     *ntray = 0;
     *nlaunch = 0;
+    /* Notification-listener seam (shell_agent_win.h):
+     * no owner truth available to this source yet, so
+     * zero toasts originate, never invented. */
+    *ntoast = 0;
+    /* AutomaticDestinations seam (shell_agent_win.h):
+     * no proven app-id mapping yet, zero jumps
+     * originate, never invented. */
+    *njump = 0;
     if (read_identity(w, identity) != 0)
         return -1;
     if (read_tray(tray, tray_cap, ntray) != 0)
         return -1;
     read_launch(launch, launch_cap, nlaunch);
+    flash_pump(w);
     c.wins = wins;
     c.cap = cap;
     c.count = 0;
+    c.agent = w;
     c.foreground = GetForegroundWindow();
+    if (c.foreground)
+        flash_set(w, (uint64_t)(uintptr_t)
+                  c.foreground, 0);
     if (!EnumWindows(enum_cb, (LPARAM)&c))
         return -1;
     *nwins = c.count;
@@ -547,7 +864,11 @@ int shell_agent_win_read(void *ctx,
  * focus truth actually is. Start: guest Shell_TrayWnd
  * must exist, then a VK_LWIN tap opens its Start menu;
  * no tray, no tap, -1. Minimize (kind 5): ShowWindow
- * SW_MINIMIZE, verified IsIconic exact. Close (kind 6):
+ * SW_MINIMIZE, verified IsIconic exact. Maximize
+ * (kind 12): ShowWindow SW_MAXIMIZE, verified
+ * IsZoomed exact. Task-restore (kind 13, minimized
+ * or maximized): ShowWindow SW_RESTORE, verified
+ * not-IsZoomed and not-IsIconic exact. Close (6):
  * PostMessage WM_CLOSE only -- the app may prompt or
  * refuse, so 0 means posted, never closed; next poll
  * originates win-remove or the still-open truth. */
@@ -626,6 +947,8 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
     if (kind == SHELL_AGENT_INTENT_DISMISS ||
         kind == SHELL_AGENT_INTENT_RESTORE ||
         kind == SHELL_AGENT_INTENT_MINIMIZE ||
+        kind == SHELL_AGENT_INTENT_MAXIMIZE ||
+        kind == SHELL_AGENT_INTENT_TASK_RESTORE ||
         kind == SHELL_AGENT_INTENT_CLOSE) {
         HWND w = (HWND)(uintptr_t)hwnd;
         if (hwnd == 0 || !IsWindow(w))
@@ -646,6 +969,17 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
                 ShowWindow(w, SW_MINIMIZE);
             return IsIconic(w) ? 0 : -1;
         }
+        if (kind == SHELL_AGENT_INTENT_MAXIMIZE) {
+            if (!IsZoomed(w))
+                ShowWindow(w, SW_MAXIMIZE);
+            return IsZoomed(w) ? 0 : -1;
+        }
+        if (kind == SHELL_AGENT_INTENT_TASK_RESTORE) {
+            if (IsIconic(w) || IsZoomed(w))
+                ShowWindow(w, SW_RESTORE);
+            return (!IsIconic(w) && !IsZoomed(w))
+                ? 0 : -1;
+        }
         if (IsIconic(w))
             ShowWindow(w, SW_RESTORE);
         return IsIconic(w) ? -1 : 0;
@@ -662,4 +996,16 @@ int shell_agent_win_apply(void *ctx, int kind, uint64_t hwnd,
         SetForegroundWindow(w);
         return GetForegroundWindow() == w ? 0 : -1;
     }
+}
+
+int shell_agent_win_jump(
+    void *ctx, const struct shell_agent_jump *jump)
+{
+    HINSTANCE rc;
+    (void)ctx;
+    if (!jump || !jump->target[0])
+        return -1;
+    rc = ShellExecuteA(NULL, "open", jump->target,
+                       NULL, NULL, SW_SHOWNORMAL);
+    return (INT_PTR)rc > 32 ? 0 : -1;
 }

@@ -58,8 +58,89 @@
  * Explorer TrayItem hIcon is an Explorer-process
  * handle and cannot cross processes/the seat, so the
  * ref is win-<exe group> from szExeName when hIcon is
- * present -- icon identity truth, not pixels; pixel
- * extraction is a later seam, labelled exact).
+ * present -- icon identity truth, not pixels), plus
+ * trailing |px:<-|16:<hex>> (2026-12-24 tray icon
+ * pixels: seat ring owns shared truth both sides
+ * paint into; catalog win-<exe> art is wrong when
+ * the real tray icon differs, so real guest pixels
+ * cross: exactly 16x16 BGRA top-down row-major,
+ * 1024 bytes as 2048 lowercase hex; 32x32 exceeds
+ * the 4096 svc86 record cap. Agent always carries
+ * it, px:- = none known, never fabricated; seat
+ * refuses bad-tray-px whole, markers refuse px.
+ * Extraction helper below converts an HICON-like
+ * 16x16 BGRA bitmap buffer; Explorer TrayItem hIcon
+ * is an Explorer-process handle, so enumeration
+ * alone cannot extract -- px stays empty there
+ * until an in-Explorer/owner helper feeds the
+ * buffer, labelled exact, no guest run yet), plus
+ * trailing |tooltip:<text|-> (2026-12-24 tray tooltip:
+ * the real Shell_NotifyIcon szTip text Explorer stored
+ * as szIconText, sanitized '|' -> '/' + printable
+ * flatten + trim at origination, '-' = no tooltip
+ * text known, never invented from the exe name -- the
+ * tip field stays the button label with its exe
+ * fallback, tooltip is hover truth only; agent always
+ * carries it so a tooltip change/clear updates exact,
+ * markers refuse it seat-side bad-tray-tooltip),
+ * plus trailing |flash:1 on the win record after
+ * |max:0|1 (2026-12-24 window attention/flashing:
+ * guest app flashing its taskbar button, FlashWindowEx
+ * / foreground-denied, originates from HSHELL_FLASH
+ * shell-hook truth in shell_agent_win.c, clears on
+ * activation; top+unfocused only, absent = not
+ * flashing, clear re-originates remove+add without it;
+ * seat refuses bad-flashing whole, host Olive task
+ * button paints attention from this truth only),
+ * plus trailing |tooltip:<text|-> on every win record
+ * (2026-12-24 task-button tooltip: hover truth is the
+ * window's real full title -- the button label elides
+ * host-side -- sanitized + trimmed at origination,
+ * top windows only, owned/popup and empty/lone-"-"
+ * titles originate tooltip:- explicit none, never the
+ * exe/group label dressed as hover truth; agent always
+ * carries it so a title change/clear updates exact via
+ * remove+re-add, seat refuses bad-win-tooltip whole,
+ * old records parse tooltip-less), plus
+ * toast-add|toast:<slug>|hwnd:<owner>|<title> /
+ * toast-remove|toast:<slug> (2026-12-24 guest toast
+ * origination: seat ring owns shared truth both sides
+ * paint into; a guest notification is shell truth, so
+ * the guest arm originates it in the exact host
+ * grammar the plasma toast stack already paints --
+ * slug [a-z0-9][a-z0-9._-]*, owner a current top
+ * window in the same poll, title 1..128 sanitized +
+ * trimmed, cap 8, re-add updates in place keeping
+ * stack position, gone originates toast-remove before
+ * the owner win-remove so no dangling owner ever
+ * paints; identity/profile markers land earlier in
+ * the same poll, so a toast never originates without
+ * SID/session/profile truth beside it. Source shape
+ * is the notification-listener seam in
+ * shell_agent_win.c: balloon/toast windows do not
+ * expose the owning app hwnd, so the Win32 source
+ * honestly originates zero toasts until a listener
+ * with owner truth feeds this set, labelled exact,
+ * never an invented owner; fixture/harness sources
+ * prove the origination path container-side), plus
+ * jump-add|<app>|<pinned|recent|task>|<order>|
+ * <label>|<target> / jump-remove|<app>|<section>|
+ * <order> (2026-12-24 taskbar Jump List: per-app
+ * pinned/recent destinations + app tasks are guest
+ * profile truth, seat ring owns the shared list,
+ * host Olive right-click paints it above the classic
+ * window menu; order 0..15 per app+section, cap 64,
+ * label 1..128 / target 1..256 sanitized + trimmed,
+ * re-add same key updates in place, gone originates
+ * jump-remove, markers land earlier in the same
+ * poll. Source seam in shell_agent_win.c: real
+ * destinations live in per-app AutomaticDestinations
+ * compound files keyed by an AppUserModelID hash this
+ * agent cannot yet map to a catalog app id, so the
+ * Win32 source honestly originates zero jumps until
+ * that mapping is proven, labelled exact, never an
+ * invented destination; fixture/harness sources
+ * prove the origination path container-side).
  * Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -116,6 +197,8 @@
 #define SHELL_AGENT_MAX_TITLE 128u
 #define SHELL_AGENT_MAX_LAUNCH 256u /* Start .lnk registry */
 #define SHELL_AGENT_MAX_TARGET 512u
+/* Tray px value "16:<2048 hex>" length (svc86). */
+#define SHELL_AGENT_TRAY_PX_LEN 2051u
 
 struct shell_agent_identity {
     char sid[128];
@@ -138,6 +221,8 @@ struct shell_agent_window {
     int modal; /* 1 only when kind owned */
     int grab; /* 1 only when kind popup */
     int minimized; /* IsIconic truth */
+    int maximized; /* IsZoomed truth, top only */
+    int flashing; /* HSHELL_FLASH truth, top+unfocused */
     int has_geom; /* rect below is real guest truth */
     int32_t gx, gy;
     uint32_t gw, gh;
@@ -161,6 +246,15 @@ struct shell_agent_tray {
     /* Icon-ref (win field-13 format), empty = none
      * (originates icon:-). Bad shape refuses poll. */
     char icon_ref[257];
+    /* Px pixel payload "16:<2048 lower hex>" (16x16
+     * BGRA), empty = none known (originates px:-).
+     * Bad shape refuses whole poll. */
+    char px[SHELL_AGENT_TRAY_PX_LEN + 1];
+    /* Tooltip hover text (szTip/szIconText truth),
+     * empty = none known (originates tooltip:-),
+     * never the exe-name label fallback. Core
+     * sanitizes + trims; lone "-" reads as none. */
+    char tooltip[SHELL_AGENT_MAX_TITLE + 1];
 };
 
 /* Explorer tray enumeration (2026-12-24): the guest
@@ -199,14 +293,29 @@ struct shell_agent_tray {
 #define SHELL_AGENT_TRAY_ITEM_SIZE 1112u
 /* Parse one raw 64-bit Explorer TrayItem (len bytes at
  * raw, little-endian) into a tray record: id
- * "tray:<owner_hwnd>-<uid>", tip from szIconText
+ * "tray:<owner_hwnd>-<uid>", tip label from szIconText
  * (WCHAR flattened to printable ASCII, '?' otherwise;
  * empty icon text falls back to the szExeName basename
- * Explorer stored, never invented text). Returns 0 ok,
- * -1 refuse (out zeroed). */
+ * Explorer stored, never invented text), tooltip from
+ * szIconText only (empty = none, tooltip:- on the
+ * wire, the exe fallback never becomes a tooltip).
+ * Returns 0 ok, -1 refuse (out zeroed). */
 int shell_agent_tray_from_explorer(const unsigned char *raw,
                                    size_t len,
                                    struct shell_agent_tray *out);
+/* Tray pixel extraction (2026-12-24): convert one
+ * HICON-like bitmap buffer to the svc86 px value
+ * "16:<2048 lowercase hex>". Exact shape only:
+ * w=h=16, BGRA bytes top-down row-major, stride
+ * >= 64 bytes/row (padding skipped), cap must hold
+ * SHELL_AGENT_TRAY_PX_LEN + NUL. Anything else
+ * refuses whole (-1, out empty when cap > 0) --
+ * no rescale, no fabricated pixels. Membrane: the
+ * harness synthesizes a known pattern; no real
+ * guest HICON has fed this yet. */
+int shell_agent_tray_px_from_bgra(
+    const unsigned char *bgra, uint32_t w, uint32_t h,
+    uint32_t stride, char *out, size_t cap);
 
 /* One enumerated Start-menu launch target: name is
  * the shortcut name, target/args/workdir the resolved
@@ -219,6 +328,53 @@ struct shell_agent_launch {
     char target[SHELL_AGENT_MAX_TARGET + 1];
     char args[SHELL_AGENT_MAX_TARGET + 1];
     char workdir[SHELL_AGENT_MAX_TARGET + 1];
+    /* Pinned taskbar truth (2026-12-24): source
+     * enumerates the real per-user pinned-shortcut
+     * folder (%AppData%\Microsoft\Internet
+     * Explorer\Quick Launch\User Pinned\TaskBar,
+     * .lnk per pin) beside Start Programs; pinned=1
+     * entries also register launch truth so a
+     * pinned-only app still launches kind 11.
+     * pin_order is enumeration order (name-sorted
+     * shortcut order in the Win32 source); the
+     * Taskband registry order blob is not parsed
+     * yet, labelled exact. Core validates pinned
+     * 0|1 and unique order 0..63 among pinned,
+     * bad entries skip counted like launch. */
+    int pinned;
+    uint32_t pin_order;
+};
+#define SHELL_AGENT_MAX_PINS 64u
+#define SHELL_AGENT_MAX_TOASTS 8u /* plasma toast cap */
+/* One guest notification (toast/balloon truth): id is
+ * "toast:<slug>" exact host grammar, owner_hwnd the
+ * top window a host toast click raises, title the
+ * notification text (core sanitizes + trims, empty
+ * refuses whole poll). Origination carries all three
+ * or the toast does not originate: a click that
+ * cannot raise the real owner is never faked. */
+struct shell_agent_toast {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    uint64_t owner_hwnd;
+    char title[SHELL_AGENT_MAX_TITLE + 1];
+};
+#define SHELL_AGENT_MAX_JUMPS 64u
+/* One Jump List destination/task: app catalog id,
+ * section pinned/recent/task, order 0..15, label
+ * paint text, target guest-local path/verb argument
+ * the kind-16 apply executes -- target originates
+ * guest->seat as truth but never crosses back from
+ * the host click (key only). */
+struct shell_agent_jump {
+    char app[SHELL_AGENT_MAX_ID + 1];
+    char section[8];
+    uint32_t order;
+    char label[SHELL_AGENT_MAX_TITLE + 1];
+    char target[257];
+};
+struct shell_agent_pin_prev {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    uint32_t order;
 };
 
 /* Source read: fill identity + up to cap windows.
@@ -237,7 +393,11 @@ typedef int (*shell_agent_read_fn)(
     struct shell_agent_tray *tray, uint32_t tray_cap,
     uint32_t *ntray,
     struct shell_agent_launch *launch, uint32_t launch_cap,
-    uint32_t *nlaunch);
+    uint32_t *nlaunch,
+    struct shell_agent_toast *toast, uint32_t toast_cap,
+    uint32_t *ntoast,
+    struct shell_agent_jump *jump, uint32_t jump_cap,
+    uint32_t *njump);
 
 /* Sink: one svc86 record, no version prefix.
  * Returns 1 accepted, 0 refused by svc86 state,
@@ -253,6 +413,9 @@ struct shell_agent_result {
     uint32_t focus_cleared;
     uint32_t launch_registered; /* registry size now */
     uint32_t launch_skipped; /* dup/bad/overflow .lnk */
+    uint32_t pins_registered; /* pinned truth now */
+    uint32_t toasts_registered; /* toast truth now */
+    uint32_t jumps_registered; /* jump truth now */
     int established; /* always 0 */
 };
 
@@ -267,6 +430,11 @@ struct shell_agent_win_prev {
     uint32_t modal;
     uint32_t grab;
     uint32_t minimized;
+    uint32_t maximized;
+    uint32_t flashing;
+    /* Task-button tooltip hover text (full title,
+     * top only), empty = tooltip:- on the wire. */
+    char tooltip[SHELL_AGENT_MAX_TITLE + 1];
     uint32_t has_geom;
     int32_t gx, gy;
     uint32_t gw, gh;
@@ -290,6 +458,22 @@ struct shell_agent {
      * whole-poll refusal. Kind 11 looks up here. */
     struct shell_agent_launch launch[SHELL_AGENT_MAX_LAUNCH];
     uint32_t nlaunch;
+    /* Pinned truth, last accepted set (pin-add/
+     * update/remove diff, markers first). */
+    struct shell_agent_pin_prev
+        prev_pin[SHELL_AGENT_MAX_PINS];
+    uint32_t nprev_pin;
+    /* Toast truth, last accepted set in stack order
+     * (toast-add re-add updates in place, position
+     * kept; toast-remove diff runs before win-remove). */
+    struct shell_agent_toast
+        prev_toast[SHELL_AGENT_MAX_TOASTS];
+    uint32_t nprev_toast;
+    /* Jump List truth, last accepted set (jump-add
+     * re-add updates in place, position kept). */
+    struct shell_agent_jump
+        prev_jump[SHELL_AGENT_MAX_JUMPS];
+    uint32_t nprev_jump;
     uint64_t polls;
     uint64_t originated_total;
     uint64_t refused_total;
@@ -355,12 +539,34 @@ void shell_agent_init(struct shell_agent *a);
  * launch fn never called, a path is never invented
  * from an app id. Registry refreshes every poll;
  * a whole-poll refusal clears it (fail closed).
+ * Kind 12 maximize (classic task menu Maximize):
+ * id "hwnd:<n>"; guest applies real ShowWindow
+ * SW_MAXIMIZE verified IsZoomed, next poll originates
+ * max:1 truth (win 13-field trailing |max:0|1 after
+ * grab/min, max:1 top only), never faked seat-side.
+ * Kind 13 task-restore (menu Restore, minimized or
+ * maximized): guest applies ShowWindow SW_RESTORE
+ * verified not-IsZoomed and not-IsIconic, next poll
+ * re-originates clearing max/min truth; kind 4
+ * click-restore stays the button-click path.
  * Duplicate id exact (same target/args/workdir, the
  * user+common Start overlap) dedupes; conflicting
  * duplicate id, relative/control-char target, or
  * registry overflow skips that entry counted in
  * result launch_skipped, never a partial registration
  * and never a dead agent over one messy shortcut.
+ * Kind 14 pin / kind 15 unpin (pinned row
+ * 2026-12-24): host Pin/Unpin crosses as pin|/
+ * unpin| intent; guest creates/deletes the real
+ * pinned-folder shortcut and next poll originates
+ * pin-add/pin-remove truth with identity/profile
+ * markers, host quick-launch paints that truth
+ * only.
+ * Kind 16 jump (Jump List 2026-12-24): host click
+ * crosses as jump|<app>|<section>|<order> intent,
+ * drained id "app:section:order"; guest looks the
+ * key up in last accepted jump truth and executes
+ * that originated target, never a host-named path.
  * App id+name seat origination for the host catalog
  * is a later seam: svc86 tray cap 64 is the wrong
  * vehicle for a Start catalog, it needs its own
@@ -379,6 +585,11 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_TRAY_DBLCLICK 9
 #define SHELL_AGENT_INTENT_TRAY_MIDDLECLICK 10
 #define SHELL_AGENT_INTENT_LAUNCH 11
+#define SHELL_AGENT_INTENT_MAXIMIZE 12
+#define SHELL_AGENT_INTENT_TASK_RESTORE 13
+#define SHELL_AGENT_INTENT_PIN 14
+#define SHELL_AGENT_INTENT_UNPIN 15
+#define SHELL_AGENT_INTENT_JUMP 16
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd,
                                     uint32_t uid,
@@ -409,6 +620,36 @@ int shell_agent_apply_launch(struct shell_agent *a,
                              const char *id,
                              shell_agent_launch_fn launch_fn,
                              void *launch_ctx);
+/* Kind 14 pin / kind 15 unpin against current
+ * truth: id exact catalog grammar, markers never.
+ * Pin requires the id in the current launch
+ * registry (real target known) and not already
+ * pinned in last accepted truth; unpin requires
+ * currently pinned (registry entry passed when
+ * known, else a name-only entry with empty target
+ * so a stale pin still unpins clean). Pin fn
+ * receives kind + entry; Win32 creates/deletes
+ * the real pinned-folder shortcut, next poll
+ * re-originates pin-add/pin-remove, never faked
+ * seat-side. Refuse -1, fn uncalled. */
+typedef int (*shell_agent_pin_fn)(
+    void *ctx, int kind,
+    const struct shell_agent_launch *launch);
+int shell_agent_apply_pin(struct shell_agent *a,
+                          int kind, const char *id,
+                          shell_agent_pin_fn pin_fn,
+                          void *pin_ctx);
+/* Kind 16 jump against last accepted truth: id is
+ * "app:section:order" exact; stale/bad refuses -1,
+ * jump fn uncalled. On a hit the fn receives the
+ * originated entry (Win32: ShellExecuteA open the
+ * target, shell_agent_win.c). */
+typedef int (*shell_agent_jump_fn)(
+    void *ctx, const struct shell_agent_jump *jump);
+int shell_agent_apply_jump(struct shell_agent *a,
+                           const char *id,
+                           shell_agent_jump_fn jump_fn,
+                           void *jump_ctx);
 
 int shell_agent_poll(struct shell_agent *a,
                      shell_agent_read_fn read_fn,

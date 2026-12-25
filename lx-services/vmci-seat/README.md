@@ -453,12 +453,8 @@ frame (64x48 nonzero=3072 checksum=aec6b1a1), membrane
 pattern not a real Windows window. svc72/73/74 stay
 wired beside it, nothing snipped. Tests: 35 roundtrip
 + 12 tcp + 3 bin. established=false always, no PC/VM/
-guest run, not driver-ready, not fully built.
-Update 2026-12-24: guest C answerer now speaks svc87
-(guest/vmci-answerer seat_core.c, byte-exact mirror +
-in-process drain applied via svc74 SendInput layer;
-its README exact), and `seat-session frame-input`
-queues/polls/snapshots against stub or guest alike.
+guest run, guest C answerer does not speak svc87 yet,
+not driver-ready, not fully built.
 
 ## Sources
 
@@ -617,9 +613,9 @@ unchanged=3; Weston headless), vmci-seat cargo
 PASS=67, weston-nest PASS=21. established=false
 always, stub seat is not a guest, no PC/VM/guest/
 KWin run, not driver-ready, not fully built. Next
-seam: guest agent originates svc87 frames live under
-same binding (input ring guest leg landed 2026-12-24,
-see svc87 section); guest run Mikal exact yes.
+seam: guest agent originates svc87 frames live +
+input ring under same binding; guest run Mikal
+exact yes.
 
 Tray hidden/overflow (2026-12-24 weave): relevance plain --
 seat ring owns shared truth both taskbars paint into under
@@ -704,3 +700,138 @@ cargo 43+12+3 PASS, shell-merge PASS=34, guest C
 harness 470 PASS, cross_e2e PASS, plasma PASS=146,
 shell_bridge PASS=274. Membrane, established=false,
 no real guest run, not driver-ready, not fully built.
+
+Task menu Maximize (2026-12-24): svc86 win optional
+13-field trailing max:0|1 (max:1 top only,
+bad-maximized whole), snapshot/win-added max=1,
+task-maximize|id queues pending kind maximize (guest
+kind 12 SW_MAXIMIZE) beside minimize/close; already-
+minimized/already-maximized/not-task-window/stale
+refuse whole, modal does not block, dedup exact,
+win-remove purges, snapshot ids carry maximize:.
+Guest C seat_core + shell-merge mirror exact; guest
+agent originates IsZoomed truth, applies kind 12.
+Proof container: vmci-seat cargo 44+12+3 PASS,
+shell-merge PASS=35, guest C harness 488 PASS,
+cross_e2e PASS, plasma PASS=148, shell_bridge
+PASS=277. Membrane, established=false, no real guest
+run, not driver-ready, not fully built.
+
+Task menu Restore-from-maximized (2026-12-24):
+task-restore|id queues pending kind task-restore
+(guest kind 13 SW_RESTORE verified not-IsZoomed and
+not-IsIconic) beside minimize/maximize/close;
+minimized or maximized guest truth required, neither
+refuses not-restorable whole, not-task-window/stale/
+marker refuse whole, modal does not block, dedup
+exact, win-remove purges, snapshot ids carry
+task-restore:. Guest C seat_core + shell-merge mirror
+exact; guest agent applies kind 13, next poll
+re-originates clearing max/min truth. Proof container:
+vmci-seat cargo 45+12+3 PASS, shell-merge PASS=36,
+guest C harness 507 PASS, cross_e2e PASS, plasma
+PASS=149, shell_bridge PASS=279. Membrane,
+established=false, no real guest run, not
+driver-ready, not fully built.
+
+Tray tooltip (2026-12-24): tray-add/update trailing
+|tooltip:<text|-> after icon (real szTip hover text,
+'-' none, absent keep, tooltip:- clears, markers
+refuse, bad-tray-tooltip whole, snapshot tooltip=
+last, seat-session reason bad-tray-tooltip). Guest C
+seat_core + shell-merge mirror exact; guest agent
+originates it from Explorer szIconText. Proof
+container: vmci-seat cargo 46+12+3 PASS, shell-merge
+PASS=37, guest C harness 518 PASS, cross_e2e PASS,
+plasma PASS=159, shell_bridge PASS=286. Membrane,
+established=false, no real guest run, not
+driver-ready, not fully built.
+
+Window attention/flashing (2026-12-24): win 14-field
+trailing |flash:0|1 after max (flash:1 top+unfocused
+only, bad-flashing whole, snapshot/win-added flash=1,
+seat-session reason bad-flashing). Guest C seat_core
++ shell-merge mirror exact; guest agent originates
+it from HSHELL_FLASH shell-hook truth, clears on
+activation. Proof container: vmci-seat cargo
+47+12+3 PASS, shell-merge PASS=38, guest C harness
+527 PASS, cross_e2e PASS, plasma PASS=162,
+shell_bridge PASS=288. Membrane, established=false,
+no real guest run, not driver-ready, not fully built.
+
+Task-button tooltip (2026-12-24 weave): relevance
+plain -- one Olive taskbar both sides paint into;
+hovering a guest window's host task button shows that
+window's real full title from guest seat truth, never
+stale/marker/exe-label. Win record optional trailing
+|tooltip:<text|-> after any form (top only text,
+tooltip:- explicit none, absent old-record none,
+malformed/misplaced/non-top bad-win-tooltip whole,
+seat-session reason bad-win-tooltip). Snapshot/
+win-added append tooltip= last. Guest C seat_core +
+shell-merge mirror exact; guest agent always carries
+it sanitized at origination. Proof container:
+vmci-seat cargo 48+12+3 PASS, shell-merge PASS=39,
+guest C harness 535 PASS, cross_e2e PASS, plasma
+PASS=166, shell_bridge PASS=290. Membrane,
+established=false, no real guest run, not
+driver-ready, not fully built.
+
+Seat envelope epoch/LSN idempotency (2026-12-24
+minimal interop): relevance plain -- seat ring owns
+shared truth both sides paint into; a replayed click
+or guest record must not apply twice. svc86 record may
+ride env|host|epoch|lsn|<record> or env|guest|...;
+per-origin monotonic LSN inside an epoch, newer epoch
+resets LSN, stale-epoch / duplicate-lsn (replay) /
+bad-envelope (malformed, nested, enveloped snapshot)
+refuse whole. LSN commits only on inner accept, so a
+refused inner record retries same LSN. Snapshot
+carries shell envelope host/guest epoch/lsn lines
+(host first, only origins seen). Guest C seat_core
+mirrors exact; guest agent seat_shell_apply
+auto-envelopes the guest stream; host sink allocates
+host LSN from snapshot truth (shell_bridge). Bare
+legacy records still apply, no replay protection
+claimed for them. Proof container: vmci-seat cargo
+49+12+3 PASS, guest C harness 546 PASS, shell_bridge
+PASS=318, plasma PASS=182, weston PASS=28.
+Membrane, established=false, no real guest run, not
+driver-ready, not fully built.
+
+Tray icon pixels (2026-12-24 weave): relevance plain
+-- seat ring owns shared truth both sides paint
+into; guest tray icons painted from win-<exe>
+catalog icon-ref show wrong art when the real tray
+icon differs, so real guest pixels cross the seat.
+svc86 tray-add/update trailing |px:<-|16:<2048
+lowercase hex>> after icon, before tooltip: exactly
+16x16 BGRA top-down row-major, 1024 bytes (32x32
+exceeds the 4096 SHELL_MAX record cap), '-' none,
+absent keeps, px:- clears, markers refuse,
+malformed refuses bad-tray-px whole (seat-session
+reason exact), snapshot px= before tooltip= last,
+click/context/tooltip verbs unchanged, icon-ref
+fallback identity. Guest C seat_core + shell-merge
+mirror byte-exact. Proof container: vmci-seat cargo
+50+12+3 PASS, shell-merge PASS=40, guest C harness
+560 PASS, cross_e2e Rust<->C PASS. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Pinned / quick-launch truth (2026-12-24 weave):
+svc86 pin-add|id|order / pin-update / pin-remove
+guest truth (catalog grammar id, order canonical
+0..63 unique, marker-app/bad-app-id/bad-pin-order/
+duplicate-pin/duplicate-pin-order/stale-pin/
+too-many-pins refuse whole), host pin|id / unpin|id
+queue kind 14/15 intents only (already-pinned /
+not-pinned refuse, state never flips seat-side),
+snapshot `pinned [id@order,...]` order-sorted after
+tray lines, pin-add/remove purge stale pin/unpin
+intents. Guest C seat_core + shell-merge mirror
+exact. Proof container: vmci-seat cargo 66 passed
+(51+12+3), shell-merge PASS=41 FAIL=0, guest
+harness RESULT PASS all. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

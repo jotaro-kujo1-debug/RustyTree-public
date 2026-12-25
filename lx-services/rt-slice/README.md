@@ -37,6 +37,13 @@ the same file. Not fully built, no driver ready.
 
 ## Next
 
-Same slice protocol over the seat channel to a real guest agent
-(exact PC/VM yes first), fragment source from a real packaged app,
-touch policy driven by actual page faults from the trap seam.
+Placement decision now rides the seat as svc92 (2026-12-24,
+membrane, shell_bridge SlicePlaceStub): svc88 catalog + svc89
+side decision under the bound one-user session names
+host-local / guest-warm / managed, the one-copy root, and the
+slice source; host consumes only the validated seat answer.
+This crate's fragment fetch/policy is still synthetic and not
+driven by svc92 yet. Same slice protocol over the seat channel
+to a real guest agent (exact PC/VM yes first), fragment source
+from a real packaged app, touch policy driven by actual page
+faults from the trap seam.

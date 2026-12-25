@@ -223,3 +223,27 @@ launch (guest kind 11), dedup exact, host side/
 marker/bad id refuse whole. PASS=34 FAIL=0 (was 33).
 Membrane, established=false, no PC/VM/guest run, not
 driver-ready, not fully built.
+
+Tray tooltip (2026-12-24): tray-add/update trailing
+|tooltip:<text|-> after icon mirror exact vmci-seat
+(real szTip hover text, bad/marker refuse whole
+bad-tray-tooltip, absent update keeps, tooltip:-
+clears). PASS=37 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Window attention/flashing (2026-12-24): win 14-field
+|flash:0|1 after max mirror exact vmci-seat (flash:1
+top+unfocused only, bad-flashing whole, stored
+flashing truth, clear re-originates without it).
+PASS=38 FAIL=0 (was 37). Membrane, established=false,
+no PC/VM/guest run, not driver-ready, not fully built.
+
+Task-button tooltip (2026-12-24): trailing
+|tooltip:<text|-> after any win form mirror exact
+vmci-seat (real full-title hover text top only,
+tooltip:-/absent none, malformed/misplaced/non-top
+bad-win-tooltip whole, stored tooltip truth).
+PASS=39 FAIL=0 (was 38). Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

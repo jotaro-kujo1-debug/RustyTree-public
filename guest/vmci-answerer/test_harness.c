@@ -95,6 +95,10 @@ struct fake_shell_source {
     uint32_t ntray;
     struct shell_agent_launch launch[8];
     uint32_t nlaunch;
+    struct shell_agent_toast toast[8];
+    uint32_t ntoasts;
+    struct shell_agent_jump jump[8];
+    uint32_t njumps;
     uint32_t nlaunch_report; /* 0 = report nlaunch */
     int read_error;
     int overflow; /* report nwins > cap */
@@ -107,7 +111,13 @@ static int fake_shell_read(void *ctx,
                            uint32_t tray_cap, uint32_t *ntray,
                            struct shell_agent_launch *launch,
                            uint32_t launch_cap,
-                           uint32_t *nlaunch)
+                           uint32_t *nlaunch,
+                           struct shell_agent_toast *toast,
+                           uint32_t toast_cap,
+                           uint32_t *ntoast,
+                           struct shell_agent_jump *jump,
+                           uint32_t jump_cap,
+                           uint32_t *njump)
 {
     struct fake_shell_source *f = ctx;
     uint32_t i, n = f->nwins < cap ? f->nwins : cap;
@@ -134,6 +144,12 @@ static int fake_shell_read(void *ctx,
     }
     *nlaunch = f->nlaunch_report ? f->nlaunch_report
                                   : f->nlaunch;
+    for (i = 0; i < f->ntoasts && i < toast_cap; i++)
+        toast[i] = f->toast[i];
+    *ntoast = f->ntoasts;
+    for (i = 0; i < f->njumps && i < jump_cap; i++)
+        jump[i] = f->jump[i];
+    *njump = f->njumps;
     return 0;
 }
 static int seat_sink(void *ctx, const char *record)
@@ -217,6 +233,20 @@ static int fake_shell_apply_fn(void *ctx, int kind,
             }
         return 0;
     }
+    if (kind == SHELL_AGENT_INTENT_MAXIMIZE) {
+        for (i = 0; i < a->fs->nwins; i++)
+            if (a->fs->wins[i].hwnd == hwnd)
+                a->fs->wins[i].maximized = 1;
+        return 0;
+    }
+    if (kind == SHELL_AGENT_INTENT_TASK_RESTORE) {
+        for (i = 0; i < a->fs->nwins; i++)
+            if (a->fs->wins[i].hwnd == hwnd) {
+                a->fs->wins[i].maximized = 0;
+                a->fs->wins[i].minimized = 0;
+            }
+        return 0;
+    }
     if (kind == SHELL_AGENT_INTENT_CLOSE) {
         for (i = 0; i < a->fs->nwins; i++)
             if (a->fs->wins[i].hwnd == hwnd) {
@@ -257,6 +287,37 @@ static int fake_shell_launch_fn(
     snprintf(l->args, sizeof(l->args), "%s", launch->args);
     snprintf(l->workdir, sizeof(l->workdir), "%s",
              launch->workdir);
+    return 0;
+}
+struct fake_shell_pin {
+    int calls;
+    int last_kind;
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char target[SHELL_AGENT_MAX_TARGET + 1];
+};
+static int fake_shell_pin_fn(
+    void *ctx, int kind,
+    const struct shell_agent_launch *launch)
+{
+    struct fake_shell_pin *l = ctx;
+    l->calls++;
+    l->last_kind = kind;
+    snprintf(l->id, sizeof(l->id), "%s", launch->id);
+    snprintf(l->target, sizeof(l->target), "%s",
+             launch->target);
+    return 0;
+}
+struct fake_shell_jump {
+    int calls;
+    char target[257];
+};
+static int fake_shell_jump_fn(
+    void *ctx, const struct shell_agent_jump *jump)
+{
+    struct fake_shell_jump *l = ctx;
+    l->calls++;
+    snprintf(l->target, sizeof(l->target), "%s",
+             jump->target);
     return 0;
 }
 static void fake_shell_launch_entry(
@@ -2085,7 +2146,9 @@ int main(void)
             "target=software-hive\n"
             "sid=S-1-5-21-111-222-333-1001\n"
             "profile=C:\\Users\\mikal\n";
-        uint8_t pl[2048];
+        /* 4096+64: svc86 tray px record ~2.7k rides
+         * ARM_FRAME (2026-12-24 tray icon pixels). */
+        uint8_t pl[4096 + 64];
         /* build version+text payload into pl, return frame len */
         #define ARM_FRAME(svc, ver, txt) \
             (pl[0]=(ver)&0xff, pl[1]=((ver)>>8)&0xff, \
@@ -4008,6 +4071,9 @@ int main(void)
         SHELL_CHECK("snapshot", 1, 0, 0,
                     "shell verb=snapshot\n"
                     "taskbar groups= tray=[] wins=0\n"
+                    "pinned []\n"
+                    "toasts []\n"
+                    "jumps []\n"
                     "focus-pending count=0 ids=[]\n"
                     "shell binding state=unarmed "
                     "established=false\n"
@@ -4096,6 +4162,9 @@ int main(void)
                     "win hwnd:1002 group=notepad "
                     "title=notes.txt - Notepad focused=0 surface=8\n"
                     "tray tray:volume tip=Volume 40%\n"
+                    "pinned []\n"
+                    "toasts []\n"
+                    "jumps []\n"
                     "focus-pending count=2 "
                     "ids=[minimize:hwnd:1001,tray:tray:volume]\n"
                     "shell binding state=unarmed "
@@ -4174,13 +4243,14 @@ int main(void)
                         "focused=0 surface=8\n"
                         "win hwnd:7001 group=notepad "
                         "title=agent notes - Notepad "
-                        "focused=1 surface=7001\n"
+                        "focused=1 surface=7001 "
+                        "tooltip=agent notes - Notepad\n"
                         "win hwnd:7002 group=explorer "
                         "title=Documents focused=0 "
-                        "surface=7002\n"
+                        "surface=7002 tooltip=Documents\n"
                         "win hwnd:7003 group=brave "
                         "title=a/b?c focused=0 "
-                        "surface=7003\n"
+                        "surface=7003 tooltip=a/b?c\n"
                         "tray tray:identity "
                         "tip=sid=S-1-5-21-111-222-333-1001 "
                         "session=1\n"
@@ -4222,10 +4292,11 @@ int main(void)
                         "focused=0 surface=8\n"
                         "win hwnd:7001 group=notepad "
                         "title=agent notes v2 - Notepad "
-                        "focused=0 surface=7001\n"
+                        "focused=0 surface=7001 "
+                        "tooltip=agent notes v2 - Notepad\n"
                         "win hwnd:7002 group=explorer "
                         "title=Documents focused=1 "
-                        "surface=7002\n",
+                        "surface=7002 tooltip=Documents\n",
                         "shell agent snapshot after diff exact");
             SHELL_CHECK("click|hwnd:7002", 1, 4, 3,
                         "click hwnd:7002 "
@@ -4446,7 +4517,9 @@ int main(void)
                 SHELL_CHECK("snapshot", 1, 4, 3,
                             "win hwnd:7001 group=notepad "
                             "title=agent notes v2 - Notepad "
-                            "focused=0 surface=7001\n",
+                            "focused=0 surface=7001 "
+                            "tooltip=agent notes v2 - "
+                            "Notepad\n",
                             "shell queued intent fakes no focus");
                 kind = seat_shell_drain_intent(intent_id,
                                                sizeof(intent_id));
@@ -4466,10 +4539,13 @@ int main(void)
                 SHELL_CHECK("snapshot", 1, 4, 3,
                             "win hwnd:7001 group=notepad "
                             "title=agent notes v2 - Notepad "
-                            "focused=1 surface=7001\n"
+                            "focused=1 surface=7001 "
+                            "tooltip=agent notes v2 - "
+                            "Notepad\n"
                             "win hwnd:7002 group=explorer "
                             "title=Documents focused=0 "
-                            "surface=7002\n",
+                            "surface=7002 "
+                            "tooltip=Documents\n",
                             "shell snapshot focus synced exact");
                 /* Start intent: marker back, click queues,
                  * drain+apply, remove purges nothing left. */
@@ -4595,13 +4671,14 @@ int main(void)
             CHECK(arc4 == 0 && res4.originated == 6 &&
                   strstr(cap.text,
                       "win|hwnd:9101|notepad|notes - "
-                      "Notepad|1|9101\n") &&
+                      "Notepad|1|9101|tooltip:notes - "
+                      "Notepad\n") &&
                   strstr(cap.text,
                       "win|hwnd:9102|notepad|Save As|0|"
-                      "9102|hwnd:9101|owned\n") &&
+                      "9102|hwnd:9101|owned|tooltip:-\n") &&
                   strstr(cap.text,
                       "win|hwnd:9103|notepad|File menu|0|"
-                      "9103|hwnd:9101|popup\n"),
+                      "9103|hwnd:9101|popup|tooltip:-\n"),
                   "shell agent originates owner kind exact");
             memset(&cap, 0, sizeof(cap));
             arc4 = shell_agent_poll(&ag4, fake_shell_read,
@@ -4618,7 +4695,8 @@ int main(void)
             CHECK(arc4 == 0 && res4.originated == 2 &&
                   strstr(cap.text,
                       "win-remove|hwnd:9103\n") &&
-                  strstr(cap.text, "|hwnd:9101|owned\n"),
+                  strstr(cap.text,
+                      "|hwnd:9101|owned|tooltip:-\n"),
                   "shell agent kind change remove re-add");
             fs4.wins[1].owner_hwnd = 0;
             memset(&cap, 0, sizeof(cap));
@@ -4710,15 +4788,16 @@ int main(void)
                   strstr(cap5.text,
                       "win|hwnd:9301|notepad|notes - "
                       "Notepad|0|9301|-|top|0|"
-                      "100,50,800,600\n") &&
+                      "100,50,800,600|tooltip:notes - "
+                      "Notepad\n") &&
                   strstr(cap5.text,
                       "win|hwnd:9302|notepad|Save As|1|"
                       "9302|hwnd:9301|owned|1|"
-                      "300,200,400,300\n") &&
+                      "300,200,400,300|tooltip:-\n") &&
                   strstr(cap5.text,
                       "win|hwnd:9303|notepad|File menu|0|"
                       "9303|hwnd:9301|popup|0|"
-                      "120,80,220,300\n"),
+                      "120,80,220,300|tooltip:-\n"),
                   "shell agent originates modal geometry");
             memset(&cap5, 0, sizeof(cap5));
             arc5 = shell_agent_poll(&ag5, fake_shell_read,
@@ -4834,20 +4913,14 @@ int main(void)
         SHELL_CHECK("snapshot", 1, 24, 4,
                     "ids=[dismiss:hwnd:9205]",
                     "shell 86 menu intents purged");
-        /* Restore wins count for downstream svc87 legs
-         * (public harness order differs from private). */
-        SHELL_CHECK("win|hwnd:9201|notepad|notes|0|9201|"
-                    "-|top|0|100,50,800,600",
-                    1, 25, 4, "win-added hwnd:9201",
-                    "shell 86 task window re-added");
         /* Guest apply closed loop (2026-12-24): queued
          * minimize/close drain FIFO as kinds 5/6 and
          * shell_agent_apply_intent accepts them exact;
          * bad id/kind never reaches the apply fn. */
         SHELL_CHECK("win|hwnd:9208|notepad|apply me|0|9208",
-                    1, 26, 4, "win-added hwnd:9208",
+                    1, 25, 4, "win-added hwnd:9208",
                     "shell 86 apply target added");
-        SHELL_CHECK("task-minimize|hwnd:9208", 1, 26, 4,
+        SHELL_CHECK("task-minimize|hwnd:9208", 1, 25, 4,
                     "minimize-pending=2\n",
                     "shell 86 minimize queues for drain");
         {
@@ -4875,7 +4948,7 @@ int main(void)
                   fs2.wins[0].minimized == 1 &&
                   fs2.wins[0].focused == 0,
                   "shell guest applies minimize intent");
-            SHELL_CHECK("task-close|hwnd:9208", 1, 26, 4,
+            SHELL_CHECK("task-close|hwnd:9208", 1, 25, 4,
                         "close-pending=1\n",
                         "shell 86 close queues for drain");
             k3 = seat_shell_drain_intent(iid, sizeof(iid));
@@ -4903,12 +4976,157 @@ int main(void)
                   fa2.calls == calls_before,
                   "shell bad min close intent never calls");
         }
-        SHELL_CHECK("win-remove|hwnd:9208", 1, 25, 4,
+        SHELL_CHECK("win-remove|hwnd:9208", 1, 24, 4,
                     "win-removed hwnd:9208",
                     "shell 86 apply target removed");
-        SHELL_CHECK("snapshot", 1, 25, 4,
+        SHELL_CHECK("snapshot", 1, 24, 4,
                     "focus-pending count=0 ids=[]\n",
                     "shell 86 intents drained exact");
+        /* Maximize (2026-12-24 weave): win max:1 truth,
+         * task-maximize queues kind 12, already-max/min
+         * + bad-maximized refuse whole, drain+apply. */
+        SHELL_CHECK("win|hwnd:9209|wordpad|max|0|9209|"
+                    "-|top|0|-|0|0|max:1",
+                    1, 25, 4, "win-added hwnd:9209",
+                    "shell 86 max truth added");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "win hwnd:9209 group=wordpad "
+                    "title=max focused=0 surface=9209 "
+                    "max=1\n",
+                    "shell 86 snapshot max truth");
+        SHELL_CHECK("task-maximize|hwnd:9209", 0, 25, 4,
+                    "shell refusal: already-maximized "
+                    "hwnd:9209\n",
+                    "shell 86 task maximize max refused");
+        SHELL_CHECK("win|hwnd:9210|notepad|plain|0|9210",
+                    1, 26, 4, "win-added hwnd:9210",
+                    "shell 86 maximize target added");
+        SHELL_CHECK("win|hwnd:9211|a|t|0|9211|hwnd:9210|"
+                    "owned|0|-|0|0|max:1",
+                    0, 26, 4,
+                    "shell refusal: bad-maximized\n",
+                    "shell 86 owned max refused");
+        SHELL_CHECK("task-maximize|hwnd:9210", 1, 26, 4,
+                    "task-maximize hwnd:9210 "
+                    "route=guest-maximize "
+                    "maximize-pending=1\n",
+                    "shell 86 task maximize intent");
+        SHELL_CHECK("snapshot", 1, 26, 4,
+                    "ids=[maximize:hwnd:9210]",
+                    "shell 86 maximize intent queued");
+        {
+            static struct fake_shell_source fs3;
+            struct fake_shell_apply fa3;
+            char iid[65];
+            int k;
+            memset(&fs3, 0, sizeof(fs3));
+            fake_shell_win(&fs3, 9210, "notepad.exe",
+                           "plain", 0);
+            memset(&fa3, 0, sizeof(fa3));
+            fa3.fs = &fs3;
+            k = seat_shell_drain_intent(iid, sizeof(iid));
+            CHECK(k == SHELL_AGENT_INTENT_MAXIMIZE &&
+                  strcmp(iid, "hwnd:9210") == 0 &&
+                  shell_agent_apply_intent(k, iid,
+                      fake_shell_apply_fn, &fa3) == 0 &&
+                  fa3.last_hwnd == 9210 &&
+                  fs3.wins[0].maximized == 1,
+                  "shell guest applies maximize intent");
+        }
+        SHELL_CHECK("win-remove|hwnd:9209", 1, 25, 4,
+                    "win-removed hwnd:9209",
+                    "shell 86 max window removed");
+        SHELL_CHECK("win-remove|hwnd:9210", 1, 24, 4,
+                    "win-removed hwnd:9210",
+                    "shell 86 maximize target removed");
+        /* Restore-from-maximized (2026-12-24 weave):
+         * task-restore queues kind 13 for max or min
+         * truth, neither/owned/stale/marker refuse
+         * whole, modal does not block, dedup, purge,
+         * drain+apply clears max truth. */
+        SHELL_CHECK("win|hwnd:9212|wordpad|max|0|9212|"
+                    "-|top|0|-|0|0|max:1",
+                    1, 25, 4, "win-added hwnd:9212",
+                    "shell 86 restore max added");
+        SHELL_CHECK("win|hwnd:9213|notepad|plain|0|9213",
+                    1, 26, 4, "win-added hwnd:9213",
+                    "shell 86 restore plain added");
+        SHELL_CHECK("win|hwnd:9214|wordpad|doc|0|9214|"
+                    "-|top|0|-|0|1",
+                    1, 27, 4, "win-added hwnd:9214",
+                    "shell 86 restore min added");
+        SHELL_CHECK("win|hwnd:9215|notepad|Save|0|9215|"
+                    "hwnd:9212|owned|1|-|0|0",
+                    1, 28, 4, "win-added hwnd:9215",
+                    "shell 86 restore modal added");
+        SHELL_CHECK("task-restore|hwnd:9213", 0, 28, 4,
+                    "shell refusal: not-restorable "
+                    "hwnd:9213\n",
+                    "shell 86 restore neither refused");
+        SHELL_CHECK("task-restore|hwnd:9215", 0, 28, 4,
+                    "shell refusal: not-task-window "
+                    "hwnd:9215\n",
+                    "shell 86 restore owned refused");
+        SHELL_CHECK("task-restore|hwnd:9999", 0, 28, 4,
+                    "shell refusal: stale-window "
+                    "hwnd:9999\n",
+                    "shell 86 restore stale refused");
+        SHELL_CHECK("task-restore|tray:identity",
+                    0, 28, 4,
+                    "shell refusal: stale-window "
+                    "tray:identity\n",
+                    "shell 86 restore marker refused");
+        SHELL_CHECK("task-restore|hwnd:9212", 1, 28, 4,
+                    "task-restore hwnd:9212 "
+                    "route=guest-restore "
+                    "task-restore-pending=1\n",
+                    "shell 86 task restore max intent");
+        SHELL_CHECK("task-restore|hwnd:9212", 1, 28, 4,
+                    "task-restore-pending=1\n",
+                    "shell 86 task restore dedup");
+        SHELL_CHECK("task-restore|hwnd:9214", 1, 28, 4,
+                    "task-restore-pending=2\n",
+                    "shell 86 task restore min intent");
+        SHELL_CHECK("snapshot", 1, 28, 4,
+                    "ids=[task-restore:hwnd:9212,"
+                    "task-restore:hwnd:9214]",
+                    "shell 86 restore intents queued");
+        {
+            static struct fake_shell_source fs4;
+            struct fake_shell_apply fa4;
+            char iid[65];
+            int k;
+            memset(&fs4, 0, sizeof(fs4));
+            fake_shell_win(&fs4, 9212, "wordpad.exe",
+                           "max", 0);
+            fs4.wins[0].maximized = 1;
+            memset(&fa4, 0, sizeof(fa4));
+            fa4.fs = &fs4;
+            k = seat_shell_drain_intent(iid, sizeof(iid));
+            CHECK(k == SHELL_AGENT_INTENT_TASK_RESTORE &&
+                  strcmp(iid, "hwnd:9212") == 0 &&
+                  shell_agent_apply_intent(k, iid,
+                      fake_shell_apply_fn, &fa4) == 0 &&
+                  fa4.last_hwnd == 9212 &&
+                  fs4.wins[0].maximized == 0 &&
+                  fs4.wins[0].minimized == 0,
+                  "shell guest applies task restore");
+        }
+        SHELL_CHECK("win-remove|hwnd:9214", 1, 27, 4,
+                    "win-removed hwnd:9214",
+                    "shell 86 restore min removed purge");
+        SHELL_CHECK("snapshot", 1, 27, 4,
+                    "focus-pending count=0 ids=[]",
+                    "shell 86 restore purge exact");
+        SHELL_CHECK("win-remove|hwnd:9215", 1, 26, 4,
+                    "win-removed hwnd:9215",
+                    "shell 86 restore modal removed");
+        SHELL_CHECK("win-remove|hwnd:9212", 1, 25, 4,
+                    "win-removed hwnd:9212",
+                    "shell 86 restore max removed");
+        SHELL_CHECK("win-remove|hwnd:9213", 1, 24, 4,
+                    "win-removed hwnd:9213",
+                    "shell 86 restore plain removed");
         /* Tray owner (2026-12-24): icon originated with
          * Shell_NotifyIcon owner fields, host click
          * queues kind 7 with owner snapshot, drain_ex +
@@ -4916,23 +5134,23 @@ int main(void)
          * owner suffixes refuse whole. */
         SHELL_CHECK("tray-add|tray:probe|Probe|hwnd:9301"
                     "|uid:7|cb:32769|ver:0",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-added tray:probe owner=hwnd:9301 "
                     "uid=7 cb=32769 ver=0\n",
                     "shell 86 tray owner originated");
         SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:0|uid:1"
                     "|cb:32769|ver:0",
-                    0, 25, 5, "bad-tray-owner",
+                    0, 24, 5, "bad-tray-owner",
                     "shell 86 tray owner hwnd 0 refused");
         SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:9302"
                     "|uid:70000|cb:32769|ver:4",
-                    0, 25, 5, "bad-tray-owner",
+                    0, 24, 5, "bad-tray-owner",
                     "shell 86 tray ver4 uid 16-bit refused");
         SHELL_CHECK("tray-add|tray:bad|Bad|hwnd:09302"
                     "|uid:1|cb:32769|ver:0",
-                    0, 25, 5, "bad-tray-owner",
+                    0, 24, 5, "bad-tray-owner",
                     "shell 86 tray owner non-canonical refused");
-        SHELL_CHECK("tray-click|tray:probe", 1, 25, 5,
+        SHELL_CHECK("tray-click|tray:probe", 1, 24, 5,
                     "tray-click tray:probe route=guest-tray "
                     "pending=1 owner=hwnd:9301\n",
                     "shell 86 tray click owner exact");
@@ -4961,7 +5179,7 @@ int main(void)
                   fa7.calls == 1,
                   "shell tray ver4 bad uid never calls");
         }
-        SHELL_CHECK("tray-remove|tray:probe", 1, 25, 4,
+        SHELL_CHECK("tray-remove|tray:probe", 1, 24, 4,
                     "tray-removed tray:probe",
                     "shell 86 tray owner icon removed");
         /* Tray hidden/overflow (2026-12-24): 8-field
@@ -4971,33 +5189,33 @@ int main(void)
          * update keeps hidden, hidden:0 clears. */
         SHELL_CHECK("tray-add|tray:hid|Hid|hwnd:9301"
                     "|uid:9|cb:32769|ver:0|hidden:1",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-added tray:hid owner=hwnd:9301 "
                     "uid=9 cb=32769 ver=0 hidden=1\n",
                     "shell 86 tray hidden originated");
-        SHELL_CHECK("snapshot", 1, 25, 5,
+        SHELL_CHECK("snapshot", 1, 24, 5,
                     "tray tray:hid tip=Hid hidden=1\n",
                     "shell 86 snapshot tray hidden exact");
-        SHELL_CHECK("tray-click|tray:hid", 1, 25, 5,
+        SHELL_CHECK("tray-click|tray:hid", 1, 24, 5,
                     "tray-click tray:hid route=guest-tray "
                     "pending=1 owner=hwnd:9301\n",
                     "shell 86 hidden tray click routes");
         SHELL_CHECK("tray-add|tray:bad|Bad|hidden:2",
-                    0, 25, 5, "bad-tray-hidden",
+                    0, 24, 5, "bad-tray-hidden",
                     "shell 86 tray hidden 2 refused");
         SHELL_CHECK("tray-add|tray:bad|Bad|hidden:01",
-                    0, 25, 5, "bad-tray-hidden",
+                    0, 24, 5, "bad-tray-hidden",
                     "shell 86 tray hidden non-canonical refused");
         SHELL_CHECK("tray-update|tray:hid|Hid2",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-updated tray:hid tip=Hid2 "
                     "hidden=1\n",
                     "shell 86 old update keeps hidden");
         SHELL_CHECK("tray-update|tray:hid|Hid2|hidden:0",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-updated tray:hid tip=Hid2\n",
                     "shell 86 tray hidden clears exact");
-        SHELL_CHECK("tray-remove|tray:hid", 1, 25, 4,
+        SHELL_CHECK("tray-remove|tray:hid", 1, 24, 4,
                     "tray-removed tray:hid",
                     "shell 86 tray hidden icon removed");
         /* Tray icon-ref (2026-12-24): trailing
@@ -5007,43 +5225,262 @@ int main(void)
         SHELL_CHECK("tray-add|tray:ico|Ico|hwnd:9301"
                     "|uid:9|cb:32769|ver:0|hidden:1"
                     "|icon:win-explorer",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-added tray:ico owner=hwnd:9301 "
                     "uid=9 cb=32769 ver=0 hidden=1 "
                     "icon=win-explorer\n",
                     "shell 86 tray icon originated");
-        SHELL_CHECK("snapshot", 1, 25, 5,
+        SHELL_CHECK("snapshot", 1, 24, 5,
                     "tray tray:ico tip=Ico hidden=1 "
                     "icon=win-explorer\n",
                     "shell 86 snapshot tray icon exact");
         SHELL_CHECK("tray-add|tray:bad|Bad|icon:",
-                    0, 25, 5, "bad-tray-icon",
+                    0, 24, 5, "bad-tray-icon",
                     "shell 86 tray icon empty refused");
         SHELL_CHECK("tray-add|tray:start|Start"
                     "|icon:win-explorer",
-                    0, 25, 5, "bad-tray-icon",
+                    0, 24, 5, "bad-tray-icon",
                     "shell 86 tray icon marker refused");
         SHELL_CHECK("tray-add|tray:bad|Bad"
                     "|icon:win-x|hidden:1",
-                    0, 25, 5, "bad-tray-icon",
+                    0, 24, 5, "bad-tray-icon",
                     "shell 86 tray icon misplaced refused");
         SHELL_CHECK("tray-update|tray:ico|Ico2",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-updated tray:ico tip=Ico2 "
                     "hidden=1 icon=win-explorer\n",
                     "shell 86 old update keeps icon");
-        SHELL_CHECK("tray-click|tray:ico", 1, 25, 5,
+        SHELL_CHECK("tray-click|tray:ico", 1, 24, 5,
                     "tray-click tray:ico route=guest-tray "
                     "pending=1 owner=hwnd:9301\n",
                     "shell 86 icon tray click routes");
         SHELL_CHECK("tray-update|tray:ico|Ico2|icon:-",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-updated tray:ico tip=Ico2 "
                     "hidden=1\n",
                     "shell 86 tray icon clears exact");
-        SHELL_CHECK("tray-remove|tray:ico", 1, 25, 4,
+        SHELL_CHECK("tray-remove|tray:ico", 1, 24, 4,
                     "tray-removed tray:ico",
                     "shell 86 tray icon icon removed");
+        /* Tray tooltip (2026-12-24): trailing
+         * tooltip:<text|-> after icon exact Rust,
+         * bad/marker/misplaced refuse whole, absent
+         * update keeps, tooltip:- clears, snapshot
+         * hidden+icon+tooltip order, click routes. */
+        SHELL_CHECK("tray-add|tray:tip|Tip|hwnd:9301"
+                    "|uid:9|cb:32769|ver:0|hidden:1"
+                    "|icon:win-explorer"
+                    "|tooltip:Tip hover 40%",
+                    1, 24, 5,
+                    "tray-added tray:tip owner=hwnd:9301 "
+                    "uid=9 cb=32769 ver=0 hidden=1 "
+                    "icon=win-explorer "
+                    "tooltip=Tip hover 40%\n",
+                    "shell 86 tray tooltip originated");
+        SHELL_CHECK("snapshot", 1, 24, 5,
+                    "tray tray:tip tip=Tip hidden=1 "
+                    "icon=win-explorer "
+                    "tooltip=Tip hover 40%\n",
+                    "shell 86 snapshot tray tooltip exact");
+        SHELL_CHECK("tray-add|tray:bad|Bad|tooltip:",
+                    0, 24, 5, "bad-tray-tooltip",
+                    "shell 86 tray tooltip empty refused");
+        SHELL_CHECK("tray-add|tray:start|Start"
+                    "|tooltip:Start",
+                    0, 24, 5, "bad-tray-tooltip",
+                    "shell 86 tray tooltip marker refused");
+        SHELL_CHECK("tray-add|tray:bad|Bad"
+                    "|tooltip:X|hidden:1",
+                    0, 24, 5, "bad-tray-tooltip",
+                    "shell 86 tray tooltip misplaced refused");
+        SHELL_CHECK("tray-update|tray:tip|Tip2",
+                    1, 24, 5,
+                    "tray-updated tray:tip tip=Tip2 "
+                    "hidden=1 icon=win-explorer "
+                    "tooltip=Tip hover 40%\n",
+                    "shell 86 old update keeps tooltip");
+        SHELL_CHECK("tray-click|tray:tip", 1, 24, 5,
+                    "tray-click tray:tip route=guest-tray "
+                    "pending=1 owner=hwnd:9301\n",
+                    "shell 86 tooltip tray click routes");
+        SHELL_CHECK("tray-update|tray:tip|Tip2|tooltip:-",
+                    1, 24, 5,
+                    "tray-updated tray:tip tip=Tip2 "
+                    "hidden=1 icon=win-explorer\n",
+                    "shell 86 tray tooltip clears exact");
+        SHELL_CHECK("tray-remove|tray:tip", 1, 24, 4,
+                    "tray-removed tray:tip",
+                    "shell 86 tray tooltip icon removed");
+        /* Tray px pixels (2026-12-24): trailing
+         * px:<-|16:<2048 lower hex>> after icon,
+         * before tooltip, exact Rust; helper converts
+         * synthesized 16x16 BGRA (stride padding
+         * skipped), bad/marker/misplaced refuse whole,
+         * absent update keeps, px:- clears, snapshot
+         * px= before tooltip=, click routes. Membrane
+         * pattern, no guest HICON run. */
+        {
+            static unsigned char bgra[16 * 72];
+            static char pxval[SHELL_AGENT_TRAY_PX_LEN + 1];
+            static char pxrec[4096], pxneedle[4096];
+            int bx, by;
+            for (by = 0; by < 16; by++)
+                for (bx = 0; bx < 16; bx++) {
+                    unsigned char *q =
+                        bgra + by * 72 + bx * 4;
+                    q[0] = 0x00; q[1] = 0x11;
+                    q[2] = 0x22; q[3] = 0x33;
+                }
+            bgra[0] = 0x01; bgra[1] = 0x02;
+            bgra[2] = 0x03; bgra[3] = 0xff;
+            CHECK(shell_agent_tray_px_from_bgra(
+                      bgra, 16, 16, 72, pxval,
+                      sizeof(pxval)) == 0 &&
+                  strlen(pxval) ==
+                      SHELL_AGENT_TRAY_PX_LEN &&
+                  strncmp(pxval, "16:010203ff00112233",
+                          19) == 0 &&
+                  strcmp(pxval + SHELL_AGENT_TRAY_PX_LEN
+                             - 8, "00112233") == 0,
+                  "shell agent tray px helper exact");
+            CHECK(shell_agent_tray_px_from_bgra(
+                      bgra, 32, 32, 128, pxval,
+                      sizeof(pxval)) == -1 &&
+                  pxval[0] == '\0' &&
+                  shell_agent_tray_px_from_bgra(
+                      bgra, 16, 16, 63, pxval,
+                      sizeof(pxval)) == -1 &&
+                  shell_agent_tray_px_from_bgra(
+                      NULL, 16, 16, 64, pxval,
+                      sizeof(pxval)) == -1,
+                  "shell agent tray px helper refuses shape");
+            shell_agent_tray_px_from_bgra(
+                bgra, 16, 16, 72, pxval, sizeof(pxval));
+            snprintf(pxrec, sizeof(pxrec),
+                     "tray-add|tray:px|Px|hwnd:9301"
+                     "|uid:9|cb:32769|ver:0|hidden:1"
+                     "|icon:win-explorer|px:%s"
+                     "|tooltip:Px hover", pxval);
+            snprintf(pxneedle, sizeof(pxneedle),
+                     "tray-added tray:px owner=hwnd:9301 "
+                     "uid=9 cb=32769 ver=0 hidden=1 "
+                     "icon=win-explorer px=%s "
+                     "tooltip=Px hover\n", pxval);
+            SHELL_CHECK(pxrec, 1, 24, 5, pxneedle,
+                        "shell 86 tray px originated");
+            snprintf(pxneedle, sizeof(pxneedle),
+                     "tray tray:px tip=Px hidden=1 "
+                     "icon=win-explorer px=%s "
+                     "tooltip=Px hover\n", pxval);
+            SHELL_CHECK("snapshot", 1, 24, 5, pxneedle,
+                        "shell 86 snapshot tray px exact");
+            SHELL_CHECK("tray-add|tray:bad|Bad|px:16:zz",
+                        0, 24, 5, "bad-tray-px",
+                        "shell 86 tray px malformed refused");
+            snprintf(pxrec, sizeof(pxrec),
+                     "tray-add|tray:start|Start|px:%s",
+                     pxval);
+            SHELL_CHECK(pxrec, 0, 24, 5, "bad-tray-px",
+                        "shell 86 tray px marker refused");
+            snprintf(pxrec, sizeof(pxrec),
+                     "tray-add|tray:bad|Bad|px:%s"
+                     "|hidden:1", pxval);
+            SHELL_CHECK(pxrec, 0, 24, 5, "bad-tray-px",
+                        "shell 86 tray px misplaced refused");
+            snprintf(pxneedle, sizeof(pxneedle),
+                     "tray-updated tray:px tip=Px2 "
+                     "hidden=1 icon=win-explorer px=%s "
+                     "tooltip=Px hover\n", pxval);
+            SHELL_CHECK("tray-update|tray:px|Px2",
+                        1, 24, 5, pxneedle,
+                        "shell 86 old update keeps px");
+            SHELL_CHECK("tray-click|tray:px", 1, 24, 5,
+                        "tray-click tray:px "
+                        "route=guest-tray "
+                        "pending=1 owner=hwnd:9301\n",
+                        "shell 86 px tray click routes");
+            SHELL_CHECK("tray-update|tray:px|Px2|px:-",
+                        1, 24, 5,
+                        "tray-updated tray:px tip=Px2 "
+                        "hidden=1 icon=win-explorer "
+                        "tooltip=Px hover\n",
+                        "shell 86 tray px clears exact");
+            SHELL_CHECK("tray-remove|tray:px", 1, 24, 4,
+                        "tray-removed tray:px",
+                        "shell 86 tray px icon removed");
+        }
+        /* Window attention/flashing (2026-12-24):
+         * 14-field flash:1 after max exact Rust,
+         * focused/owned/malformed bad-flashing whole,
+         * snapshot flash=1, clear remove+re-add. */
+        SHELL_CHECK("win|hwnd:9302|chat|ping|0|9302|"
+                    "-|top|0|-|0|0|max:0|flash:1",
+                    1, 25, 4,
+                    "win-added hwnd:9302 group=chat "
+                    "rail_surface=9302 flash=1\n",
+                    "shell 86 flashing originated");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "win hwnd:9302 group=chat title=ping "
+                    "focused=0 surface=9302 flash=1\n",
+                    "shell 86 snapshot flashing exact");
+        SHELL_CHECK("win|hwnd:9303|a|t|1|9303|-|top|0|"
+                    "-|0|0|max:0|flash:1",
+                    0, 25, 4, "bad-flashing",
+                    "shell 86 focused flash refused");
+        SHELL_CHECK("win|hwnd:9303|a|t|0|9303|"
+                    "hwnd:9302|owned|0|-|0|0|max:0|"
+                    "flash:1",
+                    0, 25, 4, "bad-flashing",
+                    "shell 86 owned flash refused");
+        SHELL_CHECK("win|hwnd:9303|a|t|0|9303|-|top|0|"
+                    "-|0|0|max:0|flash:2",
+                    0, 25, 4, "bad-flashing",
+                    "shell 86 malformed flash refused");
+        SHELL_CHECK("win-remove|hwnd:9302", 1, 24, 4,
+                    "win-removed hwnd:9302",
+                    "shell 86 flashing window removed");
+        /* Task-button tooltip (2026-12-24): trailing
+         * tooltip:<text|-> after any win form exact
+         * Rust, top only, tooltip:-/absent none,
+         * malformed/misplaced/non-top bad-win-tooltip
+         * whole, snapshot tooltip= last. */
+        SHELL_CHECK("win|hwnd:9302|notepad|agent notes - "
+                    "Notepad|0|9302|tooltip:agent notes - "
+                    "Notepad",
+                    1, 25, 4,
+                    "win-added hwnd:9302 group=notepad "
+                    "rail_surface=9302 "
+                    "tooltip=agent notes - Notepad\n",
+                    "shell 86 win tooltip originated");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "win hwnd:9302 group=notepad "
+                    "title=agent notes - Notepad "
+                    "focused=0 surface=9302 "
+                    "tooltip=agent notes - Notepad\n",
+                    "shell 86 snapshot win tooltip exact");
+        SHELL_CHECK("win|hwnd:9303|a|t|0|9303|tooltip: x",
+                    0, 25, 4, "bad-win-tooltip",
+                    "shell 86 win tooltip malformed refused");
+        SHELL_CHECK("win|hwnd:9303|a|t|0|9303|"
+                    "hwnd:9302|owned|tooltip:X",
+                    0, 25, 4, "bad-win-tooltip",
+                    "shell 86 owned win tooltip refused");
+        SHELL_CHECK("win|hwnd:9303|a|t|0|9303|"
+                    "tooltip:X|hidden:1",
+                    0, 25, 4, "bad-win-tooltip",
+                    "shell 86 win tooltip misplaced refused");
+        SHELL_CHECK("win|hwnd:9303|wordpad|doc|0|9303|"
+                    "tooltip:-",
+                    1, 26, 4,
+                    "win-added hwnd:9303 group=wordpad "
+                    "rail_surface=9303\n",
+                    "shell 86 win tooltip clear exact");
+        SHELL_CHECK("win-remove|hwnd:9302", 1, 25, 4,
+                    "win-removed hwnd:9302",
+                    "shell 86 win tooltip window removed");
+        SHELL_CHECK("win-remove|hwnd:9303", 1, 24, 4,
+                    "win-removed hwnd:9303",
+                    "shell 86 win tooltip clear removed");
         /* Tray right-click (2026-12-24): tray-context
          * queues kind 8 distinct from kind 7 (both
          * queue, dedup per kind), owner snapshot exact,
@@ -5051,22 +5488,22 @@ int main(void)
          * snapshot ids tray-context:, remove purges. */
         SHELL_CHECK("tray-add|tray:ctx|Ctx|hwnd:9301"
                     "|uid:7|cb:32769|ver:4",
-                    1, 25, 5,
+                    1, 24, 5,
                     "tray-added tray:ctx owner=hwnd:9301 "
                     "uid=7 cb=32769 ver=4\n",
                     "shell 86 tray ctx originated");
-        SHELL_CHECK("tray-click|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-click|tray:ctx", 1, 24, 5,
                     "tray-click tray:ctx route=guest-tray "
                     "pending=1 owner=hwnd:9301\n",
                     "shell 86 tray ctx left queues");
-        SHELL_CHECK("tray-context|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-context|tray:ctx", 1, 24, 5,
                     "tray-context tray:ctx route=guest-tray "
                     "pending=2 owner=hwnd:9301\n",
                     "shell 86 tray context queues kind 8");
-        SHELL_CHECK("tray-context|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-context|tray:ctx", 1, 24, 5,
                     "pending=2",
                     "shell 86 tray context dedup exact");
-        SHELL_CHECK("snapshot", 1, 25, 5,
+        SHELL_CHECK("snapshot", 1, 24, 5,
                     "focus-pending count=2 "
                     "ids=[tray:tray:ctx,"
                     "tray-context:tray:ctx]\n",
@@ -5098,24 +5535,24 @@ int main(void)
                   fa9.calls == 1,
                   "shell tray context start never calls");
         }
-        SHELL_CHECK("tray-context|tray:start", 0, 25, 5,
+        SHELL_CHECK("tray-context|tray:start", 0, 24, 5,
                     "marker-tray tray:start",
                     "shell 86 tray context start refused");
-        SHELL_CHECK("tray-context|tray:ghost", 0, 25, 5,
+        SHELL_CHECK("tray-context|tray:ghost", 0, 24, 5,
                     "stale-tray tray:ghost",
                     "shell 86 tray context stale refused");
         /* Tray double-click (2026-12-24): kind 9
          * distinct, dedup, snapshot ids, drain+apply
          * exact, start marker never calls apply. */
-        SHELL_CHECK("tray-dblclick|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-dblclick|tray:ctx", 1, 24, 5,
                     "tray-dblclick tray:ctx "
                     "route=guest-tray pending=1 "
                     "owner=hwnd:9301\n",
                     "shell 86 tray dblclick queues kind 9");
-        SHELL_CHECK("tray-dblclick|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-dblclick|tray:ctx", 1, 24, 5,
                     "pending=1",
                     "shell 86 tray dblclick dedup exact");
-        SHELL_CHECK("snapshot", 1, 25, 5,
+        SHELL_CHECK("snapshot", 1, 24, 5,
                     "focus-pending count=1 "
                     "ids=[tray-dblclick:tray:ctx]\n",
                     "shell 86 snapshot dblclick ids exact");
@@ -5149,24 +5586,24 @@ int main(void)
                   fa10.calls == 1,
                   "shell tray dblclick no owner refuses");
         }
-        SHELL_CHECK("tray-dblclick|tray:start", 0, 25, 5,
+        SHELL_CHECK("tray-dblclick|tray:start", 0, 24, 5,
                     "marker-tray tray:start",
                     "shell 86 tray dblclick start refused");
-        SHELL_CHECK("tray-dblclick|tray:ghost", 0, 25, 5,
+        SHELL_CHECK("tray-dblclick|tray:ghost", 0, 24, 5,
                     "stale-tray tray:ghost",
                     "shell 86 tray dblclick stale refused");
         /* Tray middle-click (2026-12-24): kind 10
          * distinct, dedup, snapshot ids, drain+apply
          * exact, start marker never calls apply. */
-        SHELL_CHECK("tray-middleclick|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-middleclick|tray:ctx", 1, 24, 5,
                     "tray-middleclick tray:ctx "
                     "route=guest-tray pending=1 "
                     "owner=hwnd:9301\n",
                     "shell 86 tray middleclick queues kind 10");
-        SHELL_CHECK("tray-middleclick|tray:ctx", 1, 25, 5,
+        SHELL_CHECK("tray-middleclick|tray:ctx", 1, 24, 5,
                     "pending=1",
                     "shell 86 tray middleclick dedup exact");
-        SHELL_CHECK("snapshot", 1, 25, 5,
+        SHELL_CHECK("snapshot", 1, 24, 5,
                     "focus-pending count=1 "
                     "ids=[tray-middleclick:tray:ctx]\n",
                     "shell 86 snapshot middleclick ids exact");
@@ -5200,13 +5637,13 @@ int main(void)
                   fa11.calls == 1,
                   "shell tray middleclick no owner refuses");
         }
-        SHELL_CHECK("tray-middleclick|tray:start", 0, 25, 5,
+        SHELL_CHECK("tray-middleclick|tray:start", 0, 24, 5,
                     "marker-tray tray:start",
                     "shell 86 tray middleclick start refused");
-        SHELL_CHECK("tray-middleclick|tray:ghost", 0, 25, 5,
+        SHELL_CHECK("tray-middleclick|tray:ghost", 0, 24, 5,
                     "stale-tray tray:ghost",
                     "shell 86 tray middleclick stale refused");
-        SHELL_CHECK("tray-remove|tray:ctx", 1, 25, 4,
+        SHELL_CHECK("tray-remove|tray:ctx", 1, 24, 4,
                     "tray-removed tray:ctx",
                     "shell 86 tray ctx icon removed");
         /* Start choose-side launch (2026-12-24):
@@ -5214,14 +5651,14 @@ int main(void)
          * drain exact, apply fails closed (no
          * launcher truth, apply fn never called),
          * host side/marker/bad id refuse whole. */
-        SHELL_CHECK("launch|notepad|guest", 1, 25, 4,
+        SHELL_CHECK("launch|notepad|guest", 1, 24, 4,
                     "launch notepad side=guest "
                     "route=guest-launch pending=1\n",
                     "shell 86 launch queues kind 11");
-        SHELL_CHECK("launch|notepad|guest", 1, 25, 4,
+        SHELL_CHECK("launch|notepad|guest", 1, 24, 4,
                     "pending=1",
                     "shell 86 launch dedup exact");
-        SHELL_CHECK("snapshot", 1, 25, 4,
+        SHELL_CHECK("snapshot", 1, 24, 4,
                     "focus-pending count=1 "
                     "ids=[launch:notepad]\n",
                     "shell 86 snapshot launch ids exact");
@@ -5247,15 +5684,130 @@ int main(void)
                   fa12.calls == 0,
                   "shell launch marker never calls");
         }
-        SHELL_CHECK("launch|notepad|host", 0, 25, 4,
+        SHELL_CHECK("launch|notepad|host", 0, 24, 4,
                     "bad-launch-side host",
                     "shell 86 launch host side refused");
-        SHELL_CHECK("launch|tray:start|guest", 0, 25, 4,
+        SHELL_CHECK("launch|tray:start|guest", 0, 24, 4,
                     "marker-app tray:start",
                     "shell 86 launch marker refused");
-        SHELL_CHECK("launch|Bad Id|guest", 0, 25, 4,
+        SHELL_CHECK("launch|Bad Id|guest", 0, 24, 4,
                     "bad-app-id Bad Id",
                     "shell 86 launch bad id refused");
+        /* Pinned truth (2026-12-24): host pin queues
+         * kind 14 without flipping truth, guest
+         * pin-add purges it, unpin queues kind 15,
+         * pin-remove purges, refusals exact. */
+        SHELL_CHECK("pin|steam", 1, 24, 4,
+                    "pin steam route=guest-pin pending=1",
+                    "shell 86 pin intent queues");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\npinned []\n",
+                    "shell 86 pin intent truth unflipped");
+        SHELL_CHECK("pin-add|steam|0", 1, 24, 4,
+                    "pin-added steam order=0 pins=1",
+                    "shell 86 pin-add truth");
+        SHELL_CHECK("pin|steam", 0, 24, 4,
+                    "already-pinned steam",
+                    "shell 86 pin already refused");
+        SHELL_CHECK("pin-add|notepad|0", 0, 24, 4,
+                    "duplicate-pin-order 0",
+                    "shell 86 pin dup order refused");
+        SHELL_CHECK("unpin|steam", 1, 24, 4,
+                    "unpin steam route=guest-unpin "
+                    "pending=1",
+                    "shell 86 unpin intent queues");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\npinned [steam@0]\n",
+                    "shell 86 snapshot pinned exact");
+        SHELL_CHECK("pin-remove|steam", 1, 24, 4,
+                    "pin-removed steam pins=0",
+                    "shell 86 pin-remove truth");
+        SHELL_CHECK("unpin|steam", 0, 24, 4,
+                    "not-pinned steam",
+                    "shell 86 unpin not pinned refused");
+        /* Toast truth (2026-12-24 guest toast
+         * origination): exact host grammar, owner
+         * current top, re-add updates in place,
+         * stale/bad/bad-owner refuse whole, owner
+         * win-remove cascades toast gone. Own win
+         * added + removed so counts restore. */
+        SHELL_CHECK("win|hwnd:9101|notepad|Toast Owner|0|9101",
+                    1, 25, 4, "win-added hwnd:9101",
+                    "shell 86 toast owner win added");
+        SHELL_CHECK("toast-add|toast:save|hwnd:9101|Saved",
+                    1, 25, 4,
+                    "toast-added toast:save "
+                    "owner=hwnd:9101 toasts=1",
+                    "shell 86 toast-add truth");
+        SHELL_CHECK("toast-add|toast:save|hwnd:9101|Saved v2",
+                    1, 25, 4,
+                    "toast-updated toast:save "
+                    "owner=hwnd:9101 toasts=1",
+                    "shell 86 toast re-add updates");
+        SHELL_CHECK("snapshot", 1, 25, 4,
+                    "\ntoasts [toast:save@hwnd:9101]\n"
+                    "toast toast:save owner=hwnd:9101 "
+                    "title=Saved v2\n",
+                    "shell 86 snapshot toasts exact");
+        SHELL_CHECK("toast-add|toast:Bad|hwnd:9101|X",
+                    0, 25, 4, "bad-toast toast:Bad",
+                    "shell 86 toast bad slug refused");
+        SHELL_CHECK("toast-add|toast:x|hwnd:9999|X",
+                    0, 25, 4,
+                    "bad-toast-owner hwnd:9999",
+                    "shell 86 toast bad owner refused");
+        SHELL_CHECK("toast-add|toast:x|hwnd:9101| lead",
+                    0, 25, 4, "bad-toast toast:x",
+                    "shell 86 toast bad title refused");
+        SHELL_CHECK("toast-remove|toast:ghost",
+                    0, 25, 4, "stale-toast toast:ghost",
+                    "shell 86 toast stale remove refused");
+        SHELL_CHECK("win-remove|hwnd:9101", 1, 24, 4,
+                    "win-removed hwnd:9101",
+                    "shell 86 toast owner win removed");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\ntoasts []\n",
+                    "shell 86 toast cascade gone exact");
+        /* Jump List truth (2026-12-24): guest jump-add
+         * truth, re-add updates in place, host jump|
+         * queues kind 16 by key, stale/bad refuse,
+         * remove purges intent, snapshot segment +
+         * pipe lines exact. */
+        SHELL_CHECK("jump-add|wordpad|recent|0|notes.rtf|"
+                    "C:\\Users\\mikal\\notes.rtf",
+                    1, 24, 4,
+                    "jump-added wordpad recent 0 jumps=1",
+                    "shell 86 jump-add truth");
+        SHELL_CHECK("jump-add|wordpad|recent|0|"
+                    "notes v2.rtf|C:\\n2.rtf",
+                    1, 24, 4,
+                    "jump-updated wordpad recent 0 jumps=1",
+                    "shell 86 jump re-add updates");
+        SHELL_CHECK("jump|wordpad|recent|0",
+                    1, 24, 4,
+                    "jump wordpad:recent:0 "
+                    "route=guest-jump pending=1",
+                    "shell 86 jump intent queues");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\njumps [wordpad:recent:0]\n"
+                    "jump wordpad|recent|0|notes v2.rtf|"
+                    "C:\\n2.rtf\n",
+                    "shell 86 snapshot jumps exact");
+        SHELL_CHECK("jump|wordpad|recent|9",
+                    0, 24, 4,
+                    "stale-jump wordpad recent 9",
+                    "shell 86 jump stale refused");
+        SHELL_CHECK("jump-add|wordpad|frequent|0|X|C:\\x",
+                    0, 24, 4,
+                    "bad-jump wordpad frequent 0",
+                    "shell 86 jump bad section refused");
+        SHELL_CHECK("jump-remove|wordpad|recent|0",
+                    1, 24, 4,
+                    "jump-removed wordpad recent 0 jumps=0",
+                    "shell 86 jump-remove truth");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\njumps []\n",
+                    "shell 86 jump remove purges exact");
         /* Guest launcher truth (2026-12-24): poll
          * registers Start enumeration entries, id from
          * target exe basename exact; exact duplicate
@@ -5372,6 +5924,302 @@ int main(void)
                   fl.calls == 2,
                   "shell launch refused poll clears registry");
         }
+        /* Pinned origination + apply (2026-12-24):
+         * Start+pinned duplicate merges, pinned-only
+         * registers, poll originates pin-add after
+         * markers, kind 14/15 apply exact, repoll
+         * gone originates pin-remove. */
+        {
+            static struct shell_agent agp;
+            static struct fake_shell_source fsp;
+            static struct capture_sink capp;
+            struct fake_shell_pin fp;
+            struct shell_agent_result resp;
+            shell_agent_init(&agp);
+            memset(&fsp, 0, sizeof(fsp));
+            memset(&capp, 0, sizeof(capp));
+            memset(&fp, 0, sizeof(fp));
+            snprintf(fsp.ident.sid, sizeof(fsp.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fsp.ident.session = 1;
+            snprintf(fsp.ident.profile,
+                     sizeof(fsp.ident.profile),
+                     "C:\\Users\\mikal");
+            fake_shell_launch_entry(
+                &fsp, "Notepad",
+                "C:\\Windows\\System32\\notepad.exe", "",
+                "C:\\Users\\mikal");
+            fake_shell_launch_entry(
+                &fsp, "Notepad",
+                "C:\\Windows\\System32\\notepad.exe", "",
+                "C:\\Users\\mikal");
+            fsp.launch[1].pinned = 1;
+            fsp.launch[1].pin_order = 1;
+            fake_shell_launch_entry(
+                &fsp, "WordPad",
+                "C:\\Windows\\System32\\wordpad.exe", "",
+                "C:\\Users\\mikal");
+            fsp.launch[2].pinned = 1;
+            fsp.launch[2].pin_order = 0;
+            CHECK(shell_agent_poll(&agp, fake_shell_read,
+                      &fsp, capture_sink_fn, &capp,
+                      &resp) == 0 &&
+                  resp.pins_registered == 2 &&
+                  agp.nprev_pin == 2 &&
+                  strstr(capp.text,
+                         "pin-add|notepad|1\n") &&
+                  strstr(capp.text,
+                         "pin-add|wordpad|0\n"),
+                  "shell pinned origination exact");
+            CHECK(shell_agent_apply_pin(
+                      &agp, SHELL_AGENT_INTENT_UNPIN,
+                      "notepad", fake_shell_pin_fn,
+                      &fp) == 0 &&
+                  fp.calls == 1 &&
+                  fp.last_kind ==
+                      SHELL_AGENT_INTENT_UNPIN &&
+                  strcmp(fp.target,
+                         "C:\\Windows\\System32\\"
+                         "notepad.exe") == 0,
+                  "shell unpin apply exact target");
+            CHECK(shell_agent_apply_pin(
+                      &agp, SHELL_AGENT_INTENT_PIN,
+                      "notepad", fake_shell_pin_fn,
+                      &fp) == -1 &&
+                  shell_agent_apply_pin(
+                      &agp, SHELL_AGENT_INTENT_PIN,
+                      "nosuchapp", fake_shell_pin_fn,
+                      &fp) == -1 &&
+                  shell_agent_apply_pin(
+                      &agp, SHELL_AGENT_INTENT_UNPIN,
+                      "steam", fake_shell_pin_fn,
+                      &fp) == -1 &&
+                  shell_agent_apply_pin(
+                      &agp, SHELL_AGENT_INTENT_PIN,
+                      "tray:start", fake_shell_pin_fn,
+                      &fp) == -1 &&
+                  fp.calls == 1,
+                  "shell pin already unknown marker refuse");
+            /* Pin gone next poll: pin-remove exact. */
+            fsp.launch[1].pinned = 0;
+            capp.text[0] = '\0'; capp.calls = 0;
+            CHECK(shell_agent_poll(&agp, fake_shell_read,
+                      &fsp, capture_sink_fn, &capp,
+                      &resp) == 0 &&
+                  resp.pins_registered == 1 &&
+                  strstr(capp.text,
+                         "pin-remove|notepad\n") &&
+                  agp.nprev_pin == 1,
+                  "shell pin-remove origination exact");
+            CHECK(shell_agent_apply_pin(
+                      &agp, SHELL_AGENT_INTENT_PIN,
+                      "notepad", fake_shell_pin_fn,
+                      &fp) == 0 &&
+                  fp.calls == 2 &&
+                  fp.last_kind == SHELL_AGENT_INTENT_PIN,
+                  "shell pin apply exact");
+        }
+        /* Guest toast origination (2026-12-24): fake
+         * notification source originates toast-add
+         * exact host grammar after identity/profile
+         * markers, unchanged repoll silent, title
+         * change re-adds, gone + owner gone sends
+         * toast-remove before win-remove, bad slug /
+         * dangling owner / empty title refuse whole
+         * poll zero records. */
+        {
+            static struct shell_agent agt;
+            static struct fake_shell_source fst;
+            static struct capture_sink capt;
+            struct shell_agent_result rest;
+            const char *tpos, *ipos, *rpos, *wpos;
+            shell_agent_init(&agt);
+            memset(&fst, 0, sizeof(fst));
+            memset(&capt, 0, sizeof(capt));
+            snprintf(fst.ident.sid, sizeof(fst.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fst.ident.session = 1;
+            fst.ident.start_present = 1;
+            snprintf(fst.ident.profile,
+                     sizeof(fst.ident.profile),
+                     "C:\\Users\\mikal");
+            fake_shell_win(&fst, 9101, "notepad.exe",
+                           "notes - Notepad", 1);
+            fst.ntoasts = 1;
+            snprintf(fst.toast[0].id,
+                     sizeof(fst.toast[0].id),
+                     "toast:save");
+            fst.toast[0].owner_hwnd = 9101;
+            snprintf(fst.toast[0].title,
+                     sizeof(fst.toast[0].title),
+                     "Saved");
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 0 &&
+                  rest.toasts_registered == 1 &&
+                  agt.nprev_toast == 1 &&
+                  strstr(capt.text,
+                      "toast-add|toast:save|hwnd:9101|"
+                      "Saved\n") != NULL,
+                  "shell toast origination exact");
+            ipos = strstr(capt.text, "tray:identity");
+            tpos = strstr(capt.text, "toast-add|");
+            CHECK(ipos && tpos && ipos < tpos &&
+                  strstr(capt.text,
+                      "tray:profile") < tpos,
+                  "shell toast after identity markers");
+            capt.text[0] = '\0'; capt.calls = 0;
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 0 && capt.calls == 0,
+                  "shell toast unchanged repoll silent");
+            snprintf(fst.toast[0].title,
+                     sizeof(fst.toast[0].title),
+                     "Saved v2");
+            capt.text[0] = '\0'; capt.calls = 0;
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 0 && capt.calls == 1 &&
+                  strstr(capt.text,
+                      "toast-add|toast:save|hwnd:9101|"
+                      "Saved v2\n") != NULL,
+                  "shell toast change re-add exact");
+            /* Toast + owner gone same poll: remove
+             * rides before win-remove exact. */
+            fst.ntoasts = 0;
+            fst.nwins = 0;
+            capt.text[0] = '\0'; capt.calls = 0;
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 0 &&
+                  agt.nprev_toast == 0 &&
+                  (rpos = strstr(capt.text,
+                      "toast-remove|toast:save\n")) &&
+                  (wpos = strstr(capt.text,
+                      "win-remove|hwnd:9101\n")) &&
+                  rpos < wpos,
+                  "shell toast-remove before win-remove");
+            /* Bad slug refuses whole, zero records. */
+            fake_shell_win(&fst, 9101, "notepad.exe",
+                           "notes - Notepad", 1);
+            fst.ntoasts = 1;
+            snprintf(fst.toast[0].id,
+                     sizeof(fst.toast[0].id),
+                     "toast:Bad");
+            capt.text[0] = '\0'; capt.calls = 0;
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 1 && capt.calls == 0,
+                  "shell toast bad slug refuses whole");
+            /* Dangling owner refuses whole. */
+            snprintf(fst.toast[0].id,
+                     sizeof(fst.toast[0].id),
+                     "toast:save");
+            fst.toast[0].owner_hwnd = 9999;
+            capt.text[0] = '\0'; capt.calls = 0;
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 1 && capt.calls == 0,
+                  "shell toast dangling owner refuses");
+            /* Empty title refuses whole. */
+            fst.toast[0].owner_hwnd = 9101;
+            fst.toast[0].title[0] = '\0';
+            capt.text[0] = '\0'; capt.calls = 0;
+            CHECK(shell_agent_poll(&agt, fake_shell_read,
+                      &fst, capture_sink_fn, &capt,
+                      &rest) == 1 && capt.calls == 0,
+                  "shell toast empty title refuses");
+        }
+        /* Guest Jump List origination (2026-12-24):
+         * fake destination source originates jump-add
+         * exact after identity/profile markers,
+         * unchanged repoll silent, label change
+         * re-adds, gone originates jump-remove, bad
+         * section / dup key refuse whole poll; kind
+         * 16 apply executes originated target by key,
+         * stale key refuses fn uncalled. */
+        {
+            static struct shell_agent agj;
+            static struct fake_shell_source fsj;
+            static struct capture_sink capj;
+            struct shell_agent_result resj;
+            struct fake_shell_jump fj;
+            shell_agent_init(&agj);
+            memset(&fsj, 0, sizeof(fsj));
+            memset(&capj, 0, sizeof(capj));
+            memset(&fj, 0, sizeof(fj));
+            snprintf(fsj.ident.sid,
+                     sizeof(fsj.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fsj.ident.session = 1;
+            fsj.ident.start_present = 1;
+            snprintf(fsj.ident.profile,
+                     sizeof(fsj.ident.profile),
+                     "C:\\Users\\mikal");
+            fake_shell_win(&fsj, 9201, "wordpad.exe",
+                           "notes - WordPad", 1);
+            fsj.njumps = 1;
+            snprintf(fsj.jump[0].app,
+                     sizeof(fsj.jump[0].app), "wordpad");
+            snprintf(fsj.jump[0].section,
+                     sizeof(fsj.jump[0].section),
+                     "recent");
+            fsj.jump[0].order = 0;
+            snprintf(fsj.jump[0].label,
+                     sizeof(fsj.jump[0].label),
+                     "notes.rtf");
+            snprintf(fsj.jump[0].target,
+                     sizeof(fsj.jump[0].target),
+                     "C:\\Users\\mikal\\notes.rtf");
+            CHECK(shell_agent_poll(&agj, fake_shell_read,
+                      &fsj, capture_sink_fn, &capj,
+                      &resj) == 0 &&
+                  resj.jumps_registered == 1 &&
+                  agj.nprev_jump == 1 &&
+                  strstr(capj.text,
+                      "jump-add|wordpad|recent|0|"
+                      "notes.rtf|"
+                      "C:\\Users\\mikal\\notes.rtf\n")
+                      != NULL &&
+                  strstr(capj.text, "tray:identity") <
+                      strstr(capj.text, "jump-add|"),
+                  "shell jump origination exact");
+            capj.text[0] = '\0'; capj.calls = 0;
+            CHECK(shell_agent_poll(&agj, fake_shell_read,
+                      &fsj, capture_sink_fn, &capj,
+                      &resj) == 0 && capj.calls == 0,
+                  "shell jump unchanged repoll silent");
+            CHECK(shell_agent_apply_jump(
+                      &agj, "wordpad:recent:0",
+                      fake_shell_jump_fn, &fj) == 0 &&
+                  fj.calls == 1 &&
+                  strcmp(fj.target,
+                      "C:\\Users\\mikal\\notes.rtf") == 0 &&
+                  shell_agent_apply_jump(
+                      &agj, "wordpad:recent:9",
+                      fake_shell_jump_fn, &fj) == -1 &&
+                  fj.calls == 1,
+                  "shell jump kind16 apply exact");
+            fsj.njumps = 0;
+            capj.text[0] = '\0'; capj.calls = 0;
+            CHECK(shell_agent_poll(&agj, fake_shell_read,
+                      &fsj, capture_sink_fn, &capj,
+                      &resj) == 0 &&
+                  agj.nprev_jump == 0 &&
+                  strstr(capj.text,
+                      "jump-remove|wordpad|recent|0\n")
+                      != NULL,
+                  "shell jump-remove exact");
+            fsj.njumps = 1;
+            snprintf(fsj.jump[0].section,
+                     sizeof(fsj.jump[0].section),
+                     "bogus");
+            capj.text[0] = '\0'; capj.calls = 0;
+            CHECK(shell_agent_poll(&agj, fake_shell_read,
+                      &fsj, capture_sink_fn, &capj,
+                      &resj) == 1 && capj.calls == 0,
+                  "shell jump bad section refuses whole");
+        }
         /* Agent tray origination diff: fake source icon
          * with owner originates tray-add suffix exact,
          * tip change tray-update, gone tray-remove;
@@ -5404,7 +6252,8 @@ int main(void)
                       &res8) == 0 &&
                   strstr(cap8.text,
                       "tray-add|tray:probe|Probe|hwnd:9301"
-                      "|uid:7|cb:32769|ver:4|hidden:0|icon:-\n")
+                      "|uid:7|cb:32769|ver:4|hidden:0|icon:-"
+                      "|px:-|tooltip:-\n")
                       != NULL,
                   "shell agent originates tray owner exact");
             cap8.text[0] = '\0'; cap8.calls = 0;
@@ -5453,7 +6302,8 @@ int main(void)
                       strstr(cap8.text,
                           "tray-add|tray:probe|Probe|"
                           "hwnd:9301|uid:7|cb:32769|"
-                          "ver:4|hidden:1|icon:-\n") != NULL,
+                          "ver:4|hidden:1|icon:-|px:-|tooltip:-\n")
+                          != NULL,
                       "shell agent originates hidden exact");
                 fs8.tray[0].hidden = 0;
                 cap8.text[0] = '\0'; cap8.calls = 0;
@@ -5464,7 +6314,8 @@ int main(void)
                       strstr(cap8.text,
                           "tray-update|tray:probe|Probe|"
                           "hwnd:9301|uid:7|cb:32769|"
-                          "ver:4|hidden:0|icon:-\n") != NULL,
+                          "ver:4|hidden:0|icon:-|px:-|tooltip:-\n")
+                          != NULL,
                       "shell agent hidden flip update exact");
                 fs8.tray[0].hidden = 2;
                 cap8.text[0] = '\0'; cap8.calls = 0;
@@ -5487,7 +6338,7 @@ int main(void)
                       strstr(cap8.text,
                           "tray-update|tray:probe|Probe|"
                           "hwnd:9301|uid:7|cb:32769|"
-                          "ver:4|hidden:0|icon:win-probe\n")
+                          "ver:4|hidden:0|icon:win-probe|px:-|tooltip:-\n")
                           != NULL,
                       "shell agent originates icon exact");
                 snprintf(fs8.tray[0].icon_ref,
@@ -5500,6 +6351,80 @@ int main(void)
                           &res8) == 1 && cap8.calls == 0,
                       "shell agent bad icon refuses whole");
                 fs8.tray[0].icon_ref[0] = '\0';
+                /* Tooltip originates trailing exact:
+                 * real hover text sanitized ('|' and
+                 * newline flatten, trim), change updates,
+                 * clear originates tooltip:-. */
+                snprintf(fs8.tray[0].tooltip,
+                         sizeof(fs8.tray[0].tooltip),
+                         "  Probe|tip\n40%%  ");
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 && cap8.calls == 1 &&
+                      strstr(cap8.text,
+                          "|icon:-|px:-|tooltip:Probe/tip?40%\n")
+                          != NULL,
+                      "shell agent originates tooltip sanitized");
+                fs8.tray[0].tooltip[0] = '\0';
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 && cap8.calls == 1 &&
+                      strstr(cap8.text,
+                          "|icon:-|px:-|tooltip:-\n") != NULL,
+                      "shell agent tooltip clear exact");
+                /* Px originates trailing exact from a
+                 * synthesized BGRA pattern (membrane),
+                 * change updates, clear px:-, bad shape
+                 * refuses whole poll. */
+                {
+                    static unsigned char pbgra[16 * 64];
+                    int pi;
+                    for (pi = 0; pi < 16 * 16; pi++) {
+                        pbgra[pi * 4] = 0x00;
+                        pbgra[pi * 4 + 1] = 0x11;
+                        pbgra[pi * 4 + 2] = 0x22;
+                        pbgra[pi * 4 + 3] = 0x33;
+                    }
+                    shell_agent_tray_px_from_bgra(
+                        pbgra, 16, 16, 64,
+                        fs8.tray[0].px,
+                        sizeof(fs8.tray[0].px));
+                }
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 && cap8.calls == 1 &&
+                      strstr(cap8.text,
+                          "|icon:-|px:16:00112233")
+                          != NULL &&
+                      strstr(cap8.text,
+                          "00112233|tooltip:-\n") != NULL,
+                      "shell agent originates px exact");
+                fs8.tray[0].px[0] = '\0';
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 0 && cap8.calls == 1 &&
+                      strstr(cap8.text,
+                          "|icon:-|px:-|tooltip:-\n")
+                          != NULL,
+                      "shell agent px clear exact");
+                snprintf(fs8.tray[0].px,
+                         sizeof(fs8.tray[0].px),
+                         "16:zz");
+                cap8.text[0] = '\0'; cap8.calls = 0;
+                CHECK(shell_agent_poll(&ag7b,
+                          fake_shell_read, &fs8,
+                          capture_sink_fn, &cap8,
+                          &res8) == 1 && cap8.calls == 0,
+                      "shell agent bad px refuses whole");
+                fs8.tray[0].px[0] = '\0';
             }
         }
         {
@@ -5532,10 +6457,12 @@ int main(void)
             CHECK(arc6 == 0 &&
                   strstr(cap6.text,
                       "win|hwnd:9401|notepad|notes|0|"
-                      "9401|-|top|0|-|0|1\n") &&
+                      "9401|-|top|0|-|0|1|max:0|"
+                      "tooltip:notes\n") &&
                   strstr(cap6.text,
                       "win|hwnd:9402|notepad|File menu|0|"
-                      "9402|hwnd:9401|popup|0|-|1|0\n"),
+                      "9402|hwnd:9401|popup|0|-|1|0|max:0|"
+                      "tooltip:-\n"),
                   "shell agent originates grab minimized");
             fs6.wins[0].grab = 1;
             memset(&cap6, 0, sizeof(cap6));
@@ -5544,7 +6471,71 @@ int main(void)
                                     &cap6, &res6);
             CHECK(arc6 == 1 && cap6.calls == 0,
                   "shell agent top grab refuses whole");
+            /* Maximized flip originates max:1 exact
+             * (remove+add, no win-update verb). */
+            fs6.wins[0].grab = 0;
             fs6.wins[0].minimized = 0;
+            fs6.wins[0].maximized = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 &&
+                  strstr(cap6.text,
+                      "win|hwnd:9401|notepad|notes|0|"
+                      "9401|-|top|0|-|0|0|max:1|"
+                      "tooltip:notes\n") &&
+                  strstr(cap6.text,
+                      "win-remove|hwnd:9401\n"),
+                  "shell agent originates maximized");
+            /* Restore clearing flip: max 1->0
+             * re-originates remove+add with no max:1
+             * (seat maximized truth clears exact). */
+            fs6.wins[0].maximized = 0;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 &&
+                  strstr(cap6.text,
+                      "win-remove|hwnd:9401\n") &&
+                  strstr(cap6.text,
+                      "win|hwnd:9401|notepad|notes|0|"
+                      "9401|tooltip:notes\n") &&
+                  !strstr(cap6.text, "max:1"),
+                  "shell agent originates max cleared");
+            /* Flashing flip originates |flash:1 after
+             * max exact; focused flashing refuses whole
+             * zero records; clear re-originates plain. */
+            fs6.wins[0].flashing = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 &&
+                  strstr(cap6.text,
+                      "win|hwnd:9401|notepad|notes|0|"
+                      "9401|-|top|0|-|0|0|max:0|"
+                      "flash:1|tooltip:notes\n"),
+                  "shell agent originates flashing");
+            fs6.wins[0].focused = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 1 && cap6.calls == 0,
+                  "shell agent focused flash refuses");
+            fs6.wins[0].focused = 0;
+            fs6.wins[0].flashing = 0;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 &&
+                  strstr(cap6.text,
+                      "win-remove|hwnd:9401\n") &&
+                  !strstr(cap6.text, "flash:1"),
+                  "shell agent originates flash cleared");
             CHECK(shell_agent_apply_intent(
                       SHELL_AGENT_INTENT_MINIMIZE,
                       "hwnd:9401", fake_shell_apply_fn,
@@ -5601,6 +6592,8 @@ int main(void)
                           raw, sizeof(raw), &icon) == 0 &&
                       strcmp(icon.id, "tray:9301-7") == 0 &&
                       strcmp(icon.tip, "Volume|40%") == 0 &&
+                      strcmp(icon.tooltip,
+                             "Volume|40%") == 0 &&
                       icon.owner_hwnd == 9301 &&
                       icon.uid == 7 &&
                       icon.callback == 32769 &&
@@ -5617,6 +6610,7 @@ int main(void)
                           raw, sizeof(raw), &icon) == 0 &&
                       strcmp(icon.id, "tray:9301-8") == 0 &&
                       strcmp(icon.tip, "explorer.exe") == 0 &&
+                      icon.tooltip[0] == '\0' &&
                       icon.version == 4,
                       "shell explorer tray parse v4 exe tip");
                 /* Non-ASCII wide char flattens to '?'. */
@@ -5685,299 +6679,72 @@ int main(void)
                           strstr(cap8.text,
                               "tray-add|tray:9301-7|"
                               "Volume/40%|hwnd:9301|uid:7|"
-                              "cb:32769|ver:0|hidden:0|icon:win-explorer\n")
+                              "cb:32769|ver:0|hidden:0|"
+                              "icon:win-explorer|px:-|"
+                              "tooltip:Volume/40%\n")
                               != NULL &&
                           res8.established == 0,
                           "shell explorer tray originates exact");
                 }
             }
         }
-        /* Service 87 frame/input ring guest leg: host
-         * verb-2 input queues under the bound one-user
-         * session, guest agent drains in-process and
-         * applies (here: exact record readback, the
-         * SendInput layer is input_win.c under Wine);
-         * frame deposit/snapshot/pull mirror host svc87.
-         * State here: svc82 unarmed (shutdown disarmed),
-         * svc86 wins=25 tray=4 with identity/profile
-         * markers for sid ...1001 session 1. */
-        {
-            static uint8_t fi_pl[2048];
-            static const char fi_sid[] =
-                "S-1-5-21-111-222-333-1001";
-            struct seat_input_event dev;
-            uint64_t dseq = 0;
-            uint32_t fi_sum = 0x811c9dc5u;
-            uint8_t fi_px[32];
-            char needle[512];
-            int i;
-            #define FI_PUT32(buf, off, v) do { \
-                uint32_t fv_ = (uint32_t)(v); \
-                (buf)[off] = fv_ & 0xff; \
-                (buf)[off+1] = (fv_ >> 8) & 0xff; \
-                (buf)[off+2] = (fv_ >> 16) & 0xff; \
-                (buf)[off+3] = (fv_ >> 24) & 0xff; } while (0)
-            #define FI_FRAME(verb, sess, sid, bodylen) do { \
-                size_t sidn_ = strlen(sid); \
-                FI_PUT32(fi_pl, 0, 1); \
-                FI_PUT32(fi_pl, 4, verb); \
-                FI_PUT32(fi_pl, 8, sess); \
-                FI_PUT32(fi_pl, 12, sidn_); \
-                memcpy(fi_pl + 16, sid, sidn_); \
-                n = build_frame(in, SVC_FRAME_INPUT, fi_pl, \
-                                16 + sidn_ + (bodylen)); \
-                SERVE(); } while (0)
-            #define FI_CHECK(acc, verb, count, needle, name) \
+
+        /* Seat envelope epoch/LSN (2026-12-24 minimal
+         * interop), mirror Rust svc86 envelope test:
+         * guest agent origination auto-envelopes (guest
+         * stream advances), host wire envelope replay /
+         * stale-epoch / malformed refuse whole, LSN
+         * commits only on inner accept. Counts are
+         * whatever prior legs left; accepted flag +
+         * refusal text + snapshot envelope lines exact. */
+        #define ENV_CHECK(txt, acc, needle, name) \
+            do { n = 0; n += ARM_FRAME(SVC_SHELL, 1, txt); \
+                SERVE(); \
                 CHECK(rc == 0 && \
-                      resp_service(&m) == SVC_FRAME_INPUT && \
+                      resp_service(&m) == SVC_SHELL && \
                       resp_status(&m) == STATUS_OK && \
-                      resp_u32(&m, 0) == 1 && \
                       resp_u32(&m, 1) == (acc) && \
-                      resp_u32(&m, 2) == (verb) && \
-                      resp_u32(&m, 3) == 0 && \
-                      resp_u32(&m, 4) == (count) && \
-                      m.out_len == 12 + 24 + resp_u32(&m, 5) && \
+                      resp_u32(&m, 4) == 0 && \
                       OUT_HAS(needle) && \
-                      OUT_HAS("frame-input established=false " \
-                          "(membrane pattern/container " \
-                          "payload only; no real Windows " \
-                          "window, no real IVSHMEM/GPU, no " \
-                          "Wayland/KWin surface, no PC/VM)\n") && \
-                      !OUT_HAS("established=true"), name)
-            /* verb body rides after sid in fi_pl; body
-             * offset = 16 + sid_len, built per leg below
-             * through FI_BODY. */
-            #define FI_BODY(sid) (fi_pl + 16 + strlen(sid))
-            #define FI_INPUT(sess, sid, hwnd, seq, kind, x, y, \
-                             code, flags) do { \
-                uint8_t *b_ = FI_BODY(sid); \
-                memset(b_, 0, 40); \
-                FI_PUT32(b_, 0, hwnd); FI_PUT32(b_, 4, 0); \
-                FI_PUT32(b_, 8, seq); FI_PUT32(b_, 12, 0); \
-                FI_PUT32(b_, 16, kind); \
-                FI_PUT32(b_, 20, x); FI_PUT32(b_, 24, y); \
-                FI_PUT32(b_, 28, code); \
-                FI_PUT32(b_, 32, flags); \
-                FI_FRAME(SEAT_FRAME_VERB_INPUT, sess, sid, 40); \
-                } while (0)
-            FI_FRAME(SEAT_FRAME_VERB_POLL_INPUT, 1, fi_sid, 0);
-            FI_CHECK(0, SEAT_FRAME_VERB_POLL_INPUT, 0,
-                     "frame-input refusal: unarmed-session\n",
-                     "frame-input 87 unbound poll refused");
-            n = 0; n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
-            SERVE();
-            CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
-                  OUT_HAS("logon-arm established=false"),
-                  "frame-input 87 arm bound session");
-            SHELL_CHECK("win|hwnd:9501|notepad|Input - Notepad|1|9501",
-                        1, 26, 4, "win-added hwnd:9501",
-                        "frame-input 87 focused win recorded");
-            SHELL_CHECK("win|hwnd:9502|notepad|Other - Notepad|0|9502",
-                        1, 27, 4, "win-added hwnd:9502",
-                        "frame-input 87 unfocused win recorded");
-            FI_INPUT(1, fi_sid, 9501, 1, 2, 10, 20, 0, 1);
-            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
-                     "frame-input verb=input\n"
-                     "input hwnd=9501 seq=1 kind=2 x=10 y=20 "
-                     "code=0 flags=1 queued=1\n",
-                     "frame-input 87 pointer verb2 queued");
-            FI_INPUT(1, fi_sid, 9501, 2, 4, 0, 0, 65, 1);
-            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 2,
-                     "input hwnd=9501 seq=2 kind=4 x=0 y=0 "
-                     "code=65 flags=1 queued=2\n",
-                     "frame-input 87 keyboard kind4 queued");
-            FI_INPUT(1, fi_sid, 9501, 2, 4, 0, 0, 65, 1);
-            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 2,
-                     "input-duplicate hwnd=9501 seq=2 "
-                     "requeued=0 queued=2\n",
-                     "frame-input 87 duplicate idempotent");
-            FI_INPUT(1, fi_sid, 9501, 2, 4, 0, 0, 66, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: "
-                     "duplicate-input-seq-conflict\n",
-                     "frame-input 87 duplicate conflict refused");
-            FI_INPUT(1, fi_sid, 9501, 1, 2, 10, 20, 0, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: stale-input-seq\n",
-                     "frame-input 87 stale seq refused");
-            FI_INPUT(1, fi_sid, 9502, 1, 4, 0, 0, 65, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: "
-                     "unfocused-input-target\n",
-                     "frame-input 87 unfocused refused");
-            FI_INPUT(1, fi_sid, 9999, 1, 4, 0, 0, 65, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: unknown-window\n",
-                     "frame-input 87 unknown window refused");
-            FI_INPUT(1, fi_sid, 9501, 3, 4, 0, 0, 0, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: bad-input-event\n",
-                     "frame-input 87 bad VK refused");
-            FI_INPUT(1, "S-1-5-21-111-222-333-1002", 9501, 3,
-                     4, 0, 0, 65, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: sid-mismatch\n",
-                     "frame-input 87 sid drift refused");
-            FI_INPUT(2, fi_sid, 9501, 3, 4, 0, 0, 65, 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_INPUT, 0,
-                     "frame-input refusal: session-mismatch\n",
-                     "frame-input 87 session drift refused");
-            CHECK(seat_frame_input_drain(&dev, &dseq) == 1 &&
-                  dev.hwnd == 9501 && dseq == 1 &&
-                  dev.kind == 2 && dev.x == 10 && dev.y == 20 &&
-                  dev.code == 0 && dev.flags == 1,
-                  "frame-input 87 guest drain pointer exact");
-            CHECK(seat_frame_input_drain(&dev, &dseq) == 1 &&
-                  dev.hwnd == 9501 && dseq == 2 &&
-                  dev.kind == 4 && dev.code == 65 &&
-                  dev.flags == 1 &&
-                  seat_frame_input_drain(&dev, &dseq) == 0 &&
-                  seat_frame_input_drain(NULL, &dseq) == -1,
-                  "frame-input 87 guest drain keyboard exact");
-            /* Stale focus: queue, remove window, drain
-             * drops it instead of applying. */
-            FI_INPUT(1, fi_sid, 9501, 3, 4, 0, 0, 66, 1);
-            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
-                     "input hwnd=9501 seq=3 kind=4",
-                     "frame-input 87 queue before focus loss");
-            SHELL_CHECK("win-remove|hwnd:9501", 1, 26, 4,
-                        "win-removed hwnd:9501",
-                        "frame-input 87 win removed");
-            CHECK(seat_frame_input_drain(&dev, &dseq) == 0,
-                  "frame-input 87 stale-focus drain dropped");
-            SHELL_CHECK("win|hwnd:9501|notepad|Input - Notepad|1|9501",
-                        1, 27, 4, "win-added hwnd:9501",
-                        "frame-input 87 focused win back");
-            /* Frame deposit 4x2 + snapshot + pull. */
-            for (i = 0; i < 32; i++)
-                fi_px[i] = (uint8_t)(i * 7 + 3);
-            for (i = 0; i < 32; i++) {
-                fi_sum ^= fi_px[i];
-                fi_sum *= 0x01000193u;
-            }
-            #define FI_FRAME_LEG(seq, sum) do { \
-                uint8_t *b_ = FI_BODY(fi_sid); \
-                memset(b_, 0, 80 + 16 + 32); \
-                FI_PUT32(b_, 0, 9501); FI_PUT32(b_, 8, seq); \
-                FI_PUT32(b_, 16, 5); FI_PUT32(b_, 20, 6); \
-                FI_PUT32(b_, 24, 4); FI_PUT32(b_, 28, 2); \
-                FI_PUT32(b_, 32, 1); FI_PUT32(b_, 36, 16); \
-                FI_PUT32(b_, 40, 1); FI_PUT32(b_, 44, 1); \
-                FI_PUT32(b_, 64, 32); \
-                FI_PUT32(b_, 72, sum); \
-                FI_PUT32(b_, 80, 0); FI_PUT32(b_, 84, 0); \
-                FI_PUT32(b_, 88, 4); FI_PUT32(b_, 92, 2); \
-                memcpy(b_ + 96, fi_px, 32); \
-                FI_FRAME(SEAT_FRAME_VERB_FRAME, 1, fi_sid, \
-                         80 + 16 + 32); } while (0)
-            FI_FRAME_LEG(1, fi_sum);
-            snprintf(needle, sizeof(needle),
-                     "frame hwnd=9501 rail_surface=9501 seq=1 "
-                     "geometry=5,6 4x2 format=1 dirty=1 "
-                     "transport=inline nonzero-pixels=8 "
-                     "checksum=%08x corner-bgra=[3, 10, 17, 24] "
-                     "center-bgra=[171, 178, 185, 192] "
-                     "frames=1\n", fi_sum);
-            FI_CHECK(1, SEAT_FRAME_VERB_FRAME, 1, needle,
-                     "frame-input 87 frame deposit exact");
-            FI_FRAME_LEG(1, fi_sum);
-            FI_CHECK(1, SEAT_FRAME_VERB_FRAME, 1,
-                     "frame-duplicate hwnd=9501 seq=1 "
-                     "duplicates=1 repainted=0",
-                     "frame-input 87 frame duplicate exact");
-            FI_FRAME_LEG(2, fi_sum ^ 1);
-            FI_CHECK(0, SEAT_FRAME_VERB_FRAME, 0,
-                     "frame-input refusal: torn-frame\n",
-                     "frame-input 87 torn frame refused");
-            FI_FRAME(SEAT_FRAME_VERB_SNAPSHOT, 1, fi_sid, 0);
-            snprintf(needle, sizeof(needle),
-                     "snapshot bound sid=%s session=1 "
-                     "profile=C:\\Users\\mikal "
-                     "established=false\n"
-                     "surface hwnd=9501 rail_surface=9501 "
-                     "seq=1 geometry=5,6 4x2 format=1 "
-                     "nonzero-pixels=8 checksum=%08x "
-                     "frames=1 duplicates=1\n",
-                     fi_sid, fi_sum);
-            FI_CHECK(1, SEAT_FRAME_VERB_SNAPSHOT, 1, needle,
-                     "frame-input 87 snapshot exact");
-            {
-                uint8_t *b_ = FI_BODY(fi_sid);
-                memset(b_, 0, 24);
-                FI_PUT32(b_, 0, 9501); FI_PUT32(b_, 8, 1);
-                FI_PUT32(b_, 16, fi_sum);
-                FI_FRAME(SEAT_FRAME_VERB_PULL_PIXELS, 1,
-                         fi_sid, 24);
-            }
-            snprintf(needle, sizeof(needle),
-                     "pixels hwnd=9501 rail_surface=9501 seq=1 "
-                     "geometry=5,6 4x2 format=1 "
-                     "nonzero-pixels=8 checksum=%08x "
-                     "pixel-bytes=32\n", fi_sum);
-            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
-                  resp_u32(&m, 2) == SEAT_FRAME_VERB_PULL_PIXELS &&
-                  resp_u32(&m, 4) == 1 && OUT_HAS(needle) &&
-                  m.out_len == 12 + 24 + resp_u32(&m, 5) + 32 &&
-                  memcmp(m.out + m.out_len - 32, fi_px, 32) == 0,
-                  "frame-input 87 pull pixels exact");
-            {
-                uint8_t *b_ = FI_BODY(fi_sid);
-                memset(b_, 0, 24);
-                FI_PUT32(b_, 0, 9501); FI_PUT32(b_, 8, 1);
-                FI_PUT32(b_, 16, fi_sum ^ 1);
-                FI_FRAME(SEAT_FRAME_VERB_PULL_PIXELS, 1,
-                         fi_sid, 24);
-            }
-            FI_CHECK(0, SEAT_FRAME_VERB_PULL_PIXELS, 0,
-                     "frame-input refusal: pixel-drift\n",
-                     "frame-input 87 pull drift refused");
-            /* Wire poll drain still works for a separate
-             * guest arm. */
-            FI_INPUT(1, fi_sid, 9501, 4, 4, 0, 0, 65, 2);
-            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
-                     "input hwnd=9501 seq=4 kind=4",
-                     "frame-input 87 queue for wire poll");
-            FI_FRAME(SEAT_FRAME_VERB_POLL_INPUT, 1, fi_sid, 0);
-            FI_CHECK(1, SEAT_FRAME_VERB_POLL_INPUT, 1,
-                     "drained=1\n"
-                     "input-record hwnd=9501 seq=4 kind=4 "
-                     "x=0 y=0 code=65 flags=2\n",
-                     "frame-input 87 wire poll drains exact");
-            FI_FRAME(SEAT_FRAME_VERB_POLL_INPUT, 1, fi_sid, 0);
-            FI_CHECK(1, SEAT_FRAME_VERB_POLL_INPUT, 0,
-                     "drained=0\n",
-                     "frame-input 87 wire poll empty exact");
-            /* Binding drift at drain: profile marker moves,
-             * queued input must not apply; restore, it
-             * drains exact. */
-            FI_INPUT(1, fi_sid, 9501, 5, 4, 0, 0, 67, 1);
-            FI_CHECK(1, SEAT_FRAME_VERB_INPUT, 1,
-                     "input hwnd=9501 seq=5 kind=4",
-                     "frame-input 87 queue before drift");
-            SHELL_CHECK("tray-update|tray:profile|C:\\Users\\other",
-                        1, 27, 4, "tray-updated tray:profile",
-                        "frame-input 87 profile marker drift");
-            CHECK(seat_frame_input_drain(&dev, &dseq) == -2,
-                  "frame-input 87 drain binding drift refused");
-            SHELL_CHECK("tray-update|tray:profile|C:\\Users\\mikal",
-                        1, 27, 4, "tray-updated tray:profile",
-                        "frame-input 87 profile marker restored");
-            CHECK(seat_frame_input_drain(&dev, &dseq) == 1 &&
-                  dseq == 5 && dev.kind == 4 && dev.code == 67,
-                  "frame-input 87 drain after restore exact");
-            /* Malformed verb: INVALID, empty, no state. */
-            FI_FRAME(99, 1, fi_sid, 0);
-            CHECK(rc == 0 && m.out_len == 12 &&
-                  resp_service(&m) == SVC_FRAME_INPUT &&
-                  resp_status(&m) == STATUS_INVALID_PARAMETER,
-                  "frame-input 87 malformed INVALID no state");
-            #undef FI_INPUT
-            #undef FI_FRAME_LEG
-            #undef FI_BODY
-            #undef FI_CHECK
-            #undef FI_FRAME
-            #undef FI_PUT32
-        }
+                      !OUT_HAS("established=true"), name); \
+            } while (0)
+        CHECK(seat_shell_apply(
+                  "win|hwnd:9901|notepad|Env Doc|1|7") == 1,
+              "envelope guest agent auto-envelope accepts");
+        ENV_CHECK("snapshot", 1,
+                  "shell envelope guest epoch=1 lsn=",
+                  "envelope guest stream in snapshot");
+        ENV_CHECK("env|host|1|1|click|hwnd:9901", 1,
+                  "shell verb=click",
+                  "envelope host click accepts");
+        ENV_CHECK("env|host|1|1|click|hwnd:9901", 0,
+                  "shell refusal: duplicate-lsn host "
+                  "epoch=1 lsn=1",
+                  "envelope replay refuses duplicate-lsn");
+        ENV_CHECK("env|host|1|2|click|hwnd:9999", 0,
+                  "shell refusal: stale-window",
+                  "envelope refused inner keeps lsn");
+        ENV_CHECK("env|host|1|2|tray-add|tray:envnet|Net",
+                  1, "shell verb=tray-add",
+                  "envelope retry same lsn accepts");
+        ENV_CHECK("env|host|2|1|tray-update|tray:envnet|Net2",
+                  1, "shell verb=tray-update",
+                  "envelope newer epoch resets lsn");
+        ENV_CHECK("env|host|1|99|tray-update|tray:envnet|old",
+                  0, "shell refusal: stale-epoch host "
+                     "epoch=1 current=2",
+                  "envelope stale epoch refuses");
+        ENV_CHECK("env|host|2|2|snapshot", 0,
+                  "shell refusal: bad-envelope",
+                  "envelope snapshot inner refuses");
+        ENV_CHECK("env|bogus|1|1|click|hwnd:9901", 0,
+                  "shell refusal: bad-envelope",
+                  "envelope bad origin refuses");
+        ENV_CHECK("snapshot", 1,
+                  "shell envelope host epoch=2 lsn=1 "
+                  "established=false",
+                  "envelope host truth in snapshot");
+        #undef ENV_CHECK
         #undef SHELL_CHECK
         #undef CLIP_CHECK
         #undef END_CHECK

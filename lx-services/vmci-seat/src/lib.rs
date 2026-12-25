@@ -995,10 +995,28 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// win|id|group|title|focused|surface[|owner|kind],
 /// win-remove|id,
 /// tray-add|id|tip[|owner suffix][|hidden:0|1]
-/// [|icon:<ref|->], tray-update same, tray-remove|id;
-/// old records parse visible/iconless, malformed hidden
+/// [|icon:<ref|->][|px:<-|16:<hex>>]
+/// [|tooltip:<text|->], tray-update
+/// same, tray-remove|id; old records parse visible/
+/// iconless/pxless/tooltip-less, malformed hidden
 /// refuses bad-tray-hidden whole, malformed icon
-/// bad-tray-icon whole -- guest overflow/hidden + icon
+/// bad-tray-icon whole, malformed px bad-tray-px
+/// whole (tray icon pixels 2026-12-24: seat ring
+/// owns shared truth both sides paint into; guest
+/// tray icons painted from win-<exe> catalog icon-ref
+/// show wrong art when the real tray icon differs,
+/// so real guest pixels cross the seat: px:16: plus
+/// exactly 2048 lowercase hex chars = 16x16 BGRA
+/// top-down row-major, 1024 bytes; 32x32 hex/base64
+/// exceeds the 4096 SHELL_MAX record cap, so 16 only;
+/// '-' none, absent keep, markers refuse px,
+/// snapshot px= before tooltip= last, icon-ref stays
+/// fallback identity, pixels never fabricated),
+/// malformed tooltip
+/// bad-tray-tooltip whole (real szTip hover text,
+/// '-' none, absent keep, markers refuse tooltip,
+/// snapshot tooltip= last) -- guest overflow/hidden
+/// + icon + px + tooltip
 /// truth crosses the seat or the host Olive tray paints
 /// it in the main row like a visible text tile
 /// (2026-12-24 tray hidden/overflow + tray icon-ref:
@@ -1123,6 +1141,47 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// modal-open modal=<id> refuse whole, seat re-checks
 /// host paint); Restore rides click| restore coupling.
 /// minimize|/restore| stay guest truth, never faked.
+/// Maximize (2026-12-24 weave): seat carried no max
+/// truth, so the classic menu could not paint Maximize
+/// from guest truth. Optional trailing |max:0|1 after
+/// 12-field grab/min (13-field svc86 win; max:1 top
+/// only, bad-maximized otherwise, misplaced/malformed
+/// refuses whole). Snapshot/win-added append max=1
+/// only when set. task-maximize|id queues maximize
+/// intent (guest kind 12 SW_MAXIMIZE); already-
+/// minimized/already-maximized/not-task-window refuse
+/// whole, modal child does not block (minimize shape).
+/// Restore-from-maximized (2026-12-24 weave):
+/// task-restore|id queues task-restore intent (guest
+/// kind 13 SW_RESTORE verified not-IsZoomed and
+/// not-IsIconic, next poll re-originates max/min
+/// clearing truth); minimized or maximized guest
+/// truth required, neither refuses not-restorable
+/// whole, modal does not block; click coupling
+/// kind 4 restore stays the button-click path.
+/// Window attention/flashing (2026-12-24 weave):
+/// guest app flashing its taskbar button
+/// (FlashWindowEx / foreground-denied, Microsoft
+/// Learn) is Windows semantics the seat must own
+/// or the host Olive button never shows attention.
+/// Optional trailing |flash:0|1 after |max:0|1
+/// (14-field svc86 win; flash:1 top only and
+/// unfocused only -- flashing stops on foreground,
+/// bad-flashing otherwise, misplaced/malformed
+/// refuses whole). Snapshot/win-added append
+/// flash=1 only when set. Guest originates from
+/// HSHELL_FLASH shell-hook truth, clears on
+/// activation; host paints attention, never faked.
+/// Task-button tooltip (2026-12-24 weave): hovering
+/// the host Olive task button shows the guest
+/// window's real full title (button label elides),
+/// never stale/marker/exe-label. Optional trailing
+/// |tooltip:<text|-> after any win form (top only
+/// text, tooltip:- explicit none, absent old-record
+/// none, malformed/misplaced/non-top bad-win-tooltip
+/// whole). Snapshot/win-added append tooltip= last.
+/// Guest agent always carries it, sanitized at
+/// origination; host QML ToolTip paints it exact.
 pub const SVC_SHELL: u32 = 86;
 pub const SHELL_VERSION: u32 = 1;
 pub const SHELL_MAX: usize = 4096;
@@ -1133,6 +1192,9 @@ pub const SHELL_MAX_ID: usize = 64;
 pub const SHELL_MAX_GROUP: usize = 32;
 pub const SHELL_MAX_TITLE: usize = 128;
 pub const SHELL_MAX_PENDING: usize = 16;
+pub const SHELL_MAX_PINS: usize = 64;
+pub const SHELL_MAX_TOASTS: usize = 8;
+pub const SHELL_MAX_JUMPS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellResult {
@@ -1210,6 +1272,17 @@ struct ShellWin {
     /// Minimized (guest truth); owned/popup under a
     /// minimized owner are hidden derived, not stored.
     minimized: bool,
+    /// Maximized (guest truth, top only); host menu
+    /// paints Maximize enabled from this, never faked.
+    maximized: bool,
+    /// Flashing/attention (guest truth, top +
+    /// unfocused only); host task button paints
+    /// attention from this, never faked.
+    flashing: bool,
+    /// Task-button tooltip (2026-12-24): trailing
+    /// tooltip:<text|-> on win, real full-title hover
+    /// text top only; None = none known/cleared.
+    tooltip: Option<String>,
 }
 
 /// Parse svc86 geom field: "-" = unknown, else
@@ -1294,16 +1367,42 @@ pub struct ShellState {
     wins: std::collections::BTreeMap<String, ShellWin>,
     /// tip + optional Shell_NotifyIcon owner
     /// (hwnd, uid, callback, version) originated with
-    /// the icon + hidden/overflow flag; None owner =
+    /// the icon + hidden/overflow flag + icon-ref +
+    /// px pixel payload + tooltip hover text;
+    /// None owner =
     /// legacy/marker, kind-7 click fails closed
     /// guest-side, never faked.
     tray: std::collections::BTreeMap<
         String, (String, Option<(u64, u32, u32, u32)>,
-                 bool, Option<String>)>,
+                 bool, Option<String>,
+                 Option<String>, Option<String>)>,
+    /// Pinned taskbar apps, guest-originated truth:
+    /// catalog app id -> pinned order (unique).
+    pins: std::collections::BTreeMap<String, u32>,
+    /// Toast notifications, guest-originated truth
+    /// (2026-12-24): (toast:<slug>, owner top id,
+    /// title) in stack order; re-add updates in
+    /// place keeping position, cap 8, win-remove
+    /// cascades owned toasts. Mirror guest C exact.
+    toasts: Vec<(String, String, String)>,
+    /// Jump List destinations, guest-originated
+    /// truth (2026-12-24): (app, section, order,
+    /// label, target) insertion order, re-add same
+    /// key updates in place, cap 64. Host jump|
+    /// intent queues kind 16 by key only.
+    jumps: Vec<(String, String, u32, String, String)>,
     /// Pending host->guest intents, FIFO: ("focus", win id)
     /// from click|id, ("start", "tray:start") / ("tray",
     /// icon id) from tray-click|id. Guest drains in-process.
     pending: std::collections::VecDeque<(&'static str, String)>,
+    /// Seat envelope idempotency (2026-12-24 minimal
+    /// interop): per-origin (epoch, last accepted lsn),
+    /// 0 epoch = no enveloped record yet. env|origin|
+    /// epoch|lsn|<record> replay/duplicate/stale-epoch
+    /// refuses whole; bare legacy records still apply
+    /// (labelled, no replay protection claimed).
+    env_host: (u64, u64),
+    env_guest: (u64, u64),
     gen: u64,
     refused: u64,
 }
@@ -1363,12 +1462,123 @@ fn parse_tray_icon(f: &[&str], id: &str)
     }
     Ok(Some(Some(r.to_string())))
 }
-/// Field count with trailing icon stripped (owner /
-/// hidden parsers see the pre-icon shape exact).
+/// Optional trailing tooltip:<text|-> on tray-add/
+/// update, after icon (2026-12-24 tray tooltip: real
+/// szTip hover text crosses the seat or the host
+/// Olive tray has no hover truth; tip stays the
+/// button label). '-' = none, else 1..=128 chars, no
+/// leading/trailing space, no control chars.
+/// Ok(None) = absent (add: none; update: keep),
+/// Ok(Some(None)) = tooltip:- clear, Err =
+/// malformed/misplaced/marker tooltip, caller
+/// refuses bad-tray-tooltip whole. Mirror guest C /
+/// shell-merge / plasma / trayclock seat.js.
+fn parse_tray_tooltip(f: &[&str], id: &str)
+    -> Result<Option<Option<String>>, ()>
+{
+    let last = f[f.len() - 1];
+    let Some(r) = last.strip_prefix("tooltip:") else {
+        if f[3..].iter().any(|x| x.starts_with("tooltip:")) {
+            return Err(());
+        }
+        return Ok(None);
+    };
+    if !matches!(f.len() - 1, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10) {
+        return Err(());
+    }
+    if matches!(id, "tray:start" | "tray:identity"
+                | "tray:profile") {
+        return Err(());
+    }
+    if r == "-" { return Ok(Some(None)); }
+    if r.is_empty() || r.chars().count() > 128
+        || r.trim() != r
+        || r.chars().any(|c| (c as u32) < 32) {
+        return Err(());
+    }
+    Ok(Some(Some(r.to_string())))
+}
+/// Optional trailing px:<-|16:<hex>> on tray-add/
+/// update, after icon, before tooltip (2026-12-24
+/// tray icon pixels: real guest 16x16 BGRA top-down
+/// row-major, exactly 1024 bytes as 2048 lowercase
+/// hex chars; '-' = none, absent keep, markers
+/// refuse, misplaced/malformed/dimension-or-length
+/// mismatch refuses). Ok(None) = absent (add: none;
+/// update: keep), Ok(Some(None)) = px:- clear,
+/// Err = caller refuses bad-tray-px whole. Mirror
+/// guest C / shell-merge / plasma / trayclock
+/// seat.js byte-exact.
+fn parse_tray_px(f: &[&str], id: &str)
+    -> Result<Option<Option<String>>, ()>
+{
+    let last = f[f.len() - 1];
+    let Some(r) = last.strip_prefix("px:") else {
+        if f[3..].iter().any(|x| x.starts_with("px:")) {
+            return Err(());
+        }
+        return Ok(None);
+    };
+    if !matches!(f.len() - 1, 3 | 4 | 5 | 7 | 8 | 9) {
+        return Err(());
+    }
+    if matches!(id, "tray:start" | "tray:identity"
+                | "tray:profile") {
+        return Err(());
+    }
+    if r == "-" { return Ok(Some(None)); }
+    let Some(hex) = r.strip_prefix("16:") else {
+        return Err(());
+    };
+    if hex.len() != 2048
+        || !hex.bytes().all(|b| b.is_ascii_digit()
+            || (b'a'..=b'f').contains(&b)) {
+        return Err(());
+    }
+    Ok(Some(Some(r.to_string())))
+}
+/// Optional trailing tooltip:<text|-> on win
+/// (2026-12-24 task-button tooltip): '-' none, else
+/// 1..=128, no lead/trail space, no control,
+/// misplaced (field 5+ not last; title exempt)
+/// refuses. Ok(None) absent, Ok(Some(None)) clear,
+/// Ok(Some(Some)) text, Err malformed/misplaced.
+/// Caller refuses bad-win-tooltip whole when the
+/// stripped base is a known win shape, else
+/// unknown-record; non-top text checked by caller.
+/// Mirror guest C / shell-merge / plasma / seat.js.
+fn parse_win_tooltip(f: &[&str])
+    -> Result<Option<Option<String>>, ()>
+{
+    let last = f[f.len() - 1];
+    let Some(r) = last.strip_prefix("tooltip:") else {
+        if f.len() > 4
+            && f[4..].iter()
+                .any(|x| x.starts_with("tooltip:")) {
+            return Err(());
+        }
+        return Ok(None);
+    };
+    if !matches!(f.len() - 1, 6 | 8 | 10 | 12 | 13 | 14) {
+        return Err(());
+    }
+    if r == "-" { return Ok(Some(None)); }
+    if r.is_empty() || r.chars().count() > 128
+        || r.trim() != r
+        || r.chars().any(|c| (c as u32) < 32) {
+        return Err(());
+    }
+    Ok(Some(Some(r.to_string())))
+}
+/// Field count with trailing tooltip + px + icon
+/// stripped (owner / hidden parsers see the
+/// pre-icon shape).
 fn tray_base_len(f: &[&str]) -> usize {
-    if f[f.len() - 1].starts_with("icon:") {
-        f.len() - 1
-    } else { f.len() }
+    let mut n = f.len();
+    if f[n - 1].starts_with("tooltip:") { n -= 1; }
+    if f[n - 1].starts_with("px:") { n -= 1; }
+    if f[n - 1].starts_with("icon:") { n -= 1; }
+    n
 }
 fn parse_tray_owner(f: &[&str]) -> Option<(u64, u32, u32, u32)> {
     fn num(s: &str, prefix: &str) -> Option<u64> {
@@ -1476,14 +1686,52 @@ impl ShellState {
             }
             if w.grab { out.push_str(" grab=1"); }
             if w.minimized { out.push_str(" min=1"); }
+            if w.maximized { out.push_str(" max=1"); }
+            if w.flashing { out.push_str(" flash=1"); }
             if self.hidden(id) { out.push_str(" hidden=1"); }
+            if let Some(tooltip) = &w.tooltip {
+                out.push_str(&format!(" tooltip={tooltip}"));
+            }
         }
-        for (id, (tip, _owner, hidden, icon)) in &self.tray {
+        for (id, (tip, _owner, hidden, icon, px, tooltip))
+            in &self.tray {
             out.push_str(&format!("\ntray {id} tip={tip}"));
             if *hidden { out.push_str(" hidden=1"); }
             if let Some(icon) = icon {
                 out.push_str(&format!(" icon={icon}"));
             }
+            if let Some(px) = px {
+                out.push_str(&format!(" px={px}"));
+            }
+            if let Some(tooltip) = tooltip {
+                out.push_str(&format!(" tooltip={tooltip}"));
+            }
+        }
+        let mut pin_list: Vec<(&String, &u32)> =
+            self.pins.iter().collect();
+        pin_list.sort_by_key(|(_, o)| **o);
+        let pin_seg: Vec<String> = pin_list.iter()
+            .map(|(id, o)| format!("{id}@{o}")).collect();
+        out.push_str(&format!(
+            "\npinned [{}]", pin_seg.join(",")));
+        let toast_seg: Vec<String> = self.toasts.iter()
+            .map(|(id, owner, _)| format!("{id}@{owner}"))
+            .collect();
+        out.push_str(&format!(
+            "\ntoasts [{}]", toast_seg.join(",")));
+        for (id, owner, title) in &self.toasts {
+            out.push_str(&format!(
+                "\ntoast {id} owner={owner} \
+                 title={title}"));
+        }
+        let jump_seg: Vec<String> = self.jumps.iter()
+            .map(|(a, s, o, _, _)| format!("{a}:{s}:{o}"))
+            .collect();
+        out.push_str(&format!(
+            "\njumps [{}]", jump_seg.join(",")));
+        for (a, s, o, label, target) in &self.jumps {
+            out.push_str(&format!(
+                "\njump {a}|{s}|{o}|{label}|{target}"));
         }
         let ids: Vec<String> = self.pending.iter()
             .map(|(k, id)| format!("{k}:{id}")).collect();
@@ -1503,6 +1751,15 @@ impl ShellState {
                     "\nshell binding state=armed sid={sid} \
                      session={session} profile={profile} \
                      established=false")),
+        }
+        for (origin, (epoch, lsn)) in
+            [("host", self.env_host), ("guest", self.env_guest)]
+        {
+            if epoch > 0 {
+                out.push_str(&format!(
+                    "\nshell envelope {origin} epoch={epoch} \
+                     lsn={lsn} established=false"));
+            }
         }
         out
     }
@@ -1552,6 +1809,72 @@ impl ShellState {
     /// Caller validated printable ASCII + bounds of the
     /// whole record; field bounds refuse semantic here.
     fn apply(&mut self, rec: &str) -> (bool, String) {
+        // Seat envelope (2026-12-24): env|host|epoch|lsn|
+        // <record> / env|guest|... Per-origin monotonic
+        // lsn inside an epoch; newer epoch resets lsn;
+        // stale epoch / duplicate-or-older lsn (replay)
+        // refuses whole, state untouched. LSN commits
+        // only when the inner record is accepted, so a
+        // refused inner record may retry same lsn.
+        // Snapshot/nested env/malformed = bad-envelope.
+        if rec == "env" || rec.starts_with("env|") {
+            let mut it = rec.splitn(5, '|');
+            let parsed = (|| {
+                if it.next()? != "env" { return None; }
+                let origin = it.next()?;
+                if origin != "host" && origin != "guest" {
+                    return None;
+                }
+                let num = |s: &str| -> Option<u64> {
+                    if s.is_empty() || s.len() > 19
+                        || !s.bytes().all(|b| b.is_ascii_digit())
+                        || (s.len() > 1 && s.starts_with('0'))
+                    { return None; }
+                    let v: u64 = s.parse().ok()?;
+                    if v == 0 { None } else { Some(v) }
+                };
+                let epoch = num(it.next()?)?;
+                let lsn = num(it.next()?)?;
+                let inner = it.next()?;
+                if inner.is_empty() || inner == "snapshot"
+                    || inner == "env"
+                    || inner.starts_with("env|")
+                { return None; }
+                Some((origin, epoch, lsn, inner.to_string()))
+            })();
+            let Some((origin, epoch, lsn, inner)) = parsed
+            else {
+                self.gen += 1;
+                return self.refuse("bad-envelope".into());
+            };
+            let cur = if origin == "host" {
+                self.env_host
+            } else { self.env_guest };
+            if epoch < cur.0 {
+                self.gen += 1;
+                return self.refuse(format!(
+                    "stale-epoch {origin} epoch={epoch} \
+                     current={}", cur.0));
+            }
+            if epoch == cur.0 && lsn <= cur.1 {
+                self.gen += 1;
+                return self.refuse(format!(
+                    "duplicate-lsn {origin} epoch={epoch} \
+                     lsn={lsn}"));
+            }
+            let (accepted, text) = self.apply_inner(&inner);
+            if accepted {
+                if origin == "host" {
+                    self.env_host = (epoch, lsn);
+                } else {
+                    self.env_guest = (epoch, lsn);
+                }
+            }
+            return (accepted, text);
+        }
+        self.apply_inner(rec)
+    }
+    fn apply_inner(&mut self, rec: &str) -> (bool, String) {
         if rec == "snapshot" {
             // Query only: gen/refused untouched.
             let detail = self.snapshot_detail();
@@ -1564,37 +1887,76 @@ impl ShellState {
             else if id.len() > SHELL_MAX_ID { Some("field-too-long") }
             else { None }
         };
+        // Task-button tooltip strips first (any win
+        // form); malformed on a known win shape refuses
+        // bad-win-tooltip whole, else unknown-record.
+        let win_tooltip = if f[0] == "win" {
+            match parse_win_tooltip(&f) {
+                Ok(t) => t,
+                Err(()) => {
+                    let base = if f[f.len() - 1]
+                        .starts_with("tooltip:")
+                    { f.len() - 1 } else { f.len() };
+                    if matches!(base, 6 | 8 | 10 | 12
+                                | 13 | 14) {
+                        return self.refuse(
+                            "bad-win-tooltip".into());
+                    }
+                    None
+                }
+            }
+        } else { None };
+        let f_win: Vec<&str> = if win_tooltip.is_some() {
+            f[..f.len() - 1].to_vec()
+        } else { f.clone() };
         // Normalize win 6-field (top) / 8-field
         // (|owner|kind) into one arm; other counts fall
         // to unknown-record exact as before.
-        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
-            match f.as_slice() {
+        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
+            match f_win.as_slice() {
                 ["win", id, group, title, focused, surface] =>
                     Some((id, group, title, focused, surface,
-                          "-", "top", "0", "-", "0", "0")),
+                          "-", "top", "0", "-", "0", "0",
+                          "max:0", "flash:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind] =>
                     Some((id, group, title, focused, surface,
-                          owner, kind, "0", "-", "0", "0")),
+                          owner, kind, "0", "-", "0", "0",
+                          "max:0", "flash:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom] =>
                     Some((id, group, title, focused, surface,
-                          owner, kind, modal, geom, "0", "0")),
+                          owner, kind, modal, geom, "0", "0",
+                          "max:0", "flash:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom, grab, min] =>
                     Some((id, group, title, focused, surface,
-                          owner, kind, modal, geom, grab, min)),
+                          owner, kind, modal, geom, grab, min,
+                          "max:0", "flash:0")),
+                ["win", id, group, title, focused, surface,
+                 owner, kind, modal, geom, grab, min, max] =>
+                    Some((id, group, title, focused, surface,
+                          owner, kind, modal, geom, grab, min,
+                          max, "flash:0")),
+                ["win", id, group, title, focused, surface,
+                 owner, kind, modal, geom, grab, min, max,
+                 flash] =>
+                    Some((id, group, title, focused, surface,
+                          owner, kind, modal, geom, grab, min,
+                          max, flash)),
                 _ => None,
             };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
-                     owner, kind, modal, geom, grab, min) =
-                    win_fields.unwrap();
+                     owner, kind, modal, geom, grab, min, max,
+                     flash) = win_fields.unwrap();
                 let (id, group, title, focused, surface,
-                     owner, kind, modal, geom, grab, min) =
+                     owner, kind, modal, geom, grab, min, max,
+                     flash) =
                     (&id, &group, &title, &focused, &surface,
-                     &owner, &kind, &modal, &geom, &grab, &min);
+                     &owner, &kind, &modal, &geom, &grab, &min,
+                     &max, &flash);
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if group.len() > SHELL_MAX_GROUP
                     || title.len() > SHELL_MAX_TITLE
@@ -1657,6 +2019,26 @@ impl ShellState {
                     _ => return self.refuse(
                         "bad-minimized".into()),
                 };
+                let max_flag = match *max {
+                    "max:0" => false,
+                    "max:1" if kind_static == "top" => true,
+                    _ => return self.refuse(
+                        "bad-maximized".into()),
+                };
+                let flash_flag = match *flash {
+                    "flash:0" => false,
+                    "flash:1" if kind_static == "top"
+                        && *focused == "0" => true,
+                    _ => return self.refuse(
+                        "bad-flashing".into()),
+                };
+                let win_tooltip = match win_tooltip {
+                    Some(Some(t)) if kind_static == "top" =>
+                        Some(t),
+                    Some(Some(_)) => return self.refuse(
+                        "bad-win-tooltip".into()),
+                    _ => None,
+                };
                 if self.wins.len() >= SHELL_MAX_WINS {
                     return self.refuse("too-many-windows".into());
                 }
@@ -1666,6 +2048,8 @@ impl ShellState {
                     owner: owner.to_string(), kind: kind_static,
                     modal: modal_flag, geom: geom_val,
                     grab: grab_flag, minimized: min_flag,
+                    maximized: max_flag, flashing: flash_flag,
+                    tooltip: win_tooltip.clone(),
                 });
                 let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
@@ -1680,8 +2064,14 @@ impl ShellState {
                 }
                 if grab_flag { detail.push_str(" grab=1"); }
                 if min_flag { detail.push_str(" min=1"); }
+                if max_flag { detail.push_str(" max=1"); }
+                if flash_flag { detail.push_str(" flash=1"); }
                 if self.hidden(id) {
                     detail.push_str(" hidden=1");
+                }
+                if let Some(tooltip) = &win_tooltip {
+                    detail.push_str(
+                        &format!(" tooltip={tooltip}"));
                 }
                 (true, self.render("shell verb=win", &detail))
             }
@@ -1705,10 +2095,16 @@ impl ShellState {
                     }
                 }
                 if self.wins.remove(*id).is_some() {
+                    // Toast owner gone = toast gone
+                    // (2026-12-24 cascade, mirror C).
+                    self.toasts.retain(
+                        |(_, owner, _)| owner != id);
                     self.pending.retain(|(k, i)|
                         !((*k == "focus" || *k == "dismiss"
                            || *k == "restore"
                            || *k == "minimize"
+                           || *k == "maximize"
+                           || *k == "task-restore"
                            || *k == "close") && i == id));
                     let mut detail = format!("win-removed {id}");
                     if let Some(owner) = focus_return {
@@ -1726,14 +2122,33 @@ impl ShellState {
             }
             ["tray-add", id, tip] | ["tray-add", id, tip, _]
             | ["tray-add", id, tip, _, _]
+            | ["tray-add", id, tip, _, _, _]
             | ["tray-add", id, tip, _, _, _, _]
             | ["tray-add", id, tip, _, _, _, _, _]
-            | ["tray-add", id, tip, _, _, _, _, _, _] => {
+            | ["tray-add", id, tip, _, _, _, _, _, _]
+            | ["tray-add", id, tip, _, _, _, _, _, _, _]
+            | ["tray-add", id, tip, _, _, _, _, _, _, _, _] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if tip.len() > SHELL_MAX_TITLE {
                     return self.refuse("field-too-long".into());
                 }
-                let icon = match parse_tray_icon(&f, id) {
+                let tooltip = match parse_tray_tooltip(&f, id) {
+                    Ok(t) => t,
+                    Err(()) => return self.refuse(
+                        "bad-tray-tooltip".into()),
+                };
+                let px_end = if tooltip.is_some() {
+                    f.len() - 1 } else { f.len() };
+                let px = match parse_tray_px(
+                        &f[..px_end], id) {
+                    Ok(p) => p,
+                    Err(()) => return self.refuse(
+                        "bad-tray-px".into()),
+                };
+                let icon_end = if px.is_some() {
+                    px_end - 1 } else { px_end };
+                let icon = match parse_tray_icon(
+                        &f[..icon_end], id) {
                     Ok(i) => i,
                     Err(()) => return self.refuse(
                         "bad-tray-icon".into()),
@@ -1758,9 +2173,13 @@ impl ShellState {
                     return self.refuse("too-many-tray".into());
                 }
                 let icon = icon.flatten();
+                let px = px.flatten();
+                let tooltip = tooltip.flatten();
                 self.tray.insert(id.to_string(),
                                  (tip.to_string(), owner,
-                                  hidden, icon.clone()));
+                                  hidden, icon.clone(),
+                                  px.clone(),
+                                  tooltip.clone()));
                 let mut detail = format!("tray-added {id}");
                 if let Some((h, u, c, v)) = owner {
                     detail.push_str(&format!(
@@ -1770,19 +2189,45 @@ impl ShellState {
                 if let Some(icon) = &icon {
                     detail.push_str(&format!(" icon={icon}"));
                 }
+                if let Some(px) = &px {
+                    detail.push_str(&format!(" px={px}"));
+                }
+                if let Some(tooltip) = &tooltip {
+                    detail.push_str(
+                        &format!(" tooltip={tooltip}"));
+                }
                 (true, self.render("shell verb=tray-add", &detail))
             }
             ["tray-update", id, tip]
             | ["tray-update", id, tip, _]
             | ["tray-update", id, tip, _, _]
+            | ["tray-update", id, tip, _, _, _]
             | ["tray-update", id, tip, _, _, _, _]
             | ["tray-update", id, tip, _, _, _, _, _]
-            | ["tray-update", id, tip, _, _, _, _, _, _] => {
+            | ["tray-update", id, tip, _, _, _, _, _, _]
+            | ["tray-update", id, tip, _, _, _, _, _, _, _]
+            | ["tray-update", id, tip, _, _, _, _, _, _, _, _] => {
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if tip.len() > SHELL_MAX_TITLE {
                     return self.refuse("field-too-long".into());
                 }
-                let icon = match parse_tray_icon(&f, id) {
+                let tooltip = match parse_tray_tooltip(&f, id) {
+                    Ok(t) => t,
+                    Err(()) => return self.refuse(
+                        "bad-tray-tooltip".into()),
+                };
+                let px_end = if tooltip.is_some() {
+                    f.len() - 1 } else { f.len() };
+                let px = match parse_tray_px(
+                        &f[..px_end], id) {
+                    Ok(p) => p,
+                    Err(()) => return self.refuse(
+                        "bad-tray-px".into()),
+                };
+                let icon_end = if px.is_some() {
+                    px_end - 1 } else { px_end };
+                let icon = match parse_tray_icon(
+                        &f[..icon_end], id) {
                     Ok(i) => i,
                     Err(()) => return self.refuse(
                         "bad-tray-icon".into()),
@@ -1806,12 +2251,22 @@ impl ShellState {
                         if owner.is_some() { t.1 = owner; }
                         if let Some(h) = hidden { t.2 = h; }
                         if let Some(i) = icon { t.3 = i; }
+                        if let Some(p) = px { t.4 = p; }
+                        if let Some(tt) = tooltip { t.5 = tt; }
                         let mut detail = format!(
                             "tray-updated {id} tip={tip}");
                         if t.2 { detail.push_str(" hidden=1"); }
                         if let Some(icon) = &t.3 {
                             detail.push_str(
                                 &format!(" icon={icon}"));
+                        }
+                        if let Some(px) = &t.4 {
+                            detail.push_str(
+                                &format!(" px={px}"));
+                        }
+                        if let Some(tooltip) = &t.5 {
+                            detail.push_str(&format!(
+                                " tooltip={tooltip}"));
                         }
                         (true, self.render("shell verb=tray-update", &detail))
                     }
@@ -1999,7 +2454,9 @@ impl ShellState {
                         "intent-queue-full".into()),
                 }
             }
-            ["task-minimize", id] | ["task-close", id] => {
+            ["task-restore", id] | ["task-minimize", id]
+            | ["task-maximize", id]
+            | ["task-close", id] => {
                 // Classic task-button menu (2026-12-24):
                 // host-originated Minimize/Close intents,
                 // dismiss shape. minimize|/restore| stay
@@ -2011,7 +2468,9 @@ impl ShellState {
                 // Close under a modal child refuses
                 // modal-open (dialog blocks owner close);
                 // minimize already-minimized refuses
-                // exact. Restore rides click| coupling.
+                // exact. Restore (kind 13) needs min or
+                // max guest truth, else not-restorable;
+                // click| coupling kind 4 stays click.
                 let verb = f[0];
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if !self.wins.contains_key(*id) {
@@ -2028,6 +2487,25 @@ impl ShellState {
                     return self.refuse(
                         format!("already-minimized {id}"));
                 }
+                if verb == "task-maximize"
+                    && self.wins[*id].minimized
+                {
+                    return self.refuse(
+                        format!("already-minimized {id}"));
+                }
+                if verb == "task-maximize"
+                    && self.wins[*id].maximized
+                {
+                    return self.refuse(
+                        format!("already-maximized {id}"));
+                }
+                if verb == "task-restore"
+                    && !self.wins[*id].minimized
+                    && !self.wins[*id].maximized
+                {
+                    return self.refuse(
+                        format!("not-restorable {id}"));
+                }
                 if verb == "task-close" {
                     match self.modal_target(id) {
                         Ok(Some(m)) => return self.refuse(
@@ -2037,8 +2515,12 @@ impl ShellState {
                         Ok(None) => {}
                     }
                 }
-                let (kind, route) = if verb == "task-minimize" {
+                let (kind, route) = if verb == "task-restore" {
+                    ("task-restore", "guest-restore")
+                } else if verb == "task-minimize" {
                     ("minimize", "guest-minimize")
+                } else if verb == "task-maximize" {
+                    ("maximize", "guest-maximize")
                 } else {
                     ("close", "guest-close")
                 };
@@ -2072,6 +2554,349 @@ impl ShellState {
                 let detail = format!(
                     "{verb} {id} min={} coupled={coupled}",
                     minimized as u32);
+                (true, self.render(
+                    &format!("shell verb={verb}"), &detail))
+            }
+            ["toast-add", id, owner, title] => {
+                // Toast truth (2026-12-24 guest toast
+                // origination): exact host grammar,
+                // mirror guest C + plasma parse.
+                let slug = id.strip_prefix("toast:")
+                    .unwrap_or("");
+                let id_bad = id.len() > SHELL_MAX_ID
+                    || slug.is_empty()
+                    || !matches!(slug.chars().next(),
+                        Some(c) if c.is_ascii_lowercase()
+                            || c.is_ascii_digit())
+                    || !slug.chars().all(|c|
+                        c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '.' | '_' | '-'));
+                if id_bad {
+                    return self.refuse(
+                        format!("bad-toast {id}"));
+                }
+                let shape_bad = owner.len()
+                        > SHELL_MAX_ID
+                    || !((owner.len() > 6
+                          && owner.starts_with("linux:"))
+                         || (owner.len() > 5
+                             && owner.starts_with(
+                                 "hwnd:")))
+                    || title.is_empty()
+                    || title.len() > SHELL_MAX_TITLE
+                    || title.starts_with(' ')
+                    || title.ends_with(' ')
+                    || title.bytes().any(|b|
+                        !(32..=126).contains(&b));
+                if shape_bad {
+                    return self.refuse(
+                        format!("bad-toast {id}"));
+                }
+                let at = self.toasts.iter()
+                    .position(|(t, _, _)| t == id);
+                if at.is_none()
+                    && self.toasts.len()
+                        >= SHELL_MAX_TOASTS {
+                    return self.refuse(
+                        "too-many-toasts".into());
+                }
+                let owner_top = self.wins.get(*owner)
+                    .map(|w| w.kind == "top")
+                    .unwrap_or(false);
+                if !owner_top {
+                    return self.refuse(format!(
+                        "bad-toast-owner {owner}"));
+                }
+                let updated = at.is_some();
+                match at {
+                    Some(i) => {
+                        self.toasts[i].1 =
+                            owner.to_string();
+                        self.toasts[i].2 =
+                            title.to_string();
+                    }
+                    None => self.toasts.push((
+                        id.to_string(),
+                        owner.to_string(),
+                        title.to_string())),
+                }
+                let detail = format!(
+                    "{} {id} owner={owner} toasts={}",
+                    if updated { "toast-updated" }
+                    else { "toast-added" },
+                    self.toasts.len());
+                (true, self.render(
+                    "shell verb=toast-add", &detail))
+            }
+            ["toast-remove", id] => {
+                let slug = id.strip_prefix("toast:")
+                    .unwrap_or("");
+                let id_bad = id.len() > SHELL_MAX_ID
+                    || slug.is_empty()
+                    || !matches!(slug.chars().next(),
+                        Some(c) if c.is_ascii_lowercase()
+                            || c.is_ascii_digit())
+                    || !slug.chars().all(|c|
+                        c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '.' | '_' | '-'));
+                if id_bad {
+                    return self.refuse(
+                        format!("bad-toast {id}"));
+                }
+                match self.toasts.iter()
+                    .position(|(t, _, _)| t == id) {
+                    Some(i) => {
+                        self.toasts.remove(i);
+                        let detail = format!(
+                            "toast-removed {id} \
+                             toasts={}",
+                            self.toasts.len());
+                        (true, self.render(
+                            "shell verb=toast-remove",
+                            &detail))
+                    }
+                    None => self.refuse(
+                        format!("stale-toast {id}")),
+                }
+            }
+
+            ["jump-add", app, section, order, _, _]
+            | ["jump-remove", app, section, order]
+            | ["jump", app, section, order] => {
+                // Jump List truth + jump intent
+                // (2026-12-24): guest-originated per-app
+                // pinned/recent/task destinations, key
+                // (app,section,order 0..15), cap 64,
+                // re-add updates in place; host jump|
+                // queues kind 16 only when the key is
+                // current seat truth, target never
+                // crosses back from the host.
+                let verb = f[0];
+
+                let mut chars = app.chars();
+                let app_bad = app.len() > 64
+                    || matches!(*app, "tray:start"
+                        | "tray:identity" | "tray:profile")
+                    || !matches!(chars.next(),
+                        Some(c) if c.is_ascii_lowercase()
+                            || c.is_ascii_digit())
+                    || !chars.all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '.' | '_' | '-'));
+                let order_v: Option<u32> =
+                    if !order.is_empty()
+                        && order.bytes()
+                            .all(|b| b.is_ascii_digit())
+                        && !(order.len() > 1
+                             && order.starts_with('0')) {
+                        order.parse().ok()
+                            .filter(|v| *v < 16)
+                    } else { None };
+                if app_bad
+                    || !matches!(*section,
+                        "pinned" | "recent" | "task")
+                    || order_v.is_none() {
+                    return self.refuse(format!("bad-jump {app} {section} {order}"));
+                }
+                let order_v = order_v.unwrap();
+                let at = self.jumps.iter().position(
+                    |(a, s, o, _, _)| a == app
+                        && s == section && *o == order_v);
+                if verb == "jump" {
+                    if at.is_none() {
+                        return self.refuse(format!("stale-jump {app} {section} {order_v}"));
+                    }
+                    let key = format!(
+                        "{app}:{section}:{order_v}");
+                    match self.queue_intent("jump", &key) { Ok(n) => { let detail = format!("jump {key} route=guest-jump pending={n}"); (true, self.render("shell verb=jump", &detail)) } Err(()) => self.refuse("intent-queue-full".into()), }
+                } else if verb == "jump-remove" {
+                    match at {
+                        Some(i) => {
+                            self.jumps.remove(i);
+                            let key = format!(
+                                "{app}:{section}:{order_v}");
+                            self.pending.retain(
+                                |(k, id)| !(*k == "jump"
+                                    && *id == key));
+                            let detail = format!(
+                                "jump-removed {app} {section} {order_v} jumps={}",
+                                self.jumps.len());
+                            (true, self.render(
+                    &format!("shell verb={verb}"), &detail))
+                        }
+                        None => {
+                            return self.refuse(format!("stale-jump {app} {section} {order_v}"));
+                        }
+                    }
+                } else {
+                    let (label, target) = (f[4], f[5]);
+                    let shape_bad = label.is_empty()
+                        || label.len() > 128
+                        || label.starts_with(' ')
+                        || label.ends_with(' ')
+                        || label.bytes().any(|b|
+                            !(32..=126).contains(&b))
+                        || target.is_empty()
+                        || target.len() > 256
+                        || target.starts_with(' ')
+                        || target.ends_with(' ')
+                        || target.bytes().any(|b|
+                            !(32..=126).contains(&b));
+                    if shape_bad {
+                        return self.refuse(format!("bad-jump {app} {section} {order_v}"));
+                    }
+                    if at.is_none()
+                        && self.jumps.len() >= SHELL_MAX_JUMPS {
+                        return self.refuse("too-many-jumps".into());
+                    }
+                    let updated = at.is_some();
+                    match at {
+                        Some(i) => {
+                            self.jumps[i].3 =
+                                label.to_string();
+                            self.jumps[i].4 =
+                                target.to_string();
+                        }
+                        None => self.jumps.push((
+                            app.to_string(),
+                            section.to_string(), order_v,
+                            label.to_string(),
+                            target.to_string())),
+                    }
+                    let detail = format!(
+                        "{} {app} {section} {order_v} jumps={}",
+                        if updated { "jump-updated" }
+                        else { "jump-added" },
+                        self.jumps.len());
+                    (true, self.render(
+                    &format!("shell verb={verb}"), &detail))
+                }
+            }
+            ["pin-add", id, _]
+            | ["pin-update", id, _]
+            | ["pin-remove", id]
+            | ["pin", id] | ["unpin", id] => {
+                // Pinned truth + pin/unpin intents
+                // (2026-12-24, header): guest truth
+                // verbs mutate pins, host intent verbs
+                // only queue. App id catalog grammar,
+                // markers never, order canonical
+                // 0..63 unique exact.
+                let verb = f[0];
+                if let Some(r) = id_ok(id) {
+                    return self.refuse(r.into());
+                }
+                if matches!(*id, "tray:start"
+                            | "tray:identity"
+                            | "tray:profile") {
+                    return self.refuse(
+                        format!("marker-app {id}"));
+                }
+                let mut chars = id.chars();
+                let id_bad = !matches!(chars.next(),
+                        Some(c) if c.is_ascii_lowercase()
+                                   || c.is_ascii_digit())
+                    || !chars.all(|c| c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, '.' | '_' | '-'));
+                if id_bad {
+                    return self.refuse(
+                        format!("bad-app-id {id}"));
+                }
+                if verb == "pin" || verb == "unpin" {
+                    if verb == "pin"
+                        && self.pins.contains_key(*id) {
+                        return self.refuse(format!(
+                            "already-pinned {id}"));
+                    }
+                    if verb == "unpin"
+                        && !self.pins.contains_key(*id) {
+                        return self.refuse(format!(
+                            "not-pinned {id}"));
+                    }
+                    let kind: &'static str =
+                        if verb == "pin" { "pin" }
+                        else { "unpin" };
+                    return match self
+                        .queue_intent(kind, id) {
+                        Ok(n) => {
+                            let detail = format!(
+                                "{verb} {id} \
+                                 route=guest-{verb} \
+                                 pending={n}");
+                            (true, self.render(
+                                &format!(
+                                    "shell verb={verb}"),
+                                &detail))
+                        }
+                        Err(()) => self.refuse(
+                            "intent-queue-full".into()),
+                    };
+                }
+                if verb == "pin-remove" {
+                    if self.pins.remove(*id).is_some() {
+                        self.pending.retain(|(k, i)|
+                            !(*k == "unpin" && i == id));
+                        let detail = format!(
+                            "pin-removed {id} pins={}",
+                            self.pins.len());
+                        return (true, self.render(
+                            "shell verb=pin-remove",
+                            &detail));
+                    }
+                    return self.refuse(
+                        format!("stale-pin {id}"));
+                }
+                let order_s = f[2];
+                let order: u32 = if !order_s.is_empty()
+                    && order_s.bytes()
+                        .all(|b| b.is_ascii_digit())
+                    && !(order_s.len() > 1
+                         && order_s.starts_with('0'))
+                {
+                    match order_s.parse() {
+                        Ok(v) if v < SHELL_MAX_PINS as u32
+                            => v,
+                        _ => return self.refuse(
+                            "bad-pin-order".into()),
+                    }
+                } else {
+                    return self.refuse(
+                        "bad-pin-order".into());
+                };
+                if verb == "pin-add"
+                    && self.pins.contains_key(*id) {
+                    return self.refuse(
+                        format!("duplicate-pin {id}"));
+                }
+                if verb == "pin-update"
+                    && !self.pins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-pin {id}"));
+                }
+                if self.pins.iter().any(|(k, o)|
+                        k != id && *o == order) {
+                    return self.refuse(format!(
+                        "duplicate-pin-order {order}"));
+                }
+                if verb == "pin-add"
+                    && self.pins.len() >= SHELL_MAX_PINS {
+                    return self.refuse(
+                        "too-many-pins".into());
+                }
+                self.pins.insert(id.to_string(), order);
+                if verb == "pin-add" {
+                    self.pending.retain(|(k, i)|
+                        !(*k == "pin" && i == id));
+                }
+                let detail = format!(
+                    "{} {id} order={order} pins={}",
+                    if verb == "pin-add" {
+                        "pin-added"
+                    } else { "pin-updated" },
+                    self.pins.len());
                 (true, self.render(
                     &format!("shell verb={verb}"), &detail))
             }
@@ -2255,7 +3080,7 @@ pub fn shell_session_binding(
     let (Some(armed_sid), Some(armed_profile)) =
         (logon.arm.armed_sid.clone(), logon.arm.armed_profile.clone())
     else { return refuse("armed-record-incomplete") };
-    let Some((tip, _, _, _)) = shell.tray.get("tray:identity") else {
+    let Some((tip, _, _, _, _, _)) = shell.tray.get("tray:identity") else {
         return refuse("missing-identity-marker");
     };
     let parsed = tip.strip_prefix("sid=").and_then(|rest| {
@@ -2271,7 +3096,7 @@ pub fn shell_session_binding(
     };
     if sid != armed_sid { return refuse("sid-mismatch"); }
     if marker_session != session { return refuse("session-mismatch"); }
-    let Some((profile, _, _, _)) = shell.tray.get("tray:profile") else {
+    let Some((profile, _, _, _, _, _)) = shell.tray.get("tray:profile") else {
         return refuse("missing-profile-marker");
     };
     if !nk_logon::valid_profile(profile) {

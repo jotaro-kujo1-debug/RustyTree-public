@@ -22,6 +22,17 @@
  * either way refuses the poll in the core. */
 struct shell_agent_win {
     uint32_t session_override;
+    /* Attention/flashing truth (2026-12-24): hidden
+     * shell-hook window + HSHELL_FLASH hwnd set,
+     * cleared on activation/destroy. hook_tried with
+     * hook_hwnd 0 = registration failed, flashing
+     * honestly originates none, never invented.
+     * Guest run unproven, established=false. */
+    uint64_t hook_hwnd;
+    uint32_t hook_msg; /* RegisterWindowMessage SHELLHOOK */
+    uint32_t hook_tried;
+    uint64_t flashing[128];
+    uint32_t nflashing;
 };
 
 void shell_agent_win_init(struct shell_agent_win *w,
@@ -45,7 +56,21 @@ int shell_agent_win_apply(void *ctx, int kind,
                           uint32_t callback,
                           uint32_t version);
 
-/* shell_agent_read_fn shape. Launch entries come from
+/* shell_agent_read_fn shape. Toast entries: the
+ * notification-listener seam (2026-12-24) -- balloon
+ * (tooltips_class32) and modern toast windows do not
+ * expose the owning app hwnd a host click must raise,
+ * and UserNotificationListener needs package identity
+ * + user consent this agent does not have, so the
+ * Win32 source honestly originates zero toasts until
+ * a listener with owner truth feeds the set. Never
+ * an invented owner, labelled exact. Jump entries:
+ * the AutomaticDestinations seam (2026-12-24) --
+ * destinations are per-AppUserModelID-hash compound
+ * files with no proven mapping to a catalog app id
+ * yet, so zero jumps originate, never invented.
+ * Launch entries
+ * come from
  * the real user + common Start Menu Programs .lnk
  * walk (IShellLink target/args/workdir resolved);
  * unresolvable shortcuts (apps-folder/MSIX, empty
@@ -59,7 +84,13 @@ int shell_agent_win_read(void *ctx,
                          uint32_t *ntray,
                          struct shell_agent_launch *launch,
                          uint32_t launch_cap,
-                         uint32_t *nlaunch);
+                         uint32_t *nlaunch,
+                         struct shell_agent_toast *toast,
+                         uint32_t toast_cap,
+                         uint32_t *ntoast,
+                         struct shell_agent_jump *jump,
+                         uint32_t jump_cap,
+                         uint32_t *njump);
 
 /* shell_agent_launch_fn shape: ShellExecuteA "open"
  * the exact enumerated target with its args/workdir
@@ -69,5 +100,26 @@ int shell_agent_win_read(void *ctx,
  * never claimed here. Unproven in a real guest. */
 int shell_agent_win_launch(
     void *ctx, const struct shell_agent_launch *launch);
+
+/* shell_agent_pin_fn shape (kind 14/15, 2026-12-24):
+ * pin creates the real shortcut in the per-user
+ * pinned folder (%AppData%\Microsoft\Internet
+ * Explorer\Quick Launch\User Pinned\TaskBar)
+ * from the enumerated target/args/workdir; unpin
+ * deletes the pinned .lnk whose name or resolved
+ * target basename matches the app id. 0 = done,
+ * next poll re-originates pin truth; -1 exact
+ * failure, never faked. Unproven in a real guest. */
+int shell_agent_win_pin(
+    void *ctx, int kind,
+    const struct shell_agent_launch *launch);
+
+/* shell_agent_jump_fn shape (kind 16, 2026-12-24):
+ * ShellExecuteA "open" the originated target exact
+ * (destination path or app task argument). 0 =
+ * shell accepted, -1 exact failure; window truth
+ * originates next poll. Unproven in a real guest. */
+int shell_agent_win_jump(
+    void *ctx, const struct shell_agent_jump *jump);
 
 #endif

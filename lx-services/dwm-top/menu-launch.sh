@@ -2263,9 +2263,27 @@ if [ "$MODE" = list-shell-taskbar ]; then
         # only owned, geom bounds as svc86. Torn/malformed
         # refuses whole snapshot, never fake placement.
         wkind = "top"; wowner = "-"; wmodal = 0
-        wgrab = 0; wmin = 0; whidden = 0
+        wgrab = 0; wmin = 0; wmax = 0; whidden = 0
+        wflash = 0; wtooltip = ""
+        # Task-button tooltip suffix last (2026-12-24):
+        # tooltip=<full title> seat hover truth, top
+        # only (checked below), validate + strip so
+        # the presenter never refuses a true snapshot.
+        if (match(rest, / tooltip=/)) {
+          wtooltip = substr(rest, RSTART + 9)
+          rest = substr(rest, 1, RSTART - 1)
+          if (wtooltip == "" || length(wtooltip) > 128 || wtooltip == "-" || wtooltip ~ /^[ ]/ || wtooltip ~ /[ ]$/ || wtooltip ~ /[|]/) bad()
+        }
         if (match(rest, / hidden=1$/)) {
           whidden = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
+        if (match(rest, / flash=1$/)) {
+          wflash = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
+        if (match(rest, / max=1$/)) {
+          wmax = 1
           rest = substr(rest, 1, RSTART - 1)
         }
         if (match(rest, / min=1$/)) {
@@ -2303,6 +2321,9 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (wmodal && wkind != "owned") bad()
         if (wgrab && wkind != "popup") bad()
         if (whidden && wkind == "top") bad()
+        if (wmax && wkind != "top") bad()
+        if (wflash && wkind != "top") bad()
+        if (wtooltip != "" && wkind != "top") bad()
         if (!match(rest, / focused=[01] surface=[0-9]+$/)) bad()
         foc = substr(rest, RSTART + 9, 1)
         rest = substr(rest, 1, RSTART - 1)
@@ -2348,6 +2369,137 @@ if [ "$MODE" = list-shell-taskbar ]; then
         ticonof[id] = ticon
         next
       }
+      if (substr(line, 1, 8) == "pinned [") {
+        # Pinned truth line (2026-12-24): order-sorted
+        # id@order list after tray lines; validate
+        # grammar/order-unique/sorted exact, output
+        # pinned|<id>|<order> lines in END.
+        if (stage != 2) bad()
+        if (seenpinned) bad(); seenpinned = 1
+        if (substr(line, length(line)) != "]") bad()
+        seg = substr(line, 9, length(line) - 9)
+        lastord = -1
+        if (seg != "") {
+          npin = split(seg, parr2, ",")
+          if (npin > 64) bad()
+          for (k = 1; k <= npin; k++) {
+            at = index(parr2[k], "@")
+            if (at == 0) bad()
+            pid = substr(parr2[k], 1, at - 1)
+            pord = substr(parr2[k], at + 1)
+            if (pid !~ /^[a-z0-9][a-z0-9._-]*$/) bad()
+            if (length(pid) > 64) bad()
+            if (pord !~ /^[0-9]+$/) bad()
+            if (length(pord) > 1 && substr(pord, 1, 1) == "0") bad()
+            if (pord + 0 >= 64 || pord + 0 <= lastord) bad()
+            if (pid in seenpin) bad()
+            seenpin[pid] = 1
+            lastord = pord + 0
+            pinorder[pid] = pord + 0
+            pinlist[k] = pid
+          }
+        } else npin = 0
+        next
+      }
+      if (substr(line, 1, 8) == "toasts [") {
+        # Toast truth segment (2026-12-24 guest toast
+        # origination): stack-order toast:<slug>@<owner>
+        # after pinned; per-toast title lines follow
+        # exact, mismatch refuses whole in END check.
+        if (stage != 2) bad()
+        if (seentoasts) bad(); seentoasts = 1
+        if (substr(line, length(line)) != "]") bad()
+        seg = substr(line, 9, length(line) - 9)
+        ntoast = 0
+        if (seg != "") {
+          ntoast = split(seg, tarr, ",")
+          if (ntoast > 8) bad()
+          for (k = 1; k <= ntoast; k++) {
+            at = index(tarr[k], "@")
+            if (at == 0) bad()
+            tid = substr(tarr[k], 1, at - 1)
+            town = substr(tarr[k], at + 1)
+            if (tid !~ /^toast:[a-z0-9][a-z0-9._-]*$/) bad()
+            if (length(tid) > 64) bad()
+            if (town !~ /^(linux|hwnd):[^@,]+$/) bad()
+            if (length(town) > 64) bad()
+            if (tid in seentoast) bad()
+            seentoast[tid] = 1
+            toastlist[k] = tid; toastown[k] = town
+          }
+        }
+        next
+      }
+      if (substr(line, 1, 12) == "toast toast:") {
+        if (stage != 2 || !seentoasts) bad()
+        rest = substr(line, 7)
+        sp = index(rest, " owner=")
+        if (sp == 0) bad()
+        tid = substr(rest, 1, sp - 1)
+        rest = substr(rest, sp + 7)
+        sp = index(rest, " title=")
+        if (sp == 0) bad()
+        town = substr(rest, 1, sp - 1)
+        ttitle = substr(rest, sp + 7)
+        if (tid !~ /^toast:[a-z0-9][a-z0-9._-]*$/) bad()
+        if (length(ttitle) < 1 || length(ttitle) > 128) bad()
+        if (ttitle ~ /^[ ]/ || ttitle ~ /[ ]$/) bad()
+        if (ttitle ~ /[|]/) bad()
+        ntline++
+        if (ntline > ntoast) bad()
+        if (toastlist[ntline] != tid) bad()
+        if (toastown[ntline] != town) bad()
+        if (substr(town, 1, 5) == "hwnd:" && !(town in seenwin)) bad()
+        toasttitle[ntline] = ttitle
+        next
+      }
+      if (substr(line, 1, 7) == "jumps [") {
+        # Jump List segment (2026-12-24): key list
+        # app:section:order after toast lines;
+        # per-jump pipe lines follow exact, mismatch
+        # refuses whole in END check. Absent = legacy.
+        if (stage != 2) bad()
+        if (seenjumps) bad(); seenjumps = 1
+        if (substr(line, length(line)) != "]") bad()
+        seg = substr(line, 8, length(line) - 8)
+        njump = 0
+        if (seg != "") {
+          njump = split(seg, jarr, ",")
+          if (njump > 64) bad()
+          for (k = 1; k <= njump; k++) {
+            if (jarr[k] !~ /^[a-z0-9][a-z0-9._-]*:(pinned|recent|task):[0-9]+$/) bad()
+            split(jarr[k], jf, ":")
+            if (length(jf[1]) > 64) bad()
+            if (length(jf[3]) > 1 && substr(jf[3], 1, 1) == "0") bad()
+            if (jf[3] + 0 >= 16) bad()
+            if (jarr[k] in seenjump) bad()
+            seenjump[jarr[k]] = 1
+            jumplist[k] = jarr[k]
+          }
+        }
+        next
+      }
+      if (substr(line, 1, 5) == "jump ") {
+        if (stage != 2 || !seenjumps) bad()
+        rest = substr(line, 6)
+        nf2 = split(rest, jf, "|")
+        if (nf2 != 5) bad()
+        if (jf[1] !~ /^[a-z0-9][a-z0-9._-]*$/) bad()
+        if (length(jf[1]) > 64) bad()
+        if (jf[2] != "pinned" && jf[2] != "recent" && jf[2] != "task") bad()
+        if (jf[3] !~ /^[0-9]+$/) bad()
+        if (length(jf[3]) > 1 && substr(jf[3], 1, 1) == "0") bad()
+        if (jf[3] + 0 >= 16) bad()
+        if (length(jf[4]) < 1 || length(jf[4]) > 128) bad()
+        if (jf[4] ~ /^[ ]/ || jf[4] ~ /[ ]$/) bad()
+        if (length(jf[5]) < 1 || length(jf[5]) > 256) bad()
+        if (jf[5] ~ /^[ ]/ || jf[5] ~ /[ ]$/) bad()
+        njline++
+        if (njline > njump) bad()
+        if (jumplist[njline] != jf[1] ":" jf[2] ":" jf[3]) bad()
+        jumplabel[njline] = jf[4]
+        next
+      }
       if (substr(line, 1, 14) == "focus-pending ") {
         if (stage != 2) bad(); stage = 25
         if (!match(line, /^focus-pending count=[0-9]+ ids=\[.*\]$/)) bad()
@@ -2377,6 +2529,12 @@ if [ "$MODE" = list-shell-taskbar ]; then
               tid = substr(parr[k], 6)
               if (!(tid in seentray)) bad()
               if (tid == "tray:start" || tid == "tray:identity" || tid == "tray:profile") bad()
+            } else if (substr(parr[k], 1, 4) == "pin:") {
+              if (substr(parr[k], 5) in seenpin) bad()
+            } else if (substr(parr[k], 1, 6) == "unpin:") {
+              if (!(substr(parr[k], 7) in seenpin)) bad()
+            } else if (substr(parr[k], 1, 5) == "jump:") {
+              if (!(substr(parr[k], 6) in seenjump)) bad()
             } else if (parr[k] != "start:tray:start") bad()
             else if (!("tray:start" in seentray)) bad()
           }
@@ -2418,8 +2576,27 @@ if [ "$MODE" = list-shell-taskbar ]; then
         } else bad()
         next
       }
+      if (substr(line, 1, 15) == "shell envelope ") {
+        # Envelope truth line(s): host then guest,
+        # canonical nonzero epoch/lsn exact (seat
+        # env grammar); absent = legacy snapshot.
+        if (stage != 25 && stage != 26 && stage != 27) bad()
+        stage = 27
+        if (!match(line, /^shell envelope (host|guest) epoch=[0-9]+ lsn=[0-9]+ established=false$/)) bad()
+        split(line, eparts, " ")
+        eorigin = eparts[3]
+        sub(/^epoch=/, "", eparts[4])
+        sub(/^lsn=/, "", eparts[5])
+        if (eparts[4] + 0 < 1 || eparts[5] + 0 < 1) bad()
+        if (length(eparts[4]) > 1 && substr(eparts[4], 1, 1) == "0") bad()
+        if (length(eparts[5]) > 1 && substr(eparts[5], 1, 1) == "0") bad()
+        if (eorigin in seenenv) bad()
+        if (eorigin == "host" && ("guest" in seenenv)) bad()
+        seenenv[eorigin] = 1
+        next
+      }
       if (substr(line, 1, 11) == "shell wins=") {
-        if (stage != 25 && stage != 26) bad(); stage = 3
+        if (stage != 25 && stage != 26 && stage != 27) bad(); stage = 3
         if (!match(line, /^shell wins=[0-9]+ tray=[0-9]+ refused=[0-9]+ gen=[0-9]+$/)) bad()
         split(line, parts, " ")
         sub(/^wins=/, "", parts[2]); sub(/^tray=/, "", parts[3])
@@ -2517,9 +2694,19 @@ if [ "$MODE" = list-shell-taskbar ]; then
         realtray++
         printf "tray|%s|%s|%s\n", torder[i], ttip[torder[i]], ticonof[torder[i]]
       }
+      for (k = 1; k <= npin; k++)
+        printf "pinned|%s|%d\n", pinlist[k], pinorder[pinlist[k]]
+      if (seentoasts && ntline != ntoast) exit 1
+      for (k = 1; k <= ntoast; k++)
+        printf "toast|%s|%s|%s\n", toastlist[k], toastown[k], toasttitle[k]
+      if (seenjumps && njline != njump) exit 1
+      for (k = 1; k <= njump; k++) {
+        split(jumplist[k], jf, ":")
+        printf "jump|%s|%s|%s|%s\n", jf[1], jf[2], jf[3], jumplabel[k]
+      }
       printf "pending|%d|%s\n", pcount, (pcount ? pids : "-")
       if (seatbind != "") printf "%s\n", seatbind
-      printf "groups=%d wins=%d tray=%d markers=%d pending=%d\n", ng, nw, realtray, markers, pcount
+      printf "groups=%d wins=%d tray=%d markers=%d pending=%d pinned=%d\n", ng, nw, realtray, markers, pcount, npin
     }'); arc=$?
   if [ $arc -ne 0 ]; then
     echo "menu-launch status=shell-taskbar-refused reason=malformed-snapshot spawned=0"
@@ -2689,7 +2876,7 @@ if [ "$MODE" = shell-window-click ] || [ "$MODE" = shell-tray-click ]; then
       [ $rc = 2 ] || { echo "menu-launch status=no-seat id='$SHELL_ID' spawned=0"; exit 6; }
       reason=$(printf '%s' "$SUMMARY" | sed -n 's/.* reason=\([a-z-]*\)$/\1/p')
       case "$reason" in
-        stale-window|stale-tray|marker-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|bad-tray-owner|bad-tray-hidden|seat-refused) ;;
+        stale-window|stale-tray|marker-tray|duplicate-window|duplicate-tray|unknown-record|rail-surface-zero|bad-surface|bad-focused|empty-id|empty-group|field-too-long|too-many-windows|too-many-tray|intent-queue-full|modal-cycle|bad-modal|bad-geometry|bad-grab|bad-minimized|bad-dismiss|not-grabbed|bad-tray-owner|bad-tray-hidden|bad-tray-icon|bad-tray-px|bad-tray-tooltip|seat-refused) ;;
         *) reason=seat-refused ;;
       esac
       echo "menu-launch status=shell-click-refused reason=$reason id='$SHELL_ID' spawned=0"

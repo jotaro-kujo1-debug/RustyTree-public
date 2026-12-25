@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 import sys
 sys.path.insert(0, '.')
+import weston_nest
 from weston_nest import (kwin_to_records, merge_records, click_route,
                          nested_weston_argv, KWIN_LIST_SCRIPT,
                          KWIN_RAISE_SCRIPT, session_binding,
                          merge_records_bound, click_route_bound,
-                         start_route_bound, dismiss_route)
+                         start_route_bound, dismiss_route,
+                         clock_route, clock_context_route,
+                         clock_menu_route,
+                         taskbar_context_route,
+                         taskbar_menu_route)
 passed = failed = 0
 def check(name, cond):
     global passed, failed
@@ -23,8 +28,20 @@ wins = [
 ]
 recs = kwin_to_records(wins)
 check('linux_records', recs == [
-  'win|linux:-aaa-1-|org.kde.dolphin|Home - Dolphin|1|none',
-  'win|linux:bbb|konsole|Konsole shell|0|none'])
+  'win|linux:-aaa-1-|org.kde.dolphin|Home - Dolphin|1|none'
+  '|tooltip:Home - Dolphin',
+  'win|linux:bbb|konsole|Konsole shell|0|none'
+  '|tooltip:Konsole shell'])
+# Task-button tooltip (2026-12-24): no caption known
+# originates tooltip:- explicit none, group label is
+# the button title only, never hover truth; click
+# route strips trailing tooltip exact.
+check('linux_tooltip_none_no_caption',
+      kwin_to_records([{'internalId': 'x1', 'caption': '',
+                        'resourceClass': 'konsole'}])
+      == ['win|linux:x1|konsole|konsole|0|none|tooltip:-']
+      and click_route('linux:bbb', recs)
+          == 'click linux:bbb route=kwin-raise')
 guest = ['win|hwnd:1001|notepad|Untitled - Notepad|0|7',
          'tray-add|tray:volume|Volume']
 merged = merge_records(guest, recs)
@@ -142,5 +159,82 @@ check('dismiss_grabbed_popup',
       'refused bad-dismiss'
       and dismiss_route('hwnd:999', gm) ==
       'refused stale-window hwnd:999')
+# Clock/calendar click (2026-12-24): host-calendar
+# toggle record mirror exact, no guest intent.
+check('clock_route_host_calendar',
+      clock_route(True)
+      == 'clock-click route=host-calendar open=1'
+      and clock_route()
+      == 'clock-click route=host-calendar open=0')
+# Clock right-click (2026-12-24): host taskbar menu
+# toggle + entry routes mirror exact, marker/bad
+# refuse, no guest intent.
+check('clock_context_menu_routes',
+      clock_context_route(True)
+      == 'clock-context route=host-taskbar-menu open=1'
+      and clock_context_route()
+      == 'clock-context route=host-taskbar-menu open=0'
+      and clock_menu_route('adjust-date-time')
+      == 'clock-menu adjust-date-time route=host-datetime'
+      and clock_menu_route('taskbar-settings')
+      == 'clock-menu taskbar-settings route=host-taskbar-settings'
+      and clock_menu_route('tray:start')
+      == 'refused marker-clock tray:start'
+      and clock_menu_route('lock-taskbar')
+      == 'refused bad-clock-action lock-taskbar')
+# Taskbar empty-area right-click (2026-12-24):
+# toggle + Show the desktop targets (guest minimized
+# excluded, linux included) / Taskbar settings host
+# mirror exact, marker/unbacked refuse whole.
+check('taskbar_context_menu_routes',
+      taskbar_context_route(True)
+      == 'taskbar-context route=host-taskbar-menu open=1'
+      and taskbar_context_route()
+      == 'taskbar-context route=host-taskbar-menu open=0'
+      and taskbar_menu_route('show-desktop', [
+          'win|linux:a|dolphin|Home|0|none',
+          'win|hwnd:400|notepad|notes|1|400',
+          'win|hwnd:401|notepad|min|0|401|-|top|0|-|0|1',
+          'win|hwnd:402|notepad|dlg|0|402|hwnd:400|owned|1|-'])
+      == 'taskbar-menu show-desktop '
+         'route=seat-show-desktop '
+         'targets=[linux:a,hwnd:400]'
+      and taskbar_menu_route('taskbar-settings', [])
+      == 'taskbar-menu taskbar-settings '
+         'route=host-taskbar-settings'
+      and taskbar_menu_route('show-desktop', [])
+      == 'refused no-windows-to-minimize'
+      and taskbar_menu_route('tray:start', [])
+      == 'refused marker-taskbar tray:start'
+      and taskbar_menu_route('cascade-windows', [])
+      == 'refused bad-taskbar-action cascade-windows'
+      and taskbar_menu_route('task-manager', [])
+      == 'refused bad-taskbar-action task-manager')
+check('host_settings_argv_mirror',
+      weston_nest.host_settings_argv('host-datetime')
+      == ['systemsettings', 'kcm_clock']
+      and weston_nest.host_settings_argv(
+          'host-taskbar-settings')
+      == 'surface plasmoid-configure '
+         'org.rustytree.tasks'
+      and weston_nest.host_settings_argv('tray:start')
+      == 'refused bad-host-settings-token tray:start')
+check('merge_pin_records',
+      weston_nest.merge_records(
+          ['pin-add|notepad|0', 'pin-remove|wordpad'],
+          []) == ['pin-add|notepad|0',
+                  'pin-remove|wordpad'])
+check('merge_toast_records',
+      weston_nest.merge_records(
+          ['toast-add|toast:save|hwnd:100|Saved',
+           'toast-remove|toast:save'],
+          []) == ['toast-add|toast:save|hwnd:100|Saved',
+                  'toast-remove|toast:save'])
+check('merge_jump_records',
+      weston_nest.merge_records(
+          ['jump-add|wordpad|recent|0|notes.rtf|C:\\notes.rtf',
+           'jump-remove|wordpad|recent|0'],
+          []) == ['jump-add|wordpad|recent|0|notes.rtf|C:\\notes.rtf',
+                  'jump-remove|wordpad|recent|0'])
 print(f'weston-nest PASS={passed} FAIL={failed} established=false')
 sys.exit(1 if failed else 0)

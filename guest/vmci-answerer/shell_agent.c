@@ -67,6 +67,11 @@ int shell_agent_tray_from_explorer(const unsigned char *raw,
         return -1;
     }
     tray_wide_ascii(out->tip, sizeof(out->tip), raw + 568);
+    /* Tooltip = szIconText (the szTip Explorer stored)
+     * exact, empty stays empty; only the tip label
+     * below falls back to the exe basename. */
+    tray_wide_ascii(out->tooltip, sizeof(out->tooltip),
+                    raw + 568);
     tray_wide_ascii(exe, sizeof(exe), raw + 48);
     base = strrchr(exe, '\\');
     base = base ? base + 1 : exe;
@@ -92,6 +97,53 @@ int shell_agent_tray_from_explorer(const unsigned char *raw,
              (unsigned long long)out->owner_hwnd,
              out->uid);
     return 0;
+}
+
+/* Tray px extraction (shell_agent.h): exact 16x16
+ * BGRA top-down, stride padding skipped, lowercase
+ * hex out. Refuses whole on any other shape. */
+int shell_agent_tray_px_from_bgra(
+    const unsigned char *bgra, uint32_t w, uint32_t h,
+    uint32_t stride, char *out, size_t cap)
+{
+    static const char hexd[] = "0123456789abcdef";
+    uint32_t x, y;
+    size_t n = 0;
+    if (out && cap)
+        out[0] = '\0';
+    if (!bgra || !out || w != 16 || h != 16 ||
+        stride < 64 ||
+        cap < SHELL_AGENT_TRAY_PX_LEN + 1)
+        return -1;
+    out[n++] = '1'; out[n++] = '6'; out[n++] = ':';
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 64; x++) {
+            unsigned char b =
+                bgra[(size_t)y * stride + x];
+            out[n++] = hexd[b >> 4];
+            out[n++] = hexd[b & 15];
+        }
+    out[n] = '\0';
+    return 0;
+}
+/* Px value exact shape or empty (core validation,
+ * mirror svc86 parse_tray_px): empty = none, else
+ * "16:" + 2048 lowercase hex. 1 ok, 0 refuse. */
+static int tray_px_ok(const char *px)
+{
+    size_t i;
+    if (!px[0])
+        return 1;
+    if (strlen(px) != SHELL_AGENT_TRAY_PX_LEN ||
+        memcmp(px, "16:", 3) != 0)
+        return 0;
+    for (i = 3; i < SHELL_AGENT_TRAY_PX_LEN; i++) {
+        char c = px[i];
+        if (!((c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f')))
+            return 0;
+    }
+    return 1;
 }
 
 /* Flatten to printable ASCII, clip at max. Returns 1 if
@@ -193,6 +245,9 @@ struct cur_win {
     uint32_t modal;
     uint32_t grab;
     uint32_t minimized;
+    uint32_t maximized;
+    uint32_t flashing;
+    char tooltip[SHELL_AGENT_MAX_TITLE + 1];
     uint32_t has_geom;
     int32_t gx, gy;
     uint32_t gw, gh;
@@ -251,15 +306,27 @@ int shell_agent_poll(struct shell_agent *a,
     static struct shell_agent_tray cur_tray[SHELL_AGENT_MAX_TRAY];
     static struct shell_agent_launch
         raw_launch[SHELL_AGENT_MAX_LAUNCH];
+    static struct shell_agent_toast
+        raw_toast[SHELL_AGENT_MAX_TOASTS];
+    static struct shell_agent_toast
+        cur_toast[SHELL_AGENT_MAX_TOASTS];
+    static struct shell_agent_jump
+        raw_jump[SHELL_AGENT_MAX_JUMPS];
+    static struct shell_agent_jump
+        cur_jump[SHELL_AGENT_MAX_JUMPS];
     uint32_t nraw_tray = 0, ncur_tray = 0;
     uint32_t nraw_launch = 0;
+    uint32_t nraw_toast = 0, ncur_toast = 0;
+    uint32_t nraw_jump = 0, ncur_jump = 0;
     struct shell_agent_identity ident;
     struct shell_agent_result res;
     uint32_t nraw = 0, ncur = 0, i, j;
     int focused_seen = 0;
     char rec[SHELL_AGENT_MAX_ID + SHELL_AGENT_MAX_GROUP +
              SHELL_AGENT_MAX_TITLE + SHELL_AGENT_MAX_ID +
-             80 + 262];
+             SHELL_AGENT_MAX_TITLE + 96 + 262 +
+             SHELL_AGENT_TRAY_PX_LEN + 8 +
+             SHELL_AGENT_MAX_TITLE + 16];
     char identity_tip[SHELL_AGENT_MAX_TITLE + 1];
     char profile_tip[SHELL_AGENT_MAX_TITLE + 1];
 
@@ -281,10 +348,16 @@ int shell_agent_poll(struct shell_agent *a,
                 &nraw, raw_tray, SHELL_AGENT_MAX_TRAY,
                 &nraw_tray, raw_launch,
                 SHELL_AGENT_MAX_LAUNCH,
-                &nraw_launch) != 0)
+                &nraw_launch, raw_toast,
+                SHELL_AGENT_MAX_TOASTS,
+                &nraw_toast, raw_jump,
+                SHELL_AGENT_MAX_JUMPS,
+                &nraw_jump) != 0)
         return 1;
     if (nraw > SHELL_AGENT_MAX_WINS ||
-        nraw_tray > SHELL_AGENT_MAX_TRAY)
+        nraw_tray > SHELL_AGENT_MAX_TRAY ||
+        nraw_toast > SHELL_AGENT_MAX_TOASTS ||
+        nraw_jump > SHELL_AGENT_MAX_JUMPS)
         return 1;
     /* Identity first, established session or nothing:
      * session 0, bad SID, empty profile refuse whole. */
@@ -363,6 +436,33 @@ int shell_agent_poll(struct shell_agent *a,
             return 1;
         c->grab = raw[i].grab ? 1u : 0u;
         c->minimized = raw[i].minimized ? 1u : 0u;
+        /* Maximized exact: top only or whole poll
+         * refuses (never invent max truth). */
+        if (raw[i].maximized &&
+            c->kind != SHELL_AGENT_KIND_TOP)
+            return 1;
+        c->maximized = raw[i].maximized ? 1u : 0u;
+        /* Flashing exact: top+unfocused only or whole
+         * poll refuses (flashing stops on foreground;
+         * never invent attention truth). */
+        if (raw[i].flashing &&
+            (c->kind != SHELL_AGENT_KIND_TOP ||
+             c->focused))
+            return 1;
+        c->flashing = raw[i].flashing ? 1u : 0u;
+        /* Task-button tooltip exact: top windows hover
+         * their real full title (sanitized above, trim
+         * lead space here; sanitize trimmed trail);
+         * owned/popup, empty and lone "-" originate
+         * tooltip:- explicit none, never exe/group. */
+        c->tooltip[0] = '\0';
+        if (c->kind == SHELL_AGENT_KIND_TOP) {
+            const char *t = c->title;
+            while (*t == ' ')
+                t++;
+            if (*t && strcmp(t, "-") != 0)
+                strcpy(c->tooltip, t);
+        }
         c->has_geom = raw[i].has_geom ? 1u : 0u;
         c->gx = raw[i].gx; c->gy = raw[i].gy;
         c->gw = raw[i].gw; c->gh = raw[i].gh;
@@ -411,6 +511,10 @@ int shell_agent_poll(struct shell_agent *a,
                     ir[k] == '|')
                     return 1;
         }
+        /* Px exact shape or whole poll refuses:
+         * empty = none, else 16:<2048 lower hex>. */
+        if (!tray_px_ok(raw_tray[i].px))
+            return 1;
         if ((raw_tray[i].hidden != 0 &&
              raw_tray[i].hidden != 1) ||
             raw_tray[i].owner_hwnd == 0 ||
@@ -426,6 +530,24 @@ int shell_agent_poll(struct shell_agent *a,
                      raw_tray[i].tip,
                      SHELL_AGENT_MAX_TITLE))
             res.clipped++;
+        /* Tooltip sanitize exact: delimiters/newlines
+         * flatten ('|' -> '/', control -> '?'), trim
+         * lead/trail space, lone "-" = none (the wire
+         * none marker), empty originates tooltip:-. */
+        if (sanitize(t->tooltip, sizeof(t->tooltip),
+                     raw_tray[i].tooltip,
+                     SHELL_AGENT_MAX_TITLE))
+            res.clipped++;
+        {
+            char *s = t->tooltip;
+            size_t l = strlen(s);
+            while (l && s[l - 1] == ' ')
+                s[--l] = '\0';
+            while (*s == ' ')
+                memmove(s, s + 1, strlen(s));
+            if (strcmp(s, "-") == 0)
+                s[0] = '\0';
+        }
         ncur_tray++;
     }
 
@@ -505,6 +627,17 @@ int shell_agent_poll(struct shell_agent *a,
             strcpy(ent.target, src->target);
             strcpy(ent.args, src->args);
             strcpy(ent.workdir, src->workdir);
+            /* Pinned truth exact: flag 0|1, order
+             * 0..63 when pinned, else skip counted
+             * (never originate a guessed order). */
+            if ((src->pinned != 0 && src->pinned != 1) ||
+                (src->pinned &&
+                 src->pin_order >= SHELL_AGENT_MAX_PINS)) {
+                res.launch_skipped++;
+                continue;
+            }
+            ent.pinned = src->pinned;
+            ent.pin_order = src->pin_order;
             for (j = 0; j < a->nlaunch; j++) {
                 if (strcmp(a->launch[j].id, ent.id) != 0)
                     continue;
@@ -512,15 +645,233 @@ int shell_agent_poll(struct shell_agent *a,
                 break;
             }
             if (dup) {
-                /* Exact duplicate dedupes silent-ish
-                 * (counted); conflicting same-id
-                 * target keeps first, counted. */
+                /* Same app in Start + pinned folder:
+                 * merge pinned truth into the first
+                 * registration when its order is free;
+                 * conflicting duplicate keeps first,
+                 * counted either way. */
+                if (ent.pinned && !a->launch[j].pinned) {
+                    uint32_t k;
+                    int order_free = 1;
+                    for (k = 0; k < a->nlaunch; k++)
+                        if (a->launch[k].pinned &&
+                            a->launch[k].pin_order ==
+                                ent.pin_order)
+                            order_free = 0;
+                    if (order_free) {
+                        a->launch[j].pinned = 1;
+                        a->launch[j].pin_order =
+                            ent.pin_order;
+                    }
+                }
                 res.launch_skipped++;
                 continue;
+            }
+            if (ent.pinned) {
+                uint32_t k;
+                int order_free = 1;
+                for (k = 0; k < a->nlaunch; k++)
+                    if (a->launch[k].pinned &&
+                        a->launch[k].pin_order ==
+                            ent.pin_order)
+                        order_free = 0;
+                if (!order_free) {
+                    res.launch_skipped++;
+                    continue;
+                }
             }
             a->launch[a->nlaunch++] = ent;
         }
         res.launch_registered = a->nlaunch;
+        for (i = 0; i < a->nlaunch; i++)
+            if (a->launch[i].pinned)
+                res.pins_registered++;
+    }
+
+    /* Toast set exact (2026-12-24 guest toast
+     * origination): id toast:<slug> host grammar,
+     * owner a current top window in this same poll
+     * (never a dangling/invented owner), title
+     * sanitized + trimmed 1..128, dup refuses whole. */
+    for (i = 0; i < nraw_toast; i++) {
+        struct shell_agent_toast *t =
+            &cur_toast[ncur_toast];
+        const char *s;
+        int owner_top = 0;
+        if (strncmp(raw_toast[i].id, "toast:", 6) != 0 ||
+            !((raw_toast[i].id[6] >= 'a' &&
+               raw_toast[i].id[6] <= 'z') ||
+              (raw_toast[i].id[6] >= '0' &&
+               raw_toast[i].id[6] <= '9')))
+            return 1;
+        for (s = raw_toast[i].id + 7; *s; s++)
+            if (!((*s >= 'a' && *s <= 'z') ||
+                  (*s >= '0' && *s <= '9') ||
+                  *s == '.' || *s == '_' || *s == '-'))
+                return 1;
+        for (j = 0; j < i; j++)
+            if (strcmp(raw_toast[j].id,
+                       raw_toast[i].id) == 0)
+                return 1;
+        if (raw_toast[i].owner_hwnd == 0)
+            return 1;
+        for (j = 0; j < ncur; j++) {
+            char oid[SHELL_AGENT_MAX_ID + 1];
+            snprintf(oid, sizeof(oid), "hwnd:%llu",
+                     (unsigned long long)
+                         raw_toast[i].owner_hwnd);
+            if (cur[j].kind == SHELL_AGENT_KIND_TOP &&
+                strcmp(cur[j].id, oid) == 0)
+                owner_top = 1;
+        }
+        if (!owner_top)
+            return 1;
+        *t = raw_toast[i];
+        if (sanitize(t->title, sizeof(t->title),
+                     raw_toast[i].title,
+                     SHELL_AGENT_MAX_TITLE))
+            res.clipped++;
+        {
+            char *s2 = t->title;
+            while (*s2 == ' ')
+                memmove(s2, s2 + 1, strlen(s2));
+        }
+        if (t->title[0] == '\0')
+            return 1;
+        ncur_toast++;
+    }
+    res.toasts_registered = ncur_toast;
+
+    /* Jump set exact (2026-12-24 Jump List): app
+     * catalog grammar, section pinned/recent/task,
+     * order 0..15, label/target sanitized + trimmed
+     * nonempty, dup key refuses whole poll. */
+    for (i = 0; i < nraw_jump; i++) {
+        struct shell_agent_jump *jm =
+            &cur_jump[ncur_jump];
+        const char *s;
+        if (!((raw_jump[i].app[0] >= 'a' &&
+               raw_jump[i].app[0] <= 'z') ||
+              (raw_jump[i].app[0] >= '0' &&
+               raw_jump[i].app[0] <= '9')))
+            return 1;
+        for (s = raw_jump[i].app + 1; *s; s++)
+            if (!((*s >= 'a' && *s <= 'z') ||
+                  (*s >= '0' && *s <= '9') ||
+                  *s == '.' || *s == '_' || *s == '-'))
+                return 1;
+        if (strcmp(raw_jump[i].section, "pinned") &&
+            strcmp(raw_jump[i].section, "recent") &&
+            strcmp(raw_jump[i].section, "task"))
+            return 1;
+        if (raw_jump[i].order >= 16)
+            return 1;
+        for (j = 0; j < i; j++)
+            if (strcmp(raw_jump[j].app,
+                       raw_jump[i].app) == 0 &&
+                strcmp(raw_jump[j].section,
+                       raw_jump[i].section) == 0 &&
+                raw_jump[j].order == raw_jump[i].order)
+                return 1;
+        *jm = raw_jump[i];
+        if (sanitize(jm->label, sizeof(jm->label),
+                     raw_jump[i].label,
+                     SHELL_AGENT_MAX_TITLE))
+            res.clipped++;
+        if (sanitize(jm->target, sizeof(jm->target),
+                     raw_jump[i].target, 256))
+            res.clipped++;
+        {
+            char *s2 = jm->label;
+            while (*s2 == ' ')
+                memmove(s2, s2 + 1, strlen(s2));
+            s2 = jm->target;
+            while (*s2 == ' ')
+                memmove(s2, s2 + 1, strlen(s2));
+            while (jm->label[0] &&
+                   jm->label[strlen(jm->label) - 1]
+                       == ' ')
+                jm->label[strlen(jm->label) - 1] = '\0';
+            while (jm->target[0] &&
+                   jm->target[strlen(jm->target) - 1]
+                       == ' ')
+                jm->target[strlen(jm->target) - 1]
+                    = '\0';
+        }
+        if (jm->label[0] == '\0' ||
+            jm->target[0] == '\0')
+            return 1;
+        ncur_jump++;
+    }
+    res.jumps_registered = ncur_jump;
+
+    /* Jump-remove gone first (profile truth, no
+     * window dependency; markers already in seat
+     * truth from the poll that added them). */
+    i = 0;
+    while (i < a->nprev_jump) {
+        int keep = 0;
+        for (j = 0; j < ncur_jump; j++)
+            if (strcmp(cur_jump[j].app,
+                       a->prev_jump[i].app) == 0 &&
+                strcmp(cur_jump[j].section,
+                       a->prev_jump[i].section) == 0 &&
+                cur_jump[j].order ==
+                    a->prev_jump[i].order) {
+                keep = 1;
+                break;
+            }
+        if (keep) { i++; continue; }
+        snprintf(rec, sizeof(rec),
+                 "jump-remove|%.64s|%.7s|%u",
+                 a->prev_jump[i].app,
+                 a->prev_jump[i].section,
+                 a->prev_jump[i].order);
+        {
+            int rc = send_rec(a, sink_fn, sink_ctx, rec,
+                              &res);
+            if (rc != 1) {
+                if (result) *result = res;
+                return rc == 0 ? 2 : -1;
+            }
+        }
+        if (i + 1 < a->nprev_jump)
+            memmove(&a->prev_jump[i],
+                &a->prev_jump[i + 1],
+                (a->nprev_jump - i - 1) *
+                    sizeof(a->prev_jump[0]));
+        a->nprev_jump--;
+    }
+
+    /* Toast-remove gone first: before win-remove, so
+     * an owner closing in the same poll never leaves
+     * a dangling toast owner in seat truth. */
+    i = 0;
+    while (i < a->nprev_toast) {
+        int keep = 0;
+        for (j = 0; j < ncur_toast; j++)
+            if (strcmp(cur_toast[j].id,
+                       a->prev_toast[i].id) == 0) {
+                keep = 1;
+                break;
+            }
+        if (keep) { i++; continue; }
+        snprintf(rec, sizeof(rec), "toast-remove|%.64s",
+                 a->prev_toast[i].id);
+        {
+            int rc = send_rec(a, sink_fn, sink_ctx, rec,
+                              &res);
+            if (rc != 1) {
+                if (result) *result = res;
+                return rc == 0 ? 2 : -1;
+            }
+        }
+        if (i + 1 < a->nprev_toast)
+            memmove(&a->prev_toast[i],
+                &a->prev_toast[i + 1],
+                (a->nprev_toast - i - 1) *
+                    sizeof(a->prev_toast[0]));
+        a->nprev_toast--;
     }
 
     /* win-remove: gone or changed (no win-update verb). */
@@ -538,6 +889,10 @@ int shell_agent_poll(struct shell_agent *a,
                 cur[j].modal == a->prev[i].modal &&
                 cur[j].grab == a->prev[i].grab &&
                 cur[j].minimized == a->prev[i].minimized &&
+                cur[j].maximized == a->prev[i].maximized &&
+                cur[j].flashing == a->prev[i].flashing &&
+                strcmp(cur[j].tooltip,
+                       a->prev[i].tooltip) == 0 &&
                 cur[j].has_geom == a->prev[i].has_geom &&
                 (!cur[j].has_geom ||
                  (cur[j].gx == a->prev[i].gx &&
@@ -570,9 +925,11 @@ int shell_agent_poll(struct shell_agent *a,
         int rc;
         if (prev_find(a, cur[j].id) >= 0)
             continue;
-        if (cur[j].grab || cur[j].minimized) {
-            /* 12-field: grab/min truth exact, geom or
-             * "-" exact, never dropped. */
+        if (cur[j].grab || cur[j].minimized ||
+            cur[j].maximized || cur[j].flashing) {
+            /* 13-field grab/min/max, 14-field plus
+             * |flash:1 attention truth exact, geom
+             * or "-" exact, never dropped. */
             char geombuf[48];
             if (cur[j].has_geom)
                 snprintf(geombuf, sizeof(geombuf),
@@ -583,7 +940,7 @@ int shell_agent_poll(struct shell_agent *a,
                 strcpy(geombuf, "-");
             snprintf(rec, sizeof(rec),
                      "win|%.64s|%.32s|%.128s|%u|%u|%.64s|%s"
-                     "|%u|%s|%u|%u",
+                     "|%u|%s|%u|%u|max:%u%s",
                      cur[j].id, cur[j].group, cur[j].title,
                      cur[j].focused, cur[j].surface,
                      cur[j].owner,
@@ -592,7 +949,9 @@ int shell_agent_poll(struct shell_agent *a,
                      : cur[j].kind == SHELL_AGENT_KIND_POPUP
                          ? "popup" : "top",
                      cur[j].modal, geombuf,
-                     cur[j].grab, cur[j].minimized);
+                     cur[j].grab, cur[j].minimized,
+                     cur[j].maximized,
+                     cur[j].flashing ? "|flash:1" : "");
         } else if (cur[j].kind == SHELL_AGENT_KIND_TOP &&
             !cur[j].has_geom)
             snprintf(rec, sizeof(rec),
@@ -631,6 +990,15 @@ int shell_agent_poll(struct shell_agent *a,
                      cur[j].kind == SHELL_AGENT_KIND_OWNED
                          ? "owned" : "popup",
                      cur[j].modal);
+        /* Always carry trailing tooltip (tray shape):
+         * change/clear updates exact, never stale. */
+        {
+            size_t rl = strlen(rec);
+            snprintf(rec + rl, sizeof(rec) - rl,
+                     "|tooltip:%.128s",
+                     cur[j].tooltip[0]
+                         ? cur[j].tooltip : "-");
+        }
         rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
         if (rc != 1) {
             if (result)
@@ -647,6 +1015,9 @@ int shell_agent_poll(struct shell_agent *a,
         a->prev[a->nprev].modal = cur[j].modal;
         a->prev[a->nprev].grab = cur[j].grab;
         a->prev[a->nprev].minimized = cur[j].minimized;
+        a->prev[a->nprev].maximized = cur[j].maximized;
+        a->prev[a->nprev].flashing = cur[j].flashing;
+        strcpy(a->prev[a->nprev].tooltip, cur[j].tooltip);
         a->prev[a->nprev].has_geom = cur[j].has_geom;
         a->prev[a->nprev].gx = cur[j].gx;
         a->prev[a->nprev].gy = cur[j].gy;
@@ -702,11 +1073,16 @@ int shell_agent_poll(struct shell_agent *a,
             a->prev_tray[at].hidden ==
                 cur_tray[j].hidden &&
             strcmp(a->prev_tray[at].icon_ref,
-                   cur_tray[j].icon_ref) == 0)
+                   cur_tray[j].icon_ref) == 0 &&
+            strcmp(a->prev_tray[at].px,
+                   cur_tray[j].px) == 0 &&
+            strcmp(a->prev_tray[at].tooltip,
+                   cur_tray[j].tooltip) == 0)
             continue;
         snprintf(rec, sizeof(rec),
                  "%s|%.64s|%.128s|hwnd:%llu|uid:%u|cb:%u"
-                 "|ver:%u|hidden:%u|icon:%.256s",
+                 "|ver:%u|hidden:%u|icon:%.256s"
+                 "|px:%.2051s|tooltip:%.128s",
                  at >= 0 ? "tray-update" : "tray-add",
                  cur_tray[j].id, cur_tray[j].tip,
                  (unsigned long long)
@@ -715,7 +1091,11 @@ int shell_agent_poll(struct shell_agent *a,
                  cur_tray[j].version,
                  cur_tray[j].hidden ? 1u : 0u,
                  cur_tray[j].icon_ref[0]
-                     ? cur_tray[j].icon_ref : "-");
+                     ? cur_tray[j].icon_ref : "-",
+                 cur_tray[j].px[0]
+                     ? cur_tray[j].px : "-",
+                 cur_tray[j].tooltip[0]
+                     ? cur_tray[j].tooltip : "-");
         rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
         if (rc != 1) {
             if (result) *result = res;
@@ -775,6 +1155,142 @@ int shell_agent_poll(struct shell_agent *a,
             if (m->prev_tip && m->tip)
                 strcpy(m->prev_tip, m->tip);
         }
+    }
+
+    /* Pinned truth diff (2026-12-24): markers above
+     * already carry SID/session/profile, so pins
+     * never originate without identity in the same
+     * poll. Remove gone, add new, update order. */
+    i = 0;
+    while (i < a->nprev_pin) {
+        int keep = 0;
+        for (j = 0; j < a->nlaunch; j++)
+            if (a->launch[j].pinned &&
+                strcmp(a->launch[j].id,
+                       a->prev_pin[i].id) == 0) {
+                keep = 1;
+                break;
+            }
+        if (keep) { i++; continue; }
+        snprintf(rec, sizeof(rec), "pin-remove|%.64s",
+                 a->prev_pin[i].id);
+        {
+            int rc = send_rec(a, sink_fn, sink_ctx, rec,
+                              &res);
+            if (rc != 1) {
+                if (result) *result = res;
+                return rc == 0 ? 2 : -1;
+            }
+        }
+        if (i + 1 < a->nprev_pin)
+            memmove(&a->prev_pin[i], &a->prev_pin[i + 1],
+                (a->nprev_pin - i - 1) *
+                    sizeof(a->prev_pin[0]));
+        a->nprev_pin--;
+    }
+    for (j = 0; j < a->nlaunch; j++) {
+        int at = -1, rc;
+        if (!a->launch[j].pinned)
+            continue;
+        for (i = 0; i < a->nprev_pin; i++)
+            if (strcmp(a->prev_pin[i].id,
+                       a->launch[j].id) == 0)
+                at = (int)i;
+        if (at >= 0 &&
+            a->prev_pin[at].order ==
+                a->launch[j].pin_order)
+            continue;
+        snprintf(rec, sizeof(rec), "%s|%.64s|%u",
+                 at >= 0 ? "pin-update" : "pin-add",
+                 a->launch[j].id,
+                 a->launch[j].pin_order);
+        rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+        if (rc != 1) {
+            if (result) *result = res;
+            return rc == 0 ? 2 : -1;
+        }
+        if (at >= 0) {
+            a->prev_pin[at].order =
+                a->launch[j].pin_order;
+        } else {
+            strcpy(a->prev_pin[a->nprev_pin].id,
+                   a->launch[j].id);
+            a->prev_pin[a->nprev_pin].order =
+                a->launch[j].pin_order;
+            a->nprev_pin++;
+        }
+    }
+
+    /* Toast-add new / re-add changed (2026-12-24):
+     * after windows + identity/profile markers + pins
+     * in the same poll, exact host grammar; re-add
+     * updates owner/title in place, stack position
+     * kept both sides. Unchanged originates nothing. */
+    for (j = 0; j < ncur_toast; j++) {
+        int at = -1, rc;
+        for (i = 0; i < a->nprev_toast; i++)
+            if (strcmp(a->prev_toast[i].id,
+                       cur_toast[j].id) == 0)
+                at = (int)i;
+        if (at >= 0 &&
+            a->prev_toast[at].owner_hwnd ==
+                cur_toast[j].owner_hwnd &&
+            strcmp(a->prev_toast[at].title,
+                   cur_toast[j].title) == 0)
+            continue;
+        snprintf(rec, sizeof(rec),
+                 "toast-add|%.64s|hwnd:%llu|%.128s",
+                 cur_toast[j].id,
+                 (unsigned long long)
+                     cur_toast[j].owner_hwnd,
+                 cur_toast[j].title);
+        rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+        if (rc != 1) {
+            if (result) *result = res;
+            return rc == 0 ? 2 : -1;
+        }
+        if (at >= 0)
+            a->prev_toast[at] = cur_toast[j];
+        else
+            a->prev_toast[a->nprev_toast++] =
+                cur_toast[j];
+    }
+
+    /* Jump-add new / re-add changed (2026-12-24):
+     * after markers + pins + toasts in the same
+     * poll; re-add updates label/target in place,
+     * position kept both sides. */
+    for (j = 0; j < ncur_jump; j++) {
+        int at = -1, rc;
+        for (i = 0; i < a->nprev_jump; i++)
+            if (strcmp(a->prev_jump[i].app,
+                       cur_jump[j].app) == 0 &&
+                strcmp(a->prev_jump[i].section,
+                       cur_jump[j].section) == 0 &&
+                a->prev_jump[i].order ==
+                    cur_jump[j].order)
+                at = (int)i;
+        if (at >= 0 &&
+            strcmp(a->prev_jump[at].label,
+                   cur_jump[j].label) == 0 &&
+            strcmp(a->prev_jump[at].target,
+                   cur_jump[j].target) == 0)
+            continue;
+        snprintf(rec, sizeof(rec),
+                 "jump-add|%.64s|%.7s|%u|%.128s|%.256s",
+                 cur_jump[j].app, cur_jump[j].section,
+                 cur_jump[j].order, cur_jump[j].label,
+                 cur_jump[j].target);
+        rc = send_rec(a, sink_fn, sink_ctx, rec, &res);
+        if (rc != 1) {
+            if (result) *result = res;
+            return rc == 0 ? 2 : -1;
+        }
+        if (at >= 0)
+            a->prev_jump[at] = cur_jump[j];
+        else
+            a->prev_jump[a->nprev_jump++] =
+                cur_jump[j];
     }
 
     if (result)
@@ -860,6 +1376,8 @@ int shell_agent_apply_intent_ex(int kind, const char *id,
         kind != SHELL_AGENT_INTENT_DISMISS &&
         kind != SHELL_AGENT_INTENT_RESTORE &&
         kind != SHELL_AGENT_INTENT_MINIMIZE &&
+        kind != SHELL_AGENT_INTENT_MAXIMIZE &&
+        kind != SHELL_AGENT_INTENT_TASK_RESTORE &&
         kind != SHELL_AGENT_INTENT_CLOSE)
         return -1;
     if (strncmp(id, "hwnd:", 5) != 0 || !id[5])
@@ -904,4 +1422,105 @@ int shell_agent_apply_launch(struct shell_agent *a,
         if (strcmp(a->launch[i].id, id) == 0)
             return launch_fn(launch_ctx, &a->launch[i]);
     return -1; /* unknown/stale: never invent a path */
+}
+
+/* Kind 14 pin / kind 15 unpin (see header). */
+int shell_agent_apply_pin(struct shell_agent *a,
+                          int kind, const char *id,
+                          shell_agent_pin_fn pin_fn,
+                          void *pin_ctx)
+{
+    const char *p;
+    uint32_t i;
+    int pinned_now = 0;
+    if (!a || !id || !pin_fn ||
+        (kind != SHELL_AGENT_INTENT_PIN &&
+         kind != SHELL_AGENT_INTENT_UNPIN))
+        return -1;
+    if (strcmp(id, "tray:start") == 0 ||
+        strcmp(id, "tray:identity") == 0 ||
+        strcmp(id, "tray:profile") == 0)
+        return -1;
+    if (!((id[0] >= 'a' && id[0] <= 'z') ||
+          (id[0] >= '0' && id[0] <= '9')))
+        return -1;
+    for (p = id + 1; *p; p++)
+        if (!((*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') ||
+              *p == '.' || *p == '_' || *p == '-'))
+            return -1;
+    for (i = 0; i < a->nprev_pin; i++)
+        if (strcmp(a->prev_pin[i].id, id) == 0)
+            pinned_now = 1;
+    if (kind == SHELL_AGENT_INTENT_PIN && pinned_now)
+        return -1; /* already pinned truth */
+    if (kind == SHELL_AGENT_INTENT_UNPIN && !pinned_now)
+        return -1; /* not pinned truth */
+    for (i = 0; i < a->nlaunch; i++)
+        if (strcmp(a->launch[i].id, id) == 0)
+            return pin_fn(pin_ctx, kind, &a->launch[i]);
+    if (kind == SHELL_AGENT_INTENT_UNPIN) {
+        /* Stale pin, app left the registry: unpin by
+         * id alone, empty target, never invented. */
+        struct shell_agent_launch ent;
+        memset(&ent, 0, sizeof(ent));
+        strcpy(ent.id, id);
+        ent.pinned = 1;
+        return pin_fn(pin_ctx, kind, &ent);
+    }
+    return -1; /* pin unknown app: no target truth */
+}
+
+/* Kind 16 jump against last accepted truth (see
+ * header): id "app:section:order" exact, stale/bad
+ * refuses whole with the jump fn uncalled. */
+int shell_agent_apply_jump(struct shell_agent *a,
+                           const char *id,
+                           shell_agent_jump_fn jump_fn,
+                           void *jump_ctx)
+{
+    char app[SHELL_AGENT_MAX_ID + 1];
+    char section[8];
+    const char *c1, *c2, *p;
+    uint32_t order = 0, i;
+    size_t n;
+    if (!a || !id || !jump_fn)
+        return -1;
+    c1 = strchr(id, ':');
+    if (!c1 || c1 == id)
+        return -1;
+    c2 = strchr(c1 + 1, ':');
+    if (!c2 || c2 == c1 + 1 || !c2[1] ||
+        strchr(c2 + 1, ':'))
+        return -1;
+    n = (size_t)(c1 - id);
+    if (n > SHELL_AGENT_MAX_ID)
+        return -1;
+    memcpy(app, id, n);
+    app[n] = '\0';
+    n = (size_t)(c2 - (c1 + 1));
+    if (n >= sizeof(section))
+        return -1;
+    memcpy(section, c1 + 1, n);
+    section[n] = '\0';
+    if (strcmp(section, "pinned") &&
+        strcmp(section, "recent") &&
+        strcmp(section, "task"))
+        return -1;
+    if (c2[1] == '0' && c2[2])
+        return -1;
+    for (p = c2 + 1; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+        order = order * 10 + (uint32_t)(*p - '0');
+        if (order >= 16)
+            return -1;
+    }
+    for (i = 0; i < a->nprev_jump; i++)
+        if (strcmp(a->prev_jump[i].app, app) == 0 &&
+            strcmp(a->prev_jump[i].section,
+                   section) == 0 &&
+            a->prev_jump[i].order == order)
+            return jump_fn(jump_ctx, &a->prev_jump[i]);
+    return -1; /* stale: never invent a target */
 }

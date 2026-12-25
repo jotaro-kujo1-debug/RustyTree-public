@@ -31,13 +31,6 @@
 #      session override (Wine reports no session id);
 #      labelled exact. Agent-off leg: no env, snapshot
 #      stays empty.
-#   4. svc87 guest input loop (same Wine leg): arm the
-#      bound session from the agent-originated identity/
-#      profile markers, queue host keyboard verb-2 input
-#      for the focused real notepad hwnd, and the guest
-#      agent drains it in-process between connections
-#      and applies it through SendInput (applied=1 in
-#      the answerer log, queue empty on snapshot).
 #
 # Membrane exact: established=false everywhere, no PC,
 # no VM, no real guest run, driver not ready, RustyTree
@@ -87,10 +80,10 @@ win|7003|4244|brave.exe|RustyTree - Brave|0
 tray|probe|Probe|9301|7|32769|4
 EOF
 cat > "$TMP/expected-records.txt" <<'EOF'
-win|hwnd:7001|notepad|agent notes - Notepad|1|7001
-win|hwnd:7002|explorer|Documents|0|7002
-win|hwnd:7003|brave|RustyTree - Brave|0|7003
-tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:-
+win|hwnd:7001|notepad|agent notes - Notepad|1|7001|tooltip:agent notes - Notepad
+win|hwnd:7002|explorer|Documents|0|7002|tooltip:Documents
+win|hwnd:7003|brave|RustyTree - Brave|0|7003|tooltip:RustyTree - Brave
+tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:-|px:-|tooltip:-
 tray-add|tray:start|Start
 tray-add|tray:identity|sid=S-1-5-21-111-222-333-1001 session=1
 tray-add|tray:profile|C:\Users\mikal
@@ -107,7 +100,7 @@ sed 's/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|1/' \
     "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
     > "$TMP/rec-hidden.txt" 2>/dev/null; rc=$?
 [ $rc = 0 ] && grep -qxF \
-  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:1|icon:-' \
+  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:1|icon:-|px:-|tooltip:-' \
   "$TMP/rec-hidden.txt"
 leg "probe hidden tray originates hidden:1 exact" $?
 
@@ -116,9 +109,48 @@ sed 's/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|0|win-pro
     "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
     > "$TMP/rec-icon.txt" 2>/dev/null; rc=$?
 [ $rc = 0 ] && grep -qxF \
-  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:win-probe' \
+  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:win-probe|px:-|tooltip:-' \
   "$TMP/rec-icon.txt"
 leg "probe icon tray originates icon-ref exact" $?
+
+# Tooltip fixture originates tooltip:<text> trailing exact.
+sed 's/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|0|win-probe|-|Probe hover 40%/' \
+    "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
+    > "$TMP/rec-tooltip.txt" 2>/dev/null; rc=$?
+[ $rc = 0 ] && grep -qxF \
+  'tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:win-probe|px:-|tooltip:Probe hover 40%' \
+  "$TMP/rec-tooltip.txt"
+leg "probe tooltip tray originates tooltip exact" $?
+
+# Px fixture originates px:<16:hex> trailing exact
+# (synthesized 16x16 BGRA pattern, membrane).
+PX="16:$(printf '00112233%.0s' $(seq 256))"
+sed "s/tray|probe|Probe|9301|7|32769|4/tray|probe|Probe|9301|7|32769|4|0|win-probe|$PX|Probe hover 40%/" \
+    "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
+    > "$TMP/rec-px.txt" 2>/dev/null; rc=$?
+[ $rc = 0 ] && grep -qxF \
+  "tray-add|tray:probe|Probe|hwnd:9301|uid:7|cb:32769|ver:4|hidden:0|icon:win-probe|px:$PX|tooltip:Probe hover 40%" \
+  "$TMP/rec-px.txt"
+leg "probe px tray originates px exact" $?
+
+# Flashing fixture window originates |flash:1 exact.
+sed 's/win|7003|4244|brave.exe|RustyTree - Brave|0/win|7003|4244|brave.exe|RustyTree - Brave|0|1/' \
+    "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
+    > "$TMP/rec-flash.txt" 2>/dev/null; rc=$?
+[ $rc = 0 ] && grep -qxF \
+  'win|hwnd:7003|brave|RustyTree - Brave|0|7003|-|top|0|-|0|0|max:0|flash:1|tooltip:RustyTree - Brave' \
+  "$TMP/rec-flash.txt"
+leg "probe flashing window originates flash:1 exact" $?
+
+# Task-button tooltip: lone "-" title originates
+# tooltip:- explicit none, never the exe/group label.
+sed 's/win|7003|4244|brave.exe|RustyTree - Brave|0/win|7003|4244|brave.exe|-|0/' \
+    "$TMP/fixture.txt" | "$TMP/shell_agent_probe" \
+    > "$TMP/rec-wintooltip.txt" 2>/dev/null; rc=$?
+[ $rc = 0 ] && grep -qxF \
+  'win|hwnd:7003|brave|-|0|7003|tooltip:-' \
+  "$TMP/rec-wintooltip.txt"
+leg "probe win tooltip clear originates tooltip:- exact" $?
 
 # Launch fixture registers exact, originates no record:
 # target truth is guest-local, records stay the same 7.
@@ -132,6 +164,67 @@ leg "probe icon tray originates icon-ref exact" $?
     "$TMP/expected-records.txt" && \
     has "$TMP/probe-launch.log" "launch=1 launch_skipped=2"
 leg "probe launch registry exact no record" $?
+
+# Pinned fixture originates pin-add truth after markers
+# (guest pinned-folder stand-in, labelled): Start entry
+# + pinned duplicate merge, pinned-only app registers.
+{ cat "$TMP/fixture.txt"
+  printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal\n'
+  printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal|1|1\n'
+  printf 'launch|WordPad|C:\\Windows\\System32\\wordpad.exe||C:\\Users\\mikal|1|0\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-pin.txt" \
+    2> "$TMP/probe-pin.log"; rc=$?
+[ $rc = 0 ] && grep -qxF 'pin-add|notepad|1' \
+    "$TMP/rec-pin.txt" && \
+    grep -qxF 'pin-add|wordpad|0' "$TMP/rec-pin.txt" && \
+    has "$TMP/probe-pin.log" "launch=2" && \
+    has "$TMP/probe-pin.log" "pins=2"
+leg "probe pinned truth originates pin-add exact" $?
+
+# Toast fixture originates toast-add exact host grammar
+# after markers (notification source stand-in, labelled;
+# Win32 listener seam originates zero, shell_agent_win.h).
+{ cat "$TMP/fixture.txt"
+  printf 'toast|save|7001|Saved\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-toast.txt" \
+    2> "$TMP/probe-toast.log"; rc=$?
+[ $rc = 0 ] && grep -qxF \
+    'toast-add|toast:save|hwnd:7001|Saved' \
+    "$TMP/rec-toast.txt" && \
+    has "$TMP/probe-toast.log" "toasts=1"
+leg "probe toast truth originates toast-add exact" $?
+
+# Jump List fixture originates jump-add exact after
+# markers (destination source stand-in, labelled;
+# Win32 AutomaticDestinations seam originates zero).
+{ cat "$TMP/fixture.txt"
+  printf 'jump|notepad|recent|0|notes.txt|C:\\Users\\mikal\\notes.txt\n'
+  printf 'jump|notepad|task|0|New window|/new\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-jump.txt" \
+    2> "$TMP/probe-jump.log"; rc=$?
+[ $rc = 0 ] && grep -qxF \
+    'jump-add|notepad|recent|0|notes.txt|C:\Users\mikal\notes.txt' \
+    "$TMP/rec-jump.txt" && \
+    grep -qxF 'jump-add|notepad|task|0|New window|/new' \
+    "$TMP/rec-jump.txt" && \
+    has "$TMP/probe-jump.log" "jumps=2"
+leg "probe jump truth originates jump-add exact" $?
+
+# Bad jump section refuses whole poll, 0 records.
+{ cat "$TMP/fixture.txt"
+  printf 'jump|notepad|bogus|0|X|C:\\x\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-jump0.txt" \
+    2>/dev/null; rc=$?
+[ $rc = 2 ] && [ ! -s "$TMP/rec-jump0.txt" ]
+leg "probe jump bad section refused whole" $?
+
+# Dangling toast owner refuses whole poll, 0 records.
+{ cat "$TMP/fixture.txt"
+  printf 'toast|save|9999|Saved\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-toast0.txt" \
+    2>/dev/null; rc=$?
+[ $rc = 2 ] && [ ! -s "$TMP/rec-toast0.txt" ]
+leg "probe toast dangling owner refused whole" $?
 
 sed 's/|1|C:/|0|C:/' "$TMP/fixture.txt" | \
     "$TMP/shell_agent_probe" > "$TMP/rec0.txt" 2>/dev/null
@@ -167,6 +260,78 @@ printf '%s' "$out" | grep -qF \
   "svc86: taskbar groups=brave:[hwnd:7003] explorer:[hwnd:7002] notepad:[hwnd:7001] tray=[tray:identity,tray:probe,tray:profile,tray:start] wins=3"
 leg "snapshot taskbar reconstruction exact" $?
 
+# Pinned truth through the Rust seat + presenter:
+# pin-add lands, unpin queues intent without flipping
+# truth, pin-remove purges it, presenter lists pins.
+out="$("$SESSION" shell "$ADDR" --record "pin-add|notepad|0" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q "accepted=1"
+leg "seat accepts pin-add truth" $?
+out="$("$SESSION" shell "$ADDR" --record "unpin|notepad" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q "accepted=1"
+leg "seat queues unpin intent" $?
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -qF "pinned|notepad|0" && \
+    printf '%s' "$out" | grep -qF "pending|1|unpin:notepad" && \
+    printf '%s' "$out" | grep -qF "pinned=1"
+leg "presenter lists pinned truth + unpin pending" $?
+out="$("$SESSION" shell "$ADDR" --record "pin-remove|notepad" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q "accepted=1"
+leg "seat pin-remove purges unpin intent" $?
+
+# Toast truth through the Rust seat: toast-add lands
+# exact, snapshot carries segment + title line,
+# presenter lists toast truth, toast-remove purges.
+out="$("$SESSION" shell "$ADDR" --record "toast-add|toast:save|hwnd:7001|Saved" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "toast-added toast:save owner=hwnd:7001 toasts=1"
+leg "seat accepts toast-add truth" $?
+out="$("$SESSION" shell "$ADDR" --record snapshot 2>&1)"
+printf '%s' "$out" | grep -qF \
+  "toasts [toast:save@hwnd:7001]" && \
+printf '%s' "$out" | grep -qF \
+  "toast toast:save owner=hwnd:7001 title=Saved"
+leg "snapshot toasts segment exact" $?
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -qF \
+  "toast|toast:save|hwnd:7001|Saved"
+leg "presenter lists toast truth" $?
+out="$("$SESSION" shell "$ADDR" --record "toast-remove|toast:save" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "toast-removed toast:save toasts=0"
+leg "seat toast-remove purges truth" $?
+
+# Jump List truth through the Rust seat: jump-add
+# lands exact, host jump| queues kind 16 by key,
+# snapshot carries segment + pipe line, presenter
+# lists jump truth + pending, jump-remove purges.
+out="$("$SESSION" shell "$ADDR" --record "jump-add|notepad|recent|0|notes.txt|C:\\Users\\mikal\\notes.txt" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "jump-added notepad recent 0 jumps=1"
+leg "seat accepts jump-add truth" $?
+out="$("$SESSION" shell "$ADDR" --record "jump|notepad|recent|0" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "jump notepad:recent:0 route=guest-jump pending=1"
+leg "seat queues jump intent by key" $?
+out="$("$SESSION" shell "$ADDR" --record snapshot 2>&1)"
+printf '%s' "$out" | grep -qF \
+  "jumps [notepad:recent:0]" && \
+printf '%s' "$out" | grep -qF \
+  "jump notepad|recent|0|notes.txt|C:\Users\mikal\notes.txt"
+leg "snapshot jumps segment exact" $?
+out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
+    bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -qF \
+  "jump|notepad|recent|0|notes.txt" && \
+  printf '%s' "$out" | grep -qF \
+  "pending|1|jump:notepad:recent:0"
+leg "presenter lists jump truth + pending" $?
+out="$("$SESSION" shell "$ADDR" --record "jump-remove|notepad|recent|0" 2>&1)"; rc=$?
+[ $rc = 0 ] && printf '%s' "$out" | grep -q \
+  "jump-removed notepad recent 0 jumps=0"
+leg "seat jump-remove purges truth + intent" $?
+
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
     bash "$MENU" --list-shell-taskbar 2>&1)"; rc=$?
 printf '%s\n' "$out" > "$TMP/list.txt"
@@ -180,7 +345,7 @@ printf '%s\n' "$out" > "$TMP/list.txt"
     grep -q "^tray|tray:probe|" "$TMP/list.txt" && \
     ! grep -q "^tray|tray:start|" "$TMP/list.txt" && \
     has "$TMP/list.txt" \
-      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=1 markers=3 pending=0 binding=unbound established=false spawned=0"
+      "menu-launch status=shell-taskbar-listed groups=3 wins=3 tray=1 markers=3 pending=0 pinned=0 binding=unbound established=false spawned=0"
 leg "presenter lifts markers out of tray exact" $?
 
 out="$(SEAT_SESSION_BIN="$SESSION" RT_NK_SEAT_TCP="$ADDR" \
@@ -330,43 +495,6 @@ if command -v wine >/dev/null && [ -n "$MINGW" ] && \
       "status=shell-taskbar-listed" && \
       printf '%s' "$out" | grep -q "established=false"
     leg "presenter validates wine agent snapshot" $?
-
-    # svc87 guest input loop: bound arm from the agent
-    # markers, queue keyboard input for the focused
-    # notepad, agent drains + SendInput between
-    # connections, snapshot queue empty exact.
-    WSID="$(sed -n 's/.*tray:identity tip=sid=\([^ ]*\) session=.*/\1/p' \
-        "$TMP/wine-snap.txt" | head -1)"
-    WPROFILE="$(sed -n 's/.*tray:profile tip=\(.*\)/\1/p' \
-        "$TMP/wine-snap.txt" | head -1)"
-    WHWND="$(sed -n 's/.*win hwnd:\([0-9]*\) group=notepad.*focused=1.*/\1/p' \
-        "$TMP/wine-snap.txt" | head -1)"
-    if [ -n "$WSID" ] && [ -n "$WPROFILE" ] && [ -n "$WHWND" ]; then
-        "$SESSION" logon-arm "$WADDR" --user mikal \
-            --domain RUSTYTREE \
-            --secret-ref lsa:DefaultPassword --session 1 \
-            --sid "$WSID" --profile "$WPROFILE" \
-            > "$TMP/wine-arm.log" 2>&1
-        out="$("$SESSION" frame-input "$WADDR" --verb input \
-            --sid "$WSID" --session 1 --hwnd "$WHWND" \
-            --seq 1 --kind 4 --x 0 --y 0 --code 65 \
-            --flags 1 2>&1)"; rc=$?
-        [ $rc = 0 ] && printf '%s' "$out" | grep -q \
-          "seat-session svc87 verb=input accepted=1 established=0 count=1"
-        leg "wine svc87 keyboard input queued bound" $?
-        sleep 1
-        out="$("$SESSION" frame-input "$WADDR" \
-            --verb snapshot --sid "$WSID" --session 1 2>&1)"
-        rc=$?
-        [ $rc = 0 ] && printf '%s' "$out" | grep -q \
-          "queued-input=0" && \
-          grep -q "shell agent input hwnd=$WHWND seq=1 kind=4 code=65 flags=1 applied=1" \
-            "$TMP/answerer.log"
-        leg "wine svc87 agent drains SendInput applied" $?
-    else
-        SKIP=$((SKIP+1))
-        echo "SKIP wine svc87 leg: no focused notepad/markers"
-    fi
 
     out="$("$SESSION" shell "$WADDR" --record \
         "tray-click|tray:identity" 2>&1)"; rc=$?

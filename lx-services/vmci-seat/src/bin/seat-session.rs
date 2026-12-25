@@ -1,7 +1,6 @@
 //! Session lifecycle client for the NK logon arm seat:
 //! svc82 logon-arm, svc83 logoff, svc84 shutdown, svc85
-//! clipboard, svc86 shell-merge guest records, and svc87
-//! frame/input ring records against
+//! clipboard, and svc86 shell-merge guest records against
 //! whatever seat answers at <addr>, plus a membrane stub
 //! seat server for container tests.
 //!
@@ -28,15 +27,10 @@
 //!     [--generation <n>] [--ticket <n>] [--data-hex <hex>]
 //!     [--extra <key=value>]...
 //!   seat-session shell <addr> --record <shell-merge record>
-//!   seat-session frame-input <addr> --verb
-//!     input|poll-input|snapshot --sid <SID> --session <n>
-//!     [--hwnd <n> --seq <n> --kind <1-4> --x <n> --y <n>
-//!      --code <n> --flags <n>]
 //!   seat-session serve-stub <addr>
 //!
 //! Exit codes exact: 0 = arm established / logoff, shutdown,
-//! clipboard verb, shell record, or frame-input record
-//! accepted by the answerer,
+//! clipboard verb or shell record accepted by the answerer,
 //! 2 = refused
 //! (answerer semantic refusal or bad request shape, nothing
 //! changed), 6 = seat unreachable / transport or malformed
@@ -48,11 +42,7 @@
 //! here, nothing is powered off, and no real clipboard is
 //! touched. A plaintext --password is refused un-echoed.
 
-use rt_vmci_seat::{
-    encode_frame_input_request, encode_frame_poll_request,
-    serve_stub_nk_tcp, InputEvent, SeatClient,
-    FRAME_VERB_POLL_INPUT, FRAME_VERB_SNAPSHOT,
-};
+use rt_vmci_seat::{serve_stub_nk_tcp, SeatClient};
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -66,9 +56,6 @@ const USAGE: &str = "usage: seat-session logon-arm <addr> --user <u> --domain <d
 --session <n> --user <u> [--formats <a,b>] [--format <tok>] \
 [--generation <n>] [--ticket <n>] [--data-hex <hex>] [--extra <key=value>]...\n\
        seat-session shell <addr> --record <shell-merge record>\n\
-       seat-session frame-input <addr> --verb input|poll-input|snapshot \
---sid <SID> --session <n> [--hwnd <n> --seq <n> --kind <1-4> --x <n> \
---y <n> --code <n> --flags <n>]\n\
        seat-session serve-stub <addr>";
 
 fn flag_val(args: &[String], i: &mut usize) -> Option<String> {
@@ -501,6 +488,10 @@ fn shell_reason(text: &str) -> &'static str {
         "marker-tray"
     } else if text.contains("shell refusal: bad-tray-icon") {
         "bad-tray-icon"
+    } else if text.contains("shell refusal: bad-tray-px") {
+        "bad-tray-px"
+    } else if text.contains("shell refusal: bad-tray-tooltip") {
+        "bad-tray-tooltip"
     } else if text.contains("shell refusal: bad-tray-owner") {
         "bad-tray-owner"
     } else if text.contains("shell refusal: bad-tray-hidden") {
@@ -539,6 +530,13 @@ fn shell_reason(text: &str) -> &'static str {
         "bad-grab"
     } else if text.contains("shell refusal: bad-minimized") {
         "bad-minimized"
+    } else if text.contains("shell refusal: bad-maximized") {
+        "bad-maximized"
+    } else if text.contains("shell refusal: bad-flashing") {
+        "bad-flashing"
+    } else if text.contains(
+        "shell refusal: bad-win-tooltip") {
+        "bad-win-tooltip"
     } else if text.contains("shell refusal: bad-dismiss") {
         "bad-dismiss"
     } else if text.contains("shell refusal: not-grabbed") {
@@ -616,110 +614,6 @@ fn shell(args: &[String]) -> ExitCode {
     }
 }
 
-
-/// svc87 frame/input ring client (2026-12-24 guest leg):
-/// queue one host input record for the focused bound
-/// window, poll-drain queued input, or snapshot surfaces
-/// against whatever seat answers -- Rust stub or the
-/// guest C answerer, same wire/render exact. Relevance
-/// plain: the seat ring owns shared input truth both
-/// sides paint into under the one bound session, so host
-/// wl_pointer/wl_keyboard input must queue into the
-/// guest arm that drains and applies it, not only into
-/// the stub. established=false always, membrane.
-fn frame_input(args: &[String]) -> ExitCode {
-    let Some(addr) = args.first().cloned() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let (mut verb, mut sid, mut session) =
-        (String::new(), String::new(), 0u32);
-    let (mut hwnd, mut seq, mut kind) = (0u64, 0u64, 0u32);
-    let (mut x, mut y, mut code, mut flags) =
-        (0i32, 0i32, 0u32, 0u32);
-    let mut i = 1;
-    while i < args.len() {
-        macro_rules! num {
-            ($t:ty) => {
-                match flag_val(args, &mut i)
-                    .and_then(|v| v.parse::<$t>().ok())
-                {
-                    Some(v) => v,
-                    None => return ExitCode::from(2),
-                }
-            };
-        }
-        match args[i].as_str() {
-            "--verb" => match flag_val(args, &mut i) {
-                Some(v) => verb = v,
-                None => return ExitCode::from(2),
-            },
-            "--sid" => match flag_val(args, &mut i) {
-                Some(v) => sid = v,
-                None => return ExitCode::from(2),
-            },
-            "--session" => session = num!(u32),
-            "--hwnd" => hwnd = num!(u64),
-            "--seq" => seq = num!(u64),
-            "--kind" => kind = num!(u32),
-            "--x" => x = num!(i32),
-            "--y" => y = num!(i32),
-            "--code" => code = num!(u32),
-            "--flags" => flags = num!(u32),
-            other => {
-                eprintln!(
-                    "seat-session: unknown arg {other:?}\n{USAGE}");
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-    let payload = match verb.as_str() {
-        "input" => encode_frame_input_request(
-            &sid, session, seq,
-            &InputEvent { hwnd, kind, x, y, code, flags }),
-        "poll-input" => encode_frame_poll_request(
-            &sid, session, FRAME_VERB_POLL_INPUT),
-        "snapshot" => encode_frame_poll_request(
-            &sid, session, FRAME_VERB_SNAPSHOT),
-        _ => None,
-    };
-    let Some(payload) = payload else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let mut seat = match connect(&addr) {
-        Ok(s) => s,
-        Err(c) => return c,
-    };
-    match seat.frame_input(&payload) {
-        Ok(r) => {
-            let reason = r.text.lines().next()
-                .and_then(|l| l.strip_prefix(
-                    "frame-input refusal: "))
-                .unwrap_or("none");
-            println!(
-                "seat-session svc87 verb={verb} accepted={} \
-                 established={} count={} reason={reason}",
-                r.accepted as u32, r.established as u32, r.count);
-            for line in r.text.lines() {
-                println!("svc87: {line}");
-            }
-            if r.accepted {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "seat-session: svc87 verb={verb}: {e:?} \
-                 (fail closed)");
-            ExitCode::from(6)
-        }
-    }
-}
-
 fn serve_stub(args: &[String]) -> ExitCode {
     let Some(addr) = args.first().cloned() else {
         eprintln!("{USAGE}");
@@ -769,7 +663,6 @@ fn main() -> ExitCode {
         Some("shutdown") => shutdown(&args[1..]),
         Some("clipboard") => clipboard(&args[1..]),
         Some("shell") => shell(&args[1..]),
-        Some("frame-input") => frame_input(&args[1..]),
         Some("serve-stub") => serve_stub(&args[1..]),
         _ => {
             eprintln!("{USAGE}");

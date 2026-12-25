@@ -71,3 +71,48 @@ the shell legs corrected to joined kind-7 arithmetic).
 test-menu-launch.sh legs PASS=685 FAIL=0. Membrane, established=false,
 scripted click only, stub seat is not a guest, no
 PC/VM/guest proof, not driver-ready, not fully built.
+
+Keyboard hop 2026-12-24 (membrane): relevance plain --
+guest frames paint host-side and host input must reach
+the guest window only for the bound one-user session;
+pointer did, keys did not. RT_FRAME_KEY=code,flags
+scripted harness input (scripted=1, no real Wayland
+keyboard claim): VK 1..255, flags down(1)/up(2)
+exclusive (+4 modifier), painted surface only, appends
+frame-key kind=4 record to RT_FRAME_KEY_FILE
+(RT_FRAME_KEY_SEQ seq), bridge presenter --key-file
+routes it into svc87 queue under same seat-fetched
+binding; bad key/refused frame records nothing,
+framekey status line exact. Proof container:
+test-menu-launch.sh key legs PASS (recorded exact,
+queued bound, bad-key refused records nothing);
+shell_bridge PASS=385 FAIL=0. Limits: membrane,
+established=false, scripted only, stub seat is not a
+guest, no Wayland/KWin/PC proof, not driver-ready,
+not fully built.
+
+Wheel hop 2026-12-25 (membrane): relevance plain --
+guest frames paint host-side and host input must reach
+the guest window only for the bound one-user session;
+pointer and keys did, scroll did not (svc87 kind 3 valid
+on the wire, no host record grammar carried it).
+RT_FRAME_WHEEL=x,y,delta scripted harness input
+(scripted=1, no real Wayland wheel claim): delta signed
+nonzero -12000..12000 (vmci-seat InputEvent wheel rule
+exact), flags pinned 0, inside painted surface only,
+appends frame-wheel kind=3 record to
+RT_FRAME_WHEEL_FILE (RT_FRAME_WHEEL_SEQ seq), bridge
+presenter --wheel-file routes it into svc87 queue under
+same seat-fetched binding, delta rides wire as u32 bits;
+bad delta/outside/refused frame records nothing,
+framewheel status line exact. Proof container: wheel
+legs 3/3 PASS (recorded exact, queued bound, bad-wheel
+refused records nothing); shell_bridge PASS=393 FAIL=0
+(391+2 wheel legs). Full menu-launch legs PASS=670
+FAIL=21: the 21 are pre-existing stale shell-taskbar
+status-format expectations (status line carries
+markers/pinned/binding fields the test greps predate),
+unrelated to this hop, left exact not hidden. Limits:
+membrane, established=false, scripted only, stub seat
+is not a guest, no Wayland/KWin/PC proof, not
+driver-ready, not fully built.

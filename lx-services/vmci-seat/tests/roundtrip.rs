@@ -1728,6 +1728,160 @@ fn svc86_shell_tray_icon_ref() {
 }
 
 #[test]
+fn svc86_shell_tray_tooltip() {
+    // Tray tooltip (2026-12-24): trailing
+    // tooltip:<text|-> after icon, real szTip hover
+    // text, bad-tray-tooltip whole, markers excluded,
+    // absent update keeps, tooltip:- clears, snapshot
+    // tooltip= last exact, click unchanged.
+    // established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:0|hidden:0|icon:win-explorer|tooltip:Volume 40%");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:vol owner=hwnd:9301 uid=7 cb=32769 ver=0 icon=win-explorer tooltip=Volume 40%\n"),
+        "{}", r.text);
+    let r = call(&mut st,
+        "tray-add|tray:hid|Hid|hidden:1|tooltip:Hid tip");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:hid hidden=1 tooltip=Hid tip\n"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-add|tray:plain|Plain|tooltip:-");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:plain\n"), "{}", r.text);
+    for rec in ["tray-add|tray:bad|Bad|tooltip:",
+                "tray-add|tray:bad|Bad|tooltip: x",
+                "tray-add|tray:bad|Bad|tooltip:x ",
+                "tray-add|tray:start|Start|tooltip:Start",
+                "tray-add|tray:identity|sid=S-1-5-21-1 session=1|tooltip:-",
+                "tray-add|tray:bad|Bad|tooltip:X|hidden:1",
+                "tray-update|tray:vol|Volume|tooltip:"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(
+            "shell refusal: bad-tray-tooltip"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.tray, 3, "{rec} changed state");
+    }
+    let long = format!("tray-add|tray:bad|Bad|tooltip:{}",
+                       "x".repeat(129));
+    let r = call(&mut st, &long);
+    assert!(!r.accepted && r.text.contains(
+        "shell refusal: bad-tray-tooltip"), "{}", r.text);
+    // Absent tooltip on update keeps; snapshot exact.
+    let r = call(&mut st, "tray-update|tray:vol|Volume 41%");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:vol tip=Volume 41% icon=win-explorer tooltip=Volume 40%\n"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "tray tray:vol tip=Volume 41% icon=win-explorer tooltip=Volume 40%\n"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "tray tray:hid tip=Hid hidden=1 tooltip=Hid tip\n"),
+        "{}", r.text);
+    assert!(r.text.contains("tray tray:plain tip=Plain\n"),
+        "{}", r.text);
+    let r = call(&mut st, "tray-click|tray:vol");
+    assert!(r.accepted && r.text.contains("route=guest-tray"),
+        "{}", r.text);
+    // tooltip:- clears exact, icon kept.
+    let r = call(&mut st,
+        "tray-update|tray:vol|Volume 41%|tooltip:-");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:vol tip=Volume 41% icon=win-explorer\n"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("tooltip=Volume"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_shell_tray_px() {
+    // Tray px pixels (2026-12-24): trailing
+    // px:<-|16:<2048 lower hex>> after icon, before
+    // tooltip; real guest 16x16 BGRA, bad-tray-px
+    // whole, markers excluded, absent update keeps,
+    // px:- clears, snapshot px= before tooltip=,
+    // click unchanged. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let px = format!("16:{}", "00112233".repeat(256));
+    let rec = format!(
+        "tray-add|tray:vol|Volume|hwnd:9301|uid:7|cb:32769|ver:0|hidden:0|icon:win-explorer|px:{px}|tooltip:Volume 40%");
+    assert!(rec.len() + 4 <= SHELL_MAX);
+    let r = call(&mut st, &rec);
+    assert!(r.accepted && r.text.contains(&format!(
+        "tray-added tray:vol owner=hwnd:9301 uid=7 cb=32769 ver=0 icon=win-explorer px={px} tooltip=Volume 40%\n")),
+        "{}", r.text);
+    let r = call(&mut st, &format!(
+        "tray-add|tray:hid|Hid|hidden:1|px:{px}"));
+    assert!(r.accepted && r.text.contains(&format!(
+        "tray-added tray:hid hidden=1 px={px}\n")),
+        "{}", r.text);
+    let r = call(&mut st, "tray-add|tray:plain|Plain|px:-");
+    assert!(r.accepted && r.text.contains(
+        "tray-added tray:plain\n"), "{}", r.text);
+    for rec in [
+        "tray-add|tray:bad|Bad|px:".to_string(),
+        format!("tray-add|tray:bad|Bad|px:16:{}",
+                "ab".repeat(100)),
+        format!("tray-add|tray:bad|Bad|px:16:{}",
+                "AB".repeat(1024)),
+        format!("tray-add|tray:bad|Bad|px:32:{}",
+                "ab".repeat(1024)),
+        format!("tray-add|tray:bad|Bad|px:16:{}",
+                "ab".repeat(1025)),
+        format!("tray-add|tray:start|Start|px:{px}"),
+        format!("tray-add|tray:identity|sid=S-1-5-21-1 session=1|px:-"),
+        format!("tray-add|tray:bad|Bad|px:{px}|hidden:1"),
+        "tray-update|tray:vol|Volume|px:16:zz".to_string(),
+    ] {
+        let r = call(&mut st, &rec);
+        assert!(!r.accepted && r.text.contains(
+            "shell refusal: bad-tray-px"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.tray, 3, "{rec} changed state");
+    }
+    // Absent px on update keeps; snapshot exact order.
+    let r = call(&mut st, "tray-update|tray:vol|Volume 41%");
+    assert!(r.accepted && r.text.contains(&format!(
+        "tray-updated tray:vol tip=Volume 41% icon=win-explorer px={px} tooltip=Volume 40%\n")),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(&format!(
+        "tray tray:vol tip=Volume 41% icon=win-explorer px={px} tooltip=Volume 40%\n")),
+        "{}", r.text);
+    assert!(r.text.contains(&format!(
+        "tray tray:hid tip=Hid hidden=1 px={px}\n")),
+        "{}", r.text);
+    let r = call(&mut st, "tray-click|tray:vol");
+    assert!(r.accepted && r.text.contains("route=guest-tray"),
+        "{}", r.text);
+    // px:- clears exact, icon/tooltip kept.
+    let r = call(&mut st,
+        "tray-update|tray:vol|Volume 41%|px:-");
+    assert!(r.accepted && r.text.contains(
+        "tray-updated tray:vol tip=Volume 41% icon=win-explorer tooltip=Volume 40%\n"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains(&format!(
+        "tray tray:vol tip=Volume 41% icon=win-explorer px=")),
+        "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
 fn svc86_shell_task_button_toggle_minimize() {
     // Classic taskbar toggle end to end at the seat:
     // focused top click queues minimize (kind 5 drain
@@ -2660,6 +2814,150 @@ fn svc86_task_menu_minimize_close_intents() {
 }
 
 #[test]
+fn svc86_task_menu_maximize_intent_and_max_truth() {
+    // Maximize (2026-12-24 weave): win 13-field
+    // |max:0|1 guest truth (max:1 top only,
+    // bad-maximized whole), snapshot max=1,
+    // task-maximize queues maximize intent; already-
+    // minimized/already-maximized/not-task-window
+    // refuse whole, max truth never faked seat-side,
+    // win-remove purges. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:5101|notepad|notes|1|7|-|top|0|-|0|0|max:0",
+        "win|hwnd:5102|wordpad|max|0|8|-|top|0|-|0|0|max:1",
+        "win|hwnd:5103|wordpad|doc|0|9|-|top|0|-|0|1",
+        "win|hwnd:5104|notepad|Save|0|10|hwnd:5101|owned|1|-|0|0",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted && !r.established,
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "win hwnd:5102 group=wordpad title=max \
+         focused=0 surface=8 max=1"), "{}", r.text);
+    for (rec, reason) in [
+        ("task-maximize|hwnd:5102",
+         "already-maximized hwnd:5102"),
+        ("task-maximize|hwnd:5103",
+         "already-minimized hwnd:5103"),
+        ("task-maximize|hwnd:5104",
+         "not-task-window hwnd:5104"),
+        ("task-maximize|hwnd:9999",
+         "stale-window hwnd:9999"),
+        ("win|hwnd:5105|a|t|0|11|hwnd:5101|owned|0|-|0|0|max:1",
+         "bad-maximized"),
+        ("win|hwnd:5105|a|t|0|11|-|top|0|-|0|0|max:2",
+         "bad-maximized"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            &format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 4, "{rec} changed state");
+    }
+    // Maximize with modal open queues (minimize shape);
+    // dedup exact; max=1 not faked until guest truth.
+    let r = call(&mut st, "task-maximize|hwnd:5101");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "task-maximize hwnd:5101 route=guest-maximize \
+         maximize-pending=1"), "{}", r.text);
+    let r = call(&mut st, "task-maximize|hwnd:5101");
+    assert!(r.text.contains("maximize-pending=1"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("ids=[maximize:hwnd:5101]"),
+        "{}", r.text);
+    assert!(!r.text.contains(
+        "title=notes focused=1 surface=7 max=1"),
+        "{}", r.text);
+    let r = call(&mut st, "win-remove|hwnd:5101");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "focus-pending count=0 ids=[]"), "{}", r.text);
+}
+
+#[test]
+fn svc86_task_menu_restore_from_maximized() {
+    // Restore-from-maximized (2026-12-24 weave):
+    // task-restore queues task-restore intent (guest
+    // kind 13) for maximized or minimized truth;
+    // neither/not-task-window/stale/marker refuse
+    // whole, modal does not block, dedup exact,
+    // max truth not faked seat-side, win-remove
+    // purges. established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:5201|notepad|notes|1|7|-|top|0|-|0|0|max:0",
+        "win|hwnd:5202|wordpad|max|0|8|-|top|0|-|0|0|max:1",
+        "win|hwnd:5203|wordpad|doc|0|9|-|top|0|-|0|1",
+        "win|hwnd:5204|notepad|Save|0|10|hwnd:5202|owned|1|-|0|0",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted && !r.established,
+            "{rec}: {}", r.text);
+    }
+    for (rec, reason) in [
+        ("task-restore|hwnd:5201",
+         "not-restorable hwnd:5201"),
+        ("task-restore|hwnd:5204",
+         "not-task-window hwnd:5204"),
+        ("task-restore|hwnd:9999",
+         "stale-window hwnd:9999"),
+        ("task-restore|tray:identity",
+         "stale-window tray:identity"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            &format!("shell refusal: {reason}")),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 4, "{rec} changed state");
+    }
+    // Maximized with modal open queues; dedup exact;
+    // max=1 stays until guest truth clears it.
+    let r = call(&mut st, "task-restore|hwnd:5202");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains(
+        "task-restore hwnd:5202 route=guest-restore \
+         task-restore-pending=1"), "{}", r.text);
+    let r = call(&mut st, "task-restore|hwnd:5202");
+    assert!(r.text.contains("task-restore-pending=1"),
+        "{}", r.text);
+    let r = call(&mut st, "task-restore|hwnd:5203");
+    assert!(r.text.contains("task-restore-pending=2"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "ids=[task-restore:hwnd:5202,\
+         task-restore:hwnd:5203]"), "{}", r.text);
+    assert!(r.text.contains(
+        "title=max focused=0 surface=8 max=1"),
+        "{}", r.text);
+    let r = call(&mut st, "win-remove|hwnd:5202");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "ids=[task-restore:hwnd:5203]"), "{}", r.text);
+}
+
+#[test]
 fn svc86_shell_tray_context_right_click() {
     // Tray right-click (2026-12-24): tray-context queues
     // a distinct pending kind from tray-click (left+right
@@ -2786,5 +3084,412 @@ fn svc86_shell_tray_context_right_click() {
         "focus-pending count=1 ids=[launch:notepad]"),
         "remove purges tray four, launch stays: {}",
         r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_window_flashing_attention_truth() {
+    // Attention/flashing (2026-12-24 weave): win
+    // 14-field |flash:0|1 after max guest truth
+    // (flash:1 top+unfocused only, bad-flashing
+    // whole), snapshot/win-added flash=1, old records
+    // not flashing, clear re-originates without it.
+    // established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "win|hwnd:5301|chat|ping|0|7|-|top|0|-|0|0|max:0|flash:1");
+    assert!(r.accepted && !r.established, "{}", r.text);
+    assert!(r.text.contains(
+        "win-added hwnd:5301 group=chat rail_surface=7 flash=1"),
+        "{}", r.text);
+    let r = call(&mut st,
+        "win|hwnd:5302|wordpad|max|0|8|-|top|0|-|0|0|max:1|flash:1");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains("max=1 flash=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "win hwnd:5301 group=chat title=ping focused=0 \
+         surface=7 flash=1"), "{}", r.text);
+    for rec in [
+        // focused flashing contradicts foreground truth
+        "win|hwnd:5303|a|t|1|9|-|top|0|-|0|0|max:0|flash:1",
+        // owned/popup have no task button to flash
+        "win|hwnd:5303|a|t|0|9|hwnd:5301|owned|0|-|0|0|max:0|flash:1",
+        "win|hwnd:5303|a|t|0|9|-|top|0|-|0|0|max:0|flash:2",
+        "win|hwnd:5303|a|t|0|9|-|top|0|-|0|0|flash:1",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            "shell refusal: bad-flashing")
+            || r.text.contains("shell refusal: bad-maximized"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 2, "{rec} changed state");
+    }
+    // Clear: remove + re-add without flash (activation
+    // truth), snapshot no longer carries flash=1.
+    assert!(call(&mut st, "win-remove|hwnd:5301").accepted);
+    assert!(call(&mut st,
+        "win|hwnd:5301|chat|ping|1|7").accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("title=ping focused=1 surface=7 flash=1"),
+        "{}", r.text);
+}
+
+#[test]
+fn svc86_task_button_tooltip_truth() {
+    // Task-button tooltip (2026-12-24 weave): trailing
+    // |tooltip:<text|-> after any win form, real
+    // full-title hover text top only, tooltip:-
+    // explicit none, absent old-record none,
+    // malformed/misplaced/non-top bad-win-tooltip
+    // whole, snapshot/win-added tooltip= last.
+    // established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st,
+        "win|hwnd:5401|notepad|agent notes - Notepad|0|7\
+         |tooltip:agent notes - Notepad");
+    assert!(r.accepted && !r.established, "{}", r.text);
+    assert!(r.text.contains(
+        "win-added hwnd:5401 group=notepad rail_surface=7 \
+         tooltip=agent notes - Notepad"), "{}", r.text);
+    let r = call(&mut st,
+        "win|hwnd:5402|chat|ping|0|8|-|top|0|-|0|0|max:0\
+         |flash:1|tooltip:ping");
+    assert!(r.accepted, "{}", r.text);
+    assert!(r.text.contains("flash=1 tooltip=ping"),
+        "{}", r.text);
+    // Explicit clear + old record: no tooltip= rides.
+    assert!(call(&mut st,
+        "win|hwnd:5403|wordpad|doc|0|9|tooltip:-").accepted);
+    assert!(call(&mut st,
+        "win|hwnd:5404|wordpad|old|0|10").accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "win hwnd:5401 group=notepad \
+         title=agent notes - Notepad focused=0 surface=7 \
+         tooltip=agent notes - Notepad"), "{}", r.text);
+    assert!(!r.text.contains("title=doc focused=0 surface=9 tooltip="),
+        "{}", r.text);
+    assert!(!r.text.contains("title=old focused=0 surface=10 tooltip="),
+        "{}", r.text);
+    for rec in [
+        "win|hwnd:5405|a|t|0|11|tooltip:",
+        "win|hwnd:5405|a|t|0|11|tooltip: x",
+        "win|hwnd:5405|a|t|0|11|tooltip:X|hidden:1",
+        "win|hwnd:5405|a|t|0|11|hwnd:5401|owned|tooltip:X",
+        "win|hwnd:5405|a|t|0|11|hwnd:5401|popup|tooltip:X",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains(
+            "shell refusal: bad-win-tooltip"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 4, "{rec} changed state");
+    }
+    // Title change re-originates remove+add, new hover
+    // truth exact, stale tooltip gone.
+    assert!(call(&mut st, "win-remove|hwnd:5401").accepted);
+    assert!(call(&mut st,
+        "win|hwnd:5401|notepad|v2 - Notepad|0|7\
+         |tooltip:v2 - Notepad").accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("tooltip=v2 - Notepad")
+        && !r.text.contains("tooltip=agent notes"),
+        "{}", r.text);
+}
+
+#[test]
+fn svc86_envelope_epoch_lsn_idempotency() {
+    // Seat envelope (2026-12-24 minimal interop):
+    // per-origin epoch/LSN, replay/duplicate and
+    // stale-epoch refuse whole, LSN commits only on
+    // inner accept, newer epoch resets LSN, snapshot
+    // carries envelope truth, established=false.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    assert!(call(&mut st,
+        "env|guest|1|1|win|hwnd:100|notepad|Doc|1|7")
+        .accepted);
+    assert!(call(&mut st,
+        "env|host|1|1|click|hwnd:100").accepted);
+    // Replay exact + older LSN refuse, no double intent.
+    for rec in ["env|host|1|1|click|hwnd:100",
+                "env|guest|1|1|win-remove|hwnd:100"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && !r.established, "{rec}");
+        assert!(r.text.contains("shell refusal: duplicate-lsn"),
+            "{rec}: {}", r.text);
+        assert_eq!(r.wins, 1, "{rec} changed state");
+    }
+    // Refused inner record consumes no LSN: retry same
+    // LSN with a valid record accepts.
+    let r = call(&mut st, "env|host|1|2|click|hwnd:999");
+    assert!(!r.accepted && r.text.contains("stale-window"),
+        "{}", r.text);
+    assert!(call(&mut st,
+        "env|host|1|2|tray-add|tray:net|Network").accepted);
+    // Newer epoch resets LSN; older epoch then stale.
+    assert!(call(&mut st,
+        "env|host|2|1|tray-update|tray:net|Network 2")
+        .accepted);
+    let r = call(&mut st,
+        "env|host|1|99|tray-update|tray:net|old");
+    assert!(!r.accepted && r.text.contains(
+        "shell refusal: stale-epoch host epoch=1 current=2"),
+        "{}", r.text);
+    // Malformed / nested / enveloped snapshot refuse.
+    for rec in ["env", "env|bogus|1|1|click|hwnd:100",
+                "env|host|0|1|click|hwnd:100",
+                "env|host|02|1|click|hwnd:100",
+                "env|host|2|0|click|hwnd:100",
+                "env|host|2|2|snapshot",
+                "env|host|2|2|env|host|2|2|click|hwnd:100",
+                "env|host|2|2|"] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(
+            "shell refusal: bad-envelope"), "{rec}: {}", r.text);
+    }
+    // Gap in LSN accepts (lost record labelled by jump,
+    // not stuck); snapshot envelope truth exact.
+    assert!(call(&mut st,
+        "env|host|2|10|tray-update|tray:net|Network 3")
+        .accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "shell envelope host epoch=2 lsn=10 established=false"),
+        "{}", r.text);
+    assert!(r.text.contains(
+        "shell envelope guest epoch=1 lsn=1 established=false"),
+        "{}", r.text);
+    assert!(r.text.contains("focus-pending count=1"),
+        "replay queued twice: {}", r.text);
+    // Bare legacy record still applies, envelope truth
+    // unchanged (no replay protection claimed for it).
+    assert!(call(&mut st, "tray-update|tray:net|bare")
+        .accepted);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("shell envelope host epoch=2 lsn=10"),
+        "{}", r.text);
+}
+
+#[test]
+fn svc86_pinned_quick_launch_truth() {
+    // Pinned truth (2026-12-24): guest pin-add/
+    // update/remove mutate, host pin/unpin queue
+    // kind 14/15 only and never flip state, snapshot
+    // pinned line order-sorted, purge stale intents,
+    // marker/bad/dup/stale/already/not refuse whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\npinned []\n"), "{}", r.text);
+    let r = call(&mut st, "pin|notepad");
+    assert!(r.accepted && r.text.contains(
+        "pin notepad route=guest-pin pending=1"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\npinned []\n")
+        && r.text.contains("ids=[pin:notepad]"),
+        "intent never flips truth: {}", r.text);
+    let r = call(&mut st, "pin-add|wordpad|1");
+    assert!(r.accepted && r.text.contains(
+        "pin-added wordpad order=1 pins=1"), "{}", r.text);
+    let r = call(&mut st, "pin-add|notepad|0");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "\npinned [notepad@0,wordpad@1]\n")
+        && r.text.contains("focus-pending count=0"),
+        "pin-add purges pin intent: {}", r.text);
+    for (rec, want) in [
+        ("pin-add|notepad|2", "duplicate-pin notepad"),
+        ("pin-add|steam|0", "duplicate-pin-order 0"),
+        ("pin-add|steam|64", "bad-pin-order"),
+        ("pin-add|steam|01", "bad-pin-order"),
+        ("pin-add|tray:start|2", "marker-app tray:start"),
+        ("pin-add|Bad Id|2", "bad-app-id Bad Id"),
+        ("pin-update|steam|2", "stale-pin steam"),
+        ("pin-remove|steam", "stale-pin steam"),
+        ("pin|notepad", "already-pinned notepad"),
+        ("unpin|steam", "not-pinned steam"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "pin-update|wordpad|5");
+    assert!(r.accepted && r.text.contains(
+        "pin-updated wordpad order=5 pins=2"),
+        "{}", r.text);
+    let r = call(&mut st, "unpin|notepad");
+    assert!(r.accepted && r.text.contains(
+        "unpin notepad route=guest-unpin pending=1"),
+        "{}", r.text);
+    let r = call(&mut st, "pin-remove|notepad");
+    assert!(r.accepted && r.text.contains(
+        "pin-removed notepad pins=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\npinned [wordpad@5]\n")
+        && r.text.contains("focus-pending count=0"),
+        "pin-remove purges unpin intent: {}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_toast_truth() {
+    // Toast truth (2026-12-24 guest toast
+    // origination): exact host grammar, owner current
+    // top, re-add updates in place stack position
+    // kept, stale/bad/bad-owner refuse whole, owner
+    // win-remove cascades toast gone, snapshot
+    // toasts segment + title lines exact.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\ntoasts []\n"), "{}", r.text);
+    let r = call(&mut st,
+        "win|hwnd:9101|notepad|Toast Owner|0|9101");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st,
+        "toast-add|toast:save|hwnd:9101|Saved");
+    assert!(r.accepted && r.text.contains(
+        "toast-added toast:save owner=hwnd:9101 \
+         toasts=1"), "{}", r.text);
+    let r = call(&mut st,
+        "toast-add|toast:dl|hwnd:9101|Download done");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st,
+        "toast-add|toast:save|hwnd:9101|Saved v2");
+    assert!(r.accepted && r.text.contains(
+        "toast-updated toast:save owner=hwnd:9101 \
+         toasts=2"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "\ntoasts [toast:save@hwnd:9101,\
+         toast:dl@hwnd:9101]\n\
+         toast toast:save owner=hwnd:9101 \
+         title=Saved v2\n\
+         toast toast:dl owner=hwnd:9101 \
+         title=Download done\n"),
+        "stack order kept: {}", r.text);
+    for (rec, want) in [
+        ("toast-add|toast:Bad|hwnd:9101|X",
+         "bad-toast toast:Bad"),
+        ("toast-add|toast:x|hwnd:9999|X",
+         "bad-toast-owner hwnd:9999"),
+        ("toast-add|toast:x|hwnd:9101| lead",
+         "bad-toast toast:x"),
+        ("toast-remove|toast:ghost",
+         "stale-toast toast:ghost"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "toast-remove|toast:dl");
+    assert!(r.accepted && r.text.contains(
+        "toast-removed toast:dl toasts=1"),
+        "{}", r.text);
+    let r = call(&mut st, "win-remove|hwnd:9101");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\ntoasts []\n"),
+        "cascade gone: {}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_jump_list_truth() {
+    // Jump List truth (2026-12-24): guest-originated
+    // per-app pinned/recent/task destinations, re-add
+    // updates in place, host jump| queues kind 16 by
+    // key only for a current key, stale/bad refuse
+    // whole, snapshot jumps segment + pipe lines.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\njumps []\n"), "{}", r.text);
+    let r = call(&mut st,
+        "jump-add|wordpad|recent|0|notes.rtf|\
+         C:\\Users\\mikal\\notes.rtf");
+    assert!(r.accepted && r.text.contains(
+        "jump-added wordpad recent 0 jumps=1"),
+        "{}", r.text);
+    let r = call(&mut st,
+        "jump-add|wordpad|task|0|New document|/new");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st,
+        "jump-add|wordpad|recent|0|notes v2.rtf|\
+         C:\\n2.rtf");
+    assert!(r.accepted && r.text.contains(
+        "jump-updated wordpad recent 0 jumps=2"),
+        "{}", r.text);
+    let r = call(&mut st, "jump|wordpad|recent|0");
+    assert!(r.accepted && r.text.contains(
+        "jump wordpad:recent:0 route=guest-jump \
+         pending=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "\njumps [wordpad:recent:0,wordpad:task:0]\n\
+         jump wordpad|recent|0|notes v2.rtf|C:\\n2.rtf\n\
+         jump wordpad|task|0|New document|/new\n")
+        && r.text.contains("ids=[jump:wordpad:recent:0]"),
+        "{}", r.text);
+    for (rec, want) in [
+        ("jump-add|wordpad|frequent|0|X|C:\\x",
+         "bad-jump wordpad frequent 0"),
+        ("jump-add|wordpad|recent|16|X|C:\\x",
+         "bad-jump wordpad recent 16"),
+        ("jump-add|WordPad|recent|1|X|C:\\x",
+         "bad-jump WordPad recent 1"),
+        ("jump|wordpad|recent|9",
+         "stale-jump wordpad recent 9"),
+        ("jump-remove|wordpad|recent|9",
+         "stale-jump wordpad recent 9"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "jump-remove|wordpad|recent|0");
+    assert!(r.accepted && r.text.contains(
+        "jump-removed wordpad recent 0 jumps=1"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("focus-pending count=0"),
+        "remove purges jump intent: {}", r.text);
     assert!(!r.established);
 }

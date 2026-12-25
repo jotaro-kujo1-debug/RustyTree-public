@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- RustyTree Tasks applet config schema (2026-12-24).
+     Plasma serializes these into the appletsrc file;
+     values read in ui/main.qml as
+     Plasmoid.configuration.showLabels / .buttonWidth.
+     Host taskbar truth only, no seat/guest state.
+     Membrane, established=false, no PC proof. -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+    <group name="General">
+        <entry name="showLabels" type="Bool">
+            <label>Show task button labels</label>
+            <default>true</default>
+        </entry>
+        <entry name="buttonWidth" type="Int">
+            <label>Task button width</label>
+            <default>160</default>
+        </entry>
+    </group>
+</kcfg>

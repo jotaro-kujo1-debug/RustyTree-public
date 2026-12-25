@@ -94,3 +94,43 @@ modal child takes the click. test_weston_nest.py
 PASS=24 FAIL=0. Membrane, established=false, no
 KWin/Weston run, no PC/VM/guest run, not driver-ready,
 not fully built.
+
+Clock/calendar click (2026-12-24): clock_route
+mirrors plasma_shell exact -- 'clock-click
+route=host-calendar open=0|1', host calendar flyout
+toggle, no guest intent. test_weston_nest.py PASS=26
+FAIL=0. Membrane, established=false, no KWin/Weston
+run, no PC/VM/guest run, not driver-ready, not fully
+built.
+
+Clock right-click (2026-12-24): clock_context_route/
+clock_menu_route mirror plasma_shell exact --
+'clock-context route=host-taskbar-menu open=0|1',
+'clock-menu adjust-date-time route=host-datetime',
+'clock-menu taskbar-settings
+route=host-taskbar-settings', marker/bad action
+refuse whole, no guest intent. test_weston_nest.py
+PASS=27 FAIL=0. Membrane, established=false, no
+KWin/Weston run, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Taskbar empty-area right-click (2026-12-24):
+taskbar_context_route/taskbar_menu_route mirror
+plasma_shell exact -- 'taskbar-context
+route=host-taskbar-menu open=0|1', Show the desktop
+targets (top only, guest minimized excluded, linux
+included, modal cycle refuses), Taskbar settings
+host token, marker/unbacked cascade/tile/
+task-manager refuse whole. test_weston_nest.py
+PASS=28 FAIL=0. Membrane, established=false, no
+KWin/Weston run, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Host settings surface mirror (2026-12-24):
+host_settings_argv('host-taskbar-settings') mirrors
+plasma_shell exact -- 'surface plasmoid-configure
+org.rustytree.tasks' (tasks applet config dialog,
+opened in-widget; no guessed argv). test_weston_nest.py
+PASS=29 FAIL=0. Membrane, established=false, no
+KWin/Weston run, no PC/VM/guest run, not
+driver-ready, not fully built.

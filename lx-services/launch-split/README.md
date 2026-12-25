@@ -34,8 +34,15 @@ Tests (container): `python3 test_launch_split.py` PASS=29 FAIL=0;
 app-catalog, plasma-shell, shell_bridge suites re-run with it
 (exact counts in commit/report).
 
-Limits, exact: membrane only, established=false always. No seat
-transport run for svc89, no real host launcher or guest agent
+Seat transport (2026-12-24 weave): the svc89 intent crosses
+the nested-WSL vsock seat (KIND_SEAT inner record) and the
+host consumer agrees it byte-exact against catalog + bound
+session or refuses whole (unknown app/session/side,
+profile/save drift, unbound consumer); see
+nested-wsl-bridge README, test_seat_vsock.py PASS=91.
+
+Limits, exact: membrane only, established=false always. No real
+host launcher or guest agent
 executing the intent, no session markers in shell-state.txt yet
 (session passed in by caller), no PC/VM/guest touched, no launch
 executed anywhere.

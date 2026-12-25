@@ -5758,6 +5758,7 @@ out=$(python3 ../plasma-shell/shell_bridge.py \
 echo "$out"
 [ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
 ok $? "presenter routes dwm_top pointer into svc87 queue bound"
+
 out=$(python3 ../plasma-shell/shell_bridge.py \
       --seat "$NKSEAT_ADDR" --frame-surfaces 2>&1); rc=$?
 echo "$out"
@@ -5776,6 +5777,69 @@ out=$(python3 ../plasma-shell/shell_bridge.py \
       --seat "$NKSEAT_ADDR" --frame-surfaces 2>&1); rc=$?
 [ $rc = 0 ] && echo "$out" | grep -q 'queued-input=1'
 ok $? "svc87 queued-input still 1 after drift refusal"
+
+# Keyboard hop e2e (2026-12-24 weave): dwm_top scripted
+# RT_FRAME_KEY records frame-key kind=4 exact; presenter
+# --key-file routes it into svc87 queue bound; bad key
+# records nothing. Membrane, scripted, established=false.
+rm -f "$TMP/key.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=65,1 RT_FRAME_KEY_SEQ=21 \
+  RT_FRAME_KEY_FILE="$TMP/key.txt" \
+  "$TMP/dwm_top" "$TMP/key.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=21 kind=4 x=0 y=0 code=65 flags=1 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key.txt")" = 'frame-key hwnd=7001 seq=21 kind=4 x=0 y=0 code=65 flags=1 established=false' ]
+ok $? "dwm_top scripted key recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top key into svc87 queue bound"
+rm -f "$TMP/key-bad.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=0,3 RT_FRAME_KEY_SEQ=22 \
+  RT_FRAME_KEY_FILE="$TMP/key-bad.txt" \
+  "$TMP/dwm_top" "$TMP/key-bad.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=refused .* reason=bad-key scripted=1 established=false' \
+  && [ ! -e "$TMP/key-bad.txt" ]
+ok $? "dwm_top bad key refused records nothing"
+# Wheel hop e2e (2026-12-25 weave): dwm_top scripted
+# RT_FRAME_WHEEL records frame-wheel kind=3 exact;
+# presenter --wheel-file routes it into svc87 queue
+# bound; bad delta records nothing. Membrane, scripted.
+rm -f "$TMP/wheel.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_WHEEL=42,44,-120 RT_FRAME_WHEEL_SEQ=31 \
+  RT_FRAME_WHEEL_FILE="$TMP/wheel.txt" \
+  "$TMP/dwm_top" "$TMP/wheel.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framewheel|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framewheel state=recorded hwnd=7001 seq=31 kind=3 x=32 y=24 code=-120 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/wheel.txt")" = 'frame-wheel hwnd=7001 seq=31 kind=3 x=32 y=24 code=-120 flags=0 established=false' ]
+ok $? "dwm_top scripted wheel recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --wheel-file "$TMP/wheel.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top wheel into svc87 queue bound"
+rm -f "$TMP/wheel-bad.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_WHEEL=42,44,0 RT_FRAME_WHEEL_SEQ=32 \
+  RT_FRAME_WHEEL_FILE="$TMP/wheel-bad.txt" \
+  "$TMP/dwm_top" "$TMP/wheel-bad.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framewheel|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framewheel state=refused .* reason=bad-wheel scripted=1 established=false' \
+  && [ ! -e "$TMP/wheel-bad.txt" ]
+ok $? "dwm_top bad wheel refused records nothing"
 rm -f "$TMP/pointer-out.txt"
 out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
       RT_FRAME_POINTER=630,200 \

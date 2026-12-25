@@ -182,7 +182,7 @@ struct regwin {
     int kind; /* 0 top, 1 owned, 2 popup */
     unsigned long long owner; /* 0 for top */
     int modal; /* modal owned dialog */
-    int grab, minimized, hidden; /* seat truth */
+    int grab, minimized, maximized, hidden; /* seat truth */
     int has_geom, gx, gy, gw, gh; /* seat rect truth */
     int anchor_x, anchor_y; /* popup anchor applied */
     int parented; /* set_parent/popup parent applied */
@@ -1061,7 +1061,7 @@ struct snapwin {
     int kind; /* 0 top, 1 owned, 2 popup */
     unsigned long long owner; /* 0 for top */
     int modal;
-    int grab, minimized, hidden;
+    int grab, minimized, maximized, hidden;
     int has_geom, gx, gy, gw, gh;
 };
 
@@ -1114,6 +1114,7 @@ static const char *parse_snapshot(char *text,
     long bsession = 0;
     int binding = 0; /* 0 missing 1 armed 2 unarmed 3 incomplete */
     int seen_pending = 0, seen_binding = 0, seen_counts = 0;
+    int seen_env_host = 0, seen_env_guest = 0;
     int tray_count = 0, focused_count = 0;
     long want_wins = -1, want_tray = -1;
     char tray_ids[64][64];
@@ -1187,6 +1188,47 @@ static const char *parse_snapshot(char *text,
             binding = 1;
             continue;
         }
+        if (strncmp(line, "shell envelope ", 15) == 0) {
+            /* Envelope truth (2026-12-24): validated
+             * exact, paints nothing; after pending,
+             * before counts, one per origin host first.
+             * Grammar mirror shell_bridge
+             * _parse_envelope_line. */
+            const char *rest = line + 15;
+            int guest;
+            unsigned long long epoch, lsn;
+            int consumed = 0;
+            if (strncmp(rest, "host epoch=", 11) == 0) {
+                guest = 0; rest += 11;
+            } else if (strncmp(rest, "guest epoch=", 12)
+                       == 0) {
+                guest = 1; rest += 12;
+            } else return "seat-bad-snapshot";
+            if (!seen_pending || seen_counts ||
+                (guest ? seen_env_guest : seen_env_host) ||
+                (!guest && seen_env_guest))
+                return "seat-bad-snapshot";
+            if (sscanf(rest, "%llu lsn=%llu "
+                       "established=false%n",
+                       &epoch, &lsn, &consumed) != 2 ||
+                consumed != (int)strlen(rest) ||
+                epoch < 1 || lsn < 1 ||
+                rest[0] == '0')
+                return "seat-bad-snapshot";
+            /* Canonical: re-render must match exact
+             * (kills leading zeros / overflow wrap). */
+            {
+                char canon[96];
+                snprintf(canon, sizeof canon,
+                         "%llu lsn=%llu "
+                         "established=false", epoch, lsn);
+                if (strcmp(canon, rest) != 0)
+                    return "seat-bad-snapshot";
+            }
+            if (guest) seen_env_guest = 1;
+            else seen_env_host = 1;
+            continue;
+        }
         if (strncmp(line, "shell wins=", 11) == 0) {
             long r, g;
             int consumed = 0;
@@ -1231,7 +1273,7 @@ static const char *parse_snapshot(char *text,
              * malformed modal/geometry refuses whole
              * snapshot, never fake placement. */
             int kind = 0, modal = 0, has_geom = 0;
-            int grab = 0, minimized = 0, hidden = 0;
+            int grab = 0, minimized = 0, maximized = 0, hidden = 0;
             int gx = 0, gy = 0, gw = 0, gh = 0;
             unsigned long long owner = 0;
             const char *rest = tail + consumed;
@@ -1275,10 +1317,36 @@ static const char *parse_snapshot(char *text,
                 (rest[6] == 0 || rest[6] == ' ')) {
                 minimized = 1; rest += 6;
             }
+            if (strncmp(rest, " max=1", 6) == 0 &&
+                (rest[6] == 0 || rest[6] == ' ')) {
+                if (kind != 0) return "seat-bad-snapshot";
+                maximized = 1; rest += 6;
+            }
+            if (strncmp(rest, " flash=1", 8) == 0 &&
+                (rest[8] == 0 || rest[8] == ' ')) {
+                if (kind != 0 || focused != 0)
+                    return "seat-bad-snapshot";
+                rest += 8;
+            }
             if (strncmp(rest, " hidden=1", 9) == 0 &&
                 (rest[9] == 0 || rest[9] == ' ')) {
                 if (kind == 0) return "seat-bad-snapshot";
                 hidden = 1; rest += 9;
+            }
+            /* Task-button tooltip suffix last
+             * (2026-12-24): tooltip=<full title> seat
+             * hover truth, top only, validate + strip;
+             * host taskbar paints it, surfaces here do
+             * not. Malformed refuses whole snapshot. */
+            if (strncmp(rest, " tooltip=", 9) == 0) {
+                const char *tip = rest + 9;
+                size_t tl = strlen(tip);
+                if (kind != 0 || tl == 0 || tl > 128 ||
+                    strcmp(tip, "-") == 0 ||
+                    tip[0] == ' ' || tip[tl - 1] == ' ' ||
+                    strchr(tip, '|'))
+                    return "seat-bad-snapshot";
+                rest += 9 + tl;
             }
             if (*rest) return "seat-bad-snapshot";
             for (int i = 0; i < *nwins; i++)
@@ -1295,6 +1363,7 @@ static const char *parse_snapshot(char *text,
             sw->owner = owner;
             sw->modal = modal;
             sw->grab = grab; sw->minimized = minimized;
+            sw->maximized = maximized;
             sw->hidden = hidden;
             sw->has_geom = has_geom;
             sw->gx = gx; sw->gy = gy;

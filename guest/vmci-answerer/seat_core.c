@@ -2594,11 +2594,36 @@ int seat_clipboard_host_stream_pull(
  * 2026-12-24: task-minimize|id / task-close|id host
  * intents queue minimize/close (top only
  * not-task-window, already-minimized / modal-open
- * refuse whole), Restore rides click coupling,
- * guest min truth never faked; byte-exact Rust,
+ * refuse whole), click Restore rides coupling;
+ * maximize 2026-12-24 weave: win 13-field trailing
+ * |max:0|1 (max:1 top only bad-maximized), snapshot
+ * max=1, task-maximize|id queues kind 12 (already-
+ * minimized/already-maximized refuse whole);
+ * restore-from-maximized 2026-12-24 weave:
+ * task-restore|id queues kind 13 (min or max guest
+ * truth required, neither not-restorable whole),
+ * guest min truth never faked; window attention/
+ * flashing 2026-12-24 weave: win 14-field trailing
+ * |flash:0|1 after max (flash:1 top+unfocused only
+ * bad-flashing, HSHELL_FLASH guest truth, snapshot
+ * flash=1); task-button tooltip 2026-12-24 weave:
+ * optional trailing |tooltip:<text|-> after any win
+ * form (real full-title hover text, top only,
+ * tooltip:- explicit none, absent old-record none,
+ * malformed/misplaced/non-top bad-win-tooltip whole,
+ * snapshot tooltip= last); byte-exact Rust,
  * win-remove|id, tray-add|id|tip[|owner][|hidden:0|1]
- * [|icon:<ref|->] (win field-13 ref exact,
- * bad-tray-icon whole, markers refuse icon),
+ * [|icon:<ref|->][|px:<-|16:<hex>>]
+ * [|tooltip:<text|->] (win field-13
+ * ref exact, bad-tray-icon whole, markers refuse
+ * icon; px = real guest 16x16 BGRA tray pixels
+ * 2026-12-24, exactly 2048 lowercase hex, '-'
+ * none, absent keep, bad-tray-px whole, markers
+ * refuse px, snapshot px= before tooltip=, icon-ref
+ * fallback identity, never fabricated; tooltip =
+ * real szTip hover text after px,
+ * '-' none, absent keep, bad-tray-tooltip whole,
+ * markers refuse tooltip, snapshot tooltip= last),
  * tray-update same, tray-remove|id) or seat verbs
  * snapshot / click|id /
  * tray-click|id. Semantic refusals mirror shell-merge
@@ -2630,6 +2655,13 @@ struct shell_win_rec {
     uint32_t gw, gh;
     uint32_t grab; /* popup grab, guest truth */
     uint32_t minimized; /* guest truth */
+    uint32_t maximized; /* guest truth, top only */
+    uint32_t flashing; /* guest truth, top+unfocused */
+    /* Task-button tooltip (2026-12-24): trailing
+     * tooltip:<text|-> on win, real full-title hover
+     * text top only; empty = none, snapshot tooltip=
+     * last so spaces ride exact. */
+    char tooltip[SEAT_SHELL_MAX_TITLE + 1];
 };
 struct shell_tray_rec {
     char id[SEAT_SHELL_MAX_ID + 1];
@@ -2649,6 +2681,16 @@ struct shell_tray_rec {
      * icon:<ref|-> after owner/hidden, win field-13
      * format exact; empty = none, snapshot icon=. */
     char icon[257];
+    /* Px truth (2026-12-24 tray icon pixels):
+     * trailing px:<-|16:<hex>> after icon, real
+     * guest 16x16 BGRA; empty = none, snapshot px=
+     * before tooltip=. */
+    char px[SEAT_SHELL_TRAY_PX_LEN + 1];
+    /* Tooltip truth (2026-12-24): trailing
+     * tooltip:<text|-> after px, real szTip hover
+     * text; empty = none known, snapshot tooltip=
+     * last so spaces ride exact. */
+    char tooltip[SEAT_SHELL_MAX_TITLE + 1];
 };
 /* Id-sorted (strcmp order, same as Rust BTreeMap<String>
  * byte order for printable ASCII), persistent across
@@ -2657,6 +2699,56 @@ static struct shell_win_rec shell_wins[SEAT_SHELL_MAX_WINS];
 static uint32_t shell_nwins;
 static struct shell_tray_rec shell_tray[SEAT_SHELL_MAX_TRAY];
 static uint32_t shell_ntray;
+/* Pinned taskbar apps (2026-12-24): guest-originated
+ * pin-add/pin-update/pin-remove truth, catalog app id
+ * -> unique order 0..63, id-sorted storage, snapshot
+ * `pinned [id@order,...]` order-sorted, mirror exact
+ * Rust vmci-seat. Host pin|/unpin| queue kind 14/15
+ * intents only, never flip this state. */
+struct shell_pin_rec {
+    char id[SEAT_SHELL_MAX_ID + 1];
+    uint32_t order;
+};
+static struct shell_pin_rec shell_pins[SEAT_SHELL_MAX_PINS];
+static uint32_t shell_npins;
+/* Toast notifications (2026-12-24 guest toast
+ * origination): toast-add|toast:<slug>|<owner>|<title>
+ * / toast-remove|toast:<slug>, exact host grammar the
+ * plasma stack paints; insertion order is stack order,
+ * re-add updates owner/title in place keeping position,
+ * cap 8, owner must be a current top window either
+ * side (bad-toast-owner whole), stale remove refuses,
+ * win-remove cascades owned toasts gone. Snapshot
+ * `toasts [id@owner,...]` stack order plus per-toast
+ * title lines, mirror exact Rust vmci-seat. */
+struct shell_toast_rec {
+    char id[SEAT_SHELL_MAX_ID + 1];
+    char owner[SEAT_SHELL_MAX_ID + 1];
+    char title[SEAT_SHELL_MAX_TITLE + 1];
+};
+static struct shell_toast_rec
+    shell_toasts[SEAT_SHELL_MAX_TOASTS];
+static uint32_t shell_ntoasts;
+/* Jump List destinations (2026-12-24): jump-add|
+ * <app>|<pinned|recent|task>|<order 0..15>|<label>|
+ * <target> / jump-remove|<app>|<section>|<order>,
+ * guest profile truth, insertion order, re-add same
+ * key updates in place, cap 64, stale remove
+ * refuses. Snapshot `jumps [app:section:order,...]`
+ * plus per-jump pipe lines, mirror Rust vmci-seat.
+ * Host jump|<app>|<section>|<order> queues kind 16
+ * only for a current key; target never crosses
+ * back from the host. */
+struct shell_jump_rec {
+    char app[SEAT_SHELL_MAX_ID + 1];
+    char section[8];
+    uint32_t order;
+    char label[SEAT_SHELL_MAX_TITLE + 1];
+    char target[257];
+};
+static struct shell_jump_rec
+    shell_jumps[SEAT_SHELL_MAX_JUMPS];
+static uint32_t shell_njumps;
 /* Pending host->guest intents FIFO (focus sync both
  * sides): kind 1 focus window id from click|id, kind 2
  * start from tray-click|tray:start. Deduped, capped,
@@ -2670,8 +2762,11 @@ struct shell_pending_rec {
                      * 7 tray icon click, 8 tray
                      * context (right-click), 9 tray
                      * dblclick, 10 tray middleclick,
-                     * 11 launch (Start choose guest) */
-    char id[SEAT_SHELL_MAX_ID + 1];
+                     * 11 launch (Start choose guest),
+                     * 12 maximize, 13 task-restore,
+                     * 14 pin, 15 unpin, 16 jump */
+    /* 96: kind 16 id is app:section:order. */
+    char id[97];
     /* Kind 7/8 owner snapshot at click time. */
     uint64_t owner_hwnd;
     uint32_t uid, callback, version;
@@ -2680,6 +2775,14 @@ static struct shell_pending_rec
     shell_pending[SEAT_SHELL_MAX_PENDING];
 static uint32_t shell_npending;
 static uint64_t shell_gen, shell_refused;
+/* Seat envelope idempotency (2026-12-24 minimal
+ * interop), mirror exact Rust vmci-seat ShellState:
+ * per-origin (epoch, last accepted lsn), epoch 0 =
+ * none yet. env|host|epoch|lsn|<record> replay /
+ * duplicate / stale-epoch refuses whole; lsn commits
+ * only on inner accept; bare legacy still applies. */
+static uint64_t shell_env_epoch[2]; /* 0 host, 1 guest */
+static uint64_t shell_env_lsn[2];
 
 /* Queue one intent deduped. Returns queue length after,
  * or -1 when full (caller refuses whole). */
@@ -2820,6 +2923,156 @@ static int shell_parse_tray_icon(const char **f,
         return 1;
     }
     if (*reflen == 0 || *reflen > 256 ||
+        (*ref)[0] == ' ' ||
+        (*ref)[*reflen - 1] == ' ')
+        return 0;
+    for (i = 0; (size_t)i < *reflen; i++)
+        if ((unsigned char)(*ref)[i] < 32)
+            return 0;
+    *out = 1;
+    return 1;
+}
+/* Optional trailing tooltip:<text|-> (2026-12-24),
+ * mirror exact Rust parse_tray_tooltip: '-' none,
+ * else 1..128, no lead/trail space, no control,
+ * markers refuse, misplaced refuses. Returns 1 ok
+ * (*out: -1 absent keep/none, 0 tooltip:- clear, 1
+ * text via ref/reflen), 0 malformed (caller refuses
+ * bad-tray-tooltip whole). *base = field count with
+ * tooltip stripped for icon/owner/hidden parsers. */
+static int shell_parse_tray_tooltip(const char **f,
+                                    const size_t *fl,
+                                    int nf, int *out,
+                                    const char **ref,
+                                    size_t *reflen,
+                                    int *base)
+{
+    int i;
+    *out = -1; *ref = NULL; *reflen = 0; *base = nf;
+    if (fl[nf - 1] < 8 ||
+        memcmp(f[nf - 1], "tooltip:", 8) != 0) {
+        for (i = 3; i < nf; i++)
+            if (fl[i] >= 8 &&
+                memcmp(f[i], "tooltip:", 8) == 0)
+                return 0; /* misplaced */
+        return 1;
+    }
+    *base = nf - 1;
+    if (*base < 3 || *base > 10)
+        return 0;
+    if (shell_field_eq(f[1], fl[1], "tray:start") ||
+        shell_field_eq(f[1], fl[1], "tray:identity") ||
+        shell_field_eq(f[1], fl[1], "tray:profile"))
+        return 0;
+    *ref = f[nf - 1] + 8;
+    *reflen = fl[nf - 1] - 8;
+    if (*reflen == 1 && (*ref)[0] == '-') {
+        *out = 0;
+        return 1;
+    }
+    if (*reflen == 0 ||
+        *reflen > SEAT_SHELL_MAX_TITLE ||
+        (*ref)[0] == ' ' ||
+        (*ref)[*reflen - 1] == ' ')
+        return 0;
+    for (i = 0; (size_t)i < *reflen; i++)
+        if ((unsigned char)(*ref)[i] < 32)
+            return 0;
+    *out = 1;
+    return 1;
+}
+/* Optional trailing px:<-|16:<hex>> (2026-12-24
+ * tray icon pixels), mirror exact Rust
+ * parse_tray_px: 16x16 BGRA top-down row-major,
+ * exactly 2048 lowercase hex chars, '-' none,
+ * markers refuse, misplaced refuses. Returns 1 ok
+ * (*out: -1 absent keep/none, 0 px:- clear, 1
+ * value via ref/reflen), 0 malformed (caller
+ * refuses bad-tray-px whole). *base = field count
+ * with px stripped for icon/owner/hidden parsers. */
+static int shell_parse_tray_px(const char **f,
+                               const size_t *fl, int nf,
+                               int *out, const char **ref,
+                               size_t *reflen, int *base)
+{
+    int i;
+    *out = -1; *ref = NULL; *reflen = 0; *base = nf;
+    if (fl[nf - 1] < 3 ||
+        memcmp(f[nf - 1], "px:", 3) != 0) {
+        for (i = 3; i < nf; i++)
+            if (fl[i] >= 3 &&
+                memcmp(f[i], "px:", 3) == 0)
+                return 0; /* misplaced */
+        return 1;
+    }
+    *base = nf - 1;
+    if (*base != 3 && *base != 4 && *base != 5 &&
+        *base != 7 && *base != 8 && *base != 9)
+        return 0;
+    if (shell_field_eq(f[1], fl[1], "tray:start") ||
+        shell_field_eq(f[1], fl[1], "tray:identity") ||
+        shell_field_eq(f[1], fl[1], "tray:profile"))
+        return 0;
+    *ref = f[nf - 1] + 3;
+    *reflen = fl[nf - 1] - 3;
+    if (*reflen == 1 && (*ref)[0] == '-') {
+        *out = 0;
+        return 1;
+    }
+    if (*reflen != SEAT_SHELL_TRAY_PX_LEN ||
+        memcmp(*ref, "16:", 3) != 0)
+        return 0;
+    for (i = 3; (size_t)i < *reflen; i++) {
+        char c = (*ref)[i];
+        if (!((c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f')))
+            return 0;
+    }
+    *out = 1;
+    return 1;
+}
+/* Optional trailing tooltip:<text|-> on win
+ * (2026-12-24 task-button tooltip), mirror exact Rust
+ * parse_win_tooltip: '-' none, else 1..128, no
+ * lead/trail space, no control, misplaced (field 5+
+ * not last; title field itself exempt) refuses.
+ * Returns 1 ok (*out: -1 absent none, 0 tooltip:-
+ * clear, 1 text via ref/reflen), 0 malformed (caller
+ * refuses bad-win-tooltip whole when *base is a known
+ * win shape, else unknown-record). *base = field
+ * count with tooltip stripped. Non-top text checked
+ * by caller once kind is known. */
+static int shell_parse_win_tooltip(const char **f,
+                                   const size_t *fl,
+                                   int nf, int *out,
+                                   const char **ref,
+                                   size_t *reflen,
+                                   int *base)
+{
+    int i;
+    *out = -1; *ref = NULL; *reflen = 0; *base = nf;
+    if (nf < 2)
+        return 1;
+    if (fl[nf - 1] < 8 ||
+        memcmp(f[nf - 1], "tooltip:", 8) != 0) {
+        for (i = 4; i < nf; i++)
+            if (fl[i] >= 8 &&
+                memcmp(f[i], "tooltip:", 8) == 0)
+                return 0; /* misplaced */
+        return 1;
+    }
+    *base = nf - 1;
+    if (*base != 6 && *base != 8 && *base != 10 &&
+        *base != 12 && *base != 13 && *base != 14)
+        return 0;
+    *ref = f[nf - 1] + 8;
+    *reflen = fl[nf - 1] - 8;
+    if (*reflen == 1 && (*ref)[0] == '-') {
+        *out = 0;
+        return 1;
+    }
+    if (*reflen == 0 ||
+        *reflen > SEAT_SHELL_MAX_TITLE ||
         (*ref)[0] == ' ' ||
         (*ref)[*reflen - 1] == ' ')
         return 0;
@@ -3068,9 +3321,19 @@ static int shell_append_grab_min(char *buf, size_t cap,
         ok = ok && text_append_str(buf, cap, len, " grab=1");
     if (shell_wins[pos].minimized)
         ok = ok && text_append_str(buf, cap, len, " min=1");
+    if (shell_wins[pos].maximized)
+        ok = ok && text_append_str(buf, cap, len, " max=1");
+    if (shell_wins[pos].flashing)
+        ok = ok && text_append_str(buf, cap, len,
+                                   " flash=1");
     if (shell_hidden(pos))
         ok = ok && text_append_str(buf, cap, len,
                                    " hidden=1");
+    if (shell_wins[pos].tooltip[0])
+        ok = ok && text_append_str(buf, cap, len,
+                                   " tooltip=") &&
+             text_append_str(buf, cap, len,
+                             shell_wins[pos].tooltip);
     return ok;
 }
 
@@ -3098,6 +3361,25 @@ static int shell_render(char *buf, size_t cap, size_t *len,
     return ok;
 }
 
+/* Canonical envelope number: digits, no leading zero,
+ * 1..19 digits, nonzero. 1 ok. */
+static int shell_env_num(const char *f, size_t n,
+                         uint64_t *out)
+{
+    uint64_t v = 0;
+    size_t i;
+    if (n == 0 || n > 19 || (n > 1 && f[0] == '0'))
+        return 0;
+    for (i = 0; i < n; i++) {
+        if (f[i] < '0' || f[i] > '9')
+            return 0;
+        v = v * 10 + (uint64_t)(f[i] - '0');
+    }
+    if (v == 0)
+        return 0;
+    *out = v;
+    return 1;
+}
 static int32_t handle_shell(const uint8_t *payload,
                             size_t payload_len,
                             uint8_t *out, size_t out_cap,
@@ -3108,10 +3390,18 @@ static int32_t handle_shell(const uint8_t *payload,
     static char head[4400];
     const char *rec;
     size_t rlen, i, blen = 0, dlen = 0, hlen = 0;
-    const char *f[13];
-    size_t fl[13];
+    const char *f[16];
+    size_t fl[16];
     int nf = 0, accepted = 0, ok;
     uint32_t pos;
+    /* Envelope pending commit: origin -1 none, else
+     * 0 host / 1 guest; committed at render iff the
+     * inner record was accepted. env_refuse != NULL =
+     * refuse whole before dispatch (gen++ like Rust). */
+    int env_origin = -1;
+    uint64_t env_epoch = 0, env_lsn = 0;
+    const char *env_refuse = NULL;
+    char env_refuse_buf[96];
 
     if (payload_len < 5 || payload_len > SEAT_SHELL_MAX ||
         get_u32le(payload) != SEAT_SHELL_VERSION)
@@ -3122,23 +3412,126 @@ static int32_t handle_shell(const uint8_t *payload,
         if (rec[i] < 0x20 || rec[i] > 0x7e)
             return STATUS_INVALID_PARAMETER;
 
-    /* Split on '|' (max 12 fields kept; more = unknown). */
+    /* Envelope unwrap: env|host|epoch|lsn|<inner> /
+     * env|guest|... Inner rides verbatim after the 4th
+     * '|'. Snapshot/nested/malformed = bad-envelope;
+     * epoch older than current = stale-epoch; same
+     * epoch lsn <= last accepted = duplicate-lsn
+     * (replay). Newer epoch resets lsn. Mirror Rust. */
+    if ((rlen == 3 && memcmp(rec, "env", 3) == 0) ||
+        (rlen >= 4 && memcmp(rec, "env|", 4) == 0)) {
+        const char *p = rec + 4, *end = rec + rlen;
+        const char *sep[3];
+        int nsep = 0, bad = rlen == 3;
+        const char *q;
+        for (q = p; q < end && nsep < 3; q++)
+            if (*q == '|')
+                sep[nsep++] = q;
+        if (!bad && nsep == 3) {
+            const char *inner = sep[2] + 1;
+            size_t ilen = (size_t)(end - inner);
+            if (sep[0] - p == 4 &&
+                memcmp(p, "host", 4) == 0)
+                env_origin = 0;
+            else if (sep[0] - p == 5 &&
+                     memcmp(p, "guest", 5) == 0)
+                env_origin = 1;
+            if (env_origin < 0 ||
+                !shell_env_num(sep[0] + 1,
+                    (size_t)(sep[1] - sep[0] - 1),
+                    &env_epoch) ||
+                !shell_env_num(sep[1] + 1,
+                    (size_t)(sep[2] - sep[1] - 1),
+                    &env_lsn) ||
+                ilen == 0 ||
+                (ilen == 8 &&
+                 memcmp(inner, "snapshot", 8) == 0) ||
+                (ilen == 3 &&
+                 memcmp(inner, "env", 3) == 0) ||
+                (ilen >= 4 &&
+                 memcmp(inner, "env|", 4) == 0))
+                bad = 1;
+            else if (env_epoch <
+                     shell_env_epoch[env_origin]) {
+                size_t el = 0;
+                ok = text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        "stale-epoch ") &&
+                    text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        env_origin ? "guest" : "host") &&
+                    text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        " epoch=") &&
+                    text_append_u64(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        env_epoch) &&
+                    text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        " current=") &&
+                    text_append_u64(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        shell_env_epoch[env_origin]);
+                env_refuse_buf[el] = '\0';
+                env_refuse = ok ? env_refuse_buf
+                                : "stale-epoch";
+            } else if (env_epoch ==
+                           shell_env_epoch[env_origin] &&
+                       env_lsn <=
+                           shell_env_lsn[env_origin]) {
+                size_t el = 0;
+                ok = text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        "duplicate-lsn ") &&
+                    text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        env_origin ? "guest" : "host") &&
+                    text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        " epoch=") &&
+                    text_append_u64(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        env_epoch) &&
+                    text_append_str(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        " lsn=") &&
+                    text_append_u64(env_refuse_buf,
+                        sizeof(env_refuse_buf), &el,
+                        env_lsn);
+                env_refuse_buf[el] = '\0';
+                env_refuse = ok ? env_refuse_buf
+                                : "duplicate-lsn";
+            } else {
+                rec = inner;
+                rlen = ilen;
+            }
+        } else {
+            bad = 1;
+        }
+        if (bad) {
+            env_origin = -1;
+            env_refuse = "bad-envelope";
+        }
+    }
+
+    /* Split on '|' (max 15 fields kept -- 14-field
+     * win + trailing tooltip; more = unknown). */
     f[0] = rec;
     for (i = 0; i < rlen; i++) {
         if (rec[i] == '|') {
-            if (nf < 12) {
+            if (nf < 15) {
                 fl[nf] = (size_t)(rec + i - f[nf]);
                 nf++;
-                if (nf < 12)
+                if (nf < 15)
                     f[nf] = rec + i + 1;
             }
         }
     }
-    if (nf < 12) {
+    if (nf < 15) {
         fl[nf] = (size_t)(rec + rlen - f[nf]);
         nf++;
     } else {
-        nf = 13; /* too many fields: unknown-record */
+        nf = 16; /* too many fields: unknown-record */
     }
 
 #define SHELL_REFUSE(reason) do { \
@@ -3174,7 +3567,10 @@ static int32_t handle_shell(const uint8_t *payload,
      (idn) > SEAT_SHELL_MAX_ID ? "field-too-long" : NULL)
 
     ok = 1;
-    if (nf == 1 && shell_field_eq(f[0], fl[0], "snapshot")) {
+    if (env_refuse) {
+        shell_gen++;
+        SHELL_REFUSE(env_refuse);
+    } else if (nf == 1 && shell_field_eq(f[0], fl[0], "snapshot")) {
         /* Query only: gen/refused untouched. Grouped
          * taskbar line mirrors shell-merge Host::taskbar
          * exact (guest records only), then id-sorted
@@ -3289,7 +3685,108 @@ static int32_t handle_shell(const uint8_t *payload,
                   (text_append_str(detail, sizeof(detail),
                        &dlen, " icon=") &&
                    text_append_str(detail, sizeof(detail),
-                       &dlen, shell_tray[i].icon)));
+                       &dlen, shell_tray[i].icon))) &&
+                 (!shell_tray[i].px[0] ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " px=") &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, shell_tray[i].px))) &&
+                 (!shell_tray[i].tooltip[0] ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " tooltip=") &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, shell_tray[i].tooltip)));
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "\npinned [");
+        {
+            uint32_t ord;
+            int first_pin = 1;
+            for (ord = 0; ord < SEAT_SHELL_MAX_PINS;
+                 ord++)
+                for (i = 0; i < shell_npins; i++)
+                    if (shell_pins[i].order == ord) {
+                        ok = ok && text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen,
+                                 first_pin ? "" : ",") &&
+                             text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, shell_pins[i].id) &&
+                             text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, "@") &&
+                             text_append_u32(
+                                 detail, sizeof(detail),
+                                 &dlen, ord);
+                        first_pin = 0;
+                    }
+        }
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "]\ntoasts [");
+        for (i = 0; i < shell_ntoasts; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     i ? "," : "") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_toasts[i].id) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "@") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_toasts[i].owner);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "]");
+        for (i = 0; i < shell_ntoasts; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen, "\ntoast ") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_toasts[i].id) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " owner=") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_toasts[i].owner) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " title=") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_toasts[i].title);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "\njumps [");
+        for (i = 0; i < shell_njumps; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     i ? "," : "") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].app) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, ":") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].section) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, ":") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].order);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "]");
+        for (i = 0; i < shell_njumps; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen, "\njump ") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].app) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].section) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].order) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].label) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_jumps[i].target);
         ok = ok && text_append_str(detail, sizeof(detail),
                  &dlen, "\nfocus-pending count=") &&
              text_append_u32(detail, sizeof(detail), &dlen,
@@ -3317,7 +3814,17 @@ static int32_t handle_shell(const uint8_t *payload,
                      : shell_pending[i].kind == 10
                          ? "tray-middleclick:"
                      : shell_pending[i].kind == 11
-                         ? "launch:" : "tray:") &&
+                         ? "launch:"
+                     : shell_pending[i].kind == 12
+                         ? "maximize:"
+                     : shell_pending[i].kind == 13
+                         ? "task-restore:"
+                     : shell_pending[i].kind == 14
+                         ? "pin:"
+                     : shell_pending[i].kind == 15
+                         ? "unpin:"
+                     : shell_pending[i].kind == 16
+                         ? "jump:" : "tray:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3356,15 +3863,61 @@ static int32_t handle_shell(const uint8_t *payload,
                      logon_recorded_profile) &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      " established=false");
-    } else if ((nf == 6 || nf == 8 || nf == 10 ||
-                nf == 12) &&
-               shell_field_eq(f[0], fl[0], "win")) {
+        /* Envelope truth lines, host then guest, only
+         * origins with an accepted enveloped record;
+         * byte-exact Rust snapshot_detail. */
+        {
+            int oi;
+            for (oi = 0; oi < 2; oi++)
+                if (shell_env_epoch[oi] > 0)
+                    ok = ok && text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            "\nshell envelope ") &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            oi ? "guest" : "host") &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " epoch=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen,
+                            shell_env_epoch[oi]) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " lsn=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen,
+                            shell_env_lsn[oi]) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " established=false");
+        }
+    } else if (shell_field_eq(f[0], fl[0], "win") &&
+               (nf == 6 || nf == 8 || nf == 10 ||
+                nf == 12 || nf == 13 || nf == 14 ||
+                nf == 7 || nf == 9 || nf == 11 ||
+                nf == 15) &&
+               /* Trailing tooltip strips to a known win
+                * shape or this is not the win arm. */
+               (nf == 6 || nf == 8 || nf == 10 ||
+                nf == 12 || nf == 13 || nf == 14 ||
+                (fl[nf - 1] >= 8 &&
+                 memcmp(f[nf - 1], "tooltip:", 8) == 0))) {
         const char *bad;
+        int win_tip = -1, win_base = nf;
+        const char *win_tip_ref = NULL;
+        size_t win_tip_len = 0;
+        int win_tip_ok = shell_parse_win_tooltip(
+            f, fl, nf, &win_tip, &win_tip_ref,
+            &win_tip_len, &win_base);
+        nf = win_base;
         uint32_t geom_has = 0, geom_w = 0, geom_h = 0;
         int32_t geom_x = 0, geom_y = 0;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
-        if (bad) {
+        if (!win_tip_ok) {
+            SHELL_REFUSE("bad-win-tooltip");
+        } else if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_GROUP ||
                    fl[3] > SEAT_SHELL_MAX_TITLE) {
@@ -3417,16 +3970,37 @@ static int32_t handle_shell(const uint8_t *payload,
                            &geom_has, &geom_x, &geom_y,
                            &geom_w, &geom_h)) {
                 SHELL_REFUSE("bad-geometry");
-            } else if (nf == 12 &&
+            } else if (nf >= 12 &&
                        !(shell_field_eq(f[10], fl[10], "0") ||
                          (shell_field_eq(f[10], fl[10], "1") &&
                           shell_field_eq(f[7], fl[7],
                                          "popup")))) {
                 SHELL_REFUSE("bad-grab");
-            } else if (nf == 12 &&
+            } else if (nf >= 12 &&
                        !shell_field_eq(f[11], fl[11], "0") &&
                        !shell_field_eq(f[11], fl[11], "1")) {
                 SHELL_REFUSE("bad-minimized");
+            } else if (nf >= 13 &&
+                       !(shell_field_eq(f[12], fl[12],
+                                        "max:0") ||
+                         (shell_field_eq(f[12], fl[12],
+                                         "max:1") &&
+                          shell_field_eq(f[7], fl[7],
+                                         "top")))) {
+                SHELL_REFUSE("bad-maximized");
+            } else if (nf == 14 &&
+                       !(shell_field_eq(f[13], fl[13],
+                                        "flash:0") ||
+                         (shell_field_eq(f[13], fl[13],
+                                         "flash:1") &&
+                          shell_field_eq(f[7], fl[7],
+                                         "top") &&
+                          f[4][0] == '0'))) {
+                SHELL_REFUSE("bad-flashing");
+            } else if (win_tip == 1 && nf >= 8 &&
+                       !shell_field_eq(f[7], fl[7],
+                                       "top")) {
+                SHELL_REFUSE("bad-win-tooltip");
             } else if (shell_nwins >= SEAT_SHELL_MAX_WINS) {
                 SHELL_REFUSE("too-many-windows");
             } else {
@@ -3456,9 +4030,23 @@ static int32_t handle_shell(const uint8_t *payload,
                 shell_wins[pos].has_geom =
                     nf >= 10 ? geom_has : 0;
                 shell_wins[pos].grab =
-                    nf == 12 && f[10][0] == '1' ? 1 : 0;
+                    nf >= 12 && f[10][0] == '1' ? 1 : 0;
                 shell_wins[pos].minimized =
-                    nf == 12 && f[11][0] == '1' ? 1 : 0;
+                    nf >= 12 && f[11][0] == '1' ? 1 : 0;
+                shell_wins[pos].maximized =
+                    nf >= 13 &&
+                    shell_field_eq(f[12], fl[12], "max:1")
+                        ? 1 : 0;
+                shell_wins[pos].flashing =
+                    nf == 14 &&
+                    shell_field_eq(f[13], fl[13],
+                                   "flash:1")
+                        ? 1 : 0;
+                if (win_tip == 1)
+                    shell_copy(shell_wins[pos].tooltip,
+                               win_tip_ref, win_tip_len);
+                else
+                    shell_wins[pos].tooltip[0] = '\0';
                 shell_wins[pos].gx = geom_x;
                 shell_wins[pos].gy = geom_y;
                 shell_wins[pos].gw = geom_w;
@@ -3531,11 +4119,37 @@ static int32_t handle_shell(const uint8_t *payload,
                 (shell_nwins - pos - 1) *
                     sizeof(shell_wins[0]));
             shell_nwins--;
+            /* Toast owner gone = toast gone (2026-12-24):
+             * cascade so no dangling owner paints; the
+             * guest agent sends toast-remove first, this
+             * covers direct record senders exact. */
+            {
+                uint32_t ti = 0;
+                while (ti < shell_ntoasts) {
+                    if (strlen(shell_toasts[ti].owner) ==
+                            fl[1] &&
+                        memcmp(shell_toasts[ti].owner,
+                               f[1], fl[1]) == 0) {
+                        if (ti + 1 < shell_ntoasts)
+                            memmove(
+                                &shell_toasts[ti],
+                                &shell_toasts[ti + 1],
+                                (shell_ntoasts - ti - 1) *
+                                    sizeof(
+                                        shell_toasts[0]));
+                        shell_ntoasts--;
+                    } else {
+                        ti++;
+                    }
+                }
+            }
             shell_purge_pending(1, f[1], fl[1]);
             shell_purge_pending(3, f[1], fl[1]);
             shell_purge_pending(4, f[1], fl[1]);
             shell_purge_pending(5, f[1], fl[1]);
             shell_purge_pending(6, f[1], fl[1]);
+            shell_purge_pending(12, f[1], fl[1]);
+            shell_purge_pending(13, f[1], fl[1]);
             if (focus_return[0])
                 npend = shell_queue_intent(1, focus_return,
                     strlen(focus_return));
@@ -3558,22 +4172,32 @@ static int32_t handle_shell(const uint8_t *payload,
         } else {
             SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
         }
-    } else if ((nf == 3 || nf == 4 || nf == 5 ||
-                nf == 7 || nf == 8 || nf == 9) &&
+    } else if (nf >= 3 && nf <= 11 &&
                shell_field_eq(f[0], fl[0], "tray-add")) {
         const char *bad;
         uint64_t ohwnd = 0;
         uint32_t ouid = 0, ocb = 0, over = 0;
         int thidden = -1, ticon = -1, tbase = nf;
-        const char *iref = NULL;
-        size_t ireflen = 0;
+        int ttooltip = -1, ttbase = nf;
+        int tpx = -1, tpbase = nf;
+        const char *iref = NULL, *tref = NULL;
+        const char *pref = NULL;
+        size_t ireflen = 0, treflen = 0, preflen = 0;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
             SHELL_REFUSE("field-too-long");
-        } else if (!shell_parse_tray_icon(f, fl, nf,
+        } else if (!shell_parse_tray_tooltip(f, fl, nf,
+                       &ttooltip, &tref, &treflen,
+                       &ttbase)) {
+            SHELL_REFUSE("bad-tray-tooltip");
+        } else if (!shell_parse_tray_px(f, fl, ttbase,
+                       &tpx, &pref, &preflen,
+                       &tpbase)) {
+            SHELL_REFUSE("bad-tray-px");
+        } else if (!shell_parse_tray_icon(f, fl, tpbase,
                        &ticon, &iref, &ireflen, &tbase)) {
             SHELL_REFUSE("bad-tray-icon");
         } else if (tbase >= 7 &&
@@ -3604,6 +4228,16 @@ static int32_t handle_shell(const uint8_t *payload,
                            ireflen);
             else
                 shell_tray[pos].icon[0] = '\0';
+            if (tpx == 1)
+                shell_copy(shell_tray[pos].px, pref,
+                           preflen);
+            else
+                shell_tray[pos].px[0] = '\0';
+            if (ttooltip == 1)
+                shell_copy(shell_tray[pos].tooltip, tref,
+                           treflen);
+            else
+                shell_tray[pos].tooltip[0] = '\0';
             shell_ntray++;
             SHELL_ACCEPT("tray-add");
             dlen = 0;
@@ -3635,24 +4269,44 @@ static int32_t handle_shell(const uint8_t *payload,
                   (text_append_str(detail, sizeof(detail),
                        &dlen, " icon=") &&
                    text_append(detail, sizeof(detail),
-                       &dlen, iref, ireflen)));
+                       &dlen, iref, ireflen))) &&
+                 (tpx != 1 ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " px=") &&
+                   text_append(detail, sizeof(detail),
+                       &dlen, pref, preflen))) &&
+                 (ttooltip != 1 ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " tooltip=") &&
+                   text_append(detail, sizeof(detail),
+                       &dlen, tref, treflen)));
         }
-    } else if ((nf == 3 || nf == 4 || nf == 5 ||
-                nf == 7 || nf == 8 || nf == 9) &&
+    } else if (nf >= 3 && nf <= 11 &&
                shell_field_eq(f[0], fl[0], "tray-update")) {
         const char *bad;
         uint64_t ohwnd = 0;
         uint32_t ouid = 0, ocb = 0, over = 0;
         int thidden = -1, ticon = -1, tbase = nf;
-        const char *iref = NULL;
-        size_t ireflen = 0;
+        int ttooltip = -1, ttbase = nf;
+        int tpx = -1, tpbase = nf;
+        const char *iref = NULL, *tref = NULL;
+        const char *pref = NULL;
+        size_t ireflen = 0, treflen = 0, preflen = 0;
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
             SHELL_REFUSE(bad);
         } else if (fl[2] > SEAT_SHELL_MAX_TITLE) {
             SHELL_REFUSE("field-too-long");
-        } else if (!shell_parse_tray_icon(f, fl, nf,
+        } else if (!shell_parse_tray_tooltip(f, fl, nf,
+                       &ttooltip, &tref, &treflen,
+                       &ttbase)) {
+            SHELL_REFUSE("bad-tray-tooltip");
+        } else if (!shell_parse_tray_px(f, fl, ttbase,
+                       &tpx, &pref, &preflen,
+                       &tpbase)) {
+            SHELL_REFUSE("bad-tray-px");
+        } else if (!shell_parse_tray_icon(f, fl, tpbase,
                        &ticon, &iref, &ireflen, &tbase)) {
             SHELL_REFUSE("bad-tray-icon");
         } else if (tbase >= 7 &&
@@ -3678,6 +4332,16 @@ static int32_t handle_shell(const uint8_t *payload,
                            ireflen);
             else if (ticon == 0)
                 shell_tray[pos].icon[0] = '\0';
+            if (tpx == 1)
+                shell_copy(shell_tray[pos].px, pref,
+                           preflen);
+            else if (tpx == 0)
+                shell_tray[pos].px[0] = '\0';
+            if (ttooltip == 1)
+                shell_copy(shell_tray[pos].tooltip, tref,
+                           treflen);
+            else if (ttooltip == 0)
+                shell_tray[pos].tooltip[0] = '\0';
             SHELL_ACCEPT("tray-update");
             dlen = 0;
             ok = ok && text_append_str(detail, sizeof(detail),
@@ -3695,7 +4359,17 @@ static int32_t handle_shell(const uint8_t *payload,
                   (text_append_str(detail, sizeof(detail),
                        &dlen, " icon=") &&
                    text_append_str(detail, sizeof(detail),
-                       &dlen, shell_tray[pos].icon)));
+                       &dlen, shell_tray[pos].icon))) &&
+                 (!shell_tray[pos].px[0] ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " px=") &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, shell_tray[pos].px))) &&
+                 (!shell_tray[pos].tooltip[0] ||
+                  (text_append_str(detail, sizeof(detail),
+                       &dlen, " tooltip=") &&
+                   text_append_str(detail, sizeof(detail),
+                       &dlen, shell_tray[pos].tooltip)));
         } else {
             SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
         }
@@ -3929,7 +4603,11 @@ static int32_t handle_shell(const uint8_t *payload,
         }
     } else if (nf == 2 &&
                (shell_field_eq(f[0], fl[0],
+                               "task-restore") ||
+                shell_field_eq(f[0], fl[0],
                                "task-minimize") ||
+                shell_field_eq(f[0], fl[0],
+                               "task-maximize") ||
                 shell_field_eq(f[0], fl[0],
                                "task-close"))) {
         /* Classic task menu host intents (2026-12-24,
@@ -3939,6 +4617,10 @@ static int32_t handle_shell(const uint8_t *payload,
         const char *bad;
         int is_min = shell_field_eq(f[0], fl[0],
                                     "task-minimize");
+        int is_max = shell_field_eq(f[0], fl[0],
+                                    "task-maximize");
+        int is_restore = shell_field_eq(f[0], fl[0],
+                                    "task-restore");
         shell_gen++;
         bad = SHELL_ID_BAD(f[1], fl[1]);
         if (bad) {
@@ -3948,13 +4630,22 @@ static int32_t handle_shell(const uint8_t *payload,
         } else if (shell_wins[pos].kind != 0) {
             SHELL_REFUSE_ID("not-task-window ",
                             f[1], fl[1]);
-        } else if (is_min && shell_wins[pos].minimized) {
+        } else if ((is_min || is_max) &&
+                   shell_wins[pos].minimized) {
             SHELL_REFUSE_ID("already-minimized ",
                             f[1], fl[1]);
-        } else if (!is_min &&
+        } else if (is_max && shell_wins[pos].maximized) {
+            SHELL_REFUSE_ID("already-maximized ",
+                            f[1], fl[1]);
+        } else if (is_restore &&
+                   !shell_wins[pos].minimized &&
+                   !shell_wins[pos].maximized) {
+            SHELL_REFUSE_ID("not-restorable ",
+                            f[1], fl[1]);
+        } else if (!is_min && !is_max && !is_restore &&
                    shell_modal_target(pos) < 0) {
             SHELL_REFUSE("modal-cycle");
-        } else if (!is_min &&
+        } else if (!is_min && !is_max && !is_restore &&
                    shell_modal_target(pos) != (int)pos) {
             shell_refused++;
             hlen = 0;
@@ -3972,27 +4663,40 @@ static int32_t handle_shell(const uint8_t *payload,
                      "shell unchanged");
         } else {
             int npend = shell_queue_intent(
-                is_min ? 5 : 6, f[1], fl[1]);
+                is_restore ? 13 : is_min ? 5
+                : is_max ? 12 : 6, f[1], fl[1]);
             if (npend < 0) {
                 SHELL_REFUSE("intent-queue-full");
             } else {
-                if (is_min) {
+                if (is_restore) {
+                    SHELL_ACCEPT("task-restore");
+                } else if (is_min) {
                     SHELL_ACCEPT("task-minimize");
+                } else if (is_max) {
+                    SHELL_ACCEPT("task-maximize");
                 } else {
                     SHELL_ACCEPT("task-close");
                 }
                 dlen = 0;
                 ok = ok && text_append_str(detail,
                          sizeof(detail), &dlen,
-                         is_min ? "task-minimize "
+                         is_restore ? "task-restore "
+                         : is_min ? "task-minimize "
+                         : is_max ? "task-maximize "
                                 : "task-close ") &&
                      text_append(detail, sizeof(detail),
                          &dlen, f[1], fl[1]) &&
                      text_append_str(detail,
                          sizeof(detail), &dlen,
-                         is_min
+                         is_restore
+                             ? " route=guest-restore"
+                               " task-restore-pending="
+                         : is_min
                              ? " route=guest-minimize"
                                " minimize-pending="
+                         : is_max
+                             ? " route=guest-maximize"
+                               " maximize-pending="
                              : " route=guest-close"
                                " close-pending=") &&
                      text_append_u32(detail,
@@ -4031,6 +4735,669 @@ static int32_t handle_shell(const uint8_t *payload,
                      &dlen, " coupled=") &&
                  text_append_u32(detail, sizeof(detail),
                      &dlen, shell_coupled_count(pos));
+        }
+    } else if ((nf == 4 &&
+                shell_field_eq(f[0], fl[0],
+                               "toast-add")) ||
+               (nf == 2 &&
+                shell_field_eq(f[0], fl[0],
+                               "toast-remove"))) {
+        /* Toast truth (2026-12-24 guest toast
+         * origination): exact host grammar, mirror
+         * Rust vmci-seat/shell-merge + plasma parse.
+         * id toast:<slug>, owner current top window
+         * either side, title 1..128 no lead/trail/
+         * control, cap 8, re-add updates in place,
+         * stale remove refuses whole. */
+        int is_add = shell_field_eq(f[0], fl[0],
+                                    "toast-add");
+        int id_bad = 0;
+        uint32_t ti, at = SEAT_SHELL_MAX_TOASTS;
+        size_t ci;
+        shell_gen++;
+        if (fl[1] > SEAT_SHELL_MAX_ID ||
+            fl[1] < 7 ||
+            memcmp(f[1], "toast:", 6) != 0 ||
+            !((f[1][6] >= 'a' && f[1][6] <= 'z') ||
+              (f[1][6] >= '0' && f[1][6] <= '9')))
+            id_bad = 1;
+        for (ci = 7; !id_bad && ci < fl[1]; ci++) {
+            char c = f[1][ci];
+            if (!((c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-'))
+                id_bad = 1;
+        }
+        for (ti = 0; ti < shell_ntoasts; ti++)
+            if (strlen(shell_toasts[ti].id) == fl[1] &&
+                memcmp(shell_toasts[ti].id, f[1],
+                       fl[1]) == 0)
+                at = ti;
+        if (id_bad) {
+            SHELL_REFUSE_ID("bad-toast ", f[1], fl[1]);
+        } else if (!is_add) {
+            if (at == SEAT_SHELL_MAX_TOASTS) {
+                SHELL_REFUSE_ID("stale-toast ",
+                                f[1], fl[1]);
+            } else {
+                if (at + 1 < shell_ntoasts)
+                    memmove(&shell_toasts[at],
+                        &shell_toasts[at + 1],
+                        (shell_ntoasts - at - 1) *
+                            sizeof(shell_toasts[0]));
+                shell_ntoasts--;
+                SHELL_ACCEPT("toast-remove");
+                dlen = 0;
+                ok = ok && text_append_str(
+                         detail, sizeof(detail),
+                         &dlen, "toast-removed ") &&
+                     text_append(detail,
+                         sizeof(detail), &dlen,
+                         f[1], fl[1]) &&
+                     text_append_str(
+                         detail, sizeof(detail),
+                         &dlen, " toasts=") &&
+                     text_append_u32(
+                         detail, sizeof(detail),
+                         &dlen, shell_ntoasts);
+            }
+        } else {
+            int shape_bad = 0, owner_top = 0;
+            uint32_t opos;
+            if (fl[2] > SEAT_SHELL_MAX_ID ||
+                !((fl[2] > 6 &&
+                   memcmp(f[2], "linux:", 6) == 0) ||
+                  (fl[2] > 5 &&
+                   memcmp(f[2], "hwnd:", 5) == 0)) ||
+                fl[3] == 0 ||
+                fl[3] > SEAT_SHELL_MAX_TITLE ||
+                f[3][0] == ' ' ||
+                f[3][fl[3] - 1] == ' ')
+                shape_bad = 1;
+            for (ci = 0; !shape_bad && ci < fl[3];
+                 ci++)
+                if ((unsigned char)f[3][ci] < 32 ||
+                    (unsigned char)f[3][ci] > 126)
+                    shape_bad = 1;
+            if (shape_bad) {
+                SHELL_REFUSE_ID("bad-toast ",
+                                f[1], fl[1]);
+            } else if (at == SEAT_SHELL_MAX_TOASTS &&
+                       shell_ntoasts >=
+                           SEAT_SHELL_MAX_TOASTS) {
+                SHELL_REFUSE("too-many-toasts");
+            } else {
+                if (shell_win_find(f[2], fl[2], &opos) &&
+                    shell_wins[opos].kind == 0)
+                    owner_top = 1;
+                if (!owner_top) {
+                    SHELL_REFUSE_ID(
+                        "bad-toast-owner ",
+                        f[2], fl[2]);
+                } else {
+                    int updated =
+                        at != SEAT_SHELL_MAX_TOASTS;
+                    if (!updated)
+                        at = shell_ntoasts++;
+                    memcpy(shell_toasts[at].id,
+                           f[1], fl[1]);
+                    shell_toasts[at].id[fl[1]] = '\0';
+                    memcpy(shell_toasts[at].owner,
+                           f[2], fl[2]);
+                    shell_toasts[at].owner[fl[2]] =
+                        '\0';
+                    memcpy(shell_toasts[at].title,
+                           f[3], fl[3]);
+                    shell_toasts[at].title[fl[3]] =
+                        '\0';
+                    SHELL_ACCEPT("toast-add");
+                    dlen = 0;
+                    ok = ok && text_append_str(
+                             detail, sizeof(detail),
+                             &dlen, updated
+                                 ? "toast-updated "
+                                 : "toast-added ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[1], fl[1]) &&
+                         text_append_str(
+                             detail, sizeof(detail),
+                             &dlen, " owner=") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[2], fl[2]) &&
+                         text_append_str(
+                             detail, sizeof(detail),
+                             &dlen, " toasts=") &&
+                         text_append_u32(
+                             detail, sizeof(detail),
+                             &dlen, shell_ntoasts);
+                }
+            }
+        }
+    } else if ((nf == 6 &&
+                shell_field_eq(f[0], fl[0],
+                               "jump-add")) ||
+               (nf == 4 &&
+                (shell_field_eq(f[0], fl[0],
+                                "jump-remove") ||
+                 shell_field_eq(f[0], fl[0],
+                                "jump")))) {
+        /* Jump List truth + jump intent (2026-12-24):
+         * mirror Rust vmci-seat/shell-merge + plasma
+         * exact. Key (app,section,order 0..15), cap
+         * 64, re-add updates in place; host jump|
+         * queues kind 16 by key only, stale refuses. */
+        int is_add = shell_field_eq(f[0], fl[0],
+                                    "jump-add");
+        int is_remove = shell_field_eq(f[0], fl[0],
+                                       "jump-remove");
+        int app_bad = 0, shape_bad = 0;
+        uint32_t ji, at = SEAT_SHELL_MAX_JUMPS;
+        uint64_t ord64 = 0;
+        int ord_ok;
+        size_t ci;
+        char key[97];
+        size_t klen = 0;
+        shell_gen++;
+        if (fl[1] == 0 || fl[1] > SEAT_SHELL_MAX_ID ||
+            shell_field_eq(f[1], fl[1], "tray:start") ||
+            shell_field_eq(f[1], fl[1],
+                           "tray:identity") ||
+            shell_field_eq(f[1], fl[1], "tray:profile") ||
+            !((f[1][0] >= 'a' && f[1][0] <= 'z') ||
+              (f[1][0] >= '0' && f[1][0] <= '9')))
+            app_bad = 1;
+        for (ci = 1; !app_bad && ci < fl[1]; ci++) {
+            char c = f[1][ci];
+            if (!((c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-'))
+                app_bad = 1;
+        }
+        ord_ok = shell_parse_u64(f[3], fl[3], "",
+                                 &ord64) && ord64 < 16;
+        if (fl[3] > 1 && f[3][0] == '0')
+            ord_ok = 0;
+        if (app_bad ||
+            !(shell_field_eq(f[2], fl[2], "pinned") ||
+              shell_field_eq(f[2], fl[2], "recent") ||
+              shell_field_eq(f[2], fl[2], "task")) ||
+            !ord_ok)
+            shape_bad = 1;
+        for (ji = 0; ji < shell_njumps; ji++)
+            if (strlen(shell_jumps[ji].app) == fl[1] &&
+                memcmp(shell_jumps[ji].app, f[1],
+                       fl[1]) == 0 &&
+                strlen(shell_jumps[ji].section) ==
+                    fl[2] &&
+                memcmp(shell_jumps[ji].section, f[2],
+                       fl[2]) == 0 &&
+                shell_jumps[ji].order ==
+                    (uint32_t)ord64)
+                at = ji;
+        /* key app:section:order for detail/pending */
+        if (!shape_bad) {
+            memcpy(key, f[1], fl[1]);
+            klen = fl[1];
+            key[klen++] = ':';
+            memcpy(key + klen, f[2], fl[2]);
+            klen += fl[2];
+            key[klen++] = ':';
+            if (ord64 >= 10)
+                key[klen++] =
+                    (char)('0' + ord64 / 10);
+            key[klen++] = (char)('0' + ord64 % 10);
+            key[klen] = '\0';
+        }
+        if (shape_bad) {
+            hlen = 0;
+            ok = ok && text_append_str(head,
+                     sizeof(head), &hlen,
+                     "shell refusal: bad-jump ") &&
+                 text_append(head, sizeof(head), &hlen,
+                     f[1], fl[1]) &&
+                 text_append_str(head, sizeof(head),
+                     &hlen, " ") &&
+                 text_append(head, sizeof(head), &hlen,
+                     f[2], fl[2]) &&
+                 text_append_str(head, sizeof(head),
+                     &hlen, " ") &&
+                 text_append(head, sizeof(head), &hlen,
+                     f[3], fl[3]);
+            shell_refused++;
+            accepted = 0;
+            dlen = 0;
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     "shell unchanged");
+        } else if (!is_add && !is_remove) {
+            if (at == SEAT_SHELL_MAX_JUMPS) {
+                hlen = 0;
+                ok = ok && text_append_str(head,
+                         sizeof(head), &hlen,
+                         "shell refusal: stale-jump ") &&
+                     text_append(head, sizeof(head),
+                         &hlen, f[1], fl[1]) &&
+                     text_append_str(head, sizeof(head),
+                         &hlen, " ") &&
+                     text_append(head, sizeof(head),
+                         &hlen, f[2], fl[2]) &&
+                     text_append_str(head, sizeof(head),
+                         &hlen, " ") &&
+                     text_append_u32(head, sizeof(head),
+                         &hlen, (uint32_t)ord64);
+                shell_refused++;
+                accepted = 0;
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         "shell unchanged");
+            } else {
+                int npend = shell_queue_intent(
+                    16, key, klen);
+                if (npend < 0) {
+                    SHELL_REFUSE("intent-queue-full");
+                } else {
+                    SHELL_ACCEPT("jump");
+                    dlen = 0;
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             "jump ") &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             key) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             " route=guest-jump"
+                             " pending=") &&
+                         text_append_u32(detail,
+                             sizeof(detail), &dlen,
+                             (uint32_t)npend);
+                }
+            }
+        } else if (is_remove) {
+            if (at == SEAT_SHELL_MAX_JUMPS) {
+                hlen = 0;
+                ok = ok && text_append_str(head,
+                         sizeof(head), &hlen,
+                         "shell refusal: stale-jump ") &&
+                     text_append(head, sizeof(head),
+                         &hlen, f[1], fl[1]) &&
+                     text_append_str(head, sizeof(head),
+                         &hlen, " ") &&
+                     text_append(head, sizeof(head),
+                         &hlen, f[2], fl[2]) &&
+                     text_append_str(head, sizeof(head),
+                         &hlen, " ") &&
+                     text_append_u32(head, sizeof(head),
+                         &hlen, (uint32_t)ord64);
+                shell_refused++;
+                accepted = 0;
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         "shell unchanged");
+            } else {
+                if (at + 1 < shell_njumps)
+                    memmove(&shell_jumps[at],
+                        &shell_jumps[at + 1],
+                        (shell_njumps - at - 1) *
+                            sizeof(shell_jumps[0]));
+                shell_njumps--;
+                shell_purge_pending(16, key, klen);
+                SHELL_ACCEPT("jump-remove");
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         "jump-removed ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[1], fl[1]) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen, " ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[2], fl[2]) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen, " ") &&
+                     text_append_u32(detail,
+                         sizeof(detail), &dlen,
+                         (uint32_t)ord64) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         " jumps=") &&
+                     text_append_u32(detail,
+                         sizeof(detail), &dlen,
+                         shell_njumps);
+            }
+        } else {
+            int text_bad = 0;
+            if (fl[4] == 0 ||
+                fl[4] > SEAT_SHELL_MAX_TITLE ||
+                f[4][0] == ' ' ||
+                f[4][fl[4] - 1] == ' ' ||
+                fl[5] == 0 || fl[5] > 256 ||
+                f[5][0] == ' ' ||
+                f[5][fl[5] - 1] == ' ')
+                text_bad = 1;
+            for (ci = 0; !text_bad && ci < fl[4]; ci++)
+                if ((unsigned char)f[4][ci] < 32 ||
+                    (unsigned char)f[4][ci] > 126)
+                    text_bad = 1;
+            for (ci = 0; !text_bad && ci < fl[5]; ci++)
+                if ((unsigned char)f[5][ci] < 32 ||
+                    (unsigned char)f[5][ci] > 126)
+                    text_bad = 1;
+            if (text_bad) {
+                hlen = 0;
+                ok = ok && text_append_str(head,
+                         sizeof(head), &hlen,
+                         "shell refusal: bad-jump ") &&
+                     text_append(head, sizeof(head),
+                         &hlen, f[1], fl[1]) &&
+                     text_append_str(head,
+                         sizeof(head), &hlen, " ") &&
+                     text_append(head, sizeof(head),
+                         &hlen, f[2], fl[2]) &&
+                     text_append_str(head,
+                         sizeof(head), &hlen, " ") &&
+                     text_append_u32(head,
+                         sizeof(head), &hlen,
+                         (uint32_t)ord64);
+                shell_refused++;
+                accepted = 0;
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         "shell unchanged");
+            } else if (at == SEAT_SHELL_MAX_JUMPS &&
+                       shell_njumps >=
+                           SEAT_SHELL_MAX_JUMPS) {
+                SHELL_REFUSE("too-many-jumps");
+            } else {
+                int updated =
+                    at != SEAT_SHELL_MAX_JUMPS;
+                if (!updated)
+                    at = shell_njumps++;
+                memcpy(shell_jumps[at].app, f[1],
+                       fl[1]);
+                shell_jumps[at].app[fl[1]] = '\0';
+                memcpy(shell_jumps[at].section, f[2],
+                       fl[2]);
+                shell_jumps[at].section[fl[2]] = '\0';
+                shell_jumps[at].order =
+                    (uint32_t)ord64;
+                memcpy(shell_jumps[at].label, f[4],
+                       fl[4]);
+                shell_jumps[at].label[fl[4]] = '\0';
+                memcpy(shell_jumps[at].target, f[5],
+                       fl[5]);
+                shell_jumps[at].target[fl[5]] = '\0';
+                SHELL_ACCEPT("jump-add");
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         updated ? "jump-updated "
+                                 : "jump-added ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[1], fl[1]) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen, " ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[2], fl[2]) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen, " ") &&
+                     text_append_u32(detail,
+                         sizeof(detail), &dlen,
+                         (uint32_t)ord64) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         " jumps=") &&
+                     text_append_u32(detail,
+                         sizeof(detail), &dlen,
+                         shell_njumps);
+            }
+        }
+    } else if (((nf == 3 &&
+                 (shell_field_eq(f[0], fl[0], "pin-add") ||
+                  shell_field_eq(f[0], fl[0],
+                                 "pin-update"))) ||
+                (nf == 2 &&
+                 (shell_field_eq(f[0], fl[0],
+                                 "pin-remove") ||
+                  shell_field_eq(f[0], fl[0], "pin") ||
+                  shell_field_eq(f[0], fl[0],
+                                 "unpin"))))) {
+        /* Pinned truth + pin/unpin intents
+         * (2026-12-24): mirror Rust vmci-seat exact.
+         * Guest truth verbs mutate shell_pins; host
+         * pin|/unpin| queue kind 14/15 only. */
+        const char *bad;
+        size_t ci;
+        int id_bad = 0, is_add, is_update, is_remove;
+        uint32_t pi, at = SEAT_SHELL_MAX_PINS;
+        shell_gen++;
+        is_add = shell_field_eq(f[0], fl[0], "pin-add");
+        is_update = shell_field_eq(f[0], fl[0],
+                                   "pin-update");
+        is_remove = shell_field_eq(f[0], fl[0],
+                                   "pin-remove");
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (shell_field_eq(f[1], fl[1],
+                       "tray:start") ||
+                   shell_field_eq(f[1], fl[1],
+                       "tray:identity") ||
+                   shell_field_eq(f[1], fl[1],
+                       "tray:profile")) {
+            SHELL_REFUSE_ID("marker-app ", f[1], fl[1]);
+        } else {
+            if (!((f[1][0] >= 'a' && f[1][0] <= 'z') ||
+                  (f[1][0] >= '0' && f[1][0] <= '9')))
+                id_bad = 1;
+            for (ci = 1; ci < fl[1]; ci++) {
+                char c = f[1][ci];
+                if (!((c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' || c == '-'))
+                    id_bad = 1;
+            }
+            for (pi = 0; pi < shell_npins; pi++)
+                if (strlen(shell_pins[pi].id) == fl[1] &&
+                    memcmp(shell_pins[pi].id, f[1],
+                           fl[1]) == 0)
+                    at = pi;
+            if (id_bad) {
+                SHELL_REFUSE_ID("bad-app-id ",
+                                f[1], fl[1]);
+            } else if (!is_add && !is_update &&
+                       !is_remove) {
+                int is_pin = shell_field_eq(f[0], fl[0],
+                                            "pin");
+                if (is_pin &&
+                    at != SEAT_SHELL_MAX_PINS) {
+                    SHELL_REFUSE_ID("already-pinned ",
+                                    f[1], fl[1]);
+                } else if (!is_pin &&
+                           at == SEAT_SHELL_MAX_PINS) {
+                    SHELL_REFUSE_ID("not-pinned ",
+                                    f[1], fl[1]);
+                } else {
+                    int npend = shell_queue_intent(
+                        is_pin ? 14 : 15, f[1], fl[1]);
+                    if (npend < 0) {
+                        SHELL_REFUSE(
+                            "intent-queue-full");
+                    } else {
+                        hlen = 0;
+                        ok = ok && text_append_str(
+                                 head, sizeof(head),
+                                 &hlen, "shell verb=") &&
+                             text_append(head,
+                                 sizeof(head), &hlen,
+                                 f[0], fl[0]);
+                        accepted = 1;
+                        dlen = 0;
+                        ok = ok && text_append(
+                                 detail, sizeof(detail),
+                                 &dlen, f[0], fl[0]) &&
+                             text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, " ") &&
+                             text_append(detail,
+                                 sizeof(detail), &dlen,
+                                 f[1], fl[1]) &&
+                             text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, is_pin
+                                     ? " route=guest-pin"
+                                       " pending="
+                                     : " route=guest-unpin"
+                                       " pending=") &&
+                             text_append_u32(
+                                 detail, sizeof(detail),
+                                 &dlen, (uint32_t)npend);
+                    }
+                }
+            } else if (is_remove) {
+                if (at == SEAT_SHELL_MAX_PINS) {
+                    SHELL_REFUSE_ID("stale-pin ",
+                                    f[1], fl[1]);
+                } else {
+                    if (at + 1 < shell_npins)
+                        memmove(&shell_pins[at],
+                            &shell_pins[at + 1],
+                            (shell_npins - at - 1) *
+                                sizeof(shell_pins[0]));
+                    shell_npins--;
+                    shell_purge_pending(15, f[1], fl[1]);
+                    SHELL_ACCEPT("pin-remove");
+                    dlen = 0;
+                    ok = ok && text_append_str(
+                             detail, sizeof(detail),
+                             &dlen, "pin-removed ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[1], fl[1]) &&
+                         text_append_str(
+                             detail, sizeof(detail),
+                             &dlen, " pins=") &&
+                         text_append_u32(
+                             detail, sizeof(detail),
+                             &dlen, shell_npins);
+                }
+            } else {
+                uint64_t ord64;
+                int ord_ok = shell_parse_u64(
+                        f[2], fl[2], "", &ord64) &&
+                    ord64 < SEAT_SHELL_MAX_PINS;
+                /* shell_parse_u64 needs a prefix;
+                 * empty prefix parses canonical
+                 * decimal exact (leading zero
+                 * refused by its prefix check only
+                 * when digits follow the prefix --
+                 * verify shape here too). */
+                if (fl[2] > 1 && f[2][0] == '0')
+                    ord_ok = 0;
+                if (!ord_ok) {
+                    SHELL_REFUSE("bad-pin-order");
+                } else if (is_add &&
+                           at != SEAT_SHELL_MAX_PINS) {
+                    SHELL_REFUSE_ID("duplicate-pin ",
+                                    f[1], fl[1]);
+                } else if (is_update &&
+                           at == SEAT_SHELL_MAX_PINS) {
+                    SHELL_REFUSE_ID("stale-pin ",
+                                    f[1], fl[1]);
+                } else {
+                    int dup_ord = 0;
+                    for (pi = 0; pi < shell_npins; pi++)
+                        if (pi != at &&
+                            shell_pins[pi].order ==
+                                (uint32_t)ord64)
+                            dup_ord = 1;
+                    if (dup_ord) {
+                        hlen = 0;
+                        ok = ok && text_append_str(
+                                 head, sizeof(head),
+                                 &hlen,
+                                 "shell refusal: "
+                                 "duplicate-pin-order ") &&
+                             text_append_u64(
+                                 head, sizeof(head),
+                                 &hlen, ord64);
+                        shell_refused++;
+                        accepted = 0;
+                        dlen = 0;
+                        ok = ok && text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen,
+                                 "shell unchanged");
+                    } else if (is_add &&
+                               shell_npins >=
+                                   SEAT_SHELL_MAX_PINS) {
+                        SHELL_REFUSE("too-many-pins");
+                    } else {
+                        if (is_add) {
+                            uint32_t ins = shell_npins;
+                            while (ins > 0 &&
+                                   shell_id_cmp(
+                                       f[1], fl[1],
+                                       shell_pins[ins - 1]
+                                           .id) < 0)
+                                ins--;
+                            if (ins < shell_npins)
+                                memmove(
+                                    &shell_pins[ins + 1],
+                                    &shell_pins[ins],
+                                    (shell_npins - ins) *
+                                        sizeof(
+                                            shell_pins[0]));
+                            memcpy(shell_pins[ins].id,
+                                   f[1], fl[1]);
+                            shell_pins[ins].id[fl[1]] =
+                                '\0';
+                            shell_pins[ins].order =
+                                (uint32_t)ord64;
+                            shell_npins++;
+                            shell_purge_pending(
+                                14, f[1], fl[1]);
+                        } else {
+                            shell_pins[at].order =
+                                (uint32_t)ord64;
+                        }
+                        hlen = 0;
+                        ok = ok && text_append_str(
+                                 head, sizeof(head),
+                                 &hlen, "shell verb=") &&
+                             text_append(head,
+                                 sizeof(head), &hlen,
+                                 f[0], fl[0]);
+                        accepted = 1;
+                        dlen = 0;
+                        ok = ok && text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, is_add
+                                     ? "pin-added "
+                                     : "pin-updated ") &&
+                             text_append(detail,
+                                 sizeof(detail), &dlen,
+                                 f[1], fl[1]) &&
+                             text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, " order=") &&
+                             text_append_u32(
+                                 detail, sizeof(detail),
+                                 &dlen, (uint32_t)ord64) &&
+                             text_append_str(
+                                 detail, sizeof(detail),
+                                 &dlen, " pins=") &&
+                             text_append_u32(
+                                 detail, sizeof(detail),
+                                 &dlen, shell_npins);
+                    }
+                }
+            }
         }
     } else if (nf == 3 &&
                shell_field_eq(f[0], fl[0], "launch")) {
@@ -4217,6 +5584,13 @@ static int32_t handle_shell(const uint8_t *payload,
 #undef SHELL_ACCEPT
 #undef SHELL_ID_BAD
 
+    /* Envelope commit: lsn consumed only on inner
+     * accept, so a refused inner record may retry the
+     * same lsn; replay after accept refuses above. */
+    if (ok && accepted && env_origin >= 0) {
+        shell_env_epoch[env_origin] = env_epoch;
+        shell_env_lsn[env_origin] = env_lsn;
+    }
     if (!ok || !shell_render(buf, sizeof(buf), &blen,
                              head, detail))
         return STATUS_BUFFER_TOO_SMALL;
@@ -4253,7 +5627,38 @@ int seat_shell_apply(const char *record)
     if (rlen == 0 || rlen + 4 > SEAT_SHELL_MAX)
         return -1;
     put_u32le(payload, SEAT_SHELL_VERSION);
-    memcpy(payload + 4, record, rlen);
+    /* Guest agent origination rides the guest envelope
+     * stream (2026-12-24): epoch = current guest epoch
+     * or 1, lsn = last accepted + 1. Already-enveloped
+     * and snapshot records pass verbatim. A refused
+     * inner record consumes no lsn (commit on accept
+     * in handle_shell), next poll reuses it exact. */
+    if (strcmp(record, "snapshot") != 0 &&
+        strncmp(record, "env|", 4) != 0 &&
+        strcmp(record, "env") != 0) {
+        static char wrapped[SEAT_SHELL_MAX];
+        size_t wl = 0;
+        uint64_t epoch = shell_env_epoch[1] ?
+            shell_env_epoch[1] : 1;
+        int wok = text_append_str(wrapped,
+                sizeof(wrapped), &wl, "env|guest|") &&
+            text_append_u64(wrapped, sizeof(wrapped),
+                &wl, epoch) &&
+            text_append_str(wrapped, sizeof(wrapped),
+                &wl, "|") &&
+            text_append_u64(wrapped, sizeof(wrapped),
+                &wl, shell_env_lsn[1] + 1) &&
+            text_append_str(wrapped, sizeof(wrapped),
+                &wl, "|") &&
+            text_append(wrapped, sizeof(wrapped), &wl,
+                record, rlen);
+        if (!wok || wl + 4 > SEAT_SHELL_MAX)
+            return -1;
+        memcpy(payload + 4, wrapped, wl);
+        rlen = wl;
+    } else {
+        memcpy(payload + 4, record, rlen);
+    }
     st = handle_shell(payload, rlen + 4, out, sizeof(out),
                       &out_len);
     if (st != STATUS_OK || out_len < SEAT_SHELL_HDR_SIZE)
@@ -4299,861 +5704,6 @@ int seat_shell_drain_intent_ex(char *id_out, size_t cap,
         (shell_npending - 1) * sizeof(shell_pending[0]));
     shell_npending--;
     return (int)kind;
-}
-
-/* ---- service 87: frame/input ring (seat arm, membrane) ----
- *
- * Relevance, plain: the seat ring owns shared truth both
- * sides paint into (windows, focus, taskbar, clipboard,
- * files, profile, input) under one root/session/shell/
- * profile, Linux boss underneath. Host wl_pointer /
- * wl_keyboard already queue svc87 verb-2 input into the
- * Rust stub seat and the live presenter pulls svc87
- * frames from it, but the guest answerer spoke no svc87
- * at all (STATUS_NOT_IMPLEMENTED), so host input queued
- * into a stub and never reached the guest window/input
- * truth. This is the guest leg: full mirror of host
- * answer_frame_input_with_state (lx-services/vmci-seat
- * svc87) in the guest seat state, plus the in-process
- * drain the guest agent applies through the existing
- * svc74 SendInput layer (input_win.c). Glue only: svc86
- * window/focus truth, svc82-armed identity binding,
- * svc74 event validation, svc78 BGRA8 shape, all as-is;
- * no donor code, nothing rewritten/snipped.
- * Wire/render/refusal text byte-exact with the Rust
- * answerer (parse_frame_input_result /
- * parse_frame_pull_result / wl_client presenter accept
- * this guest reply unchanged). Every verb binds first:
- * svc82-armed sid/session/profile must equal the svc86
- * tray identity/profile markers (shell_session_binding
- * mirror) and the record sid/session, else refused
- * whole exact, no session-0 fallback, no partial
- * paint/queue. Membrane exact: container pattern frames
- * only, no real IVSHMEM/GPU/Wayland surface, no PC/VM,
- * established=false always, guest run unproven. */
-struct fi_surface_rec {
-    uint64_t hwnd, seq;
-    int32_t x, y;
-    uint32_t w, h, format, rail_surface, checksum;
-    uint64_t frames, duplicates;
-    uint8_t pixels[SEAT_FRAME_MAX_PIXEL_BYTES];
-};
-struct fi_input_rec {
-    uint64_t hwnd, seq;
-    uint32_t kind;
-    int32_t x, y;
-    uint32_t code, flags;
-};
-static struct fi_surface_rec fi_surfaces[SEAT_FRAME_MAX_SURFACES];
-static uint32_t fi_nsurfaces;
-static struct fi_input_rec fi_queue[SEAT_FRAME_MAX_QUEUED_INPUT];
-static uint32_t fi_nqueue;
-static struct fi_input_rec fi_last[SEAT_FRAME_MAX_SURFACES];
-static uint32_t fi_nlast;
-static uint64_t fi_refused, fi_gen;
-
-static uint32_t fi_checksum(const uint8_t *p, size_t n)
-{
-    uint32_t h = 0x811c9dc5u;
-    size_t i;
-    for (i = 0; i < n; i++) {
-        h ^= p[i];
-        h *= 0x01000193u;
-    }
-    return h;
-}
-static uint64_t fi_get_u64le(const uint8_t *p)
-{
-    return (uint64_t)get_u32le(p) |
-           ((uint64_t)get_u32le(p + 4) << 32);
-}
-static int fi_append_i32(char *buf, size_t cap, size_t *len,
-                         int32_t v)
-{
-    if (v < 0)
-        return text_append_str(buf, cap, len, "-") &&
-               text_append_u32(buf, cap, len,
-                               (uint32_t)(-(int64_t)v));
-    return text_append_u32(buf, cap, len, (uint32_t)v);
-}
-static int fi_append_hex8(char *buf, size_t cap, size_t *len,
-                          uint32_t v)
-{
-    static const char hex[] = "0123456789abcdef";
-    char tmp[9];
-    int i;
-    for (i = 7; i >= 0; i--) {
-        tmp[i] = hex[v & 0xf];
-        v >>= 4;
-    }
-    tmp[8] = '\0';
-    return text_append_str(buf, cap, len, tmp);
-}
-static int fi_append_bgra(char *buf, size_t cap, size_t *len,
-                          const uint8_t *p)
-{
-    /* Rust {:?} of [u8; 4]: "[b, g, r, a]" exact. */
-    return text_append_str(buf, cap, len, "[") &&
-           text_append_u32(buf, cap, len, p[0]) &&
-           text_append_str(buf, cap, len, ", ") &&
-           text_append_u32(buf, cap, len, p[1]) &&
-           text_append_str(buf, cap, len, ", ") &&
-           text_append_u32(buf, cap, len, p[2]) &&
-           text_append_str(buf, cap, len, ", ") &&
-           text_append_u32(buf, cap, len, p[3]) &&
-           text_append_str(buf, cap, len, "]");
-}
-static uint64_t fi_nonzero(const struct fi_surface_rec *s)
-{
-    uint64_t n = 0;
-    size_t i, bytes = (size_t)s->w * s->h * 4;
-    for (i = 0; i + 4 <= bytes; i += 4)
-        if (s->pixels[i] || s->pixels[i + 1] ||
-            s->pixels[i + 2])
-            n++;
-    return n;
-}
-/* shell_session_binding mirror: NULL when bound, else the
- * exact Rust refusal reason. */
-static const char *fi_binding_refusal(void)
-{
-    uint32_t pos;
-    const char *tip, *profile;
-    size_t tipn, i;
-    if (!logon_recorded || !logon_recorded_user[0])
-        return "unarmed-session";
-    if (!logon_recorded_sid[0] || !logon_recorded_profile[0])
-        return "armed-record-incomplete";
-    if (!shell_tray_find("tray:identity", 13, &pos))
-        return "missing-identity-marker";
-    tip = shell_tray[pos].tip;
-    tipn = strlen(tip);
-    /* tip = "sid=<sid> session=<n>" exact shape. */
-    if (tipn < 4 || memcmp(tip, "sid=", 4) != 0)
-        return "malformed-identity-marker";
-    for (i = 4; i + 9 <= tipn; i++) {
-        if (memcmp(tip + i, " session=", 9) == 0)
-            break;
-    }
-    if (i + 9 > tipn)
-        return "malformed-identity-marker";
-    {
-        size_t sidn = i - 4, sessn = tipn - (i + 9), k;
-        uint64_t sess = 0;
-        if (!bytes_valid_sid((const uint8_t *)tip + 4, sidn) ||
-            sessn == 0 ||
-            (sessn > 1 && tip[i + 9] == '0'))
-            return "malformed-identity-marker";
-        for (k = 0; k < sessn; k++) {
-            char c = tip[i + 9 + k];
-            if (c < '0' || c > '9')
-                return "malformed-identity-marker";
-            sess = sess * 10 + (uint64_t)(c - '0');
-            if (sess > 0xffffffffull)
-                return "malformed-identity-marker";
-        }
-        if (strlen(logon_recorded_sid) != sidn ||
-            memcmp(logon_recorded_sid, tip + 4, sidn) != 0)
-            return "sid-mismatch";
-        if (sess != logon_recorded_session)
-            return "session-mismatch";
-    }
-    if (!shell_tray_find("tray:profile", 12, &pos))
-        return "missing-profile-marker";
-    profile = shell_tray[pos].tip;
-    if (!bytes_valid_profile((const uint8_t *)profile,
-                             strlen(profile)))
-        return "malformed-profile-marker";
-    if (strcmp(profile, logon_recorded_profile) != 0)
-        return "profile-mismatch";
-    return NULL;
-}
-/* svc86 window by numeric hwnd ("hwnd:<n>" id), or NULL. */
-static struct shell_win_rec *fi_win(uint64_t hwnd)
-{
-    char id[32];
-    size_t n = 0;
-    uint32_t pos;
-    memcpy(id, "hwnd:", 5);
-    n = 5;
-    {
-        char tmp[24];
-        size_t tn = 0;
-        uint64_t v = hwnd;
-        if (v == 0)
-            tmp[tn++] = '0';
-        while (v > 0) {
-            tmp[tn++] = (char)('0' + v % 10);
-            v /= 10;
-        }
-        while (tn > 0)
-            id[n++] = tmp[--tn];
-    }
-    id[n] = '\0';
-    if (!shell_win_find(id, n, &pos))
-        return NULL;
-    return &shell_wins[pos];
-}
-/* svc74 InputEvent::encode validation mirror. */
-static int fi_valid_input(const struct fi_input_rec *q)
-{
-    if (q->x < -32768 || q->x > 65535 ||
-        q->y < -32768 || q->y > 65535)
-        return 0;
-    switch (q->kind) {
-    case SEAT_INPUT_MOUSE_MOVE:
-        return q->code == 0 && q->flags == 0;
-    case SEAT_INPUT_MOUSE_BUTTON:
-        return q->code <= 2 &&
-               (q->flags == SEAT_INPUT_FLAG_DOWN ||
-                q->flags == SEAT_INPUT_FLAG_UP);
-    case SEAT_INPUT_MOUSE_WHEEL: {
-        int32_t d = (int32_t)q->code;
-        return q->flags == 0 && d != 0 &&
-               d >= -12000 && d <= 12000;
-    }
-    case SEAT_INPUT_KEY:
-        return q->code >= 1 && q->code <= 255 &&
-               (q->flags & ~(SEAT_INPUT_FLAG_DOWN |
-                             SEAT_INPUT_FLAG_UP |
-                             SEAT_INPUT_FLAG_EXTENDED)) == 0 &&
-               ((q->flags & SEAT_INPUT_FLAG_DOWN) != 0) !=
-               ((q->flags & SEAT_INPUT_FLAG_UP) != 0);
-    default:
-        return 0;
-    }
-}
-static int32_t fi_reply(int accepted, uint32_t verb,
-                        uint32_t count, const char *head,
-                        const char *detail,
-                        const uint8_t *tail, size_t tail_len,
-                        uint8_t *out, size_t out_cap,
-                        size_t *out_len)
-{
-    static char text[40000];
-    size_t tlen = 0;
-    int ok = text_append_str(text, sizeof(text), &tlen, head) &&
-             text_append_str(text, sizeof(text), &tlen, "\n") &&
-             text_append_str(text, sizeof(text), &tlen, detail) &&
-             text_append_str(text, sizeof(text), &tlen,
-                 "\nframe-input surfaces=") &&
-             text_append_u32(text, sizeof(text), &tlen,
-                             fi_nsurfaces) &&
-             text_append_str(text, sizeof(text), &tlen,
-                 " queued-input=") &&
-             text_append_u32(text, sizeof(text), &tlen, fi_nqueue) &&
-             text_append_str(text, sizeof(text), &tlen,
-                 " refused=") &&
-             text_append_u64(text, sizeof(text), &tlen, fi_refused) &&
-             text_append_str(text, sizeof(text), &tlen, " gen=") &&
-             text_append_u64(text, sizeof(text), &tlen, fi_gen) &&
-             text_append_str(text, sizeof(text), &tlen,
-                 "\nframe-input established=false (membrane "
-                 "pattern/container payload only; no real "
-                 "Windows window, no real IVSHMEM/GPU, no "
-                 "Wayland/KWin surface, no PC/VM)\n");
-    if (!ok || out_cap < SEAT_FRAME_INPUT_HDR_SIZE + tlen +
-                             tail_len) {
-        *out_len = 0;
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    put_u32le(out, SEAT_FRAME_INPUT_VERSION);
-    put_u32le(out + 4, accepted ? 1 : 0);
-    put_u32le(out + 8, verb);
-    put_u32le(out + 12, 0); /* established=false always */
-    put_u32le(out + 16, count);
-    put_u32le(out + 20, (uint32_t)tlen);
-    memcpy(out + SEAT_FRAME_INPUT_HDR_SIZE, text, tlen);
-    if (tail_len)
-        memcpy(out + SEAT_FRAME_INPUT_HDR_SIZE + tlen, tail,
-               tail_len);
-    *out_len = SEAT_FRAME_INPUT_HDR_SIZE + tlen + tail_len;
-    return STATUS_OK;
-}
-static int32_t fi_refuse(uint32_t verb, const char *reason,
-                         uint8_t *out, size_t out_cap,
-                         size_t *out_len)
-{
-    char head[160];
-    size_t hlen = 0;
-    fi_refused++;
-    if (!text_append_str(head, sizeof(head), &hlen,
-                         "frame-input refusal: ") ||
-        !text_append_str(head, sizeof(head), &hlen, reason)) {
-        *out_len = 0;
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    return fi_reply(0, verb, 0, head, "frame-input unchanged",
-                    NULL, 0, out, out_cap, out_len);
-}
-static int32_t fi_accept(uint32_t verb, uint32_t count,
-                         const char *detail, uint8_t *out,
-                         size_t out_cap, size_t *out_len)
-{
-    const char *name = verb == SEAT_FRAME_VERB_FRAME ? "frame"
-        : verb == SEAT_FRAME_VERB_INPUT ? "input"
-        : verb == SEAT_FRAME_VERB_POLL_INPUT ? "poll-input"
-        : verb == SEAT_FRAME_VERB_PULL_PIXELS ? "pull-pixels"
-        : "snapshot";
-    char head[64];
-    size_t hlen = 0;
-    if (!text_append_str(head, sizeof(head), &hlen,
-                         "frame-input verb=") ||
-        !text_append_str(head, sizeof(head), &hlen, name)) {
-        *out_len = 0;
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    return fi_reply(1, verb, count, head, detail, NULL, 0,
-                    out, out_cap, out_len);
-}
-static struct fi_surface_rec *fi_surface(uint64_t hwnd)
-{
-    uint32_t i;
-    for (i = 0; i < fi_nsurfaces; i++)
-        if (fi_surfaces[i].hwnd == hwnd)
-            return &fi_surfaces[i];
-    return NULL;
-}
-
-static int32_t handle_frame_input(const uint8_t *payload,
-                                  size_t payload_len,
-                                  uint8_t *out, size_t out_cap,
-                                  size_t *out_len)
-{
-    static char detail[32768];
-    uint32_t verb, session, sid_len;
-    const uint8_t *body;
-    size_t body_len, dlen;
-    const char *refusal;
-    int ok;
-    *out_len = 0;
-    if (payload_len < 17 || payload_len > SEAT_FRAME_INPUT_MAX)
-        return STATUS_INVALID_PARAMETER;
-    verb = get_u32le(payload + 4);
-    session = get_u32le(payload + 8);
-    sid_len = get_u32le(payload + 12);
-    if (get_u32le(payload) != SEAT_FRAME_INPUT_VERSION ||
-        verb < SEAT_FRAME_VERB_FRAME ||
-        verb > SEAT_FRAME_VERB_PULL_PIXELS ||
-        sid_len == 0 || sid_len > 128 ||
-        payload_len < 16 + (size_t)sid_len ||
-        !bytes_valid_sid(payload + 16, sid_len))
-        return STATUS_INVALID_PARAMETER;
-    body = payload + 16 + sid_len;
-    body_len = payload_len - 16 - sid_len;
-    /* Structural body size per verb, before binding/state
-     * (frame pixel length is semantic torn, below). */
-    ok = verb == SEAT_FRAME_VERB_FRAME ? body_len >= 80
-        : verb == SEAT_FRAME_VERB_INPUT ? body_len == 40
-        : verb == SEAT_FRAME_VERB_PULL_PIXELS ? body_len == 24
-        : body_len == 0;
-    if (!ok)
-        return STATUS_INVALID_PARAMETER;
-    fi_gen++;
-    refusal = fi_binding_refusal();
-    if (refusal)
-        return fi_refuse(verb, refusal, out, out_cap, out_len);
-    if (strlen(logon_recorded_sid) != sid_len ||
-        memcmp(logon_recorded_sid, payload + 16, sid_len) != 0)
-        return fi_refuse(verb, "sid-mismatch", out, out_cap,
-                         out_len);
-    if (session != logon_recorded_session)
-        return fi_refuse(verb, "session-mismatch", out,
-                         out_cap, out_len);
-    dlen = 0;
-    detail[0] = '\0';
-    switch (verb) {
-    case SEAT_FRAME_VERB_FRAME: {
-        uint64_t hwnd = fi_get_u64le(body);
-        uint64_t seq = fi_get_u64le(body + 8);
-        int32_t x = (int32_t)get_u32le(body + 16);
-        int32_t y = (int32_t)get_u32le(body + 20);
-        uint32_t w = get_u32le(body + 24);
-        uint32_t h = get_u32le(body + 28);
-        uint32_t format = get_u32le(body + 32);
-        uint32_t stride = get_u32le(body + 36);
-        uint32_t dirty = get_u32le(body + 40);
-        uint32_t kind = get_u32le(body + 44);
-        uint64_t buffer_id = fi_get_u64le(body + 48);
-        uint64_t buffer_off = fi_get_u64le(body + 56);
-        uint64_t buffer_len = fi_get_u64le(body + 64);
-        uint32_t checksum = get_u32le(body + 72);
-        struct shell_win_rec *win;
-        struct fi_surface_rec *s;
-        const uint8_t *pixels;
-        size_t want;
-        uint32_t i;
-        if (hwnd == 0 || seq == 0 || get_u32le(body + 76) != 0)
-            return STATUS_INVALID_PARAMETER;
-        win = fi_win(hwnd);
-        if (!win)
-            return fi_refuse(verb, "unknown-window", out,
-                             out_cap, out_len);
-        if (w == 0 || h == 0 || w > SEAT_FRAME_MAX_DIM ||
-            h > SEAT_FRAME_MAX_DIM ||
-            (size_t)w * h * 4 > SEAT_FRAME_MAX_PIXEL_BYTES ||
-            stride != w * 4)
-            return fi_refuse(verb, "bad-geometry", out,
-                             out_cap, out_len);
-        if ((format != SEAT_FRAME_FORMAT_BGRA8 &&
-             format != SEAT_FRAME_FORMAT_RGBA8) ||
-            (kind != SEAT_FRAME_PAYLOAD_INLINE &&
-             kind != SEAT_FRAME_PAYLOAD_IVSHMEM_SHAPED))
-            return fi_refuse(verb, "bad-format", out, out_cap,
-                             out_len);
-        if (dirty == 0 || dirty > SEAT_FRAME_MAX_DIRTY ||
-            body_len < 80 + (size_t)dirty * 16)
-            return fi_refuse(verb, "bad-dirty-rect", out,
-                             out_cap, out_len);
-        for (i = 0; i < dirty; i++) {
-            const uint8_t *r = body + 80 + (size_t)i * 16;
-            int32_t dx = (int32_t)get_u32le(r);
-            int32_t dy = (int32_t)get_u32le(r + 4);
-            uint32_t dw = get_u32le(r + 8);
-            uint32_t dh = get_u32le(r + 12);
-            if (dx < 0 || dy < 0 || dw == 0 || dh == 0 ||
-                (uint32_t)dx + dw > w || (uint32_t)dy + dh > h)
-                return fi_refuse(verb, "bad-dirty-rect", out,
-                                 out_cap, out_len);
-        }
-        pixels = body + 80 + (size_t)dirty * 16;
-        want = (size_t)w * h * 4;
-        if (body_len - 80 - (size_t)dirty * 16 != want ||
-            buffer_len != want ||
-            fi_checksum(pixels, want) != checksum)
-            return fi_refuse(verb, "torn-frame", out, out_cap,
-                             out_len);
-        s = fi_surface(hwnd);
-        if (s && seq < s->seq)
-            return fi_refuse(verb, "stale-seq", out, out_cap,
-                             out_len);
-        if (s && seq == s->seq) {
-            if (checksum != s->checksum || w != s->w ||
-                h != s->h || x != s->x || y != s->y ||
-                format != s->format)
-                return fi_refuse(verb, "duplicate-seq-conflict",
-                                 out, out_cap, out_len);
-            s->duplicates++;
-            ok = text_append_str(detail, sizeof(detail), &dlen,
-                     "frame-duplicate hwnd=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 hwnd) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " seq=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 seq) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " duplicates=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 s->duplicates) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " repainted=0 checksum=") &&
-                 fi_append_hex8(detail, sizeof(detail), &dlen,
-                                checksum);
-            if (!ok) return STATUS_BUFFER_TOO_SMALL;
-            return fi_accept(verb, 1, detail, out, out_cap,
-                             out_len);
-        }
-        if (!s && fi_nsurfaces >= SEAT_FRAME_MAX_SURFACES)
-            return fi_refuse(verb, "too-many-surfaces", out,
-                             out_cap, out_len);
-        if (!s) {
-            s = &fi_surfaces[fi_nsurfaces++];
-            memset(s, 0, sizeof(*s));
-            s->hwnd = hwnd;
-        }
-        s->seq = seq; s->x = x; s->y = y; s->w = w; s->h = h;
-        s->format = format; s->rail_surface = win->surface;
-        s->checksum = checksum; s->frames++;
-        memcpy(s->pixels, pixels, want);
-        ok = text_append_str(detail, sizeof(detail), &dlen,
-                 "frame hwnd=") &&
-             text_append_u64(detail, sizeof(detail), &dlen, hwnd) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " rail_surface=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             s->rail_surface) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " seq=") &&
-             text_append_u64(detail, sizeof(detail), &dlen, seq) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " geometry=") &&
-             fi_append_i32(detail, sizeof(detail), &dlen, x) &&
-             text_append_str(detail, sizeof(detail), &dlen, ",") &&
-             fi_append_i32(detail, sizeof(detail), &dlen, y) &&
-             text_append_str(detail, sizeof(detail), &dlen, " ") &&
-             text_append_u32(detail, sizeof(detail), &dlen, w) &&
-             text_append_str(detail, sizeof(detail), &dlen, "x") &&
-             text_append_u32(detail, sizeof(detail), &dlen, h) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " format=") &&
-             text_append_u32(detail, sizeof(detail), &dlen, format) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " dirty=") &&
-             text_append_u32(detail, sizeof(detail), &dlen, dirty) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " transport=");
-        if (ok && kind == SEAT_FRAME_PAYLOAD_INLINE)
-            ok = text_append_str(detail, sizeof(detail), &dlen,
-                                 "inline");
-        else if (ok)
-            ok = text_append_str(detail, sizeof(detail), &dlen,
-                     "ivshmem-shaped-descriptor buffer=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 buffer_id) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " offset=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 buffer_off) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " (container payload, no real IVSHMEM)");
-        ok = ok &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " nonzero-pixels=") &&
-             text_append_u64(detail, sizeof(detail), &dlen,
-                             fi_nonzero(s)) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " checksum=") &&
-             fi_append_hex8(detail, sizeof(detail), &dlen,
-                            checksum) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " corner-bgra=") &&
-             fi_append_bgra(detail, sizeof(detail), &dlen,
-                            s->pixels) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " center-bgra=") &&
-             fi_append_bgra(detail, sizeof(detail), &dlen,
-                 s->pixels + ((size_t)(h / 2) * w + w / 2) * 4) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " frames=") &&
-             text_append_u64(detail, sizeof(detail), &dlen,
-                             s->frames);
-        if (!ok) return STATUS_BUFFER_TOO_SMALL;
-        return fi_accept(verb, 1, detail, out, out_cap, out_len);
-    }
-    case SEAT_FRAME_VERB_INPUT: {
-        struct fi_input_rec q;
-        struct shell_win_rec *win;
-        uint32_t i;
-        q.hwnd = fi_get_u64le(body);
-        q.seq = fi_get_u64le(body + 8);
-        q.kind = get_u32le(body + 16);
-        q.x = (int32_t)get_u32le(body + 20);
-        q.y = (int32_t)get_u32le(body + 24);
-        q.code = get_u32le(body + 28);
-        q.flags = get_u32le(body + 32);
-        if (q.hwnd == 0 || q.seq == 0 ||
-            get_u32le(body + 36) != 0)
-            return STATUS_INVALID_PARAMETER;
-        if (!fi_valid_input(&q))
-            return fi_refuse(verb, "bad-input-event", out,
-                             out_cap, out_len);
-        win = fi_win(q.hwnd);
-        if (!win)
-            return fi_refuse(verb, "unknown-window", out,
-                             out_cap, out_len);
-        if (!win->focused)
-            return fi_refuse(verb, "unfocused-input-target",
-                             out, out_cap, out_len);
-        for (i = 0; i < fi_nlast; i++) {
-            if (fi_last[i].hwnd != q.hwnd)
-                continue;
-            if (q.seq < fi_last[i].seq)
-                return fi_refuse(verb, "stale-input-seq", out,
-                                 out_cap, out_len);
-            if (q.seq == fi_last[i].seq) {
-                if (memcmp(&fi_last[i], &q, sizeof(q)) != 0)
-                    return fi_refuse(verb,
-                        "duplicate-input-seq-conflict", out,
-                        out_cap, out_len);
-                ok = text_append_str(detail, sizeof(detail),
-                         &dlen, "input-duplicate hwnd=") &&
-                     text_append_u64(detail, sizeof(detail),
-                         &dlen, q.hwnd) &&
-                     text_append_str(detail, sizeof(detail),
-                         &dlen, " seq=") &&
-                     text_append_u64(detail, sizeof(detail),
-                         &dlen, q.seq) &&
-                     text_append_str(detail, sizeof(detail),
-                         &dlen, " requeued=0 queued=") &&
-                     text_append_u32(detail, sizeof(detail),
-                         &dlen, fi_nqueue);
-                if (!ok) return STATUS_BUFFER_TOO_SMALL;
-                return fi_accept(verb, fi_nqueue, detail, out,
-                                 out_cap, out_len);
-            }
-            break;
-        }
-        if (fi_nqueue >= SEAT_FRAME_MAX_QUEUED_INPUT)
-            return fi_refuse(verb, "input-queue-full", out,
-                             out_cap, out_len);
-        if (i < fi_nlast)
-            fi_last[i] = q;
-        else if (fi_nlast < SEAT_FRAME_MAX_SURFACES)
-            fi_last[fi_nlast++] = q;
-        fi_queue[fi_nqueue++] = q;
-        ok = text_append_str(detail, sizeof(detail), &dlen,
-                 "input hwnd=") &&
-             text_append_u64(detail, sizeof(detail), &dlen,
-                             q.hwnd) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " seq=") &&
-             text_append_u64(detail, sizeof(detail), &dlen, q.seq) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " kind=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             q.kind) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " x=") &&
-             fi_append_i32(detail, sizeof(detail), &dlen, q.x) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " y=") &&
-             fi_append_i32(detail, sizeof(detail), &dlen, q.y) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " code=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             q.code) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " flags=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             q.flags) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " queued=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             fi_nqueue);
-        if (!ok) return STATUS_BUFFER_TOO_SMALL;
-        return fi_accept(verb, fi_nqueue, detail, out, out_cap,
-                         out_len);
-    }
-    case SEAT_FRAME_VERB_POLL_INPUT: {
-        uint32_t drained = fi_nqueue, i;
-        ok = text_append_str(detail, sizeof(detail), &dlen,
-                 "drained=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             drained);
-        for (i = 0; ok && i < drained; i++) {
-            const struct fi_input_rec *q = &fi_queue[i];
-            ok = text_append_str(detail, sizeof(detail), &dlen,
-                     "\ninput-record hwnd=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 q->hwnd) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " seq=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 q->seq) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " kind=") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 q->kind) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " x=") &&
-                 fi_append_i32(detail, sizeof(detail), &dlen,
-                               q->x) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " y=") &&
-                 fi_append_i32(detail, sizeof(detail), &dlen,
-                               q->y) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " code=") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 q->code) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " flags=") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 q->flags);
-        }
-        if (!ok) return STATUS_BUFFER_TOO_SMALL;
-        fi_nqueue = 0;
-        return fi_accept(verb, drained, detail, out, out_cap,
-                         out_len);
-    }
-    case SEAT_FRAME_VERB_PULL_PIXELS: {
-        uint64_t hwnd = fi_get_u64le(body);
-        uint64_t seq = fi_get_u64le(body + 8);
-        uint32_t want_checksum = get_u32le(body + 16);
-        struct fi_surface_rec *s;
-        if (hwnd == 0 || seq == 0 || get_u32le(body + 20) != 0)
-            return STATUS_INVALID_PARAMETER;
-        s = fi_surface(hwnd);
-        if (!s)
-            return fi_refuse(verb, "unknown-surface", out,
-                             out_cap, out_len);
-        if (seq != s->seq || want_checksum != s->checksum)
-            return fi_refuse(verb, "pixel-drift", out, out_cap,
-                             out_len);
-        ok = text_append_str(detail, sizeof(detail), &dlen,
-                 "pull bound sid=") &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                             logon_recorded_sid) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " session=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             logon_recorded_session) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " profile=") &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                             logon_recorded_profile) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " established=false\npixels hwnd=") &&
-             text_append_u64(detail, sizeof(detail), &dlen, hwnd) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " rail_surface=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             s->rail_surface) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " seq=") &&
-             text_append_u64(detail, sizeof(detail), &dlen, seq) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " geometry=") &&
-             fi_append_i32(detail, sizeof(detail), &dlen, s->x) &&
-             text_append_str(detail, sizeof(detail), &dlen, ",") &&
-             fi_append_i32(detail, sizeof(detail), &dlen, s->y) &&
-             text_append_str(detail, sizeof(detail), &dlen, " ") &&
-             text_append_u32(detail, sizeof(detail), &dlen, s->w) &&
-             text_append_str(detail, sizeof(detail), &dlen, "x") &&
-             text_append_u32(detail, sizeof(detail), &dlen, s->h) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " format=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             s->format) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " nonzero-pixels=") &&
-             text_append_u64(detail, sizeof(detail), &dlen,
-                             fi_nonzero(s)) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " checksum=") &&
-             fi_append_hex8(detail, sizeof(detail), &dlen,
-                            s->checksum) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " pixel-bytes=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             s->w * s->h * 4);
-        if (!ok) return STATUS_BUFFER_TOO_SMALL;
-        return fi_reply(1, verb, 1,
-                        "frame-input verb=pull-pixels", detail,
-                        s->pixels, (size_t)s->w * s->h * 4,
-                        out, out_cap, out_len);
-    }
-    default: { /* snapshot, surfaces hwnd-sorted (Rust
-                * BTreeMap order) */
-        uint32_t order[SEAT_FRAME_MAX_SURFACES];
-        uint32_t i, j;
-        for (i = 0; i < fi_nsurfaces; i++)
-            order[i] = i;
-        for (i = 0; i < fi_nsurfaces; i++)
-            for (j = i + 1; j < fi_nsurfaces; j++)
-                if (fi_surfaces[order[j]].hwnd <
-                    fi_surfaces[order[i]].hwnd) {
-                    uint32_t t = order[i];
-                    order[i] = order[j];
-                    order[j] = t;
-                }
-        ok = text_append_str(detail, sizeof(detail), &dlen,
-                 "snapshot bound sid=") &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                             logon_recorded_sid) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " session=") &&
-             text_append_u32(detail, sizeof(detail), &dlen,
-                             logon_recorded_session) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " profile=") &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                             logon_recorded_profile) &&
-             text_append_str(detail, sizeof(detail), &dlen,
-                 " established=false");
-        for (i = 0; ok && i < fi_nsurfaces; i++) {
-            const struct fi_surface_rec *s =
-                &fi_surfaces[order[i]];
-            ok = text_append_str(detail, sizeof(detail), &dlen,
-                     "\nsurface hwnd=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 s->hwnd) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " rail_surface=") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 s->rail_surface) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " seq=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 s->seq) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " geometry=") &&
-                 fi_append_i32(detail, sizeof(detail), &dlen,
-                               s->x) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     ",") &&
-                 fi_append_i32(detail, sizeof(detail), &dlen,
-                               s->y) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " ") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 s->w) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     "x") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 s->h) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " format=") &&
-                 text_append_u32(detail, sizeof(detail), &dlen,
-                                 s->format) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " nonzero-pixels=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 fi_nonzero(s)) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " checksum=") &&
-                 fi_append_hex8(detail, sizeof(detail), &dlen,
-                                s->checksum) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " frames=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 s->frames) &&
-                 text_append_str(detail, sizeof(detail), &dlen,
-                     " duplicates=") &&
-                 text_append_u64(detail, sizeof(detail), &dlen,
-                                 s->duplicates);
-        }
-        if (!ok) return STATUS_BUFFER_TOO_SMALL;
-        return fi_accept(verb, fi_nsurfaces, detail, out,
-                         out_cap, out_len);
-    }
-    }
-}
-
-/* In-process guest-agent drain (see seat_core.h): binding
- * drift refuses whole with queue untouched; a head whose
- * target window vanished or lost focus since queueing is
- * dropped + counted refused, never applied stale. */
-int seat_frame_input_drain(struct seat_input_event *ev,
-                           uint64_t *seq_out)
-{
-    if (!ev || !seq_out)
-        return -1;
-    if (fi_nqueue == 0)
-        return 0;
-    if (fi_binding_refusal())
-        return -2;
-    while (fi_nqueue > 0) {
-        struct fi_input_rec q = fi_queue[0];
-        struct shell_win_rec *win = fi_win(q.hwnd);
-        memmove(&fi_queue[0], &fi_queue[1],
-                (fi_nqueue - 1) * sizeof(fi_queue[0]));
-        fi_nqueue--;
-        if (!win || !win->focused) {
-            fi_refused++;
-            continue;
-        }
-        ev->hwnd = q.hwnd;
-        ev->kind = q.kind;
-        ev->x = q.x;
-        ev->y = q.y;
-        ev->code = q.code;
-        ev->flags = q.flags;
-        *seq_out = q.seq;
-        return 1;
-    }
-    return 0;
 }
 
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
@@ -6402,12 +6952,6 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
          * no callback, membrane records only. */
         return handle_shell(payload, payload_len,
                             out, out_cap, out_len);
-    case SVC_FRAME_INPUT:
-        /* Service 87: frame/input ring above; no callback,
-         * membrane records + queued input the guest agent
-         * drains in-process. */
-        return handle_frame_input(payload, payload_len,
-                                  out, out_cap, out_len);
     default:
         return STATUS_NOT_IMPLEMENTED;
     }

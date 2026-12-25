@@ -32,14 +32,14 @@ jobs:
         env:
           WSL_KERNEL_SRC: ${{ runner.temp }}/WSL2-Linux-Kernel
           WSL_KERNEL_OUT: ${{ runner.temp }}/out
-        run: set -o pipefail; bash build-stub-kernel.sh --config-only 2>&1 | tee config-report.log
+        run: bash build-stub-kernel.sh --config-only 2>&1 | tee config-report.log
       - name: Build bzImage-stub
         working-directory: lx-services/nested-wsl-bridge/cachyos/stub
         env:
           WSL_KERNEL_SRC: ${{ runner.temp }}/WSL2-Linux-Kernel
           WSL_KERNEL_OUT: ${{ runner.temp }}/out
         run: |
-          set -o pipefail; bash build-stub-kernel.sh 2>&1 | tee build.log
+          bash build-stub-kernel.sh 2>&1 | tee build.log
           ls -l "$WSL_KERNEL_OUT/bzImage-stub"
           sha256sum "$WSL_KERNEL_OUT/bzImage-stub" \
             "$WSL_KERNEL_SRC/.config"

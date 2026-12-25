@@ -921,6 +921,33 @@ static int pointer_mode = 0, pointer_state = 1;
 static char pointer_reason[64] = "none";
 static int pointer_x = 0, pointer_y = 0;
 static unsigned long long pointer_seq = 1;
+/* Keyboard hop (2026-12-24 weave): RT_FRAME_KEY=code,flags
+ * scripted harness input (labelled exact, no real Wayland
+ * keyboard claim), mirror of pointer: VK code 1..255,
+ * flags down(1)/up(2) exclusive (+4 modifier), appends one
+ * frame-key kind=4 record to RT_FRAME_KEY_FILE for the
+ * bridge presenter loop to route into the svc87 queue
+ * under the same seat-fetched binding; refused frame or
+ * bad code/flags records nothing. Membrane,
+ * established=false. */
+static int key_mode = 0, key_state = 1;
+static char key_reason[64] = "none";
+static int key_code = 0, key_flags = 0;
+static unsigned long long key_seq = 1;
+/* Wheel hop (2026-12-25 weave): RT_FRAME_WHEEL=x,y,delta
+ * scripted harness input (labelled exact, no real Wayland
+ * wheel claim), mirror of pointer/key: svc87 kind 3,
+ * delta signed nonzero -12000..12000 (vmci-seat
+ * InputEvent wheel rule exact), flags pinned 0, appends
+ * one frame-wheel record to RT_FRAME_WHEEL_FILE for the
+ * bridge presenter loop to route into the svc87 queue
+ * under the same seat-fetched binding; refused frame,
+ * outside surface, or bad delta records nothing.
+ * Membrane, established=false. */
+static int wheel_mode = 0, wheel_state = 1;
+static char wheel_reason[64] = "none";
+static int wheel_x = 0, wheel_y = 0, wheel_delta = 0;
+static unsigned long long wheel_seq = 1;
 static unsigned frame_px_color(long i)
 {
     const unsigned char *q = frame_pixels + i * 4;
@@ -4610,6 +4637,82 @@ static void record_frame_pointer(int cx, int cy,
     snprintf(pointer_reason, sizeof pointer_reason, "none");
 }
 
+/* Scripted key -> frame-key record file. Painted surface
+ * only (frame_state 0); bad VK/flags appends nothing. */
+static void record_frame_key(int code, int flags,
+                             const char *path)
+{
+    key_state = 1;
+    if (frame_state != 0) {
+        snprintf(key_reason, sizeof key_reason,
+                 "frame-refused");
+        return;
+    }
+    if (code < 1 || code > 255 || (flags & ~7) ||
+        !(flags & 1) == !(flags & 2)) {
+        snprintf(key_reason, sizeof key_reason, "bad-key");
+        return;
+    }
+    key_code = code;
+    key_flags = flags;
+    FILE *f = fopen(path, "a");
+    if (!f ||
+        fprintf(f, "frame-key hwnd=%llu seq=%llu kind=4 "
+                   "x=0 y=0 code=%d flags=%d "
+                   "established=false\n",
+                frame_hwnd, key_seq, code, flags) < 0 ||
+        fclose(f) != 0) {
+        snprintf(key_reason, sizeof key_reason,
+                 "key-file-unwritable");
+        return;
+    }
+    key_state = 0;
+    snprintf(key_reason, sizeof key_reason, "none");
+}
+
+/* Scripted wheel -> frame-wheel record file. Inside the
+ * painted surface only; surface-local coords. Refused/
+ * outside/bad-delta appends nothing, queues nothing. */
+static void record_frame_wheel(int cx, int cy, int delta,
+                               const char *path)
+{
+    wheel_state = 1;
+    if (frame_state != 0) {
+        snprintf(wheel_reason, sizeof wheel_reason,
+                 "frame-refused");
+        return;
+    }
+    if (cx < frame_x || cx >= frame_x + frame_w ||
+        cy < frame_y || cy >= frame_y + frame_h ||
+        cy >= H - 40) {
+        snprintf(wheel_reason, sizeof wheel_reason,
+                 "outside-surface");
+        return;
+    }
+    if (delta == 0 || delta < -12000 || delta > 12000) {
+        snprintf(wheel_reason, sizeof wheel_reason,
+                 "bad-wheel");
+        return;
+    }
+    wheel_x = cx - frame_x;
+    wheel_y = cy - frame_y;
+    wheel_delta = delta;
+    FILE *f = fopen(path, "a");
+    if (!f ||
+        fprintf(f, "frame-wheel hwnd=%llu seq=%llu kind=3 "
+                   "x=%d y=%d code=%d flags=0 "
+                   "established=false\n",
+                frame_hwnd, wheel_seq, wheel_x,
+                wheel_y, delta) < 0 ||
+        fclose(f) != 0) {
+        snprintf(wheel_reason, sizeof wheel_reason,
+                 "wheel-file-unwritable");
+        return;
+    }
+    wheel_state = 0;
+    snprintf(wheel_reason, sizeof wheel_reason, "none");
+}
+
 int main(int argc, char **argv)
 {
     const char *out = argc > 1 ? argv[1] : "dwm-top.ppm";
@@ -5205,10 +5308,80 @@ int main(int argc, char **argv)
             pointer_mode = 1;
             record_frame_pointer(cx, cy, epfile);
         }
+        const char *ekey = getenv("RT_FRAME_KEY");
+        if (ekey) {
+            const char *ekfile =
+                getenv("RT_FRAME_KEY_FILE");
+            if (!ekfile || !*ekfile) {
+                fprintf(stderr, "RT_FRAME_KEY set but "
+                                "RT_FRAME_KEY_FILE unset; "
+                                "refusing\n");
+                return 1;
+            }
+            int code = 0, flags = 0, consumed = 0;
+            const char *ekseq = getenv("RT_FRAME_KEY_SEQ");
+            if (ekseq) {
+                char *end = NULL;
+                long v = strtol(ekseq, &end, 10);
+                if (!end || *end || v < 1 || v > 999999999) {
+                    fprintf(stderr, "RT_FRAME_KEY_SEQ %s "
+                                    "bad; refusing\n", ekseq);
+                    return 1;
+                }
+                key_seq = (unsigned long long)v;
+            }
+            if (sscanf(ekey, "%d,%d%n", &code, &flags,
+                       &consumed) != 2 ||
+                consumed != (int)strlen(ekey)) {
+                fprintf(stderr, "RT_FRAME_KEY %s bad "
+                                "(want code,flags); "
+                                "refusing\n", ekey);
+                return 1;
+            }
+            key_mode = 1;
+            record_frame_key(code, flags, ekfile);
+        }
+        const char *ewheel = getenv("RT_FRAME_WHEEL");
+        if (ewheel) {
+            const char *ewfile =
+                getenv("RT_FRAME_WHEEL_FILE");
+            if (!ewfile || !*ewfile) {
+                fprintf(stderr, "RT_FRAME_WHEEL set but "
+                                "RT_FRAME_WHEEL_FILE unset; "
+                                "refusing\n");
+                return 1;
+            }
+            int cx = 0, cy = 0, delta = 0, consumed = 0;
+            const char *ewseq = getenv("RT_FRAME_WHEEL_SEQ");
+            if (ewseq) {
+                char *end = NULL;
+                long v = strtol(ewseq, &end, 10);
+                if (!end || *end || v < 1 || v > 999999999) {
+                    fprintf(stderr, "RT_FRAME_WHEEL_SEQ %s "
+                                    "bad; refusing\n", ewseq);
+                    return 1;
+                }
+                wheel_seq = (unsigned long long)v;
+            }
+            if (sscanf(ewheel, "%d,%d,%d%n", &cx, &cy,
+                       &delta, &consumed) != 3 ||
+                consumed != (int)strlen(ewheel) ||
+                cx < 0 || cx >= W || cy < 0 || cy >= H) {
+                fprintf(stderr, "RT_FRAME_WHEEL %s bad "
+                                "(want x,y,delta in %dx%d); "
+                                "refusing\n", ewheel, W, H);
+                return 1;
+            }
+            wheel_mode = 1;
+            record_frame_wheel(cx, cy, delta, ewfile);
+        }
     } else if (getenv("RT_FRAME_RELOAD_TICKS") ||
-               getenv("RT_FRAME_POINTER")) {
-        fprintf(stderr, "RT_FRAME_RELOAD_TICKS/RT_FRAME_POINTER "
-                        "without RT_FRAME_PIXELS=1; refusing\n");
+               getenv("RT_FRAME_POINTER") ||
+               getenv("RT_FRAME_KEY") ||
+               getenv("RT_FRAME_WHEEL")) {
+        fprintf(stderr, "RT_FRAME_RELOAD_TICKS/RT_FRAME_POINTER"
+                        "/RT_FRAME_KEY/RT_FRAME_WHEEL without "
+                        "RT_FRAME_PIXELS=1; refusing\n");
         return 1;
     }
 
@@ -5965,6 +6138,20 @@ int main(int argc, char **argv)
                pointer_state ? "refused" : "recorded",
                frame_hwnd, pointer_seq, pointer_x, pointer_y,
                pointer_reason);
+    if (key_mode)
+        printf("framekey state=%s hwnd=%llu seq=%llu "
+               "kind=4 x=0 y=0 code=%d flags=%d reason=%s "
+               "scripted=1 established=false\n",
+               key_state ? "refused" : "recorded",
+               frame_hwnd, key_seq, key_code, key_flags,
+               key_reason);
+    if (wheel_mode)
+        printf("framewheel state=%s hwnd=%llu seq=%llu "
+               "kind=3 x=%d y=%d code=%d flags=0 reason=%s "
+               "scripted=1 established=false\n",
+               wheel_state ? "refused" : "recorded",
+               frame_hwnd, wheel_seq, wheel_x, wheel_y,
+               wheel_delta, wheel_reason);
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "

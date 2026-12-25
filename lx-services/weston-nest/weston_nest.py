@@ -37,10 +37,15 @@ def kwin_to_records(windows):
             raise ValueError('duplicate-or-empty-id')
         seen.add(wid)
         group = clean(w.get('resourceClass') or 'linux', 32) or 'linux'
-        title = clean(w.get('caption') or group, 128) or group
+        caption = clean(w.get('caption') or '', 128)
+        title = caption or group
         focused = 1 if w.get('active') and not w.get('minimized') else 0
         # surface=none: Linux windows are host surfaces, no RAIL id.
-        records.append(f"win|{wid}|{group}|{title}|{focused}|none")
+        # Task-button tooltip (2026-12-24): real caption
+        # hover truth, tooltip:- when no caption known,
+        # never the group label dressed as hover truth.
+        records.append(f"win|{wid}|{group}|{title}|{focused}|none"
+                       f"|tooltip:{caption or '-'}")
     return records
 
 def merge_records(guest_records, linux_records):
@@ -49,7 +54,10 @@ def merge_records(guest_records, linux_records):
     for r in guest_records + linux_records:
         parts = r.split('|')
         if len(parts) < 2 or parts[0] not in ('win', 'win-remove',
-                'tray-add', 'tray-update', 'tray-remove'):
+                'tray-add', 'tray-update', 'tray-remove',
+                'pin-add', 'pin-update', 'pin-remove',
+                'toast-add', 'toast-remove',
+                'jump-add', 'jump-remove'):
             raise ValueError('unknown-record')
         if parts[0] == 'win':
             if parts[1] in ids:
@@ -73,7 +81,11 @@ def click_route(record_id, merged_records):
     by0 = {}
     for r in merged_records:
         p = r.split('|')
-        if p[0] == 'win' and len(p) in (6, 8, 10, 12, 13):
+        # Trailing task-button tooltip strips for the
+        # field-count shape (plasma validated text).
+        if p[0] == 'win' and p[-1].startswith('tooltip:'):
+            p = p[:-1]
+        if p[0] == 'win' and len(p) in (6, 8, 10, 12, 13, 14):
             by0[p[1]] = p
     if record_id not in by0:
         return f"refused stale-window {record_id}"
@@ -125,6 +137,8 @@ def dismiss_route(record_id, merged_records):
     refuse whole (svc86 dismiss mirror)."""
     for r in merged_records:
         p = r.split('|')
+        if p[0] == 'win' and p[-1].startswith('tooltip:'):
+            p = p[:-1]
         if p[0] == 'win' and len(p) in (6, 8, 10, 12) \
                 and p[1] == record_id:
             if len(p) < 8 or p[7] != 'popup':
@@ -189,6 +203,20 @@ for (const w of workspace.windowList()) {
 }
 """
 
+# Maximize (2026-12-24 weave): KWin 6 Window.setMaximize
+# (true,true) full maximize, maximizeMode 3 = full
+# (KDE KWin scripting API, develop.kde.org/docs/plasma/
+# kwin/api). Membrane, not run on PC here.
+KWIN_MAXIMIZE_SCRIPT = """// Maximize one Linux window by internalId.
+for (const w of workspace.windowList()) {
+  if (String(w.internalId) === '%s') {
+    if (w.minimized) w.minimized = false;
+    w.setMaximize(true, true);
+    workspace.activeWindow = w;
+  }
+}
+"""
+
 KWIN_CLOSE_SCRIPT = """// Close one Linux window by internalId.
 for (const w of workspace.windowList()) {
   if (String(w.internalId) === '%s') {
@@ -211,6 +239,107 @@ def start_route(guest_awake):
     if guest_awake:
         return 'start route=host-menu+guest-intent tray-click|tray:start'
     return 'start route=host-menu guest-asleep power-on-available'
+
+def clock_route(expanded=False):
+    """Tray clock click (2026-12-24): host calendar
+    flyout toggle, plasma_shell.clock_route mirror
+    exact. Host clock truth, guest awake/asleep
+    changes nothing, no svc86 guest intent queued."""
+    return ('clock-click route=host-calendar open=%d'
+            % (1 if expanded else 0))
+
+def clock_context_route(expanded=False):
+    """Clock right-click (2026-12-24): host taskbar
+    context menu toggle, plasma_shell mirror exact.
+    Host truth, no svc86 guest intent queued."""
+    return ('clock-context route=host-taskbar-menu '
+            'open=%d' % (1 if expanded else 0))
+
+def clock_menu_route(action):
+    """Clock-menu entry route, plasma_shell mirror
+    exact: Adjust date/time / Taskbar settings host
+    routes only, marker/bad action refuse whole."""
+    if action in ('tray:start', 'tray:identity',
+                  'tray:profile'):
+        return f'refused marker-clock {action}'
+    if action == 'adjust-date-time':
+        return ('clock-menu adjust-date-time '
+                'route=host-datetime')
+    if action == 'taskbar-settings':
+        return ('clock-menu taskbar-settings '
+                'route=host-taskbar-settings')
+    return f'refused bad-clock-action {action}'
+
+def host_settings_argv(token):
+    """Host settings argv, plasma_shell mirror exact:
+    host-datetime -> systemsettings kcm_clock
+    (would-run only); host-taskbar-settings ->
+    surface descriptor for the tasks applet Plasma
+    configure dialog (opened in-widget, no CLI);
+    marker/unknown refuses bad-host-settings-token."""
+    if token=='host-datetime':
+        return ['systemsettings','kcm_clock']
+    if token=='host-taskbar-settings':
+        return ('surface plasmoid-configure '
+                'org.rustytree.tasks')
+    return f'refused bad-host-settings-token {token}'
+
+def taskbar_context_route(expanded=False):
+    """Taskbar empty-area right-click toggle,
+    plasma_shell mirror exact. Host menu truth,
+    no guest intent queued."""
+    return ('taskbar-context route=host-taskbar-menu '
+            'open=%d' % (1 if expanded else 0))
+
+def taskbar_menu_route(action, merged_records):
+    """Taskbar-menu entry route, plasma_shell mirror
+    exact: Show the desktop targets = top windows in
+    record order, guest already-minimized (12-field
+    min=1) excluded, linux included (no minimized
+    field, KWin script idempotent), guest modal cycle
+    refuses whole; Taskbar settings host token only;
+    marker/bad/unbacked (cascade/tile/task-manager)
+    refuse whole, never dead items."""
+    if action in ('tray:start', 'tray:identity',
+                  'tray:profile'):
+        return f'refused marker-taskbar {action}'
+    if action == 'taskbar-settings':
+        return ('taskbar-menu taskbar-settings '
+                'route=host-taskbar-settings')
+    if action != 'show-desktop':
+        return f'refused bad-taskbar-action {action}'
+    modal_child = {}
+    wins = []
+    for r in merged_records:
+        p = r.split('|')
+        if p[0] == 'win' and p[-1].startswith('tooltip:'):
+            p = p[:-1]
+        if p[0] != 'win' or len(p) not in (6, 8, 10, 12,
+                                           13, 14, 15):
+            continue
+        wins.append(p)
+        if len(p) >= 10 and p[8] == '1' and p[7] == 'owned':
+            modal_child.setdefault(p[6], []).append(p[1])
+    out = []
+    for p in wins:
+        if len(p) >= 8 and p[7] != 'top':
+            continue
+        if p[1].startswith('linux:'):
+            out.append(p[1]); continue
+        if len(p) >= 12 and p[11] == '1':
+            continue
+        cur, seen = p[1], {p[1]}
+        while cur in modal_child:
+            cur = sorted(modal_child[cur])[0]
+            if cur in seen:
+                return 'refused modal-cycle'
+            seen.add(cur)
+        out.append(p[1])
+    if not out:
+        return 'refused no-windows-to-minimize'
+    return ('taskbar-menu show-desktop '
+            'route=seat-show-desktop targets=[%s]'
+            % ','.join(out))
 
 def host_retrobar_argv(exe='RetroBar.exe', prefix=None):
     """Host twin: patched RetroBar EXE under Wine (Wine already
