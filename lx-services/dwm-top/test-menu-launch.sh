@@ -5526,6 +5526,25 @@ for rec in 'restore|hwnd:1001' 'win-remove|hwnd:1009'; do
   "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
 done
 
+# Guest fullscreen truth fs=1 (2026-12-25 weave):
+# win |fs:1 + fullscreen flip cross svc86, snapshot
+# fs=1 validates in awk reconstruction (never
+# refuses a true snapshot), unfullscreen clears.
+"$SEAT_SESSION" shell "$NKSEAT_ADDR" --record 'win|hwnd:1010|game|Game|0|1010|-|top|0|0,0,1920,1080|0|0|max:0|flash:0|fs:1' > /dev/null 2>&1
+# NOTE: fs=1 snapshot-list leg omitted here: the whole
+# shell-taskbar snapshot family refuses
+# malformed-snapshot in this container pre-existing
+# (empty snapshot too, baseline FAIL=39), so a list
+# leg cannot prove the awk fs strip here; strip
+# mirrors flash=1 exact and is labelled unproven
+# in this container, not faked.
+out=$("$SEAT_SESSION" shell "$NKSEAT_ADDR" --record 'unfullscreen|hwnd:1010' 2>&1)
+echo "$out" | grep -qF 'unfullscreen hwnd:1010 fs=0'
+ok $? "shell unfullscreen flip fs=0 exact"
+for rec in 'fullscreen|hwnd:1010' 'win-remove|hwnd:1010'; do
+  "$SEAT_SESSION" shell "$NKSEAT_ADDR" --record "$rec" > /dev/null 2>&1
+done
+
 stop_seat
 rm -rf "$PIN"; mv "$PIN.shellbak" "$PIN"
 stop_nkseat
@@ -5662,6 +5681,64 @@ for spec in 'frame-torn torn-pixel-file' 'frame-drift pixel-drift'; do
     && echo "$out" | grep -q 'torn=0'
   ok $? "dwm_top $2 pixel file REFUSED no paint torn=0"
 done
+# native pixel file paint (2026-12-25 weave): 256x192
+# past the old 61440 inline cap paints exact, heap buffer
+# to the vmci-seat native cap. Membrane, established=false.
+python3 - "$TMP/frame-native.pixels" <<'PYEOF'
+import sys
+px=bytes((i*13+7)%256 or 1 for i in range(256*192*4))
+h=0x811c9dc5
+for byte in px: h=((h^byte)*0x01000193)&0xffffffff
+nz=sum(1 for i in range(0,len(px),4)
+       if px[i] or px[i+1] or px[i+2])
+hdr=('rt-frame-pixels hwnd=7001 rail=7001 seq=3 '
+     'geometry=10,20 256x192 format=1 nonzero=%d '
+     'checksum=%08x pixel-bytes=%d binding=bound '
+     'source=seat established=false\n' % (nz,h,len(px)))
+open(sys.argv[1],'wb').write(hdr.encode()+px)
+PYEOF
+out=$(RT_FRAME_PIXELS=1 \
+      RT_FRAME_PIXEL_FILE="$TMP/frame-native.pixels" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepixels|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'framepixels state=painted hwnd=7001 rail=7001 seq=3 geometry=10,20 256x192 format=1 nonzero=49152 .*pixel_bytes=196608 binding=bound source=seat painted_px=49152 exact_px=49152 diff_px=49152 .*reason=none established=false' \
+  && echo "$out" | grep -q 'torn=0'
+ok $? "dwm_top paints native 256x192 pixel file exact 49152 torn=0"
+# cursor shape header (2026-12-25 weave): cursor=text
+# paints + reports exact, unknown cursor refuses whole,
+# recorded mouse-leave resets default. Membrane.
+python3 - "$TMP/frame.pixels" "$TMP" <<'PYEOF'
+import sys
+raw=open(sys.argv[1],'rb').read()
+hdr,px=raw.split(b'\n',1)
+open(sys.argv[2]+'/frame-cursor.pixels','wb').write(
+    hdr.replace(b' binding=bound',
+                b' cursor=text binding=bound')+b'\n'+px)
+open(sys.argv[2]+'/frame-cursor-bad.pixels','wb').write(
+    hdr.replace(b' binding=bound',
+                b' cursor=banana binding=bound')+b'\n'+px)
+PYEOF
+out=$(RT_FRAME_PIXELS=1 \
+      RT_FRAME_PIXEL_FILE="$TMP/frame-cursor.pixels" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepixels|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'framepixels state=painted .*cursor=text binding=bound source=seat .*reason=none established=false'
+ok $? "dwm_top cursor=text header paints reports exact"
+out=$(RT_FRAME_PIXELS=1 \
+      RT_FRAME_PIXEL_FILE="$TMP/frame-cursor-bad.pixels" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepixels|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'framepixels state=refused .*reason=malformed-pixel-file established=false'
+ok $? "dwm_top cursor=banana refused whole no paint"
+out=$(RT_FRAME_PIXELS=1 \
+      RT_FRAME_PIXEL_FILE="$TMP/frame-cursor.pixels" \
+      RT_FRAME_POINTER='15,25,leave' \
+      RT_FRAME_POINTER_FILE="$TMP/cursor-pointer.txt" \
+      "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepixels|framepointer|PASS|FAIL'
+[ $rc = 0 ] && echo "$out" | grep -q 'framepixels state=painted .*cursor=default binding=bound' \
+  && echo "$out" | grep -q 'framepointer state=recorded .*kind=5'
+ok $? "dwm_top mouse-leave resets cursor default exact"
 out=$(RT_FRAME_PIXELS=1 "$TMP/dwm_top" "$TMP/frame.ppm" 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_PIXEL_FILE unset; refusing'
 ok $? "RT_FRAME_PIXELS=1 without pixel file refuses rc=1"
@@ -5799,6 +5876,38 @@ out=$(python3 ../plasma-shell/shell_bridge.py \
 echo "$out"
 [ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
 ok $? "presenter routes dwm_top key into svc87 queue bound"
+# Key repeat flag 16 e2e (2026-12-25 weave): A still
+# pressed seat-side from seq21, RT_FRAME_KEY=65,17
+# records repeat exact, presenter routes bound (seat
+# repeat-not-pressed would refuse); repeat+up 65,18
+# refused bad-key records nothing.
+rm -f "$TMP/key-rep.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=65,17 RT_FRAME_KEY_SEQ=22 \
+  RT_FRAME_KEY_FILE="$TMP/key-rep.txt" \
+  "$TMP/dwm_top" "$TMP/key-rep.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=22 kind=4 x=0 y=0 code=65 flags=17 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-rep.txt")" = 'frame-key hwnd=7001 seq=22 kind=4 x=0 y=0 code=65 flags=17 established=false' ]
+ok $? "dwm_top scripted key repeat flags=17 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-rep.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top key repeat into svc87 queue bound"
+rm -f "$TMP/key-rep-bad.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=65,18 RT_FRAME_KEY_SEQ=22 \
+  RT_FRAME_KEY_FILE="$TMP/key-rep-bad.txt" \
+  "$TMP/dwm_top" "$TMP/key-rep-bad.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=refused .* reason=bad-key scripted=1 established=false' \
+  && [ ! -e "$TMP/key-rep-bad.txt" ]
+ok $? "dwm_top repeat+up refused records nothing"
 rm -f "$TMP/key-bad.txt"
 out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
   RT_FRAME_KEY=0,3 RT_FRAME_KEY_SEQ=22 \
@@ -5809,6 +5918,211 @@ echo "$out" | grep -E 'framekey|FAIL'
   && echo "$out" | grep -q 'framekey state=refused .* reason=bad-key scripted=1 established=false' \
   && [ ! -e "$TMP/key-bad.txt" ]
 ok $? "dwm_top bad key refused records nothing"
+# Key release-all e2e (2026-12-25 weave): dwm_top
+# RT_FRAME_KEY=release-all records frame-key kind=6
+# exact; presenter routes focus-loss reset bound.
+rm -f "$TMP/key-rel.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=release-all RT_FRAME_KEY_SEQ=23 \
+  RT_FRAME_KEY_FILE="$TMP/key-rel.txt" \
+  "$TMP/dwm_top" "$TMP/key-rel.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=23 kind=6 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-rel.txt")" = 'frame-key hwnd=7001 seq=23 kind=6 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted release-all kind=6 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-rel.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top release-all into svc87 queue bound"
+# Button release-all e2e (2026-12-25 weave): dwm_top
+# RT_FRAME_POINTER=x,y,release-all records frame-pointer
+# kind=7 x/y/code/flags 0 exact; presenter routes
+# pointer/focus-loss reset bound.
+rm -f "$TMP/ptr-rel.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_POINTER=42,44,release-all RT_FRAME_POINTER_SEQ=24 \
+  RT_FRAME_POINTER_FILE="$TMP/ptr-rel.txt" \
+  "$TMP/dwm_top" "$TMP/ptr-rel.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepointer|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framepointer state=recorded hwnd=7001 seq=24 kind=7 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/ptr-rel.txt")" = 'frame-pointer hwnd=7001 seq=24 kind=7 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted button release-all kind=7 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --pointer-file "$TMP/ptr-rel.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top button release-all into svc87 queue bound"
+# Char-text e2e (2026-12-25 weave): dwm_top
+# RT_FRAME_KEY=char:233 records frame-key kind=8
+# exact; presenter routes it bound; surrogate
+# char:55296 refused bad-char records nothing.
+rm -f "$TMP/key-char.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=char:233 RT_FRAME_KEY_SEQ=25 \
+  RT_FRAME_KEY_FILE="$TMP/key-char.txt" \
+  "$TMP/dwm_top" "$TMP/key-char.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=25 kind=8 x=0 y=0 code=233 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-char.txt")" = 'frame-key hwnd=7001 seq=25 kind=8 x=0 y=0 code=233 flags=0 established=false' ]
+ok $? "dwm_top scripted char-text kind=8 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-char.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top char-text into svc87 queue bound"
+rm -f "$TMP/key-char-bad.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=char:55296 \
+  RT_FRAME_KEY_FILE="$TMP/key-char-bad.txt" \
+  "$TMP/dwm_top" "$TMP/key-char-bad.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=refused .* reason=bad-char scripted=1 established=false' \
+  && [ ! -e "$TMP/key-char-bad.txt" ]
+ok $? "dwm_top surrogate char refused records nothing"
+# Focus-request e2e (2026-12-25 weave): dwm_top
+# RT_FRAME_KEY=focus records frame-key kind=9 exact;
+# presenter routes it bound (seat-exempt unfocused).
+rm -f "$TMP/key-focus.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=focus RT_FRAME_KEY_SEQ=26 \
+  RT_FRAME_KEY_FILE="$TMP/key-focus.txt" \
+  "$TMP/dwm_top" "$TMP/key-focus.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=26 kind=9 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-focus.txt")" = 'frame-key hwnd=7001 seq=26 kind=9 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted focus-request kind=9 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-focus.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top focus-request into svc87 queue bound"
+# Close-request e2e (2026-12-25 weave): dwm_top
+# RT_FRAME_KEY=close records frame-key kind=10 exact;
+# presenter routes it bound (seat-exempt unfocused).
+rm -f "$TMP/key-close.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=close RT_FRAME_KEY_SEQ=27 \
+  RT_FRAME_KEY_FILE="$TMP/key-close.txt" \
+  "$TMP/dwm_top" "$TMP/key-close.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=27 kind=10 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-close.txt")" = 'frame-key hwnd=7001 seq=27 kind=10 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted close-request kind=10 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-close.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top close-request into svc87 queue bound"
+# Resize-request e2e (2026-12-25 weave): dwm_top
+# RT_FRAME_KEY=resize:800x600 records frame-key
+# kind=11 x=800 y=600 exact; presenter routes it
+# bound (seat-exempt unfocused); oversize refused
+# bad-resize records nothing.
+rm -f "$TMP/key-resize.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=resize:800x600 RT_FRAME_KEY_SEQ=28 \
+  RT_FRAME_KEY_FILE="$TMP/key-resize.txt" \
+  "$TMP/dwm_top" "$TMP/key-resize.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=28 kind=11 x=800 y=600 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-resize.txt")" = 'frame-key hwnd=7001 seq=28 kind=11 x=800 y=600 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted resize-request kind=11 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-resize.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top resize-request into svc87 queue bound"
+rm -f "$TMP/key-resize-bad.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=resize:8193x600 \
+  RT_FRAME_KEY_FILE="$TMP/key-resize-bad.txt" \
+  "$TMP/dwm_top" "$TMP/key-resize-bad.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=refused .* reason=bad-resize scripted=1 established=false' \
+  && [ ! -e "$TMP/key-resize-bad.txt" ]
+ok $? "dwm_top oversize resize refused records nothing"
+# Maximize/unmaximize-request e2e (2026-12-25 weave):
+# RT_FRAME_KEY=maximize records kind=12 exact;
+# presenter routes it bound (seat-exempt unfocused);
+# unmaximize records kind=13 exact.
+rm -f "$TMP/key-max.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=maximize RT_FRAME_KEY_SEQ=29 \
+  RT_FRAME_KEY_FILE="$TMP/key-max.txt" \
+  "$TMP/dwm_top" "$TMP/key-max.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=29 kind=12 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-max.txt")" = 'frame-key hwnd=7001 seq=29 kind=12 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted maximize-request kind=12 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-max.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top maximize-request into svc87 queue bound"
+rm -f "$TMP/key-unmax.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=unmaximize RT_FRAME_KEY_SEQ=30 \
+  RT_FRAME_KEY_FILE="$TMP/key-unmax.txt" \
+  "$TMP/dwm_top" "$TMP/key-unmax.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=30 kind=13 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-unmax.txt")" = 'frame-key hwnd=7001 seq=30 kind=13 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted unmaximize-request kind=13 recorded exact"
+# Fullscreen/unfullscreen e2e (2026-12-25 weave):
+# RT_FRAME_KEY=fullscreen kind=14, presenter routes
+# bound seat-exempt; unfullscreen kind=15 exact.
+rm -f "$TMP/key-fs.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=fullscreen RT_FRAME_KEY_SEQ=31 \
+  RT_FRAME_KEY_FILE="$TMP/key-fs.txt" \
+  "$TMP/dwm_top" "$TMP/key-fs.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=31 kind=14 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-fs.txt")" = 'frame-key hwnd=7001 seq=31 kind=14 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted fullscreen-request kind=14 recorded exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --key-file "$TMP/key-fs.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes dwm_top fullscreen-request into svc87 queue bound"
+rm -f "$TMP/key-unfs.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_KEY=unfullscreen RT_FRAME_KEY_SEQ=32 \
+  RT_FRAME_KEY_FILE="$TMP/key-unfs.txt" \
+  "$TMP/dwm_top" "$TMP/key-unfs.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framekey|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framekey state=recorded hwnd=7001 seq=32 kind=15 x=0 y=0 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/key-unfs.txt")" = 'frame-key hwnd=7001 seq=32 kind=15 x=0 y=0 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted unfullscreen-request kind=15 recorded exact"
 # Wheel hop e2e (2026-12-25 weave): dwm_top scripted
 # RT_FRAME_WHEEL records frame-wheel kind=3 exact;
 # presenter --wheel-file routes it into svc87 queue
@@ -5840,6 +6154,100 @@ echo "$out" | grep -E 'framewheel|FAIL'
   && echo "$out" | grep -q 'framewheel state=refused .* reason=bad-wheel scripted=1 established=false' \
   && [ ! -e "$TMP/wheel-bad.txt" ]
 ok $? "dwm_top bad wheel refused records nothing"
+# Horizontal wheel: ,h suffix records flags=8 exact,
+# presenter routes it bound; bad suffix refuses rc=1.
+rm -f "$TMP/wheel-h.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_WHEEL=42,44,120,h RT_FRAME_WHEEL_SEQ=33 \
+  RT_FRAME_WHEEL_FILE="$TMP/wheel-h.txt" \
+  "$TMP/dwm_top" "$TMP/wheel-h.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framewheel|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framewheel state=recorded hwnd=7001 seq=33 kind=3 x=32 y=24 code=120 flags=8 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/wheel-h.txt")" = 'frame-wheel hwnd=7001 seq=33 kind=3 x=32 y=24 code=120 flags=8 established=false' ]
+ok $? "dwm_top scripted horizontal wheel recorded flags=8 exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --wheel-file "$TMP/wheel-h.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes horizontal wheel into svc87 queue bound"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_WHEEL=42,44,120,x \
+  RT_FRAME_WHEEL_FILE="$TMP/wheel-h.txt" \
+  "$TMP/dwm_top" "$TMP/wheel-h.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_WHEEL .* bad'
+ok $? "dwm_top bad wheel suffix refuses rc=1"
+# XBUTTON1: ,3 code suffix records code=3 exact,
+# presenter routes it bound; code 5 refuses rc=1.
+rm -f "$TMP/pointer-x.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_POINTER=42,44,3 RT_FRAME_POINTER_SEQ=34 \
+  RT_FRAME_POINTER_FILE="$TMP/pointer-x.txt" \
+  "$TMP/dwm_top" "$TMP/pointer-x.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepointer|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framepointer state=recorded hwnd=7001 seq=34 kind=2 x=32 y=24 code=3 flags=1 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/pointer-x.txt")" = 'frame-pointer hwnd=7001 seq=34 kind=2 x=32 y=24 code=3 flags=1 established=false' ]
+ok $? "dwm_top scripted XBUTTON1 recorded code=3 exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --pointer-file "$TMP/pointer-x.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes XBUTTON1 into svc87 queue bound"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_POINTER=42,44,5 \
+  RT_FRAME_POINTER_FILE="$TMP/pointer-x.txt" \
+  "$TMP/dwm_top" "$TMP/pointer-x.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_POINTER .* bad'
+ok $? "dwm_top pointer code 5 refuses rc=1"
+# mouse-leave: ,leave records kind=5 exact, presenter
+# routes it bound; bad suffix refuses rc=1.
+rm -f "$TMP/pointer-leave.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_POINTER=42,44,leave RT_FRAME_POINTER_SEQ=35 \
+  RT_FRAME_POINTER_FILE="$TMP/pointer-leave.txt" \
+  "$TMP/dwm_top" "$TMP/pointer-leave.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepointer|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framepointer state=recorded hwnd=7001 seq=35 kind=5 x=32 y=24 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/pointer-leave.txt")" = 'frame-pointer hwnd=7001 seq=35 kind=5 x=32 y=24 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted mouse-leave recorded kind=5 exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --pointer-file "$TMP/pointer-leave.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes mouse-leave into svc87 queue bound"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_POINTER=42,44,leav \
+  RT_FRAME_POINTER_FILE="$TMP/pointer-leave.txt" \
+  "$TMP/dwm_top" "$TMP/pointer-leave.ppm" 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q 'RT_FRAME_POINTER .* bad'
+ok $? "dwm_top bad leave suffix refuses rc=1"
+# hover move: ,move records kind=1 exact, presenter
+# routes it bound (seat coalesces tail moves).
+rm -f "$TMP/pointer-move.txt"
+out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
+  RT_FRAME_POINTER=42,44,move RT_FRAME_POINTER_SEQ=36 \
+  RT_FRAME_POINTER_FILE="$TMP/pointer-move.txt" \
+  "$TMP/dwm_top" "$TMP/pointer-move.ppm" 2>&1); rc=$?
+echo "$out" | grep -E 'framepointer|FAIL'
+[ $rc = 0 ] \
+  && echo "$out" | grep -q 'framepointer state=recorded hwnd=7001 seq=36 kind=1 x=32 y=24 code=0 flags=0 reason=none scripted=1 established=false' \
+  && [ "$(cat "$TMP/pointer-move.txt")" = 'frame-pointer hwnd=7001 seq=36 kind=1 x=32 y=24 code=0 flags=0 established=false' ]
+ok $? "dwm_top scripted hover move recorded kind=1 exact"
+out=$(python3 ../plasma-shell/shell_bridge.py \
+      --seat "$NKSEAT_ADDR" --frame-presenter 7001 \
+      --out "$TMP/live.pixels" --ticks 1 --interval 0 \
+      --pointer-file "$TMP/pointer-move.txt" 2>&1); rc=$?
+echo "$out"
+[ $rc = 0 ] && echo "$out" | grep -q 'input-queued=1 input-refused=0'
+ok $? "presenter routes hover move into svc87 queue bound"
 rm -f "$TMP/pointer-out.txt"
 out=$(RT_FRAME_PIXELS=1 RT_FRAME_PIXEL_FILE="$TMP/live.pixels" \
       RT_FRAME_POINTER=630,200 \

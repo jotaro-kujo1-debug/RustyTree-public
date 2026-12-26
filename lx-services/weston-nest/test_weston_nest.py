@@ -92,6 +92,19 @@ check('weston_nested_argv', argv[:2] == ['weston', '--backend=wayland']
       and '--fullscreen' not in argv)
 check('kwin_scripts_shape', 'workspace.windowList()' in KWIN_LIST_SCRIPT
       and 'workspace.activeWindow = w' in KWIN_RAISE_SCRIPT)
+# Painted linux: ids are sanitized ('{aaa-1}' -> '-aaa-1-');
+# every action script must sanitize the raw internalId
+# the exact linux_id way before comparing, else it
+# matches no window (2026-12-25 weave).
+check('kwin_scripts_sanitized_id_match', all(
+    ".replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 57)"
+    " === '-aaa-1-'" in script % '-aaa-1-'
+    and "=== '{aaa-1}'" not in script % '-aaa-1-'
+    for script in (weston_nest.KWIN_RAISE_SCRIPT,
+                   weston_nest.KWIN_MINIMIZE_SCRIPT,
+                   weston_nest.KWIN_RESTORE_SCRIPT,
+                   weston_nest.KWIN_MAXIMIZE_SCRIPT,
+                   weston_nest.KWIN_CLOSE_SCRIPT)))
 # One-user session binding gate: armed tuple = svc82
 # record shape; markers ride svc86 tray records.
 SID = 'S-1-5-21-111-222-333-1001'

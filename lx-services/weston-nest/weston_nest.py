@@ -170,9 +170,19 @@ callDBus('org.rustytree.ShellSeat', '/', 'org.rustytree.ShellSeat',
   'WindowList', JSON.stringify(rows));
 """
 
+# Painted linux: ids are linux_id()-sanitized (raw KWin
+# internalId is a braced uuid, '{...}', which never equals
+# the sanitized '-...-' the state file carries), so every
+# script below sanitizes String(w.internalId) the exact
+# linux_id way (same char class, same 57 slice) before
+# comparing -- previously the raw compare matched nothing
+# and a linux task-button click was a silent no-op even
+# where a script executor existed. kwin_to_records refuses
+# duplicate sanitized ids whole, so the match is unique
+# within painted truth. (2026-12-25 weave)
 KWIN_RAISE_SCRIPT = """// Raise one Linux window by internalId (host-side permission).
 for (const w of workspace.windowList()) {
-  if (String(w.internalId) === '%s') {
+  if (String(w.internalId).replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 57) === '%s') {
     if (w.minimized) w.minimized = false;
     workspace.activeWindow = w;
   }
@@ -188,7 +198,7 @@ for (const w of workspace.windowList()) {
 # not run on PC here.
 KWIN_MINIMIZE_SCRIPT = """// Minimize one Linux window by internalId.
 for (const w of workspace.windowList()) {
-  if (String(w.internalId) === '%s') {
+  if (String(w.internalId).replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 57) === '%s') {
     w.minimized = true;
   }
 }
@@ -196,7 +206,7 @@ for (const w of workspace.windowList()) {
 
 KWIN_RESTORE_SCRIPT = """// Restore one Linux window by internalId.
 for (const w of workspace.windowList()) {
-  if (String(w.internalId) === '%s') {
+  if (String(w.internalId).replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 57) === '%s') {
     if (w.minimized) w.minimized = false;
     workspace.activeWindow = w;
   }
@@ -209,7 +219,7 @@ for (const w of workspace.windowList()) {
 # kwin/api). Membrane, not run on PC here.
 KWIN_MAXIMIZE_SCRIPT = """// Maximize one Linux window by internalId.
 for (const w of workspace.windowList()) {
-  if (String(w.internalId) === '%s') {
+  if (String(w.internalId).replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 57) === '%s') {
     if (w.minimized) w.minimized = false;
     w.setMaximize(true, true);
     workspace.activeWindow = w;
@@ -219,7 +229,7 @@ for (const w of workspace.windowList()) {
 
 KWIN_CLOSE_SCRIPT = """// Close one Linux window by internalId.
 for (const w of workspace.windowList()) {
-  if (String(w.internalId) === '%s') {
+  if (String(w.internalId).replace(/[^A-Za-z0-9_.:-]/g, '-').slice(0, 57) === '%s') {
     w.closeWindow();
   }
 }

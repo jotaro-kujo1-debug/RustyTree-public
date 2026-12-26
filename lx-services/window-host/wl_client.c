@@ -117,6 +117,14 @@
  * established=false always; stub seat is not a guest,
  * Weston headless is not KWin/PC.
  *
+ * Native chunked pull (2026-12-25 weave): snapshot
+ * dims past the inline cap (native <=8192,
+ * <=33177600 bytes) pull verb 10 slices assembled
+ * whole + checksum/nonzero verified before paint,
+ * drift/torn refuses whole last good kept. No real
+ * IVSHMEM surface in tree; existing wire chunks.
+ * Membrane, established=false.
+ *
  * Live input queue (2026-12-24): in that same live-seat
  * mode, registry pointer events (real wl_pointer or the
  * labelled test hook) queue svc87 verb 2 input over the
@@ -147,6 +155,130 @@
  * wl_seat; real keyboard proof is PC/KDE), live-seat
  * mode only. Membrane, established=false.
  *
+ * Key release-all (2026-12-25 weave): wl_keyboard
+ * leave queued nothing, so a key held through focus
+ * loss stayed down in the guest forever. Held evdev
+ * keys tracked from queued kind=4 down/up; kbd leave
+ * queues svc87 kind=6 release-all (seat exempts it
+ * from the focused gate, guest KEYUPs every pressed
+ * VK, never foregrounds) then clears held exact; kbd
+ * enter syncs the held-keys array down (source
+ * real-enter) so a modifier held across the flip is
+ * not lost. Snapshot keys-down lines parse exact and
+ * log on change. Hook states: 2 = release-all
+ * (evdev 0), 3 = enter-sync one evdev down.
+ *
+ * Key repeat (2026-12-25 weave): wl_keyboard
+ * repeat_info (rate/delay) was ignored, so a held key
+ * queued one down and never repeated guest-side.
+ * Rate/delay now stored; most-recent repeatable held
+ * evdev re-queues kind=4 flags down|16 on a timer in
+ * the dispatch loop (poll timeout capped to next
+ * repeat), seat queues only while VK pressed truth
+ * holds, guest SendInputs another KEYDOWN (WM_KEYDOWN
+ * repeat + WM_CHAR). Modifiers/locks/meta never
+ * repeat; up/leave/release/rate=0 stop it; refusal
+ * stops it exact, no spam. Hook state 4 = one
+ * scripted repeat (held evdev only, else local
+ * repeat-not-held refusal, zero seat traffic).
+ *
+ * Button release-all (2026-12-25 weave): wl_pointer
+ * leave queued only kind=5, so a button held through
+ * pointer/focus loss (drag out) stayed down in the
+ * guest forever. Held button codes tracked from
+ * queued kind=2 down/up per hwnd; pointer leave
+ * queues svc87 kind=7 release-all (seat exempts it
+ * from the focused gate, guest button-ups every
+ * pressed button, never foregrounds) before kind=5
+ * when buttons held, then clears held exact.
+ * Snapshot buttons-down lines parse exact and log on
+ * change. Hooks: ,release-all pointer suffix queues
+ * kind=7; RT_WINDOW_HOST_BUTTON_RELEASE_TEST=hwnd
+ * labelled scripted hook, live-seat only.
+ *
+ * Live wheel queue (2026-12-25 weave): pointer/key
+ * queued live but wl_pointer axis was print-only, so
+ * host scroll never reached the guest window (svc87
+ * kind=3 valid, guest SendInput wheel wired, presenter
+ * wheel-file scripted only). Real axis_discrete
+ * (wl_seat v5 detents, vertical only) on the entered
+ * registry surface queues kind=3 code=-steps*120
+ * (Wayland positive = scroll down, Windows
+ * WM_MOUSEWHEEL positive = forward/up; window_host.py
+ * pointer_axis precedent), flags=0, focused window
+ * only, same refusals/seq as key. Smooth axis with
+ * no discrete steps queues nothing (no invented
+ * detent scale), horizontal axis refused exact then
+ * (queues flags=8 since horizontal-wheel weave).
+ * RT_WINDOW_HOST_WHEEL_TEST=hwnd,x,y,delta[;...]
+ * labelled scripted hook, delta already Windows-
+ * signed (dwm_top RT_FRAME_WHEEL shape), live-seat
+ * only. Membrane, established=false.
+ *
+ * Hi-res wheel value120 (2026-12-25 weave): seat was
+ * bound capped v5, so wl_pointer axis_value120 (v8,
+ * replaces axis_discrete; 120 = one detent, fractions
+ * are sub-detent steps) never arrived and its handler
+ * was a no-op -- hi-res wheels on a v8 compositor
+ * would lose scroll entirely once discrete stops.
+ * Seat now binds up to v8 (v6/v7 add no pointer/
+ * keyboard events this client must handle; v9
+ * relative-direction not needed). Vertical value120
+ * queues kind=3 code=-value120 exact (same 120ths
+ * unit as Windows delta, sub-detent preserved, no
+ * accumulation invented); horizontal refused exact then
+ * (queues flags=8 since horizontal-wheel weave),
+ * zero/oversize bad-wheel via record_reg_wheel.
+ * axis_discrete stays for v5-v7 compositors; protocol
+ * sends only one of the two per client version, so
+ * no double queue. Smooth touchpad axis still queues
+ * nothing (surface-local length, no detent scale in
+ * protocol -- labelled limit, not guessed).
+ * RT_WINDOW_HOST_WHEEL120_TEST=hwnd,x,y,axis,value120
+ * [;...] labelled scripted hook, live-seat only.
+ * Membrane, established=false.
+ *
+ * Focus-request kind=9 (2026-12-25 weave):
+ * wl_keyboard enter (KDE click/alt-tab focus gain)
+ * queued nothing guest-side, so guest focus truth
+ * went stale and later keys refused unfocused.
+ * Enter on a window guest truth calls unfocused
+ * queues svc87 kind=9 (seat-exempt, known window
+ * only, focused truth unchanged -- intent never
+ * fakes focus); guest foregrounds verified, svc86
+ * poll originates the real flip, then keys queue.
+ * Already-focused enter queues nothing (no spam).
+ * RT_WINDOW_HOST_FOCUS_TEST=hwnd[;...] labelled
+ * scripted hook, live-seat only. Membrane,
+ * established=false.
+ *
+ * Close-request kind=10 (2026-12-25 weave): host
+ * X button (xdg_toplevel close / popup done) printed
+ * "-> WM_CLOSE to guest" and queued nothing, so the
+ * guest window never heard it. Close/done on a known
+ * window queues svc87 kind=10 once (seat-exempt,
+ * unfocused X still closes; window truth unchanged
+ * -- intent never fakes close); guest posts WM_CLOSE
+ * (app may prompt/refuse), svc86 win-remove is the
+ * only closed truth. RT_WINDOW_HOST_CLOSE_TEST=
+ * hwnd[;...] labelled scripted hook, live-seat only.
+ * Membrane, established=false.
+ *
+ * Resize-request kind=11 (2026-12-25 weave): host
+ * toplevel configure (KWin drag-resize/maximize)
+ * printed size and queued nothing, so guest kept
+ * old size while host surface changed. Configure
+ * with a size differing from frame truth and from
+ * last queued resize queues svc87 kind=11 x=width
+ * y=height (seat-exempt, unfocused resize too;
+ * geometry truth unchanged -- intent never fakes
+ * size); guest SetWindowPos no-move/no-zorder/
+ * no-activate (app may clamp), frame/svc86
+ * geometry originates real. 0/oversize configure
+ * queues nothing. RT_WINDOW_HOST_RESIZE_TEST=
+ * hwnd,WxH[;...] labelled scripted hook, live-seat
+ * only. Membrane, established=false.
+ *
  * Headless honest: no $WAYLAND_DISPLAY -> plain line, exit 2.
  * Missing required global -> plain line naming it, exit 3.
  * Usage: wl_client [--once] [timeout_ms]
@@ -171,6 +303,7 @@
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
+#include "cursor-shape-client-protocol.h"
 
 #define WL_MAX 32 /* donor ntview-wl cap, registry mode */
 struct regwin {
@@ -183,6 +316,10 @@ struct regwin {
     unsigned long long owner; /* 0 for top */
     int modal; /* modal owned dialog */
     int grab, minimized, maximized, hidden; /* seat truth */
+    int fullscreen; /* seat fs= truth last applied */
+    int fs_expect, fs_expect_pending; /* guest fs=
+        applied to compositor, configure ack owed;
+        matching configure is echo, never kind14/15 */
     int has_geom, gx, gy, gw, gh; /* seat rect truth */
     int anchor_x, anchor_y; /* popup anchor applied */
     int parented; /* set_parent/popup parent applied */
@@ -193,6 +330,11 @@ struct regwin {
     struct zxdg_toplevel_decoration_v1 *deco;
     /* per-window frame state, same rules as frame mode */
     int have_frame, f_w, f_h, f_format, f_dirty;
+    int rz_w, rz_h; /* last queued resize size */
+    int cfg_max_seen, cfg_max; /* last configure
+        maximized state seen from compositor */
+    int cfg_fs_seen, cfg_fs; /* last configure
+        fullscreen state seen from compositor */
     unsigned long long f_seq, next_input_seq;
     long f_nonzero;
     unsigned f_checksum;
@@ -205,6 +347,16 @@ struct regwin {
      * seq/checksum: 1 painted, 2 unchanged-logged,
      * 3 refused (live_reason exact) */
     int live_state;
+    /* guest cursor shape truth (svc87 verb 11):
+     * seat code 0 hidden..14 help, 1 default absent */
+    int cursor_shape;
+    unsigned long long cursor_seq;
+    /* seat pressed-key truth (snapshot keys-down) */
+    int keys_down_count;
+    char keys_down_codes[1024];
+    /* seat pressed-button truth (buttons-down) */
+    int buttons_down_count;
+    char buttons_down_codes[64];
     unsigned long long live_seq;
     unsigned live_checksum;
     char live_reason[48];
@@ -223,6 +375,11 @@ struct client {
     struct zxdg_toplevel_decoration_v1 *deco;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
+    struct wp_cursor_shape_manager_v1 *cursor_mgr;
+    struct wp_cursor_shape_device_v1 *cursor_dev;
+    uint32_t ptr_enter_serial;
+    int applied_cursor; /* seat code, 1 default */
+    int cursor_applied, cursor_refused;
     int width, height;
     int configured, closed, frames;
     /* frame mode state */
@@ -233,15 +390,26 @@ struct client {
     long f_nonzero;
     unsigned f_checksum;
     char f_source[16];
+    int f_cursor; /* seat shape code from header */
     unsigned char *f_pixels;
     int f_checks, f_commits, f_refused, f_unchanged;
     int sig_have, sig_missing;
     ino_t sig_ino; off_t sig_size;
     long sig_msec, sig_mnsec;
     int ptr_inside, ptr_held, ptr_x, ptr_y;
+    /* held button codes queued down, not yet up */
+    int ptr_btn_held[5];
+    unsigned long long ptr_btn_hwnd;
     int ptr_records, ptr_refused;
+    /* hover-move coalescing: last queued move pos;
+     * same-pos motion records nothing, leave resets. */
+    int move_have, move_x, move_y;
+    unsigned long long move_hwnd;
+    int ptr_hover_suppressed;
     unsigned long long next_input_seq;
-    int hook_have, hook_done, hook_x, hook_y;
+    int hook_have, hook_done, hook_x, hook_y, hook_leave;
+    int hook_release;
+    int hook_move;
     /* registry mode state */
     int registry_mode;
     const char *snapshot_path, *pixel_dir, *seat_addr;
@@ -254,6 +422,14 @@ struct client {
     struct regwin *kbd_win;
     unsigned kbd_mods_dep, kbd_mods_lat, kbd_mods_lock,
         kbd_mods_grp;
+    /* held evdev keys queued down, not yet up */
+    int kbd_held[64], kbd_nheld;
+    unsigned long long kbd_held_hwnd;
+    /* wl_keyboard repeat_info + repeat timer state */
+    int kbd_repeat_rate, kbd_repeat_delay;
+    int kbd_repeat_evdev, kbd_repeat_count;
+    unsigned long long kbd_repeat_hwnd;
+    long long kbd_repeat_next_ms;
     int r_checks, r_created, r_destroyed, r_retitled;
     int r_focus_changes, r_snapshot_refused;
     int r_popup_deferred, r_reparented;
@@ -265,11 +441,39 @@ struct client {
     int rsig_have, rsig_missing;
     ino_t rsig_ino; off_t rsig_size;
     long rsig_msec, rsig_mnsec;
-    int rhook_have, rhook_done, rhook_x, rhook_y;
+    int rhook_have, rhook_done, rhook_x, rhook_y, rhook_code;
+    int rhook_leave;
+    int rhook_move;
+    int rhook_release;
     unsigned long long rhook_hwnd;
     int khook_done, nkhook;
-    unsigned long long khook_hwnd[8];
-    int khook_evdev[8], khook_state[8];
+    unsigned long long khook_hwnd[16];
+    int khook_evdev[16], khook_state[16];
+    int whook_done, nwhook;
+    unsigned long long whook_hwnd[8];
+    int whook_x[8], whook_y[8], whook_delta[8];
+    int vhook_done, nvhook;
+    unsigned long long vhook_hwnd[8];
+    int vhook_x[8], vhook_y[8], vhook_axis[8];
+    int vhook_value120[8];
+    int bhook_done;
+    unsigned long long bhook_hwnd;
+    int chook_done, nchook;
+    unsigned long long chook_hwnd[16];
+    int chook_code[16];
+    int fhook_done, nfhook;
+    unsigned long long fhook_hwnd[16];
+    int xhook_done, nxhook;
+    unsigned long long xhook_hwnd[16];
+    int zhook_done, nzhook;
+    unsigned long long zhook_hwnd[16];
+    int zhook_w[16], zhook_h[16];
+    int mhook_done, nmhook;
+    unsigned long long mhook_hwnd[16];
+    int mhook_max[16];
+    int ghook_done, nghook;
+    unsigned long long ghook_hwnd[16];
+    int ghook_fs[16];
     char bound_sid[128], bound_profile[160];
     long bound_session;
 };
@@ -313,14 +517,101 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t);
 static const struct wl_callback_listener frame_listener = { frame_done };
 
 
+/* Cursor shape guest->host (2026-12-25 weave):
+ * relevance plain -- seat ring owns shared truth both
+ * sides paint into; guest shape (svc87 verb 11,
+ * standard IDC_* codes) applies on the host pointer
+ * via wp_cursor_shape_manager_v1 set_shape with the
+ * wl_pointer enter serial, hidden via set_cursor
+ * NULL. Unknown shape never reaches here (seat +
+ * snapshot parse refuse whole). Reset default on
+ * leave / close / focus-loss. No manager global =
+ * labelled refused, shape recorded only, never a
+ * fake applied claim. Membrane, established=false. */
+static const char *cursor_name(int shape) {
+    static const char *names[] = {
+        "hidden", "default", "text", "wait", "crosshair",
+        "vertical-text", "nwse-resize", "nesw-resize",
+        "ew-resize", "ns-resize", "all-scroll",
+        "not-allowed", "pointer", "progress", "help",
+    };
+    return shape >= 0 && shape < 15 ? names[shape] : NULL;
+}
+static int cursor_code(const char *name) {
+    int i;
+    for (i = 0; i < 15; i++)
+        if (strcmp(name, cursor_name(i)) == 0)
+            return i;
+    return -1;
+}
+/* seat code -> wp_cursor_shape_device_v1 shape enum */
+static uint32_t cursor_wp_shape(int shape) {
+    static const uint32_t wp[] = {
+        0, 1, 9, 6, 8, 10, 29, 28, 26, 27, 32, 15, 4,
+        5, 3,
+    };
+    return shape >= 0 && shape < 15 ? wp[shape] : 1;
+}
+static void apply_cursor(struct client *c, int shape,
+                         unsigned long long hwnd,
+                         const char *why) {
+    if (!cursor_name(shape)) return;
+    if (!c->pointer || !c->ptr_inside) return;
+    if (c->applied_cursor == shape) return;
+    if (shape == 0) {
+        wl_pointer_set_cursor(c->pointer,
+                              c->ptr_enter_serial,
+                              NULL, 0, 0);
+    } else if (c->cursor_dev) {
+        wp_cursor_shape_device_v1_set_shape(
+            c->cursor_dev, c->ptr_enter_serial,
+            cursor_wp_shape(shape));
+    } else {
+        c->cursor_refused++;
+        printf("window-host: cursor refused hwnd=%llu "
+               "shape=%d name=%s why=%s "
+               "reason=no-cursor-shape-manager "
+               "refused=%d established=false\n",
+               hwnd, shape, cursor_name(shape), why,
+               c->cursor_refused);
+        return;
+    }
+    c->applied_cursor = shape;
+    c->cursor_applied++;
+    printf("window-host: cursor applied hwnd=%llu "
+           "shape=%d name=%s why=%s applied=%d "
+           "established=false\n",
+           hwnd, shape, cursor_name(shape), why,
+           c->cursor_applied);
+}
+static void reset_cursor(struct client *c,
+                         unsigned long long hwnd,
+                         const char *why) {
+    if (c->applied_cursor == 1) return;
+    /* Leave/close: compositor drops the shape with
+     * the surface; state resets exact, no set_shape
+     * on a stale enter serial. Focus-loss while
+     * still inside re-applies default exact. */
+    if (c->ptr_inside && c->pointer &&
+        strcmp(why, "focus-loss") == 0)
+        apply_cursor(c, 1, hwnd, why);
+    c->applied_cursor = 1;
+    printf("window-host: cursor reset hwnd=%llu "
+           "name=default why=%s established=false\n",
+           hwnd, why);
+}
+
 /* ---- frame mode: bridge pixel file -> wl_shm surface ---- */
 #define FRAME_PIXEL_MAX 61440 /* vmci-seat FRAME_MAX_PIXEL_BYTES */
+#define FRAME_NATIVE_MAX_DIM 8192
+#define FRAME_NATIVE_MAX_BYTES 33177600L /* 3840x2160x4 */
 struct loaded_frame {
     unsigned long long hwnd, rail, seq;
     int x, y, w, h, format;
     long nonzero, bytes;
     unsigned checksum;
     char source[16];
+    int cursor;
     unsigned char *pixels;
 };
 
@@ -341,17 +632,31 @@ static const char *load_pixel_file(const char *path,
     *nl = 0;
     if (strstr((char *)buf, "binding=unbound"))
         return "unbound-pixel-file";
-    char sumhex[16] = "";
+    char sumhex[16] = "", cursor[16] = "default";
     int consumed = 0;
-    if (sscanf((char *)buf,
+    if ((sscanf((char *)buf,
+               "rt-frame-pixels hwnd=%llu rail=%llu "
+               "seq=%llu geometry=%d,%d %dx%d format=%d "
+               "nonzero=%ld checksum=%8[0-9a-f] "
+               "pixel-bytes=%ld cursor=%15s "
+               "binding=bound source=%15s "
+               "established=false%n",
+               &o->hwnd, &o->rail, &o->seq,
+               &o->x, &o->y, &o->w, &o->h,
+               &o->format, &o->nonzero, sumhex,
+               &o->bytes, cursor, o->source,
+               &consumed) != 13 &&
+         sscanf((char *)buf,
                "rt-frame-pixels hwnd=%llu rail=%llu "
                "seq=%llu geometry=%d,%d %dx%d format=%d "
                "nonzero=%ld checksum=%8[0-9a-f] "
                "pixel-bytes=%ld binding=bound source=%15s "
                "established=false%n",
-               &o->hwnd, &o->rail, &o->seq, &o->x, &o->y,
-               &o->w, &o->h, &o->format, &o->nonzero, sumhex,
-               &o->bytes, o->source, &consumed) != 12 ||
+               &o->hwnd, &o->rail, &o->seq,
+               &o->x, &o->y, &o->w, &o->h,
+               &o->format, &o->nonzero, sumhex,
+               &o->bytes, o->source, &consumed) != 12) ||
+        (o->cursor = cursor_code(cursor)) < 0 ||
         consumed != (int)strlen((char *)buf) ||
         strlen(sumhex) != 8 ||
         (strcmp(o->source, "seat") != 0 &&
@@ -397,17 +702,54 @@ static unsigned frame_argb(struct client *c, long i) {
            ((unsigned)q[1] << 8) | q[2];
 }
 
+/* Held-button truth host-side: codes queued down to
+ * the guest and not yet up, one hwnd at a time (the
+ * pointer window). Kind 7 clears; leave queues it. */
+static int btn_held_count(struct client *c,
+                          unsigned long long hwnd) {
+    int n = 0;
+    if (c->ptr_btn_hwnd != hwnd) return 0;
+    for (int i = 0; i < 5; i++)
+        if (c->ptr_btn_held[i]) n++;
+    return n;
+}
+static void btn_held_apply(struct client *c,
+                           unsigned long long hwnd,
+                           int kind, int code, int flags) {
+    if (kind == 7) {
+        if (c->ptr_btn_hwnd == hwnd) {
+            memset(c->ptr_btn_held, 0,
+                   sizeof c->ptr_btn_held);
+            c->ptr_held = 0;
+        }
+        return;
+    }
+    if (kind != 2 || code < 0 || code > 4) return;
+    if (c->ptr_btn_hwnd != hwnd) {
+        c->ptr_btn_hwnd = hwnd;
+        memset(c->ptr_btn_held, 0,
+               sizeof c->ptr_btn_held);
+    }
+    c->ptr_btn_held[code] = flags == 1;
+    c->ptr_held = btn_held_count(c, hwnd) > 0;
+}
+
 /* Append one frame-pointer record (bridge grammar exact:
- * kind 1 move code0 flags0; kind 2 button code 0..2 flags
- * 1 down / 2 up). No painted frame / outside / no pointer
- * file records nothing and counts refused exact. */
+ * kind 1 move / kind 5 mouse-leave code0 flags0 (x/y last
+ * inside, WM_MOUSELEAVE); kind 2 button code 0..4 flags
+ * (3/4 = XBUTTON1/2 side buttons), 1 down / 2 up;
+ * kind 7 button release-all x/y/code/flags 0, exempt
+ * from the outside check like the seat focused gate).
+ * No painted frame / outside / no pointer file records
+ * nothing and counts refused exact. */
 static void record_pointer(struct client *c, const char *source,
                            int kind, int x, int y,
                            int code, int flags) {
     const char *reason = NULL;
     if (!c->have_frame) reason = "no-frame";
     else if (!c->pointer_path) reason = "no-pointer-file";
-    else if (x < 0 || x >= c->f_w || y < 0 || y >= c->f_h)
+    else if (kind != 7 &&
+             (x < 0 || x >= c->f_w || y < 0 || y >= c->f_h))
         reason = "outside-surface";
     if (reason) {
         c->ptr_refused++;
@@ -436,6 +778,7 @@ static void record_pointer(struct client *c, const char *source,
     }
     c->next_input_seq = seq + 1;
     c->ptr_records++;
+    btn_held_apply(c, c->f_hwnd, kind, code, flags);
     printf("window-host: frame-pointer recorded source=%s "
            "hwnd=%llu seq=%llu frame-seq=%llu kind=%d x=%d y=%d "
            "code=%d flags=%d records=%d established=false\n",
@@ -490,8 +833,14 @@ static void present_frame(struct client *c) {
         printf("window-host: pointer-test-hook scripted=1 "
                "real=0 x=%d y=%d established=false\n",
                c->hook_x, c->hook_y);
-        record_pointer(c, "test-hook", 2, c->hook_x, c->hook_y,
-                       0, 1);
+        record_pointer(c, "test-hook",
+                       c->hook_release ? 7 :
+                       c->hook_leave ? 5 :
+                       c->hook_move ? 1 : 2,
+                       c->hook_release ? 0 : c->hook_x,
+                       c->hook_release ? 0 : c->hook_y, 0,
+                       (c->hook_leave || c->hook_move ||
+                        c->hook_release) ? 0 : 1);
     }
 }
 
@@ -542,6 +891,11 @@ static void check_pixel_file(struct client *c) {
     }
     if (c->have_frame && o.seq == c->f_seq) {
         free(o.pixels);
+        if (o.cursor != c->f_cursor) {
+            c->f_cursor = o.cursor;
+            apply_cursor(c, o.cursor, o.hwnd,
+                         "frame-header");
+        }
         c->f_unchanged++;
         printf("window-host: frame-pixels unchanged seq=%llu "
                "hwnd=%llu commits=%d refused=%d unchanged=%d "
@@ -555,6 +909,8 @@ static void check_pixel_file(struct client *c) {
     c->f_format = o.format; c->f_nonzero = o.nonzero;
     c->f_checksum = o.checksum;
     strcpy(c->f_source, o.source);
+    c->f_cursor = o.cursor;
+    apply_cursor(c, o.cursor, o.hwnd, "frame-header");
     c->f_pixels = o.pixels;
     c->have_frame = 1;
     c->f_dirty = 1;
@@ -591,11 +947,12 @@ static void record_reg_pointer(struct client *c,
     else if (!w->have_frame) reason = "no-frame";
     else if (live && !c->bound_sid[0])
         reason = "unarmed-session";
-    else if (live && !w->focused)
+    else if (live && !w->focused && kind != 7)
         reason = "unfocused-window";
     else if (!live && !c->pointer_path)
         reason = "no-pointer-file";
-    else if (x < 0 || x >= w->f_w || y < 0 || y >= w->f_h)
+    else if (kind != 7 &&
+             (x < 0 || x >= w->f_w || y < 0 || y >= w->f_h))
         reason = "outside-surface";
     if (reason) {
         c->ptr_refused++;
@@ -629,6 +986,7 @@ static void record_reg_pointer(struct client *c,
         w->next_input_seq = seq + 1;
         c->ptr_records++;
         c->r_input_queued++;
+        btn_held_apply(c, w->hwnd, kind, code, flags);
         printf("window-host: registry-input queued "
                "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
                "kind=%d x=%d y=%d code=%d flags=%d "
@@ -655,6 +1013,7 @@ static void record_reg_pointer(struct client *c,
     }
     w->next_input_seq = seq + 1;
     c->ptr_records++;
+    btn_held_apply(c, w->hwnd, kind, code, flags);
     printf("window-host: registry-pointer recorded source=%s "
            "hwnd=%llu seq=%llu frame-seq=%llu kind=%d x=%d "
            "y=%d code=%d flags=%d records=%d "
@@ -734,15 +1093,43 @@ static int evdev_to_vk(int ev, int *ext) {
     }
 }
 
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 +
+           ts.tv_nsec / 1000000;
+}
+/* Modifiers/locks/meta/menu/pause/print never repeat
+ * (xkb repeat flag off for these; no keymap decoded,
+ * evdev list exact, everything else repeatable). */
+static int evdev_repeatable(int ev) {
+    switch (ev) {
+    case 29: case 42: case 54: case 56: /* ctrl/shift/alt */
+    case 58: case 69: case 70:          /* caps/num/scroll */
+    case 97: case 99: case 100:         /* rctrl/prtsc/ralt */
+    case 119: case 125: case 126: case 127: /* pause/meta/menu */
+        return 0;
+    default:
+        return 1;
+    }
+}
+static int kbd_repeat_interval_ms(struct client *c) {
+    int rate = c->kbd_repeat_rate;
+    if (rate <= 0) return 0;
+    if (rate > 100) rate = 100;
+    return 1000 / rate;
+}
+
 /* Queue one keyboard event svc87 verb2 kind=4 under the
  * bound tuple, mirroring record_reg_pointer live rules:
  * focused window only, local refusal = zero seat
  * traffic, seat refusal token exact, seq per hwnd
- * monotonic shared with pointer input. */
-static void record_reg_key(struct client *c,
-                           struct regwin *w,
-                           const char *source, int evdev,
-                           int state) {
+ * monotonic shared with pointer input. State 4 =
+ * key repeat: flags down|16, held evdev only. */
+static int record_reg_key(struct client *c,
+                          struct regwin *w,
+                          const char *source, int evdev,
+                          int state) {
     int live = c->seat_addr && !c->pixel_dir;
     int ext = 0;
     int vk = evdev_to_vk(evdev, &ext);
@@ -752,8 +1139,16 @@ static void record_reg_key(struct client *c,
     else if (!w->have_frame) reason = "no-frame";
     else if (!c->bound_sid[0]) reason = "unarmed-session";
     else if (!w->focused) reason = "unfocused-window";
-    else if (state != 0 && state != 1) reason = "bad-state";
+    else if (state != 0 && state != 1 && state != 4)
+        reason = "bad-state";
     else if (!vk) reason = "unmapped-key";
+    else if (state == 4) {
+        int held = 0;
+        if (c->kbd_held_hwnd == w->hwnd)
+            for (int i = 0; i < c->kbd_nheld; i++)
+                if (c->kbd_held[i] == evdev) held = 1;
+        if (!held) reason = "repeat-not-held";
+    }
     if (reason) {
         c->r_input_refused++;
         printf("window-host: registry-key refused source=%s "
@@ -761,9 +1156,10 @@ static void record_reg_key(struct client *c,
                "input-refused=%d established=false\n",
                source, w ? w->hwnd : 0, evdev, reason,
                c->r_input_queued, c->r_input_refused);
-        return;
+        return 0;
     }
-    int flags = (state ? 1 : 2) | (ext ? 4 : 0);
+    int flags = (state ? 1 : 2) | (ext ? 4 : 0) |
+                (state == 4 ? 16 : 0);
     if (w->next_input_seq < w->f_seq)
         w->next_input_seq = w->f_seq;
     unsigned long long seq = w->next_input_seq;
@@ -780,7 +1176,7 @@ static void record_reg_key(struct client *c,
                source, w->hwnd, seq, evdev, vk,
                tok[0] ? tok : qr, c->r_input_queued,
                c->r_input_refused);
-        return;
+        return 0;
     }
     w->next_input_seq = seq + 1;
     c->r_input_queued++;
@@ -791,6 +1187,539 @@ static void record_reg_key(struct client *c,
            "binding=bound established=false\n", source,
            w->hwnd, seq, w->f_seq, evdev, vk, flags,
            c->kbd_mods_dep, c->r_input_queued);
+    if (c->kbd_held_hwnd != w->hwnd) {
+        c->kbd_held_hwnd = w->hwnd;
+        c->kbd_nheld = 0;
+    }
+    if (state) {
+        int seen = 0;
+        for (int i = 0; i < c->kbd_nheld; i++)
+            if (c->kbd_held[i] == evdev) seen = 1;
+        if (!seen && c->kbd_nheld < 64)
+            c->kbd_held[c->kbd_nheld++] = evdev;
+    } else {
+        for (int i = 0; i < c->kbd_nheld; i++)
+            if (c->kbd_held[i] == evdev) {
+                memmove(&c->kbd_held[i],
+                        &c->kbd_held[i + 1],
+                        (c->kbd_nheld - i - 1) *
+                            sizeof(c->kbd_held[0]));
+                c->kbd_nheld--;
+                break;
+            }
+    }
+    /* Repeat timer follows queued truth exact: fresh
+     * repeatable down arms it (delay first), repeat
+     * re-arms at rate, up of the repeat key stops it. */
+    if (state == 1 && evdev_repeatable(evdev) &&
+        c->kbd_repeat_rate > 0) {
+        int iv = kbd_repeat_interval_ms(c);
+        c->kbd_repeat_evdev = evdev;
+        c->kbd_repeat_hwnd = w->hwnd;
+        c->kbd_repeat_count = 0;
+        c->kbd_repeat_next_ms = now_ms() +
+            (c->kbd_repeat_delay > 0
+                 ? c->kbd_repeat_delay : iv);
+    } else if (state == 4) {
+        c->kbd_repeat_count++;
+        if (c->kbd_repeat_rate > 0 &&
+            c->kbd_repeat_evdev == evdev &&
+            c->kbd_repeat_hwnd == w->hwnd)
+            c->kbd_repeat_next_ms = now_ms() +
+                kbd_repeat_interval_ms(c);
+    } else if (state == 0 &&
+               c->kbd_repeat_evdev == evdev &&
+               c->kbd_repeat_hwnd == w->hwnd)
+        c->kbd_repeat_evdev = 0;
+    return 1;
+}
+
+/* Queue svc87 kind=6 key release-all (keyboard focus
+ * loss): no focused gate host-side either (seat exempts
+ * known-window release exact); held set clears only on
+ * queued success, refusal logs exact token. */
+static int record_reg_key_release(struct client *c,
+                                  struct regwin *w,
+                                  const char *source) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-key-release refused "
+               "source=%s hwnd=%llu held=%d reason=%s "
+               "queued=%d input-refused=%d "
+               "established=false\n",
+               source, w ? w->hwnd : 0, c->kbd_nheld,
+               reason, c->r_input_queued,
+               c->r_input_refused);
+        return 0;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 6, 0, 0,
+                                      0, 0, tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-key-release refused "
+               "source=%s hwnd=%llu seq=%llu held=%d "
+               "reason=%s queued=%d input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq, c->kbd_nheld,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return 0;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-key-release queued "
+           "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+           "kind=6 held=%d queued=%d verb=input "
+           "source=seat-svc87 binding=bound "
+           "established=false\n", source, w->hwnd, seq,
+           w->f_seq, c->kbd_nheld, c->r_input_queued);
+    c->kbd_nheld = 0;
+    c->kbd_repeat_evdev = 0;
+    return 1;
+}
+
+/* Queue one char-text event svc87 verb2 kind=8 under
+ * the bound tuple, mirroring record_reg_key live
+ * rules: focused window only, code = Unicode scalar
+ * (0x20..0x10FFFF except 0x7F/surrogates, controls
+ * ride kind=4 VKs), x/y/flags 0. Composed/non-ASCII
+ * text no VK carries; guest KEYEVENTF_UNICODE ->
+ * WM_CHAR. Real origination needs xkb/text-input
+ * decode (not in tree yet); RT_WINDOW_HOST_CHAR_TEST
+ * is the labelled scripted hook, never faked real. */
+static void record_reg_char(struct client *c,
+                            struct regwin *w,
+                            const char *source, int code) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    else if (!w->focused) reason = "unfocused-window";
+    else if (code < 0x20 || code > 0x10ffff ||
+             code == 0x7f ||
+             (code >= 0xd800 && code <= 0xdfff))
+        reason = "bad-char";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-char refused source=%s "
+               "hwnd=%llu code=%d reason=%s queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0, code, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 8, 0, 0,
+                                      code, 0,
+                                      tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-char refused source=%s "
+               "hwnd=%llu seq=%llu code=%d "
+               "reason=%s queued=%d input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq, code,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-char queued source=%s "
+           "hwnd=%llu seq=%llu frame-seq=%llu kind=8 "
+           "code=%d queued=%d verb=input source=seat-svc87 "
+           "binding=bound established=false\n", source,
+           w->hwnd, seq, w->f_seq, code,
+           c->r_input_queued);
+}
+
+/* Queue svc87 kind=9 focus-request (host focus
+ * gain): no focused gate host-side either (seat
+ * exempts known-window focus exact, focused truth
+ * guest-originated only); refusal logs exact. */
+static void record_reg_focus(struct client *c,
+                             struct regwin *w,
+                             const char *source) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-focus refused "
+               "source=%s hwnd=%llu reason=%s queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 9, 0, 0,
+                                      0, 0, tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-focus refused "
+               "source=%s hwnd=%llu seq=%llu "
+               "reason=%s queued=%d input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-focus queued "
+           "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+           "kind=9 queued=%d verb=input "
+           "source=seat-svc87 binding=bound "
+           "established=false\n", source,
+           w->hwnd, seq, w->f_seq, c->r_input_queued);
+}
+
+/* Queue svc87 kind=10 close-request (host X button):
+ * no focused gate host-side either (seat exempts
+ * known-window close exact, closed truth guest-
+ * originated only); refusal logs exact. */
+static void record_reg_close(struct client *c,
+                             struct regwin *w,
+                             const char *source) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-close refused "
+               "source=%s hwnd=%llu reason=%s queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 10, 0, 0,
+                                      0, 0, tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-close refused "
+               "source=%s hwnd=%llu seq=%llu "
+               "reason=%s queued=%d input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-close queued "
+           "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+           "kind=10 queued=%d verb=input "
+           "source=seat-svc87 binding=bound "
+           "established=false\n", source,
+           w->hwnd, seq, w->f_seq, c->r_input_queued);
+}
+
+/* Queue svc87 kind=11 resize-request (host
+ * configure): no focused gate host-side either
+ * (seat exempts known-window resize exact,
+ * geometry truth guest-originated only); size
+ * 1..8192 exact, refusal logs exact. */
+static void record_reg_resize(struct client *c,
+                              struct regwin *w,
+                              const char *source,
+                              int width, int height) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    else if (width < 1 || width > 8192 ||
+             height < 1 || height > 8192)
+        reason = "bad-size";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-resize refused "
+               "source=%s hwnd=%llu size=%dx%d "
+               "reason=%s queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0, width, height,
+               reason, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 11,
+                                      width, height,
+                                      0, 0, tok,
+                                      sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-resize refused "
+               "source=%s hwnd=%llu seq=%llu "
+               "size=%dx%d reason=%s queued=%d "
+               "input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq, width, height,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    w->rz_w = width;
+    w->rz_h = height;
+    c->r_input_queued++;
+    printf("window-host: registry-resize queued "
+           "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+           "kind=11 size=%dx%d queued=%d verb=input "
+           "source=seat-svc87 binding=bound "
+           "established=false\n", source,
+           w->hwnd, seq, w->f_seq, width, height,
+           c->r_input_queued);
+}
+
+/* Queue svc87 kind=12/13 maximize/unmaximize-
+ * request (host configure maximized-state flip):
+ * no focused gate host-side either (seat exempts
+ * known-window exact, maximized truth guest-
+ * originated svc86 max= only); refusal logs exact. */
+static void record_reg_maximize(struct client *c,
+                                struct regwin *w,
+                                const char *source,
+                                int maximize) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-%s refused "
+               "source=%s hwnd=%llu reason=%s "
+               "queued=%d input-refused=%d "
+               "established=false\n",
+               maximize ? "maximize" : "unmaximize",
+               source, w ? w->hwnd : 0, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(
+        c, w, seq, maximize ? 12 : 13, 0, 0, 0, 0,
+        tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-%s refused "
+               "source=%s hwnd=%llu seq=%llu "
+               "reason=%s queued=%d "
+               "input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               maximize ? "maximize" : "unmaximize",
+               source, w->hwnd, seq,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-%s queued "
+           "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+           "kind=%d queued=%d verb=input "
+           "source=seat-svc87 binding=bound "
+           "established=false\n",
+           maximize ? "maximize" : "unmaximize",
+           source, w->hwnd, seq, w->f_seq,
+           maximize ? 12 : 13, c->r_input_queued);
+}
+
+/* Queue svc87 kind=14/15 fullscreen/unfullscreen-
+ * request (host configure fullscreen-state flip):
+ * no focused gate host-side either (seat exempts
+ * known-window exact, svc86 fs= is truth from the
+ * guest agent's next poll, intent never fakes
+ * fullscreen); refusal logs exact. */
+static void record_reg_fullscreen(struct client *c,
+                                struct regwin *w,
+                                const char *source,
+                                int fullscreen) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-%s refused "
+               "source=%s hwnd=%llu reason=%s "
+               "queued=%d input-refused=%d "
+               "established=false\n",
+               fullscreen ? "fullscreen" : "unfullscreen",
+               source, w ? w->hwnd : 0, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(
+        c, w, seq, fullscreen ? 14 : 15, 0, 0, 0, 0,
+        tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-%s refused "
+               "source=%s hwnd=%llu seq=%llu "
+               "reason=%s queued=%d "
+               "input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               fullscreen ? "fullscreen" : "unfullscreen",
+               source, w->hwnd, seq,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-%s queued "
+           "source=%s hwnd=%llu seq=%llu frame-seq=%llu "
+           "kind=%d queued=%d verb=input "
+           "source=seat-svc87 binding=bound "
+           "established=false\n",
+           fullscreen ? "fullscreen" : "unfullscreen",
+           source, w->hwnd, seq, w->f_seq,
+           fullscreen ? 14 : 15, c->r_input_queued);
+}
+
+/* Queue one wheel event svc87 verb2 kind=3 under the
+ * bound tuple, mirroring record_reg_key live rules:
+ * focused window only, local refusal = zero seat
+ * traffic, seat refusal token exact, seq per hwnd
+ * monotonic shared with pointer/key input. Delta is
+ * Windows-signed (vertical positive forward/up,
+ * horizontal flags=8 positive right, WM_MOUSEHWHEEL
+ * shape), nonzero -12000..12000 (vmci-seat wheel
+ * rule), flags 0|8 only. */
+static void record_reg_wheel(struct client *c,
+                             struct regwin *w,
+                             const char *source, int x,
+                             int y, int delta, int flags) {
+    int live = c->seat_addr && !c->pixel_dir;
+    const char *reason = NULL;
+    if (!live) reason = "no-live-seat";
+    else if (!w) reason = "unknown-window";
+    else if (!w->have_frame) reason = "no-frame";
+    else if (!c->bound_sid[0]) reason = "unarmed-session";
+    else if (!w->focused) reason = "unfocused-window";
+    else if (!delta || delta < -12000 || delta > 12000 ||
+             (flags != 0 && flags != 8))
+        reason = "bad-wheel";
+    else if (x < 0 || x >= w->f_w || y < 0 || y >= w->f_h)
+        reason = "outside-surface";
+    if (reason) {
+        c->r_input_refused++;
+        printf("window-host: registry-wheel refused source=%s "
+               "hwnd=%llu delta=%d reason=%s queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0, delta, reason,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    if (w->next_input_seq < w->f_seq)
+        w->next_input_seq = w->f_seq;
+    unsigned long long seq = w->next_input_seq;
+    char tok[48] = "";
+    const char *qr = queue_seat_input(c, w, seq, 3, x, y,
+                                      delta, flags,
+                                      tok, sizeof tok);
+    if (qr) {
+        c->r_input_refused++;
+        printf("window-host: registry-wheel refused source=%s "
+               "hwnd=%llu seq=%llu delta=%d "
+               "reason=%s queued=%d input-refused=%d "
+               "source=seat-svc87 established=false\n",
+               source, w->hwnd, seq, delta,
+               tok[0] ? tok : qr, c->r_input_queued,
+               c->r_input_refused);
+        return;
+    }
+    w->next_input_seq = seq + 1;
+    c->r_input_queued++;
+    printf("window-host: registry-wheel queued source=%s "
+           "hwnd=%llu seq=%llu frame-seq=%llu kind=3 "
+           "x=%d y=%d code=%d flags=%d "
+           "queued=%d verb=input source=seat-svc87 "
+           "binding=bound established=false\n", source,
+           w->hwnd, seq, w->f_seq, x, y, delta, flags,
+           c->r_input_queued);
+}
+
+/* Queue one hi-res wheel event: wl_pointer
+ * axis_value120 (v8) carries 120ths of a detent.
+ * Vertical positive = scroll down, Windows delta
+ * positive forward/up, so code=-value120 flags=0.
+ * Horizontal positive = scroll right and Windows
+ * WM_MOUSEHWHEEL positive = right, so code=+value120
+ * flags=8, no sign flip. Same 120ths unit, sub-detent
+ * fractions preserved. Axis other than 0|1 refuses
+ * bad-axis; zero/oversize go through record_reg_wheel
+ * bad-wheel (clamped sentinel keeps negation
+ * overflow-free). */
+static void record_reg_wheel120(struct client *c,
+                                struct regwin *w,
+                                const char *source, int x,
+                                int y, int axis,
+                                int value120) {
+    if (axis != 0 && axis != 1) {
+        c->r_input_refused++;
+        printf("window-host: registry-wheel refused "
+               "source=%s hwnd=%llu delta=0 "
+               "reason=bad-axis queued=%d "
+               "input-refused=%d established=false\n",
+               source, w ? w->hwnd : 0,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    int clamped = value120 >= -12000 && value120 <= 12000
+                      ? value120
+                      : (value120 > 0 ? 12001 : -12001);
+    record_reg_wheel(c, w, source, x, y,
+                     axis ? clamped : -clamped,
+                     axis ? 8 : 0);
 }
 
 static void reg_frame_done(void *d, struct wl_callback *cb,
@@ -842,6 +1771,21 @@ static int reg_commit(struct regwin *w, int width, int height,
     return 0;
 }
 
+static void khook_dispatch(struct client *c) {
+    for (int i = 0; i < c->nkhook; i++) {
+        struct regwin *kw =
+            reg_find(c, c->khook_hwnd[i]);
+        if (c->khook_state[i] == 2)
+            record_reg_key_release(c, kw, "test-hook");
+        else if (c->khook_state[i] == 3)
+            record_reg_key(c, kw, "test-hook-enter",
+                           c->khook_evdev[i], 1);
+        else
+            record_reg_key(c, kw, "test-hook",
+                           c->khook_evdev[i],
+                           c->khook_state[i]);
+    }
+}
 static void reg_maybe_hook(struct regwin *w) {
     struct client *c = w->c;
     if (c->rhook_have && !c->rhook_done &&
@@ -851,8 +1795,18 @@ static void reg_maybe_hook(struct regwin *w) {
                "scripted=1 real=0 hwnd=%llu x=%d y=%d "
                "established=false\n", w->hwnd, c->rhook_x,
                c->rhook_y);
-        record_reg_pointer(c, w, "test-hook", 2, c->rhook_x,
-                           c->rhook_y, 0, 1);
+        record_reg_pointer(c, w, "test-hook",
+                           c->rhook_release ? 7 :
+                           c->rhook_leave ? 5 :
+                           c->rhook_move ? 1 : 2,
+                           c->rhook_release ? 0 : c->rhook_x,
+                           c->rhook_release ? 0 : c->rhook_y,
+                           (c->rhook_leave || c->rhook_move ||
+                            c->rhook_release)
+                               ? 0 : c->rhook_code,
+                           (c->rhook_leave || c->rhook_move ||
+                            c->rhook_release)
+                               ? 0 : 1);
     }
     if (c->nkhook && !c->khook_done && w->have_frame &&
         w->focused && (!c->rhook_have || c->rhook_done)) {
@@ -860,10 +1814,160 @@ static void reg_maybe_hook(struct regwin *w) {
         printf("window-host: registry-key-test-hook "
                "scripted=1 real=0 keys=%d "
                "established=false\n", c->nkhook);
-        for (int i = 0; i < c->nkhook; i++)
-            record_reg_key(c, reg_find(c, c->khook_hwnd[i]),
-                           "test-hook", c->khook_evdev[i],
-                           c->khook_state[i]);
+        khook_dispatch(c);
+    }
+    if (c->nwhook && !c->whook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done)) {
+        c->whook_done = 1;
+        printf("window-host: registry-wheel-test-hook "
+               "scripted=1 real=0 wheels=%d "
+               "established=false\n", c->nwhook);
+        for (int i = 0; i < c->nwhook; i++)
+            record_reg_wheel(c,
+                             reg_find(c, c->whook_hwnd[i]),
+                             "test-hook", c->whook_x[i],
+                             c->whook_y[i],
+                             c->whook_delta[i], 0);
+    }
+    if (c->nvhook && !c->vhook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done)) {
+        c->vhook_done = 1;
+        printf("window-host: registry-wheel120-test-hook "
+               "scripted=1 real=0 wheels=%d "
+               "established=false\n", c->nvhook);
+        for (int i = 0; i < c->nvhook; i++)
+            record_reg_wheel120(c,
+                                reg_find(c,
+                                         c->vhook_hwnd[i]),
+                                "test-hook", c->vhook_x[i],
+                                c->vhook_y[i],
+                                c->vhook_axis[i],
+                                c->vhook_value120[i]);
+    }
+    if (c->bhook_hwnd && !c->bhook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done)) {
+        c->bhook_done = 1;
+        printf("window-host: registry-button-release-"
+               "test-hook scripted=1 real=0 hwnd=%llu "
+               "held=%d established=false\n",
+               c->bhook_hwnd,
+               btn_held_count(c, c->bhook_hwnd));
+        record_reg_pointer(c,
+                           reg_find(c, c->bhook_hwnd),
+                           "test-hook", 7, 0, 0, 0, 0);
+    }
+    if (c->nchook && !c->chook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done) &&
+        (!c->bhook_hwnd || c->bhook_done)) {
+        c->chook_done = 1;
+        printf("window-host: registry-char-test-hook "
+               "scripted=1 real=0 chars=%d "
+               "established=false\n", c->nchook);
+        for (int i = 0; i < c->nchook; i++)
+            record_reg_char(c,
+                            reg_find(c, c->chook_hwnd[i]),
+                            "test-hook", c->chook_code[i]);
+    }
+    if (c->nfhook && !c->fhook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done) &&
+        (!c->bhook_hwnd || c->bhook_done) &&
+        (!c->nchook || c->chook_done)) {
+        c->fhook_done = 1;
+        printf("window-host: registry-focus-test-hook "
+               "scripted=1 real=0 focuses=%d "
+               "established=false\n", c->nfhook);
+        for (int i = 0; i < c->nfhook; i++)
+            record_reg_focus(c,
+                             reg_find(c, c->fhook_hwnd[i]),
+                             "test-hook");
+    }
+    if (c->nxhook && !c->xhook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done) &&
+        (!c->bhook_hwnd || c->bhook_done) &&
+        (!c->nchook || c->chook_done) &&
+        (!c->nfhook || c->fhook_done)) {
+        c->xhook_done = 1;
+        printf("window-host: registry-close-test-hook "
+               "scripted=1 real=0 closes=%d "
+               "established=false\n", c->nxhook);
+        for (int i = 0; i < c->nxhook; i++)
+            record_reg_close(c,
+                             reg_find(c, c->xhook_hwnd[i]),
+                             "test-hook");
+    }
+    if (c->nzhook && !c->zhook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done) &&
+        (!c->bhook_hwnd || c->bhook_done) &&
+        (!c->nchook || c->chook_done) &&
+        (!c->nfhook || c->fhook_done) &&
+        (!c->nxhook || c->xhook_done)) {
+        c->zhook_done = 1;
+        printf("window-host: registry-resize-test-hook "
+               "scripted=1 real=0 resizes=%d "
+               "established=false\n", c->nzhook);
+        for (int i = 0; i < c->nzhook; i++)
+            record_reg_resize(c,
+                              reg_find(c,
+                                       c->zhook_hwnd[i]),
+                              "test-hook", c->zhook_w[i],
+                              c->zhook_h[i]);
+    }
+    if (c->nmhook && !c->mhook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done) &&
+        (!c->bhook_hwnd || c->bhook_done) &&
+        (!c->nchook || c->chook_done) &&
+        (!c->nfhook || c->fhook_done) &&
+        (!c->nxhook || c->xhook_done) &&
+        (!c->nzhook || c->zhook_done)) {
+        c->mhook_done = 1;
+        printf("window-host: registry-maximize-test-hook "
+               "scripted=1 real=0 maxes=%d "
+               "established=false\n", c->nmhook);
+        for (int i = 0; i < c->nmhook; i++)
+            record_reg_maximize(
+                c, reg_find(c, c->mhook_hwnd[i]),
+                "test-hook", c->mhook_max[i]);
+    }
+    if (c->nghook && !c->ghook_done && w->have_frame &&
+        w->focused && (!c->rhook_have || c->rhook_done) &&
+        (!c->nkhook || c->khook_done) &&
+        (!c->nwhook || c->whook_done) &&
+        (!c->nvhook || c->vhook_done) &&
+        (!c->bhook_hwnd || c->bhook_done) &&
+        (!c->nchook || c->chook_done) &&
+        (!c->nfhook || c->fhook_done) &&
+        (!c->nxhook || c->xhook_done) &&
+        (!c->nzhook || c->zhook_done) &&
+        (!c->nmhook || c->mhook_done)) {
+        c->ghook_done = 1;
+        printf("window-host: registry-fullscreen-test-hook "
+               "scripted=1 real=0 fullscreens=%d "
+               "established=false\n", c->nghook);
+        for (int i = 0; i < c->nghook; i++)
+            record_reg_fullscreen(
+                c, reg_find(c, c->ghook_hwnd[i]),
+                "test-hook", c->ghook_fs[i]);
     }
 }
 
@@ -979,10 +2083,13 @@ static void reg_popup_configure(void *d, struct xdg_popup *pp,
 static void reg_popup_done(void *d, struct xdg_popup *pp) {
     (void)pp;
     struct regwin *w = d;
+    int was_closed = w->closed;
     w->closed = 1;
     printf("window-host: registry-window popup done "
            "hwnd=%llu -> WM_CLOSE to guest "
            "established=false\n", w->hwnd);
+    if (!was_closed)
+        record_reg_close(w->c, w, "real-popup-done");
 }
 static void reg_popup_repositioned(void *d,
                                    struct xdg_popup *pp,
@@ -1011,18 +2118,92 @@ static const struct xdg_surface_listener reg_xs_listener = {
 static void reg_tl_configure(void *d, struct xdg_toplevel *t,
                              int32_t width, int32_t height,
                              struct wl_array *states) {
-    (void)t; (void)states;
+    (void)t;
     struct regwin *w = d;
+    int cfg_max = 0, cfg_fs = 0;
+    uint32_t *st;
+    wl_array_for_each(st, states) {
+        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED)
+            cfg_max = 1;
+        if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN)
+            cfg_fs = 1;
+    }
     printf("window-host: registry-window toplevel configure "
-           "hwnd=%llu %dx%d established=false\n", w->hwnd,
-           width, height);
+           "hwnd=%llu %dx%d maximized=%d fullscreen=%d "
+           "established=false\n", w->hwnd,
+           width, height, cfg_max, cfg_fs);
+    /* Host maximized truth -> guest: configure
+     * maximized-state flip queues kind=12/13
+     * seat-exempt (first configure already
+     * maximized queues maximize; unmaximize only
+     * after this presenter saw maximized, so a
+     * guest-originated maximize never unmaximizes
+     * itself). Flip suppresses kind=11 resize for
+     * this configure: guest SW_MAXIMIZE/SW_RESTORE
+     * sets geometry, svc86 originates real. */
+    int flip = w->have_frame && !w->closed &&
+        ((cfg_max && (!w->cfg_max_seen || !w->cfg_max)) ||
+         (!cfg_max && w->cfg_max_seen && w->cfg_max));
+    /* Host fullscreen truth -> guest, same shape:
+     * flip queues kind=14/15 seat-exempt (first
+     * configure fullscreen queues; unfullscreen
+     * only after presenter saw fullscreen). Flip
+     * suppresses kind=11: guest rcMonitor cover /
+     * placement restore sets geometry. Echo guard
+     * (2026-12-25 weave): a configure answering
+     * this presenter's own guest-fs= apply
+     * (fs_expect_pending) never queues kind14/15
+     * back -- matching ack is the echo, mismatch
+     * is the compositor refusing guest truth (seat
+     * fs= stands, no retry until it changes, no
+     * bounce either way). */
+    int fs_echo = w->fs_expect_pending;
+    if (fs_echo) {
+        w->fs_expect_pending = 0;
+        printf("window-host: registry-fullscreen %s "
+               "hwnd=%llu fs=%d configure-fs=%d "
+               "source=seat-svc86 established=false\n",
+               cfg_fs == w->fs_expect
+                   ? "echo-suppressed"
+                   : "compositor-refused",
+               w->hwnd, w->fs_expect, cfg_fs);
+    }
+    int fs_flip = !fs_echo && w->have_frame &&
+        !w->closed &&
+        ((cfg_fs && (!w->cfg_fs_seen || !w->cfg_fs)) ||
+         (!cfg_fs && w->cfg_fs_seen && w->cfg_fs));
+    if (fs_flip)
+        record_reg_fullscreen(w->c, w, "real-configure",
+                              cfg_fs);
+    if (flip)
+        record_reg_maximize(w->c, w, "real-configure",
+                            cfg_max);
+    w->cfg_max_seen = 1;
+    w->cfg_max = cfg_max;
+    w->cfg_fs_seen = 1;
+    w->cfg_fs = cfg_fs;
+    /* Host resize truth -> guest: queue kind=11
+     * only for a real size differing from frame
+     * truth and last queued resize (configure
+     * repeats / guest-originated size queue
+     * nothing, no resize loop). */
+    if (!flip && !fs_flip && w->have_frame && !w->closed &&
+        width >= 1 && width <= 8192 &&
+        height >= 1 && height <= 8192 &&
+        (width != w->f_w || height != w->f_h) &&
+        (width != w->rz_w || height != w->rz_h))
+        record_reg_resize(w->c, w, "real-configure",
+                          width, height);
 }
 static void reg_tl_close(void *d, struct xdg_toplevel *t) {
     (void)t;
     struct regwin *w = d;
+    int was_closed = w->closed;
     w->closed = 1;
     printf("window-host: registry-window host close hwnd=%llu "
            "-> WM_CLOSE to guest established=false\n", w->hwnd);
+    if (!was_closed)
+        record_reg_close(w->c, w, "real-close");
 }
 static const struct xdg_toplevel_listener reg_tl_listener = {
     reg_tl_configure, reg_tl_close, tl_bounds, tl_caps
@@ -1041,7 +2222,10 @@ static void reg_destroy(struct regwin *w, const char *why) {
     printf("window-host: registry-window destroyed hwnd=%llu "
            "why=%s windows=%d established=false\n", w->hwnd,
            why, c->nwins - 1);
-    if (c->ptr_win == w) c->ptr_win = NULL;
+    if (c->ptr_win == w) {
+        reset_cursor(c, w->hwnd, "close");
+        c->ptr_win = NULL;
+    }
     if (c->kbd_win == w) c->kbd_win = NULL;
     if (w->deco) zxdg_toplevel_decoration_v1_destroy(w->deco);
     if (w->popup) xdg_popup_destroy(w->popup);
@@ -1062,6 +2246,7 @@ struct snapwin {
     unsigned long long owner; /* 0 for top */
     int modal;
     int grab, minimized, maximized, hidden;
+    int fullscreen;
     int has_geom, gx, gy, gw, gh;
 };
 
@@ -1328,6 +2513,19 @@ static const char *parse_snapshot(char *text,
                     return "seat-bad-snapshot";
                 rest += 8;
             }
+            /* Guest fullscreen truth (2026-12-25
+             * weave): fs=1 after flash=1 exact order,
+             * top only, never minimized; malformed
+             * fs= (fs=2, misplaced, owned/min) refuses
+             * whole snapshot, never fake fullscreen. */
+            int fullscreen = 0;
+            if (strncmp(rest, " fs=", 4) == 0) {
+                if (strncmp(rest, " fs=1", 5) != 0 ||
+                    (rest[5] != 0 && rest[5] != ' ') ||
+                    kind != 0 || minimized)
+                    return "seat-bad-snapshot";
+                fullscreen = 1; rest += 5;
+            }
             if (strncmp(rest, " hidden=1", 9) == 0 &&
                 (rest[9] == 0 || rest[9] == ' ')) {
                 if (kind == 0) return "seat-bad-snapshot";
@@ -1364,6 +2562,7 @@ static const char *parse_snapshot(char *text,
             sw->modal = modal;
             sw->grab = grab; sw->minimized = minimized;
             sw->maximized = maximized;
+            sw->fullscreen = fullscreen;
             sw->hidden = hidden;
             sw->has_geom = has_geom;
             sw->gx = gx; sw->gy = gy;
@@ -1467,6 +2666,44 @@ static void reg_apply_parent(struct client *c, struct regwin *w) {
     }
 }
 
+/* Guest fullscreen truth -> host window (2026-12-25
+ * weave): relevance plain -- seat ring owns shared
+ * window truth both faces paint into, one
+ * root/session/shell/profile; a guest window going
+ * fullscreen itself now originates svc86 fs=1, and
+ * this presenter drives the host toplevel
+ * fullscreen from that truth exact. No-change is
+ * no-spam (seat fs == last applied: nothing). Echo
+ * guard: compositor already in the seat fs state
+ * (host-originated kind14/15 the guest applied and
+ * re-originated) records truth, calls nothing,
+ * queues nothing back. Otherwise
+ * xdg_toplevel_set/unset_fullscreen once per seat
+ * flip and fs_expect_pending arms the configure
+ * echo guard in reg_tl_configure. */
+static void reg_apply_fullscreen(struct regwin *w,
+                                 int seat_fs) {
+    if (!w->toplevel || w->closed) return;
+    if (seat_fs == w->fullscreen) return;
+    w->fullscreen = seat_fs;
+    if (w->cfg_fs_seen && w->cfg_fs == seat_fs) {
+        printf("window-host: registry-fullscreen "
+               "echo-suppressed hwnd=%llu fs=%d "
+               "source=seat-svc86 established=false\n",
+               w->hwnd, seat_fs);
+        return;
+    }
+    if (seat_fs)
+        xdg_toplevel_set_fullscreen(w->toplevel, NULL);
+    else
+        xdg_toplevel_unset_fullscreen(w->toplevel);
+    w->fs_expect = seat_fs;
+    w->fs_expect_pending = 1;
+    printf("window-host: registry-fullscreen applied "
+           "hwnd=%llu fs=%d source=seat-svc86 "
+           "established=false\n", w->hwnd, seat_fs);
+}
+
 static void reg_create(struct client *c, struct snapwin *sw) {
     if (sw->hidden || sw->minimized) {
         c->r_popup_deferred++;
@@ -1512,11 +2749,13 @@ static void reg_create(struct client *c, struct snapwin *sw) {
     w->in_use = 1;
     w->hwnd = sw->hwnd;
     w->surface_id = sw->surface_id;
+    w->cursor_shape = 1; /* default until svc87 truth */
     w->focused = sw->focused;
     w->kind = sw->kind;
     w->owner = sw->owner;
     w->modal = sw->modal;
     w->grab = sw->grab; w->minimized = sw->minimized;
+    w->maximized = sw->maximized;
     w->hidden = sw->hidden;
     w->has_geom = sw->has_geom;
     w->gx = sw->gx; w->gy = sw->gy;
@@ -1577,6 +2816,7 @@ static void reg_create(struct client *c, struct snapwin *sw) {
                 ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
         }
         if (w->kind == 1) reg_apply_parent(c, w);
+        reg_apply_fullscreen(w, sw->fullscreen);
     }
     wl_surface_commit(w->surface);
     c->nwins++;
@@ -1727,6 +2967,10 @@ static void apply_snapshot_text(struct client *c, char *text) {
                        w->hwnd, w->title);
             }
             if (w->focused != wins[j].focused) {
+                if (w->focused && !wins[j].focused &&
+                    c->ptr_win == w)
+                    reset_cursor(c, w->hwnd,
+                                 "focus-loss");
                 w->focused = wins[j].focused;
                 c->r_focus_changes++;
                 printf("window-host: registry-window focus "
@@ -1745,6 +2989,7 @@ static void apply_snapshot_text(struct client *c, char *text) {
             }
             w->grab = wins[j].grab;
             w->minimized = wins[j].minimized;
+            reg_apply_fullscreen(w, wins[j].fullscreen);
             w->hidden = wins[j].hidden;
             w->has_geom = wins[j].has_geom;
             w->gx = wins[j].gx; w->gy = wins[j].gy;
@@ -2022,7 +3267,7 @@ static const char *seat_frame_exchange(
         c->seat_fd = connect_seat(c->seat_addr);
         if (c->seat_fd < 0) return "seat-unreachable";
     }
-    unsigned char req[8 + 16 + 128 + 24];
+    unsigned char req[8 + 16 + 128 + 40];
     size_t sid_len = strlen(c->bound_sid);
     size_t payload = 16 + sid_len + extra_len;
     wr32le(req, SVC_FRAME);
@@ -2078,7 +3323,7 @@ static const char *seat_frame_exchange(
                  strstr(text, "frame-input verb=") ||
                  cnt != 0 || *tail_len != 0))
         return "seat-malformed-reply";
-    if (acc && verb != 5 && *tail_len != 0)
+    if (acc && verb != 5 && verb != 10 && *tail_len != 0)
         return "seat-malformed-reply";
     *accepted = (int)acc;
     *count = cnt;
@@ -2134,14 +3379,22 @@ static const char *queue_seat_input(struct client *c,
     /* seat accept count = queued total, not 1: pointer
      * first hid that; keyboard seq2 exposed it. Detail
      * line must echo this exact event + queued=count. */
-    char want[160];
+    char want[160], coal[160];
     snprintf(want, sizeof want,
              "input hwnd=%llu seq=%llu kind=%d x=%d y=%d "
              "code=%d flags=%d queued=%u",
              w->hwnd, seq, kind, x, y, code, flags, count);
+    /* Hover tail move replaced in seat queue: detail
+     * input-coalesced kind=1 x/y queued=count exact. */
+    snprintf(coal, sizeof coal,
+             "input-coalesced hwnd=%llu seq=%llu kind=1 "
+             "x=%d y=%d queued=%u",
+             w->hwnd, seq, x, y, count);
     if (count < 1 ||
         !strstr(text, "frame-input verb=input") ||
-        !strstr(text, want))
+        (!strstr(text, want) &&
+         !(kind == 1 && code == 0 && flags == 0 &&
+           strstr(text, coal))))
         return "seat-malformed-reply";
     return NULL;
 }
@@ -2182,10 +3435,30 @@ static void frame_refuse_win(struct regwin *w,
  * parse_frame_snapshot): bound line equals bound tuple,
  * surface lines strict, duplicate/count mismatch refuse
  * whole seat-bad-frame-snapshot, nothing paints torn. */
+struct cursor_rec {
+    unsigned long long hwnd, seq;
+    int shape;
+};
+struct keys_rec {
+    unsigned long long hwnd;
+    int count;
+    char codes[1024];
+};
+struct buttons_rec {
+    unsigned long long hwnd;
+    int count;
+    char codes[64];
+};
 static const char *parse_frame_snapshot(
         struct client *c, char *text, struct frame_rec *recs,
-        int *nrecs, unsigned header_count) {
+        int *nrecs, unsigned header_count,
+        struct cursor_rec *cursors, int *ncursors,
+        struct keys_rec *keys, int *nkeys,
+        struct buttons_rec *buttons, int *nbuttons) {
     *nrecs = 0;
+    *ncursors = 0;
+    *nkeys = 0;
+    *nbuttons = 0;
     char want[512];
     snprintf(want, sizeof want,
              "snapshot bound sid=%s session=%ld profile=%s "
@@ -2226,9 +3499,10 @@ static const char *parse_frame_snapshot(
                        &r->dups, &consumed) != 12 ||
                 consumed != (int)ln || strlen(sumhex) != 8 ||
                 r->hwnd < 1 || r->rail < 1 || r->seq < 1 ||
-                r->w < 1 || r->w > 1024 || r->h < 1 ||
-                r->h > 1024 ||
-                (long)r->w * r->h * 4 > FRAME_PIXEL_MAX ||
+                r->w < 1 || r->w > FRAME_NATIVE_MAX_DIM ||
+                r->h < 1 || r->h > FRAME_NATIVE_MAX_DIM ||
+                (long)r->w * r->h * 4 >
+                    FRAME_NATIVE_MAX_BYTES ||
                 (r->format != 1 && r->format != 2) ||
                 r->nonzero < 0 ||
                 r->nonzero > (long)r->w * r->h ||
@@ -2239,6 +3513,117 @@ static const char *parse_frame_snapshot(
                 if (recs[i].hwnd == r->hwnd)
                     return "seat-bad-frame-snapshot";
             (*nrecs)++;
+            continue;
+        }
+        if (strncmp(line, "cursor hwnd=", 12) == 0) {
+            struct cursor_rec *cu;
+            char name[16] = "";
+            int consumed = 0;
+            if (!seen_bound || *ncursors >= 128)
+                return "seat-bad-frame-snapshot";
+            cu = &cursors[*ncursors];
+            if (sscanf(line,
+                       "cursor hwnd=%llu seq=%llu "
+                       "shape=%d name=%15[a-z-]%n",
+                       &cu->hwnd, &cu->seq, &cu->shape,
+                       name, &consumed) != 4 ||
+                consumed != (int)ln || cu->hwnd < 1 ||
+                cu->seq < 1 ||
+                !cursor_name(cu->shape) ||
+                strcmp(name, cursor_name(cu->shape)) != 0)
+                return "seat-bad-frame-snapshot";
+            for (int i = 0; i < *ncursors; i++)
+                if (cursors[i].hwnd == cu->hwnd)
+                    return "seat-bad-frame-snapshot";
+            (*ncursors)++;
+            continue;
+        }
+        if (strncmp(line, "keys-down hwnd=", 15) == 0) {
+            struct keys_rec *kr;
+            int consumed = 0;
+            if (!seen_bound || *nkeys >= 128)
+                return "seat-bad-frame-snapshot";
+            kr = &keys[*nkeys];
+            if (sscanf(line,
+                       "keys-down hwnd=%llu count=%d "
+                       "codes=%1023[0-9e,]%n",
+                       &kr->hwnd, &kr->count, kr->codes,
+                       &consumed) != 3 ||
+                consumed != (int)ln || kr->hwnd < 1 ||
+                kr->count < 1 || kr->count > 255)
+                return "seat-bad-frame-snapshot";
+            /* codes exact: sorted unique vk 1..255,
+             * optional e suffix, count matches. */
+            {
+                char tmp[1024];
+                int seen = 0, prev_vk = 0, prev_ext = 0;
+                char *save2 = NULL, *tok;
+                snprintf(tmp, sizeof tmp, "%s", kr->codes);
+                for (tok = strtok_r(tmp, ",", &save2); tok;
+                     tok = strtok_r(NULL, ",", &save2)) {
+                    size_t tl = strlen(tok);
+                    int ext = tl > 1 && tok[tl - 1] == 'e';
+                    char *endp = NULL;
+                    long vk;
+                    if (ext) tok[tl - 1] = 0;
+                    vk = strtol(tok, &endp, 10);
+                    if (!endp || *endp || vk < 1 ||
+                        vk > 255 ||
+                        (seen && (vk < prev_vk ||
+                         (vk == prev_vk &&
+                          ext <= prev_ext))))
+                        return "seat-bad-frame-snapshot";
+                    prev_vk = (int)vk;
+                    prev_ext = ext;
+                    seen++;
+                }
+                if (seen != kr->count)
+                    return "seat-bad-frame-snapshot";
+            }
+            for (int i = 0; i < *nkeys; i++)
+                if (keys[i].hwnd == kr->hwnd)
+                    return "seat-bad-frame-snapshot";
+            (*nkeys)++;
+            continue;
+        }
+        if (strncmp(line, "buttons-down hwnd=", 18) == 0) {
+            struct buttons_rec *br;
+            int consumed = 0;
+            if (!seen_bound || *nbuttons >= 128)
+                return "seat-bad-frame-snapshot";
+            br = &buttons[*nbuttons];
+            if (sscanf(line,
+                       "buttons-down hwnd=%llu count=%d "
+                       "codes=%63[0-9,]%n",
+                       &br->hwnd, &br->count, br->codes,
+                       &consumed) != 3 ||
+                consumed != (int)ln || br->hwnd < 1 ||
+                br->count < 1 || br->count > 5)
+                return "seat-bad-frame-snapshot";
+            /* codes exact: sorted unique 0..4,
+             * count matches. */
+            {
+                char tmp[64];
+                int seen = 0, prev = -1;
+                char *save2 = NULL, *tok;
+                snprintf(tmp, sizeof tmp, "%s", br->codes);
+                for (tok = strtok_r(tmp, ",", &save2); tok;
+                     tok = strtok_r(NULL, ",", &save2)) {
+                    char *endp = NULL;
+                    long code = strtol(tok, &endp, 10);
+                    if (!endp || *endp || code < 0 ||
+                        code > 4 || code <= prev)
+                        return "seat-bad-frame-snapshot";
+                    prev = (int)code;
+                    seen++;
+                }
+                if (seen != br->count)
+                    return "seat-bad-frame-snapshot";
+            }
+            for (int i = 0; i < *nbuttons; i++)
+                if (buttons[i].hwnd == br->hwnd)
+                    return "seat-bad-frame-snapshot";
+            (*nbuttons)++;
             continue;
         }
         if (strncmp(line, "frame-input surfaces=", 21) == 0) {
@@ -2265,11 +3650,167 @@ static const char *parse_frame_snapshot(
         return "seat-bad-frame-snapshot";
     return NULL;
 }
+/* Native chunked pull (2026-12-25 weave): surface past
+ * the inline cap pulls verb 10 slices exact, assembled
+ * whole, checksum/nonzero verified before paint; any
+ * drift/torn/malformed refuses whole, last good kept,
+ * never fake/zero pixels. */
+static void pull_chunked_and_paint(struct regwin *w,
+                                   struct frame_rec *r) {
+    struct client *c = w->c;
+    long pixel_bytes = (long)r->w * r->h * 4;
+    unsigned char *pixels = malloc((size_t)pixel_bytes);
+    if (!pixels) {
+        frame_refuse_win(w, "seat-bad-frame-pixels",
+                         r->seq, r->checksum);
+        return;
+    }
+    char want_bound[512];
+    snprintf(want_bound, sizeof want_bound,
+             "pull bound sid=%s session=%ld profile=%s "
+             "established=false", c->bound_sid,
+             c->bound_session, c->bound_profile);
+    const char *reason = NULL;
+    char tokbuf[48];
+    long done = 0;
+    while (!reason && done < pixel_bytes) {
+        long len = pixel_bytes - done;
+        if (len > FRAME_PIXEL_MAX) len = FRAME_PIXEL_MAX;
+        unsigned char extra[40];
+        wr64le(extra, r->hwnd);
+        wr64le(extra + 8, r->seq);
+        wr32le(extra + 16, r->checksum);
+        wr32le(extra + 20, 0);
+        wr64le(extra + 24, (unsigned long long)done);
+        wr32le(extra + 32, (unsigned)len);
+        wr32le(extra + 36, 0);
+        static char text[16384];
+        int accepted = 0;
+        unsigned count = 0;
+        const unsigned char *tail = NULL;
+        size_t tail_len = 0;
+        reason = seat_frame_exchange(
+            c, 10, extra, sizeof extra, &accepted,
+            &count, text, sizeof text, &tail, &tail_len);
+        if (!reason && !accepted)
+            reason = frame_refusal_token(text, tokbuf,
+                                         sizeof tokbuf);
+        if (!reason && count != 1)
+            reason = "seat-bad-frame-pixels";
+        if (!reason && tail_len != (size_t)len)
+            reason = "torn-frame";
+        int seen_bound = 0, seen_pixels = 0;
+        int seen_chunk = 0;
+        if (!reason) {
+            char *save = NULL;
+            char *line = strtok_r(text, "\n", &save);
+            if (!line || strcmp(line,
+                    "frame-input verb=pull-chunk") != 0)
+                reason = "seat-bad-frame-pixels";
+            while (!reason &&
+                   (line = strtok_r(NULL, "\n",
+                                    &save)) != NULL) {
+                if (strncmp(line, "pull bound ", 11) == 0) {
+                    if (seen_bound ||
+                        strcmp(line, want_bound) != 0)
+                        reason = "binding-drift";
+                    seen_bound = 1;
+                    continue;
+                }
+                if (strncmp(line, "pixels hwnd=", 12) == 0) {
+                    char want[256];
+                    snprintf(want, sizeof want,
+                        "pixels hwnd=%llu rail_surface=%llu "
+                        "seq=%llu geometry=%d,%d %dx%d "
+                        "format=%d nonzero-pixels=%ld "
+                        "checksum=%08x pixel-bytes=%ld",
+                        r->hwnd, r->rail, r->seq, r->x,
+                        r->y, r->w, r->h, r->format,
+                        r->nonzero, r->checksum,
+                        pixel_bytes);
+                    if (seen_pixels ||
+                        strcmp(line, want) != 0)
+                        reason = "pixel-drift";
+                    seen_pixels = 1;
+                    continue;
+                }
+                if (strncmp(line, "chunk hwnd=", 11) == 0) {
+                    char want[160];
+                    snprintf(want, sizeof want,
+                        "chunk hwnd=%llu seq=%llu "
+                        "offset=%ld chunk-bytes=%ld",
+                        r->hwnd, r->seq, done, len);
+                    if (seen_chunk ||
+                        strcmp(line, want) != 0)
+                        reason = "pixel-drift";
+                    seen_chunk = 1;
+                    continue;
+                }
+                if (strncmp(line, "frame-input surfaces=",
+                            21) == 0 ||
+                    strncmp(line,
+                        "frame-input established=false",
+                        29) == 0)
+                    continue;
+                reason = "seat-bad-frame-pixels";
+            }
+            if (!reason && (!seen_bound || !seen_pixels ||
+                            !seen_chunk))
+                reason = "seat-bad-frame-pixels";
+        }
+        if (!reason) {
+            memcpy(pixels + done, tail, (size_t)len);
+            done += len;
+        }
+    }
+    if (!reason) {
+        unsigned h = 0x811c9dc5u;
+        long nonzero = 0;
+        for (long i = 0; i < pixel_bytes; i++) {
+            h ^= pixels[i];
+            h *= 0x01000193u;
+        }
+        for (long i = 0; i < pixel_bytes; i += 4)
+            if (pixels[i] || pixels[i + 1] ||
+                pixels[i + 2])
+                nonzero++;
+        if (h != r->checksum || nonzero != r->nonzero)
+            reason = "pixel-drift";
+    }
+    if (reason) {
+        free(pixels);
+        frame_refuse_win(w, reason, r->seq, r->checksum);
+        return;
+    }
+    free(w->f_pixels);
+    w->f_seq = r->seq; w->f_w = r->w; w->f_h = r->h;
+    w->f_format = r->format; w->f_nonzero = r->nonzero;
+    w->f_checksum = r->checksum; w->f_pixels = pixels;
+    w->have_frame = 1;
+    w->f_dirty = 1;
+    w->live_state = 1;
+    w->live_seq = r->seq;
+    w->live_checksum = r->checksum;
+    w->live_reason[0] = 0;
+    c->r_frame_pulls++;
+    printf("window-host: registry-frame pulled hwnd=%llu "
+           "seq=%llu geometry=%dx%d format=%d nonzero=%ld "
+           "checksum=%08x pulls=%d source=seat-svc87 "
+           "transport=chunked-native "
+           "binding=bound established=false\n", w->hwnd,
+           r->seq, r->w, r->h, r->format, r->nonzero,
+           r->checksum, c->r_frame_pulls);
+    if (w->configured) reg_present_frame(w);
+}
 /* Pull one surface's pixels verb 5 and paint it exact;
  * any drift/torn/malformed refuses whole, last good
  * frame kept, never fake/zero pixels. */
 static void pull_and_paint(struct regwin *w,
                            struct frame_rec *r) {
+    if ((long)r->w * r->h * 4 > FRAME_PIXEL_MAX) {
+        pull_chunked_and_paint(w, r);
+        return;
+    }
     struct client *c = w->c;
     unsigned char extra[24];
     wr64le(extra, r->hwnd);
@@ -2441,15 +3982,92 @@ static void check_seat_frames(struct client *c) {
         reason = frame_refusal_token(ftext, tokbuf,
                                      sizeof tokbuf);
     static struct frame_rec recs[128];
-    int nrecs = 0;
+    static struct cursor_rec cursors[128];
+    static struct keys_rec keys[128];
+    static struct buttons_rec buttons[128];
+    int nrecs = 0, ncursors = 0, nkeys = 0, nbuttons = 0;
     if (!reason)
         reason = parse_frame_snapshot(c, ftext, recs, &nrecs,
-                                      count);
+                                      count, cursors,
+                                      &ncursors, keys,
+                                      &nkeys, buttons,
+                                      &nbuttons);
     if (reason) {
         frame_refuse_global(c, reason);
         return;
     }
     c->frame_last_reason[0] = 0;
+    /* Cursor truth per window; absent line = default
+     * reset (leave/close seat-side). Apply only for
+     * the pointer window while focused (focus-loss
+     * reset gate, same as input). */
+    for (int i = 0; i < WL_MAX; i++) {
+        struct regwin *w = &c->wins[i];
+        struct cursor_rec *cu = NULL;
+        if (!w->in_use) continue;
+        for (int j = 0; j < ncursors; j++)
+            if (cursors[j].hwnd == w->hwnd)
+                cu = &cursors[j];
+        w->cursor_shape = cu ? cu->shape : 1;
+        w->cursor_seq = cu ? cu->seq : 0;
+        if (c->ptr_win == w && w->focused)
+            apply_cursor(c, w->cursor_shape, w->hwnd,
+                         "snapshot");
+        /* Pressed-key truth; absent line = none held.
+         * Log on change only, exact codes. */
+        {
+            struct keys_rec *kr = NULL;
+            const char *codes = "-";
+            int kcount = 0;
+            for (int j = 0; j < nkeys; j++)
+                if (keys[j].hwnd == w->hwnd)
+                    kr = &keys[j];
+            if (kr) {
+                codes = kr->codes;
+                kcount = kr->count;
+            }
+            if (kcount != w->keys_down_count ||
+                strcmp(kr ? codes : "",
+                       w->keys_down_codes) != 0) {
+                w->keys_down_count = kcount;
+                snprintf(w->keys_down_codes,
+                         sizeof w->keys_down_codes,
+                         "%s", kr ? codes : "");
+                printf("window-host: registry-keys-down "
+                       "hwnd=%llu count=%d codes=%s "
+                       "source=seat-svc87 "
+                       "established=false\n",
+                       w->hwnd, kcount, codes);
+            }
+        }
+        /* Pressed-button truth; absent line = none
+         * held. Log on change only, exact codes. */
+        {
+            struct buttons_rec *br = NULL;
+            const char *codes = "-";
+            int bcount = 0;
+            for (int j = 0; j < nbuttons; j++)
+                if (buttons[j].hwnd == w->hwnd)
+                    br = &buttons[j];
+            if (br) {
+                codes = br->codes;
+                bcount = br->count;
+            }
+            if (bcount != w->buttons_down_count ||
+                strcmp(br ? codes : "",
+                       w->buttons_down_codes) != 0) {
+                w->buttons_down_count = bcount;
+                snprintf(w->buttons_down_codes,
+                         sizeof w->buttons_down_codes,
+                         "%s", br ? codes : "");
+                printf("window-host: registry-buttons-down "
+                       "hwnd=%llu count=%d codes=%s "
+                       "source=seat-svc87 "
+                       "established=false\n",
+                       w->hwnd, bcount, codes);
+            }
+        }
+    }
     for (int i = 0; i < WL_MAX; i++) {
         struct regwin *w = &c->wins[i];
         if (!w->in_use || w->closed || w->minimized ||
@@ -2569,10 +4187,39 @@ static const struct xdg_toplevel_listener tl_listener = {
 };
 
 /* ---- seat: pointer + keyboard, plain event words ---- */
+/* Queue one hover/drag move kind=1, coalesced host-side:
+ * same hwnd+pos as last queued move records nothing.
+ * Live registry hover over an unfocused window is
+ * suppressed+counted (seat gate would refuse every
+ * motion); drag (held) and focused hover queue exact. */
+static void queue_move(struct client *c) {
+    unsigned long long hwnd = c->registry_mode && c->ptr_win
+        ? c->ptr_win->hwnd : c->f_hwnd;
+    if (c->move_have && c->move_hwnd == hwnd &&
+        c->move_x == c->ptr_x && c->move_y == c->ptr_y)
+        return;
+    if (c->registry_mode && !c->ptr_win) return;
+    if (c->registry_mode && c->seat_addr && !c->pixel_dir &&
+        !c->ptr_held && !c->ptr_win->focused) {
+        c->ptr_hover_suppressed++;
+        return;
+    }
+    c->move_have = 1;
+    c->move_hwnd = hwnd;
+    c->move_x = c->ptr_x;
+    c->move_y = c->ptr_y;
+    if (c->registry_mode)
+        record_reg_pointer(c, c->ptr_win, "real", 1,
+                           c->ptr_x, c->ptr_y, 0, 0);
+    if (c->frame_mode)
+        record_pointer(c, "real", 1, c->ptr_x, c->ptr_y,
+                       0, 0);
+}
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s,
                       struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)s;
+    (void)p;
     struct client *c = d;
+    c->ptr_enter_serial = s;
     c->ptr_inside = 1;
     c->ptr_win = NULL;
     if (c->registry_mode) {
@@ -2589,15 +4236,50 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t s,
     c->ptr_y = wl_fixed_to_int(y);
     printf("window-host: pointer enter %d,%d\n",
            wl_fixed_to_int(x), wl_fixed_to_int(y));
+    if (c->registry_mode && c->ptr_win &&
+        c->ptr_win->focused)
+        apply_cursor(c, c->ptr_win->cursor_shape,
+                     c->ptr_win->hwnd, "enter");
+    if (c->frame_mode)
+        apply_cursor(c, c->f_cursor, c->f_hwnd,
+                     "enter");
+    /* Guest hover starts at enter, not first drag:
+     * queue kind=1 move at the enter position. */
+    queue_move(c);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t s,
                       struct wl_surface *sf) {
     (void)p; (void)s; (void)sf;
     struct client *c = d;
+    /* Button held through leave must not stick down
+     * guest-side: queue kind=7 release-all first
+     * (seat-exempt, guest button-ups pressed, never
+     * foregrounds), then kind=5 mouse-leave
+     * (WM_MOUSELEAVE) at last inside pos before
+     * dropping the window; gates refuse exact like
+     * every other input kind, never fake. */
+    if (c->registry_mode && c->ptr_win &&
+        btn_held_count(c, c->ptr_win->hwnd) > 0)
+        record_reg_pointer(c, c->ptr_win, "real", 7,
+                           0, 0, 0, 0);
+    if (c->frame_mode &&
+        btn_held_count(c, c->f_hwnd) > 0)
+        record_pointer(c, "real", 7, 0, 0, 0, 0);
+    if (c->registry_mode && c->ptr_win)
+        record_reg_pointer(c, c->ptr_win, "real", 5,
+                           c->ptr_x, c->ptr_y, 0, 0);
+    if (c->frame_mode)
+        record_pointer(c, "real", 5, c->ptr_x, c->ptr_y,
+                       0, 0);
+    reset_cursor(c, c->ptr_win ? c->ptr_win->hwnd
+                 : c->f_hwnd, "leave");
     c->ptr_inside = 0;
     c->ptr_held = 0;
     c->ptr_win = NULL;
-    printf("window-host: pointer leave\n");
+    c->move_have = 0;
+    printf("window-host: pointer leave (WM_MOUSELEAVE) "
+           "hover-suppressed=%d\n",
+           c->ptr_hover_suppressed);
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
                        wl_fixed_t x, wl_fixed_t y) {
@@ -2605,11 +4287,11 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
     struct client *c = d;
     c->ptr_x = wl_fixed_to_int(x);
     c->ptr_y = wl_fixed_to_int(y);
-    if (c->frame_mode && c->ptr_held)
-        record_pointer(c, "real", 1, c->ptr_x, c->ptr_y, 0, 0);
-    if (c->registry_mode && c->ptr_held && c->ptr_win)
-        record_reg_pointer(c, c->ptr_win, "real", 1, c->ptr_x,
-                           c->ptr_y, 0, 0);
+    /* Hover and drag both queue kind=1 (guest tooltips/
+     * menus need hover); queue_move coalesces same-pos
+     * and suppresses unfocused live hover. */
+    if (c->ptr_inside)
+        queue_move(c);
     printf("window-host: pointer motion %d,%d (WM_MOUSEMOVE)\n",
            wl_fixed_to_int(x), wl_fixed_to_int(y));
 }
@@ -2621,8 +4303,11 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s,
     printf("window-host: pointer button 0x%x %s\n", btn,
            state ? "down" : "up");
     if (c->registry_mode) {
+        /* BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA -> 0..4
+         * (3/4 = Windows XBUTTON1/2). */
         int code = btn == 0x110 ? 0 : btn == 0x111 ? 1 :
-                   btn == 0x112 ? 2 : -1;
+                   btn == 0x112 ? 2 : btn == 0x113 ? 3 :
+                   btn == 0x114 ? 4 : -1;
         c->ptr_held = state ? 1 : 0;
         if (code < 0 || !c->ptr_inside || !c->ptr_win) {
             c->ptr_refused++;
@@ -2641,8 +4326,11 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s,
     }
     if (c->frame_mode) {
         /* BTN_LEFT/RIGHT/MIDDLE -> code 0/1/2, flags 1/2 */
+        /* BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA -> 0..4
+         * (3/4 = Windows XBUTTON1/2). */
         int code = btn == 0x110 ? 0 : btn == 0x111 ? 1 :
-                   btn == 0x112 ? 2 : -1;
+                   btn == 0x112 ? 2 : btn == 0x113 ? 3 :
+                   btn == 0x114 ? 4 : -1;
         c->ptr_held = state ? 1 : 0;
         if (code < 0 || !c->ptr_inside) {
             c->ptr_refused++;
@@ -2670,11 +4358,42 @@ static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t,
                           uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
 static void ptr_axis_discrete(void *d, struct wl_pointer *p,
                               uint32_t a, int32_t v) {
-    (void)d; (void)p; (void)a; (void)v;
+    (void)p;
+    struct client *c = d;
+    printf("window-host: pointer axis-discrete %u %d "
+           "(WM_MOUSEWHEEL)\n", a, v);
+    if (!c->registry_mode) return;
+    if (a > 1) {
+        c->r_input_refused++;
+        printf("window-host: registry-wheel refused "
+               "source=real hwnd=%llu delta=0 "
+               "reason=bad-axis queued=%d "
+               "input-refused=%d established=false\n",
+               c->ptr_win ? c->ptr_win->hwnd : 0,
+               c->r_input_queued, c->r_input_refused);
+        return;
+    }
+    /* Wayland vertical positive = scroll down, Windows
+     * delta positive = forward/up (flip, flags=0);
+     * horizontal positive = right both sides (no flip,
+     * flags=8). Overflow: |v| huge wraps into bad-wheel
+     * range check only if it lands in range -- clamp. */
+    int steps = v > 100 ? 101 : v < -100 ? -101 : v;
+    record_reg_wheel(c, c->ptr_inside ? c->ptr_win : NULL,
+                     "real", c->ptr_x, c->ptr_y,
+                     a ? steps * 120 : -steps * 120,
+                     a ? 8 : 0);
 }
 static void ptr_axis_value120(void *d, struct wl_pointer *p,
                               uint32_t a, int32_t v) {
-    (void)d; (void)p; (void)a; (void)v;
+    (void)p;
+    struct client *c = d;
+    printf("window-host: pointer axis-value120 %u %d "
+           "(WM_MOUSEWHEEL)\n", a, v);
+    if (!c->registry_mode) return;
+    record_reg_wheel120(c, c->ptr_inside ? c->ptr_win : NULL,
+                        "real", c->ptr_x, c->ptr_y,
+                        (int)a, (int)v);
 }
 static void ptr_axis_rel_dir(void *d, struct wl_pointer *p,
                              uint32_t a, uint32_t dir) {
@@ -2706,11 +4425,35 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t s,
             }
     printf("window-host: keyboard enter hwnd=%llu "
            "(WM_SETFOCUS) established=false\n", hwnd);
+    /* Focus gain crosses first: guest truth unfocused
+     * queues kind=9 so guest foregrounds and svc86
+     * originates the flip; held-key sync below still
+     * refuses exact until that flip lands (no fake
+     * focus), next keypress queues after it. */
+    if (c->registry_mode && c->kbd_win &&
+        !c->kbd_win->focused)
+        record_reg_focus(c, c->kbd_win, "real-enter");
+    /* Enter sync: keys physically held across the flip
+     * queue down exact, modifier not lost guest-side. */
+    if (c->registry_mode && c->kbd_win && keys) {
+        uint32_t *held = keys->data;
+        size_t nh = keys->size / sizeof(uint32_t);
+        for (size_t i = 0; i < nh; i++)
+            record_reg_key(c, c->kbd_win, "real-enter",
+                           (int)held[i], 1);
+    }
 }
 static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s,
                       struct wl_surface *sf) {
     (void)k; (void)s;
     struct client *c = d;
+    /* Focus-loss reset before dropping the window:
+     * held keys release-all guest-side, never stuck. */
+    if (c->registry_mode && c->kbd_win &&
+        c->kbd_win->surface == sf && c->kbd_nheld > 0)
+        record_reg_key_release(c, c->kbd_win, "real");
+    c->kbd_nheld = 0;
+    c->kbd_repeat_evdev = 0;
     if (c->kbd_win && c->kbd_win->surface == sf)
         c->kbd_win = NULL;
     printf("window-host: keyboard leave (WM_KILLFOCUS) "
@@ -2746,7 +4489,15 @@ static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t s,
 }
 static void kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate,
                        int32_t delay) {
-    (void)d; (void)k; (void)rate; (void)delay;
+    (void)k;
+    struct client *c = d;
+    /* Wayland: client synthesizes repeats; rate =
+     * repeats/sec (0 = none), delay = ms to first. */
+    c->kbd_repeat_rate = rate;
+    c->kbd_repeat_delay = delay;
+    if (rate <= 0) c->kbd_repeat_evdev = 0;
+    printf("window-host: keyboard repeat-info rate=%d "
+           "delay=%d established=false\n", rate, delay);
 }
 static const struct wl_keyboard_listener kbd_listener = {
     kbd_keymap, kbd_enter, kbd_leave, kbd_key, kbd_mods, kbd_repeat
@@ -2757,6 +4508,10 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !c->pointer) {
         c->pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(c->pointer, &ptr_listener, c);
+        if (c->cursor_mgr && !c->cursor_dev)
+            c->cursor_dev =
+                wp_cursor_shape_manager_v1_get_pointer(
+                    c->cursor_mgr, c->pointer);
         printf("window-host: seat pointer bound\n");
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !c->keyboard) {
@@ -2787,9 +4542,21 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t id,
             r, id, &xdg_wm_base_interface, ver < 2 ? ver : 2);
         xdg_wm_base_add_listener(c->wm_base, &wm_listener, c);
     } else if (!strcmp(iface, wl_seat_interface.name)) {
+        /* Up to v8: axis_value120 replaces
+         * axis_discrete there; older compositors keep
+         * discrete. Listener covers both. */
         c->seat = wl_registry_bind(
-            r, id, &wl_seat_interface, ver < 5 ? ver : 5);
+            r, id, &wl_seat_interface, ver < 8 ? ver : 8);
         wl_seat_add_listener(c->seat, &seat_listener, c);
+    } else if (!strcmp(iface,
+                       wp_cursor_shape_manager_v1_interface.name)) {
+        c->cursor_mgr = wl_registry_bind(
+            r, id, &wp_cursor_shape_manager_v1_interface,
+            ver < 1 ? ver : 1);
+        if (c->pointer && !c->cursor_dev)
+            c->cursor_dev =
+                wp_cursor_shape_manager_v1_get_pointer(
+                    c->cursor_mgr, c->pointer);
     } else if (!strcmp(iface,
                        zxdg_decoration_manager_v1_interface.name))
         c->deco_mgr = wl_registry_bind(
@@ -2819,7 +4586,9 @@ int main(int argc, char **argv) {
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct client c = { .width = 640, .height = 480,
-                        .poll_ms = 100, .seat_fd = -1 };
+                        .poll_ms = 100, .seat_fd = -1,
+                        .applied_cursor = 1,
+                        .f_cursor = 1 };
     c.pixel_path = getenv("RT_FRAME_PIXEL_FILE");
     c.pointer_path = getenv("RT_FRAME_POINTER_FILE");
     const char *einterval = getenv("RT_FRAME_RELOAD_INTERVAL_MS");
@@ -2829,6 +4598,23 @@ int main(int argc, char **argv) {
     c.pixel_dir = getenv("RT_WINDOW_HOST_PIXEL_DIR");
     const char *erhook = getenv("RT_WINDOW_HOST_POINTER_TEST");
     const char *ekhook = getenv("RT_WINDOW_HOST_KEY_TEST");
+    const char *ewhook = getenv("RT_WINDOW_HOST_WHEEL_TEST");
+    const char *evhook =
+        getenv("RT_WINDOW_HOST_WHEEL120_TEST");
+    const char *ebhook =
+        getenv("RT_WINDOW_HOST_BUTTON_RELEASE_TEST");
+    const char *echook =
+        getenv("RT_WINDOW_HOST_CHAR_TEST");
+    const char *efhook =
+        getenv("RT_WINDOW_HOST_FOCUS_TEST");
+    const char *exhook =
+        getenv("RT_WINDOW_HOST_CLOSE_TEST");
+    const char *ezhook =
+        getenv("RT_WINDOW_HOST_RESIZE_TEST");
+    const char *emhook =
+        getenv("RT_WINDOW_HOST_MAXIMIZE_TEST");
+    const char *eghook =
+        getenv("RT_WINDOW_HOST_FULLSCREEN_TEST");
     if (c.pixel_path && *c.pixel_path) c.frame_mode = 1;
     if (c.snapshot_path && *c.snapshot_path) c.registry_mode = 1;
     if (c.seat_addr && *c.seat_addr) c.registry_mode = 1;
@@ -2861,7 +4647,16 @@ int main(int argc, char **argv) {
     }
     if ((c.pixel_dir && !c.registry_mode) ||
         (erhook && !c.registry_mode) ||
-        (ekhook && !c.registry_mode)) {
+        (ekhook && !c.registry_mode) ||
+        (ewhook && !c.registry_mode) ||
+        (evhook && !c.registry_mode) ||
+        (echook && !c.registry_mode) ||
+        (efhook && !c.registry_mode) ||
+        (exhook && !c.registry_mode) ||
+        (ezhook && !c.registry_mode) ||
+        (emhook && !c.registry_mode) ||
+        (eghook && !c.registry_mode) ||
+        (ebhook && !c.registry_mode)) {
         die_plain("RT_WINDOW_HOST_PIXEL_DIR/POINTER_TEST "
                   "without RT_WINDOW_HOST_SNAPSHOT_FILE/"
                   "SEAT_ADDR; "
@@ -2877,15 +4672,39 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (erhook) {
-        int consumed = 0;
+        /* hwnd,x,y[,code|,leave|,move|,release-all]
+         * code 0..4 (3/4 XBUTTON1/2), default 0 left;
+         * ,leave queues kind=5 mouse-leave, ,release-all
+         * kind=7 button release-all; bad suffix refuses
+         * whole. */
+        int consumed = 0, code_consumed = 0;
+        int shape = sscanf(erhook, "%llu,%d,%d%n",
+                           &c.rhook_hwnd, &c.rhook_x,
+                           &c.rhook_y, &consumed) == 3 &&
+            (consumed == (int)strlen(erhook) ||
+             !strcmp(erhook + consumed, ",leave") ||
+             !strcmp(erhook + consumed, ",move") ||
+             !strcmp(erhook + consumed, ",release-all") ||
+             (sscanf(erhook + consumed, ",%d%n",
+                     &c.rhook_code, &code_consumed) == 1 &&
+              erhook[consumed + code_consumed] == '\0' &&
+              c.rhook_code >= 0 && c.rhook_code <= 4));
+        c.rhook_leave = shape &&
+            consumed < (int)strlen(erhook) &&
+            !strcmp(erhook + consumed, ",leave");
+        c.rhook_move = shape &&
+            consumed < (int)strlen(erhook) &&
+            !strcmp(erhook + consumed, ",move");
+        c.rhook_release = shape &&
+            consumed < (int)strlen(erhook) &&
+            !strcmp(erhook + consumed, ",release-all");
         if ((!c.pointer_path &&
              !(c.seat_addr && !c.pixel_dir)) ||
-            sscanf(erhook, "%llu,%d,%d%n", &c.rhook_hwnd,
-                   &c.rhook_x, &c.rhook_y, &consumed) != 3 ||
-            consumed != (int)strlen(erhook) ||
-            c.rhook_hwnd < 1) {
+            !shape || c.rhook_hwnd < 1) {
             die_plain("RT_WINDOW_HOST_POINTER_TEST bad (want "
-                      "hwnd,x,y and RT_FRAME_POINTER_FILE "
+                      "hwnd,x,y[,code 0..4|,leave|,move"
+                      "|,release-all] and "
+                      "RT_FRAME_POINTER_FILE "
                       "or live seat); "
                       "refusing");
             return 1;
@@ -2901,11 +4720,13 @@ int main(int argc, char **argv) {
             int consumed = 0;
             unsigned long long hw;
             int ev, st;
-            if (c.nkhook >= 8 ||
+            if (c.nkhook >= 16 ||
                 sscanf(p, "%llu,%d,%d%n", &hw, &ev, &st,
                        &consumed) != 3 ||
-                hw < 1 || ev < 1 || ev > 1023 ||
-                (st != 0 && st != 1)) {
+                hw < 1 || ev < 0 || ev > 1023 ||
+                st < 0 || st > 4 ||
+                (st == 2 && ev != 0) ||
+                (st != 2 && ev < 1)) {
                 bad = 1;
                 break;
             }
@@ -2919,8 +4740,288 @@ int main(int argc, char **argv) {
         }
         if (bad || !c.nkhook) {
             die_plain("RT_WINDOW_HOST_KEY_TEST bad (want "
-                      "hwnd,evdev,state[;...] and live "
+                      "hwnd,evdev,state[;...] state 0/1 "
+                      "key, 2 release-all evdev 0, 3 "
+                      "enter-sync, 4 repeat, and live "
+                      "seat); "
+                      "refusing");
+            return 1;
+        }
+    }
+    if (ewhook) {
+        /* hwnd,x,y,delta[;...] live-seat mode only:
+         * wheel has no file sink here, one sink exact.
+         * Delta range checked at queue (bad-wheel
+         * refusal leg), shape checked here. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = ewhook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            int x, y, delta;
+            if (c.nwhook >= 8 ||
+                sscanf(p, "%llu,%d,%d,%d%n", &hw, &x, &y,
+                       &delta, &consumed) != 4 ||
+                hw < 1) {
+                bad = 1;
+                break;
+            }
+            c.whook_hwnd[c.nwhook] = hw;
+            c.whook_x[c.nwhook] = x;
+            c.whook_y[c.nwhook] = y;
+            c.whook_delta[c.nwhook] = delta;
+            c.nwhook++;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nwhook) {
+            die_plain("RT_WINDOW_HOST_WHEEL_TEST bad (want "
+                      "hwnd,x,y,delta[;...] and live "
                       "seat); refusing");
+            return 1;
+        }
+    }
+    if (evhook) {
+        /* hwnd,x,y,axis,value120[;...] live-seat only,
+         * same one-sink rule as WHEEL_TEST. Axis/range
+         * checked at queue (bad-axis/bad-wheel refusal
+         * legs; axis 1 horizontal queues flags=8),
+         * shape checked here. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = evhook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            int x, y, axis, value120;
+            if (c.nvhook >= 8 ||
+                sscanf(p, "%llu,%d,%d,%d,%d%n", &hw, &x,
+                       &y, &axis, &value120,
+                       &consumed) != 5 ||
+                hw < 1) {
+                bad = 1;
+                break;
+            }
+            c.vhook_hwnd[c.nvhook] = hw;
+            c.vhook_x[c.nvhook] = x;
+            c.vhook_y[c.nvhook] = y;
+            c.vhook_axis[c.nvhook] = axis;
+            c.vhook_value120[c.nvhook] = value120;
+            c.nvhook++;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nvhook) {
+            die_plain("RT_WINDOW_HOST_WHEEL120_TEST bad "
+                      "(want hwnd,x,y,axis,value120"
+                      "[;...] and live seat); refusing");
+            return 1;
+        }
+    }
+    if (ebhook) {
+        /* hwnd live-seat only: button release has no
+         * file sink in registry mode, one sink exact. */
+        int consumed = 0;
+        if (!(c.seat_addr && !c.pixel_dir) ||
+            sscanf(ebhook, "%llu%n", &c.bhook_hwnd,
+                   &consumed) != 1 ||
+            consumed != (int)strlen(ebhook) ||
+            c.bhook_hwnd < 1) {
+            die_plain("RT_WINDOW_HOST_BUTTON_RELEASE_TEST "
+                      "bad (want hwnd and live seat); "
+                      "refusing");
+            return 1;
+        }
+    }
+    if (echook) {
+        /* hwnd,codepoint[;...] live-seat mode only:
+         * char-text has no file sink, one sink exact.
+         * Codepoint range checked at queue (bad-char
+         * refusal leg), shape checked here. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = echook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            int code;
+            if (c.nchook >= 16 ||
+                sscanf(p, "%llu,%d%n", &hw, &code,
+                       &consumed) != 2 ||
+                hw < 1) {
+                bad = 1;
+                break;
+            }
+            c.chook_hwnd[c.nchook] = hw;
+            c.chook_code[c.nchook] = code;
+            c.nchook++;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nchook) {
+            die_plain("RT_WINDOW_HOST_CHAR_TEST bad (want "
+                      "hwnd,codepoint[;...] and live "
+                      "seat); refusing");
+            return 1;
+        }
+    }
+    if (efhook) {
+        /* hwnd[;...] live-seat mode only: focus-
+         * request has no file sink, one sink exact. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = efhook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            if (c.nfhook >= 16 ||
+                sscanf(p, "%llu%n", &hw, &consumed) != 1 ||
+                hw < 1) {
+                bad = 1;
+                break;
+            }
+            c.fhook_hwnd[c.nfhook++] = hw;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nfhook) {
+            die_plain("RT_WINDOW_HOST_FOCUS_TEST bad "
+                      "(want hwnd[;...] and live "
+                      "seat); refusing");
+            return 1;
+        }
+    }
+    if (exhook) {
+        /* hwnd[;...] live-seat mode only: close-
+         * request has no file sink, one sink exact. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = exhook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            if (c.nxhook >= 16 ||
+                sscanf(p, "%llu%n", &hw, &consumed) != 1 ||
+                hw < 1) {
+                bad = 1;
+                break;
+            }
+            c.xhook_hwnd[c.nxhook++] = hw;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nxhook) {
+            die_plain("RT_WINDOW_HOST_CLOSE_TEST bad "
+                      "(want hwnd[;...] and live "
+                      "seat); refusing");
+            return 1;
+        }
+    }
+    if (ezhook) {
+        /* hwnd,WxH[;...] live-seat mode only:
+         * resize-request has no file sink. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = ezhook;
+        while (!bad && *p) {
+            int consumed = 0, hw_w = 0, hw_h = 0;
+            unsigned long long hw;
+            if (c.nzhook >= 16 ||
+                sscanf(p, "%llu,%dx%d%n", &hw, &hw_w,
+                       &hw_h, &consumed) != 3 ||
+                hw < 1 || hw_w < 1 || hw_w > 8192 ||
+                hw_h < 1 || hw_h > 8192) {
+                bad = 1;
+                break;
+            }
+            c.zhook_hwnd[c.nzhook] = hw;
+            c.zhook_w[c.nzhook] = hw_w;
+            c.zhook_h[c.nzhook] = hw_h;
+            c.nzhook++;
+            p += consumed;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nzhook) {
+            die_plain("RT_WINDOW_HOST_RESIZE_TEST bad "
+                      "(want hwnd,WxH[;...] and live "
+                      "seat); refusing");
+            return 1;
+        }
+    }
+    if (emhook) {
+        /* hwnd:max|unmax[;...] live-seat only:
+         * maximize-request has no file sink. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = emhook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            if (c.nmhook >= 16 ||
+                sscanf(p, "%llu%n", &hw,
+                       &consumed) != 1 || hw < 1 ||
+                p[consumed] != ':') {
+                bad = 1;
+                break;
+            }
+            p += consumed + 1;
+            if (!strncmp(p, "unmax", 5)) {
+                c.mhook_max[c.nmhook] = 0;
+                p += 5;
+            } else if (!strncmp(p, "max", 3)) {
+                c.mhook_max[c.nmhook] = 1;
+                p += 3;
+            } else {
+                bad = 1;
+                break;
+            }
+            c.mhook_hwnd[c.nmhook] = hw;
+            c.nmhook++;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nmhook) {
+            die_plain("RT_WINDOW_HOST_MAXIMIZE_TEST bad "
+                      "(want hwnd:max|unmax[;...] and "
+                      "live seat); refusing");
+            return 1;
+        }
+    }
+    if (eghook) {
+        /* hwnd:fs|unfs[;...] live-seat only:
+         * fullscreen-request has no file sink. */
+        int bad = !(c.seat_addr && !c.pixel_dir);
+        const char *p = eghook;
+        while (!bad && *p) {
+            int consumed = 0;
+            unsigned long long hw;
+            if (c.nghook >= 16 ||
+                sscanf(p, "%llu%n", &hw,
+                       &consumed) != 1 || hw < 1 ||
+                p[consumed] != ':') {
+                bad = 1;
+                break;
+            }
+            p += consumed + 1;
+            if (!strncmp(p, "unfs", 4)) {
+                c.ghook_fs[c.nghook] = 0;
+                p += 4;
+            } else if (!strncmp(p, "fs", 2)) {
+                c.ghook_fs[c.nghook] = 1;
+                p += 2;
+            } else {
+                bad = 1;
+                break;
+            }
+            c.ghook_hwnd[c.nghook] = hw;
+            c.nghook++;
+            if (*p == ';') p++;
+            else if (*p) bad = 1;
+        }
+        if (bad || !c.nghook) {
+            die_plain("RT_WINDOW_HOST_FULLSCREEN_TEST bad "
+                      "(want hwnd:fs|unfs[;...] and "
+                      "live seat); refusing");
             return 1;
         }
     }
@@ -2936,14 +5037,24 @@ int main(int argc, char **argv) {
     }
     if (ehook) {
         int consumed = 0;
-        if (!c.pointer_path ||
-            sscanf(ehook, "%d,%d%n", &c.hook_x, &c.hook_y,
-                   &consumed) != 2 ||
-            consumed != (int)strlen(ehook)) {
-            die_plain("RT_FRAME_POINTER_TEST bad (want x,y and "
+        int shape = sscanf(ehook, "%d,%d%n", &c.hook_x,
+                           &c.hook_y, &consumed) == 2 &&
+            (consumed == (int)strlen(ehook) ||
+             !strcmp(ehook + consumed, ",leave") ||
+             !strcmp(ehook + consumed, ",move") ||
+             !strcmp(ehook + consumed, ",release-all"));
+        if (!c.pointer_path || !shape) {
+            die_plain("RT_FRAME_POINTER_TEST bad (want "
+                      "x,y[,leave|,move|,release-all] and "
                       "RT_FRAME_POINTER_FILE); refusing");
             return 1;
         }
+        c.hook_leave = consumed < (int)strlen(ehook) &&
+            !strcmp(ehook + consumed, ",leave");
+        c.hook_move = consumed < (int)strlen(ehook) &&
+            !strcmp(ehook + consumed, ",move");
+        c.hook_release = consumed < (int)strlen(ehook) &&
+            !strcmp(ehook + consumed, ",release-all");
         c.hook_have = 1;
     }
     if (c.registry_mode)
@@ -3029,8 +5140,16 @@ int main(int argc, char **argv) {
             while (wl_display_prepare_read(c.display) != 0)
                 wl_display_dispatch_pending(c.display);
             wl_display_flush(c.display);
+            int wait_ms = c.poll_ms;
+            if (c.registry_mode && c.kbd_repeat_evdev &&
+                c.kbd_repeat_rate > 0) {
+                long long due =
+                    c.kbd_repeat_next_ms - now_ms();
+                if (due < wait_ms)
+                    wait_ms = due < 0 ? 0 : (int)due;
+            }
             struct pollfd pfd = { fd, POLLIN, 0 };
-            int r = poll(&pfd, 1, c.poll_ms);
+            int r = poll(&pfd, 1, wait_ms);
             if (r > 0) wl_display_read_events(c.display);
             else wl_display_cancel_read(c.display);
             wl_display_dispatch_pending(c.display);
@@ -3040,6 +5159,19 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < WL_MAX; i++)
                     if (c.wins[i].in_use)
                         reg_check_pixel(&c.wins[i]);
+                /* Key repeat timer: held repeatable key
+                 * re-queues flags down|16 at rate;
+                 * refusal stops it exact, no spam. */
+                if (c.kbd_repeat_evdev &&
+                    c.kbd_repeat_rate > 0 &&
+                    now_ms() >= c.kbd_repeat_next_ms) {
+                    struct regwin *kw =
+                        reg_find(&c, c.kbd_repeat_hwnd);
+                    if (!record_reg_key(
+                            &c, kw, "real-repeat",
+                            c.kbd_repeat_evdev, 4))
+                        c.kbd_repeat_evdev = 0;
+                }
             }
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -3056,8 +5188,14 @@ int main(int argc, char **argv) {
             printf("window-host: pointer-test-hook scripted=1 "
                    "real=0 x=%d y=%d established=false\n",
                    c.hook_x, c.hook_y);
-            record_pointer(&c, "test-hook", 2, c.hook_x,
-                           c.hook_y, 0, 1);
+            record_pointer(&c, "test-hook",
+                           c.hook_release ? 7 :
+                           c.hook_leave ? 5 :
+                           c.hook_move ? 1 : 2,
+                           c.hook_release ? 0 : c.hook_x,
+                           c.hook_release ? 0 : c.hook_y, 0,
+                           (c.hook_leave || c.hook_move ||
+                            c.hook_release) ? 0 : 1);
         }
         printf("window-host: frame-mode done checks=%d "
                "commits=%d refused=%d unchanged=%d "
@@ -3076,19 +5214,137 @@ int main(int argc, char **argv) {
                    "established=false\n", c.rhook_hwnd,
                    c.rhook_x, c.rhook_y);
             record_reg_pointer(&c, reg_find(&c, c.rhook_hwnd),
-                               "test-hook", 2, c.rhook_x,
-                               c.rhook_y, 0, 1);
+                               "test-hook",
+                               c.rhook_release ? 7 :
+                               c.rhook_leave ? 5 :
+                               c.rhook_move ? 1 : 2,
+                               c.rhook_release ? 0 : c.rhook_x,
+                               c.rhook_release ? 0 : c.rhook_y,
+                               (c.rhook_leave || c.rhook_move ||
+                                c.rhook_release)
+                                   ? 0 : c.rhook_code,
+                               (c.rhook_leave || c.rhook_move ||
+                                c.rhook_release)
+                                   ? 0 : 1);
         }
         if (c.nkhook && !c.khook_done) {
             c.khook_done = 1;
             printf("window-host: registry-key-test-hook "
                    "scripted=1 real=0 keys=%d "
                    "established=false\n", c.nkhook);
-            for (int i = 0; i < c.nkhook; i++)
-                record_reg_key(&c,
-                               reg_find(&c, c.khook_hwnd[i]),
-                               "test-hook", c.khook_evdev[i],
-                               c.khook_state[i]);
+            khook_dispatch(&c);
+        }
+        if (c.nwhook && !c.whook_done) {
+            c.whook_done = 1;
+            printf("window-host: registry-wheel-test-hook "
+                   "scripted=1 real=0 wheels=%d "
+                   "established=false\n", c.nwhook);
+            for (int i = 0; i < c.nwhook; i++)
+                record_reg_wheel(&c,
+                                 reg_find(&c,
+                                          c.whook_hwnd[i]),
+                                 "test-hook", c.whook_x[i],
+                                 c.whook_y[i],
+                                 c.whook_delta[i], 0);
+        }
+        if (c.nvhook && !c.vhook_done) {
+            c.vhook_done = 1;
+            printf("window-host: registry-wheel120-"
+                   "test-hook scripted=1 real=0 "
+                   "wheels=%d established=false\n",
+                   c.nvhook);
+            for (int i = 0; i < c.nvhook; i++)
+                record_reg_wheel120(&c,
+                                    reg_find(&c,
+                                             c.vhook_hwnd[i]),
+                                    "test-hook",
+                                    c.vhook_x[i],
+                                    c.vhook_y[i],
+                                    c.vhook_axis[i],
+                                    c.vhook_value120[i]);
+        }
+        if (c.bhook_hwnd && !c.bhook_done) {
+            c.bhook_done = 1;
+            printf("window-host: registry-button-release-"
+                   "test-hook scripted=1 real=0 hwnd=%llu "
+                   "held=%d established=false\n",
+                   c.bhook_hwnd,
+                   btn_held_count(&c, c.bhook_hwnd));
+            record_reg_pointer(&c,
+                               reg_find(&c, c.bhook_hwnd),
+                               "test-hook", 7, 0, 0, 0, 0);
+        }
+        if (c.nchook && !c.chook_done) {
+            c.chook_done = 1;
+            printf("window-host: registry-char-test-hook "
+                   "scripted=1 real=0 chars=%d "
+                   "established=false\n", c.nchook);
+            for (int i = 0; i < c.nchook; i++)
+                record_reg_char(&c,
+                                reg_find(&c,
+                                         c.chook_hwnd[i]),
+                                "test-hook",
+                                c.chook_code[i]);
+        }
+        if (c.nfhook && !c.fhook_done) {
+            c.fhook_done = 1;
+            printf("window-host: registry-focus-"
+                   "test-hook scripted=1 real=0 "
+                   "focuses=%d established=false\n",
+                   c.nfhook);
+            for (int i = 0; i < c.nfhook; i++)
+                record_reg_focus(&c,
+                                 reg_find(&c,
+                                          c.fhook_hwnd[i]),
+                                 "test-hook");
+        }
+        if (c.nxhook && !c.xhook_done) {
+            c.xhook_done = 1;
+            printf("window-host: registry-close-"
+                   "test-hook scripted=1 real=0 "
+                   "closes=%d established=false\n",
+                   c.nxhook);
+            for (int i = 0; i < c.nxhook; i++)
+                record_reg_close(&c,
+                                 reg_find(&c,
+                                          c.xhook_hwnd[i]),
+                                 "test-hook");
+        }
+        if (c.nzhook && !c.zhook_done) {
+            c.zhook_done = 1;
+            printf("window-host: registry-resize-"
+                   "test-hook scripted=1 real=0 "
+                   "resizes=%d established=false\n",
+                   c.nzhook);
+            for (int i = 0; i < c.nzhook; i++)
+                record_reg_resize(&c,
+                                  reg_find(&c,
+                                           c.zhook_hwnd[i]),
+                                  "test-hook",
+                                  c.zhook_w[i],
+                                  c.zhook_h[i]);
+        }
+        if (c.nmhook && !c.mhook_done) {
+            c.mhook_done = 1;
+            printf("window-host: registry-maximize-"
+                   "test-hook scripted=1 real=0 "
+                   "maxes=%d established=false\n",
+                   c.nmhook);
+            for (int i = 0; i < c.nmhook; i++)
+                record_reg_maximize(
+                    &c, reg_find(&c, c.mhook_hwnd[i]),
+                    "test-hook", c.mhook_max[i]);
+        }
+        if (c.nghook && !c.ghook_done) {
+            c.ghook_done = 1;
+            printf("window-host: registry-fullscreen-"
+                   "test-hook scripted=1 real=0 "
+                   "fullscreens=%d established=false\n",
+                   c.nghook);
+            for (int i = 0; i < c.nghook; i++)
+                record_reg_fullscreen(
+                    &c, reg_find(&c, c.ghook_hwnd[i]),
+                    "test-hook", c.ghook_fs[i]);
         }
         if (c.seat_addr) {
             printf("window-host: registry-seat done "

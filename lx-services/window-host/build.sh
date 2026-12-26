@@ -6,7 +6,9 @@ cd "$(dirname "$0")"
 mkdir -p build
 XDG=/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
 DECO=/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
-for f in "$XDG" "$DECO"; do
+CURSOR=/usr/share/wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml
+TABLET=/usr/share/wayland-protocols/stable/tablet/tablet-v2.xml
+for f in "$XDG" "$DECO" "$CURSOR" "$TABLET"; do
   [ -f "$f" ] || { echo "window-host build: missing $f (install wayland-protocols)"; exit 1; }
 done
 command -v wayland-scanner >/dev/null || { echo "window-host build: wayland-scanner missing"; exit 1; }
@@ -14,8 +16,12 @@ wayland-scanner client-header "$XDG" build/xdg-shell-client-protocol.h || exit 1
 wayland-scanner private-code "$XDG" build/xdg-shell-protocol.c || exit 1
 wayland-scanner client-header "$DECO" build/xdg-decoration-client-protocol.h || exit 1
 wayland-scanner private-code "$DECO" build/xdg-decoration-protocol.c || exit 1
+wayland-scanner client-header "$CURSOR" build/cursor-shape-client-protocol.h || exit 1
+wayland-scanner private-code "$CURSOR" build/cursor-shape-protocol.c || exit 1
+# cursor-shape references tablet-v2 tool interface
+wayland-scanner private-code "$TABLET" build/tablet-protocol.c || exit 1
 gcc -O2 -Wall -Wextra -Werror -Ibuild -o build/wl_client \
-  wl_client.c build/xdg-shell-protocol.c build/xdg-decoration-protocol.c \
+  wl_client.c build/xdg-shell-protocol.c build/xdg-decoration-protocol.c build/cursor-shape-protocol.c build/tablet-protocol.c \
   -lwayland-client || { echo "window-host build: wl_client compile failed"; exit 1; }
 gcc -O2 -Wall -Wextra -Werror -o build/wl_probe wl_probe.c \
   -lwayland-client || { echo "window-host build: wl_probe compile failed"; exit 1; }

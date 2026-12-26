@@ -2212,7 +2212,8 @@ fn svc87_frame_input_ring_bound_to_armed_session() {
         let (status, data) = seat.handle(
             SVC_SHELL, &encode_shell_request(rec).unwrap());
         assert_eq!(status, STATUS_OK, "{rec}");
-        assert!(parse_shell_result(&data).unwrap().accepted);
+        let r = parse_shell_result(&data).unwrap();
+        assert!(r.accepted, "{rec}: {}", r.text);
     }
     fn markers(seat: &mut StubNkSeat) {
         shell(seat, &format!(
@@ -2351,6 +2352,144 @@ fn svc87_frame_input_ring_bound_to_armed_session() {
         SID, 1, 1, &unfocused).unwrap());
     assert!(!r.accepted && r.text.contains(
         "refusal: unfocused-input-target"), "{}", r.text);
+    // Focus-request kind 9 (2026-12-25 weave): known
+    // unfocused 7002 queues seat-exempt, focused
+    // truth unchanged (key still refuses), bad
+    // shapes encode None.
+    let foc = InputEvent::focus_request(7002);
+    assert_eq!(foc.kind, INPUT_FOCUS_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 1, &foc)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=1 kind=9 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 2, &unfocused).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    assert!(InputEvent::focus_request(0).encode()
+        .is_none());
+    let mut bad_foc = InputEvent::focus_request(7002);
+    bad_foc.code = 1;
+    assert!(bad_foc.encode().is_none());
+    // Close-request kind 10 (2026-12-25 weave): known
+    // unfocused 7002 queues seat-exempt, window truth
+    // unchanged (key still refuses), bad shapes None.
+    let cls = InputEvent::close_request(7002);
+    assert_eq!(cls.kind, INPUT_CLOSE_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 2, &cls)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=2 kind=10 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 3, &unfocused).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    assert!(InputEvent::close_request(0).encode()
+        .is_none());
+    let mut bad_cls = InputEvent::close_request(7002);
+    bad_cls.flags = 1;
+    assert!(bad_cls.encode().is_none());
+    // Resize-request kind 11 (2026-12-25 weave):
+    // known unfocused 7002 queues seat-exempt,
+    // undrained tail resize coalesces in place,
+    // geometry/focus truth unchanged, bad shapes
+    // encode None.
+    let rsz = InputEvent::resize_request(7002, 800, 600);
+    assert_eq!(rsz.kind, INPUT_RESIZE_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 3, &rsz)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=3 kind=11 x=800 y=600 \
+         code=0 flags=0"), "{}", r.text);
+    let rsz = InputEvent::resize_request(7002, 1024, 768);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 4, &rsz)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input-coalesced hwnd=7002 seq=4 kind=11 \
+         x=1024 y=768 queued=5"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 5, &unfocused).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    assert!(InputEvent::resize_request(0, 800, 600)
+        .encode().is_none());
+    assert!(InputEvent::resize_request(7002, 0, 600)
+        .encode().is_none());
+    assert!(InputEvent::resize_request(7002, 8193, 600)
+        .encode().is_none());
+    let mut bad_rsz = InputEvent::resize_request(
+        7002, 800, 600);
+    bad_rsz.code = 1;
+    assert!(bad_rsz.encode().is_none());
+    // Maximize/unmaximize-request kind 12/13
+    // (2026-12-25 weave): known unfocused 7002
+    // queues seat-exempt, maximized/focus truth
+    // unchanged, bad shapes encode None.
+    let mx = InputEvent::maximize_request(7002);
+    assert_eq!(mx.kind, INPUT_MAXIMIZE_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 5, &mx)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=5 kind=12 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    let um = InputEvent::unmaximize_request(7002);
+    assert_eq!(um.kind, INPUT_UNMAXIMIZE_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 6, &um)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=6 kind=13 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    assert!(InputEvent::maximize_request(0)
+        .encode().is_none());
+    assert!(InputEvent::unmaximize_request(0)
+        .encode().is_none());
+    let mut bad_mx = InputEvent::maximize_request(7002);
+    bad_mx.x = 1;
+    assert!(bad_mx.encode().is_none());
+    let mut bad_um =
+        InputEvent::unmaximize_request(7002);
+    bad_um.flags = 1;
+    assert!(bad_um.encode().is_none());
+    // Fullscreen/unfullscreen kind 14/15
+    // (2026-12-25 weave): known unfocused 7002
+    // queues seat-exempt, truth unchanged (no
+    // svc86 fs= yet), bad shapes encode None.
+    let fs = InputEvent::fullscreen_request(7002);
+    assert_eq!(fs.kind, INPUT_FULLSCREEN_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 7, &fs)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=7 kind=14 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    let uf = InputEvent::unfullscreen_request(7002);
+    assert_eq!(uf.kind, INPUT_UNFULLSCREEN_REQUEST);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 8, &uf)
+            .unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7002 seq=8 kind=15 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    assert!(InputEvent::fullscreen_request(0)
+        .encode().is_none());
+    assert!(InputEvent::unfullscreen_request(0)
+        .encode().is_none());
+    let mut bad_fs =
+        InputEvent::fullscreen_request(7002);
+    bad_fs.y = 1;
+    assert!(bad_fs.encode().is_none());
+    let mut bad_uf =
+        InputEvent::unfullscreen_request(7002);
+    bad_uf.code = 1;
+    assert!(bad_uf.encode().is_none());
     let ghost = InputEvent::key(9999, 0x41, true);
     let r = send(&mut seat,
         &encode_frame_input_request(SID, 1, 1, &ghost).unwrap());
@@ -2358,15 +2497,71 @@ fn svc87_frame_input_ring_bound_to_armed_session() {
         && r.text.contains("refusal: unknown-window"), "{}", r.text);
     let r = send(&mut seat, &encode_frame_poll_request(
         SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
-    assert!(r.accepted && r.count == 2
-        && r.text.contains("drained=2")
+    assert!(r.accepted && r.count == 9
+        && r.text.contains("drained=9")
         && r.text.contains("input-record hwnd=7001 seq=1 kind=4")
-        && r.text.contains("input-record hwnd=7001 seq=2 kind=2"),
+        && r.text.contains("input-record hwnd=7001 seq=2 kind=2")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=1 kind=9")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=2 kind=10")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=4 kind=11 \
+             x=1024 y=768 code=0 flags=0")
+        && !r.text.contains("seq=3 kind=11")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=5 kind=12 \
+             x=0 y=0 code=0 flags=0")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=6 kind=13 \
+             x=0 y=0 code=0 flags=0")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=7 kind=14 \
+             x=0 y=0 code=0 flags=0")
+        && r.text.contains(
+            "input-record hwnd=7002 seq=8 kind=15 \
+             x=0 y=0 code=0 flags=0"),
         "{}", r.text);
     let r = send(&mut seat, &encode_frame_poll_request(
         SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
     assert!(r.accepted && r.count == 0
         && r.text.contains("drained=0"), "{}", r.text);
+    // Hover-move coalescing: tail move replaced in place
+    // (newer seq/pos wins, queue stays 1), button tail
+    // breaks coalescing, drain has no stale move seq.
+    let mv = InputEvent::mouse_move(7001, 5, 6);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 3, &mv).unwrap());
+    assert!(r.accepted && r.count == 1
+        && r.text.contains("input hwnd=7001 seq=3 kind=1"),
+        "{}", r.text);
+    let mv = InputEvent::mouse_move(7001, 9, 11);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 4, &mv).unwrap());
+    assert!(r.accepted && r.count == 1
+        && r.text.contains(
+            "input-coalesced hwnd=7001 seq=4 kind=1 x=9 y=11 queued=1"),
+        "{}", r.text);
+    let click = InputEvent::mouse_button(7001, 9, 11, 0, true);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 5, &click).unwrap());
+    assert!(r.accepted && r.count == 2, "{}", r.text);
+    let mv = InputEvent::mouse_move(7001, 12, 13);
+    let r = send(&mut seat,
+        &encode_frame_input_request(SID, 1, 6, &mv).unwrap());
+    assert!(r.accepted && r.count == 3
+        && r.text.contains("input hwnd=7001 seq=6 kind=1"),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.count == 3
+        && r.text.contains("drained=3")
+        && r.text.contains(
+            "input-record hwnd=7001 seq=4 kind=1 x=9 y=11")
+        && r.text.contains("input-record hwnd=7001 seq=5 kind=2")
+        && r.text.contains(
+            "input-record hwnd=7001 seq=6 kind=1 x=12 y=13")
+        && !r.text.contains("seq=3"), "{}", r.text);
     // Snapshot: bound surface exact, established=false.
     let r = send(&mut seat, &encode_frame_poll_request(
         SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
@@ -2431,6 +2626,425 @@ fn svc87_frame_input_ring_bound_to_armed_session() {
         .is_none());
     assert!(encode_frame_pull_request(SID, 1, 0, 2, 1)
         .is_none());
+    // Native chunked transport (2026-12-25 weave):
+    // 256x192 = 196608 bytes past the inline cap crosses
+    // begin/chunk/finish, surface replaced only at
+    // finish, verb 5 refuses too-large, pull-chunk
+    // reassembles exact. Membrane, established=false.
+    let native = render_test_frame(256, 192, 3);
+    let native_sum = frame_checksum(&native);
+    let begin = |seq: u64, sum: u32| {
+        encode_frame_begin_request(SID, 1, 7001, seq,
+            10, 20, 256, 192, FRAME_FORMAT_BGRA8,
+            native.len() as u64, sum).unwrap()
+    };
+    let r = send(&mut seat, &begin(3, native_sum));
+    assert!(r.accepted && r.verb == FRAME_VERB_FRAME_BEGIN
+        && r.text.contains("transport=chunked-native")
+        && r.text.contains("pixel-bytes=196608"),
+        "{}", r.text);
+    // Snapshot still shows seq2 surface: no partial paint.
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.text.contains("seq=2")
+        && r.text.contains("64x48"), "{}", r.text);
+    // Wrong offset refuses + discards staging.
+    let r = send(&mut seat, &encode_frame_chunk_request(
+        SID, 1, 7001, 3, 100, &native[..100]).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: chunk-offset-mismatch"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_finish_request(
+        SID, 1, FRAME_VERB_FRAME_FINISH, 7001, 3).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: no-staging"), "{}", r.text);
+    // Abort discards; finish after abort no-staging.
+    let r = send(&mut seat, &begin(3, native_sum));
+    assert!(r.accepted, "{}", r.text);
+    let r = send(&mut seat, &encode_frame_chunk_request(
+        SID, 1, 7001, 3, 0, &native[..1000]).unwrap());
+    assert!(r.accepted && r.text.contains("staged=1000"),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_finish_request(
+        SID, 1, FRAME_VERB_FRAME_ABORT, 7001, 3).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "frame-abort hwnd=7001 seq=3 discarded=1000"),
+        "{}", r.text);
+    // Torn: full bytes, wrong checksum at finish.
+    let r = send(&mut seat, &begin(3, 0xdeadbeef));
+    assert!(r.accepted, "{}", r.text);
+    for (off, chunk) in native.chunks(FRAME_CHUNK_MAX)
+        .enumerate()
+    {
+        let r = send(&mut seat,
+            &encode_frame_chunk_request(SID, 1, 7001, 3,
+                (off * FRAME_CHUNK_MAX) as u64, chunk)
+                .unwrap());
+        assert!(r.accepted, "{}", r.text);
+    }
+    let r = send(&mut seat, &encode_frame_finish_request(
+        SID, 1, FRAME_VERB_FRAME_FINISH, 7001, 3).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: torn-frame"), "{}", r.text);
+    // Clean native deposit seq3 lands exact.
+    let r = send(&mut seat, &begin(3, native_sum));
+    assert!(r.accepted, "{}", r.text);
+    for (off, chunk) in native.chunks(FRAME_CHUNK_MAX)
+        .enumerate()
+    {
+        let r = send(&mut seat,
+            &encode_frame_chunk_request(SID, 1, 7001, 3,
+                (off * FRAME_CHUNK_MAX) as u64, chunk)
+                .unwrap());
+        assert!(r.accepted, "{}", r.text);
+    }
+    let r = send(&mut seat, &encode_frame_finish_request(
+        SID, 1, FRAME_VERB_FRAME_FINISH, 7001, 3).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "geometry=10,20 256x192")
+        && r.text.contains("transport=chunked-native")
+        && r.text.contains("frames=3"), "{}", r.text);
+    let (nonzero, checksum, _, _) =
+        seat.frame_input.presenter.pixel_read(7001).unwrap();
+    assert_eq!(nonzero, 256 * 192);
+    assert_eq!(checksum, native_sum);
+    // Verb 5 refuses native whole; pull-chunk exact.
+    let (status, data) = seat.handle(SVC_FRAME_INPUT,
+        &encode_frame_pull_request(SID, 1, 7001, 3,
+            native_sum).unwrap());
+    assert_eq!(status, STATUS_OK);
+    let r = parse_frame_pull_result(&data).unwrap();
+    assert!(!r.accepted && r.pixels.is_empty()
+        && r.text.contains(
+            "refusal: frame-too-large-for-pull"),
+        "{}", r.text);
+    let mut got = Vec::new();
+    let mut off = 0usize;
+    while off < native.len() {
+        let len = FRAME_CHUNK_MAX
+            .min(native.len() - off) as u32;
+        let (status, data) = seat.handle(SVC_FRAME_INPUT,
+            &encode_frame_pull_chunk_request(SID, 1, 7001,
+                3, native_sum, off as u64, len).unwrap());
+        assert_eq!(status, STATUS_OK);
+        let r = parse_frame_chunk_result(&data).unwrap();
+        assert!(r.accepted && !r.established
+            && r.text.contains("verb=pull-chunk")
+            && r.text.contains(&format!(
+                "chunk hwnd=7001 seq=3 offset={off} \
+                 chunk-bytes={len}")), "{}", r.text);
+        got.extend_from_slice(&r.pixels);
+        off += len as usize;
+    }
+    assert_eq!(got, native);
+    // Pull-chunk drift / out-of-range refuse empty tail.
+    for (payload, reason) in [
+        (encode_frame_pull_chunk_request(SID, 1, 7001, 2,
+            native_sum, 0, 100).unwrap(), "pixel-drift"),
+        (encode_frame_pull_chunk_request(SID, 1, 7001, 3,
+            native_sum, native.len() as u64, 100)
+            .unwrap(), "chunk-out-of-range"),
+        (encode_frame_pull_chunk_request(SID, 1, 7002, 3,
+            native_sum, 0, 100).unwrap(),
+            "unknown-surface"),
+    ] {
+        let (status, data) =
+            seat.handle(SVC_FRAME_INPUT, &payload);
+        assert_eq!(status, STATUS_OK);
+        let r = parse_frame_chunk_result(&data).unwrap();
+        assert!(!r.accepted && r.pixels.is_empty()
+            && r.text.contains(
+                &format!("refusal: {reason}")), "{}", r.text);
+    }
+    assert!(encode_frame_begin_request(SID, 1, 7001, 4,
+        0, 0, 8192, 8192, FRAME_FORMAT_BGRA8,
+        8192u64 * 8192 * 4, 0).is_none());
+    assert!(encode_frame_chunk_request(SID, 1, 7001, 4,
+        0, &[]).is_none());
+    // Cursor shape verb 11 (guest->host): standard IDC
+    // shape for a known window crosses, snapshot renders
+    // it, unknown shape / unknown window / stale /
+    // duplicate-conflict refuse whole, duplicate exact
+    // idempotent, mouse-leave input clears it (leave
+    // reset), closed window purged at snapshot.
+    assert!(encode_frame_cursor_request(
+        SID, 1, 7001, 1, 99).is_none());
+    let cur = encode_frame_cursor_request(
+        SID, 1, 7001, 1, CURSOR_TEXT).unwrap();
+    let r = send(&mut seat, &cur);
+    assert!(r.accepted && r.verb == FRAME_VERB_CURSOR
+        && r.text.contains(
+            "cursor hwnd=7001 seq=1 shape=2 name=text"),
+        "{}", r.text);
+    let r = send(&mut seat, &cur);
+    assert!(r.accepted && r.text.contains(
+        "cursor-duplicate hwnd=7001 seq=1 shape=2 \
+         name=text reapplied=0"), "{}", r.text);
+    let mut bad = cur.clone();
+    let n = bad.len();
+    bad[n - 16] = 99; // shape field, unknown custom
+    let r = send(&mut seat, &bad);
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unknown-cursor-shape"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_cursor_request(
+        SID, 1, 7999, 1, CURSOR_WAIT).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unknown-window"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_cursor_request(
+        SID, 1, 7001, 1, CURSOR_WAIT).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: duplicate-cursor-seq-conflict"),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_cursor_request(
+        SID, 1, 7001, 2, CURSOR_WAIT).unwrap());
+    assert!(r.accepted && r.text.contains("name=wait"),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_cursor_request(
+        SID, 1, 7001, 1, CURSOR_TEXT).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: stale-cursor-seq"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "cursor hwnd=7001 seq=2 shape=3 name=wait"),
+        "{}", r.text);
+    // Leave reset: kind=5 input clears cursor truth.
+    let leave = InputEvent::mouse_leave(7001, 9, 11);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 7, &leave).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted
+        && !r.text.contains("cursor hwnd="), "{}", r.text);
+    // Close reset: deposit, remove win, snapshot purges.
+    let r = send(&mut seat, &encode_frame_cursor_request(
+        SID, 1, 7002, 1, CURSOR_POINTER).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    shell(&mut seat, "win-remove|hwnd:7002");
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted
+        && !r.text.contains("cursor hwnd="), "{}", r.text);
+    // Key release-all kind 6 (2026-12-25 weave):
+    // pressed VKs tracked from accepted kind=4 down/up
+    // (65 still held from seq1), snapshot keys-down
+    // exact sorted + extended suffix; focus flip away,
+    // key down refuses unfocused but tracked key up and
+    // kind 6 queue exempt (known window only), untracked
+    // up refuses; kind 6 clears pressed truth and
+    // drains exact; closed window purged at snapshot.
+    let shift = InputEvent::key(7001, 160, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 8, &shift).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    let mut arrow = InputEvent::key(7001, 38, true);
+    arrow.flags |= INPUT_FLAG_EXTENDED;
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 9, &arrow).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "keys-down hwnd=7001 count=3 codes=38e,65,160"),
+        "{}", r.text);
+    let mut bad6 = InputEvent::key_release_all(7001);
+    bad6.code = 1;
+    assert!(bad6.encode().is_none());
+    assert!(encode_frame_input_request(
+        SID, 1, 10, &bad6).is_none());
+    shell(&mut seat,
+        "win|hwnd:7002|explorer|Documents|0|7002");
+    shell(&mut seat, "focus|hwnd:7002");
+    let down = InputEvent::key(7001, 66, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 10, &down).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    let up = InputEvent::key(7001, 65, false);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 10, &up).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7001 seq=10 kind=4"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "keys-down hwnd=7001 count=2 codes=38e,160"),
+        "{}", r.text);
+    let up = InputEvent::key(7001, 66, false);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 11, &up).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    let rel = InputEvent::key_release_all(7001);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 11, &rel).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7001 seq=11 kind=6 x=0 y=0 code=0 \
+         flags=0"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted
+        && !r.text.contains("keys-down hwnd="), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input-record hwnd=7001 seq=11 kind=6 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    // Close purge: press again focused, remove win.
+    shell(&mut seat, "focus|hwnd:7001");
+    let down = InputEvent::key(7001, 67, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 12, &down).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    shell(&mut seat, "win-remove|hwnd:7001");
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted
+        && !r.text.contains("keys-down hwnd="), "{}", r.text);
+    // Button release-all kind 7 (2026-12-25 weave):
+    // pressed buttons tracked from accepted kind=2
+    // down/up, snapshot buttons-down exact sorted;
+    // focus flip away, button down refuses unfocused
+    // but tracked button up and kind 7 queue exempt
+    // (known window only), untracked up refuses;
+    // kind 7 clears pressed truth and drains exact;
+    // closed window purged at snapshot.
+    shell(&mut seat,
+        "win|hwnd:7003|notepad|buttons - Notepad|1|7003");
+    for (seq, code) in [(1, 0), (2, 4), (3, 3)] {
+        let down = InputEvent::mouse_button(
+            7003, 10, 12, code, true);
+        let r = send(&mut seat,
+            &encode_frame_input_request(
+                SID, 1, seq, &down).unwrap());
+        assert!(r.accepted, "{}", r.text);
+    }
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "buttons-down hwnd=7003 count=3 codes=0,3,4"),
+        "{}", r.text);
+    let up = InputEvent::mouse_button(7003, 10, 12, 0, false);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 4, &up).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "buttons-down hwnd=7003 count=2 codes=3,4"),
+        "{}", r.text);
+    let mut bad7 = InputEvent::button_release_all(7003);
+    bad7.code = 1;
+    assert!(bad7.encode().is_none());
+    assert!(encode_frame_input_request(
+        SID, 1, 5, &bad7).is_none());
+    shell(&mut seat, "focus|hwnd:7002");
+    let down = InputEvent::mouse_button(7003, 10, 12, 1, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 5, &down).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    let up = InputEvent::mouse_button(7003, 10, 12, 4, false);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 5, &up).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7003 seq=5 kind=2"), "{}", r.text);
+    let up = InputEvent::mouse_button(7003, 10, 12, 1, false);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 6, &up).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: unfocused-input-target"), "{}", r.text);
+    let rel = InputEvent::button_release_all(7003);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 6, &rel).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7003 seq=6 kind=7 x=0 y=0 code=0 \
+         flags=0"), "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted
+        && !r.text.contains("buttons-down hwnd="),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input-record hwnd=7003 seq=6 kind=7 x=0 y=0 \
+         code=0 flags=0"), "{}", r.text);
+    // Close purge: press again focused, remove win.
+    shell(&mut seat, "focus|hwnd:7003");
+    let down = InputEvent::mouse_button(7003, 10, 12, 2, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 7, &down).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    shell(&mut seat, "win-remove|hwnd:7003");
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted
+        && !r.text.contains("buttons-down hwnd="),
+        "{}", r.text);
+    // Key repeat flag 16 (2026-12-25 weave): down A,
+    // repeat A queues flags=17 pressed truth unchanged,
+    // repeat of unpressed B refuses repeat-not-pressed,
+    // repeat+up shape encodes None, drain exact.
+    shell(&mut seat,
+        "win|hwnd:7004|notepad|repeat - Notepad|1|7004");
+    let down = InputEvent::key(7004, 65, true);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 1, &down).unwrap());
+    assert!(r.accepted, "{}", r.text);
+    let rep = InputEvent::key_repeat(7004, 65);
+    assert_eq!(rep.flags,
+        INPUT_FLAG_DOWN | INPUT_FLAG_REPEAT);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 2, &rep).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input hwnd=7004 seq=2 kind=4 x=0 y=0 code=65 \
+         flags=17"), "{}", r.text);
+    let rep_b = InputEvent::key_repeat(7004, 66);
+    let r = send(&mut seat, &encode_frame_input_request(
+        SID, 1, 3, &rep_b).unwrap());
+    assert!(!r.accepted && r.text.contains(
+        "refusal: repeat-not-pressed"), "{}", r.text);
+    let mut bad_rep = InputEvent::key(7004, 65, false);
+    bad_rep.flags |= INPUT_FLAG_REPEAT;
+    assert!(bad_rep.encode().is_none());
+    assert!(encode_frame_input_request(
+        SID, 1, 3, &bad_rep).is_none());
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_SNAPSHOT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "keys-down hwnd=7004 count=1 codes=65"),
+        "{}", r.text);
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input-record hwnd=7004 seq=2 kind=4 x=0 y=0 \
+         code=65 flags=17"), "{}", r.text);
+    // Char-text kind 8 (2026-12-25 weave): e-acute +
+    // non-BMP scalar queue exact, surrogate/control/
+    // flags shapes encode None, drain exact.
+    for (seq, cp) in [(4u64, 233u32), (5, 128512)] {
+        let ch = InputEvent::char_text(7004, cp);
+        assert_eq!(ch.kind, INPUT_CHAR_TEXT);
+        let r = send(&mut seat,
+            &encode_frame_input_request(
+                SID, 1, seq, &ch).unwrap());
+        assert!(r.accepted && r.text.contains(&format!(
+            "input hwnd=7004 seq={seq} kind=8 x=0 y=0 \
+             code={cp} flags=0")), "{}", r.text);
+    }
+    for bad_cp in [0u32, 9, 0x7f, 0xd800, 0x110000] {
+        assert!(InputEvent::char_text(7004, bad_cp)
+            .encode().is_none());
+    }
+    let mut bad_flags = InputEvent::char_text(7004, 233);
+    bad_flags.flags = 1;
+    assert!(bad_flags.encode().is_none());
+    let r = send(&mut seat, &encode_frame_poll_request(
+        SID, 1, FRAME_VERB_POLL_INPUT).unwrap());
+    assert!(r.accepted && r.text.contains(
+        "input-record hwnd=7004 seq=5 kind=8 x=0 y=0 \
+         code=128512 flags=0"), "{}", r.text);
     // Malformed structure: invalid parameter, empty reply.
     let (status, data) = seat.handle(SVC_FRAME_INPUT, &[9, 9, 9]);
     assert_eq!(status, STATUS_INVALID_PARAMETER);
@@ -3491,5 +4105,499 @@ fn svc86_jump_list_truth() {
     let r = call(&mut st, "snapshot");
     assert!(r.text.contains("focus-pending count=0"),
         "remove purges jump intent: {}", r.text);
+    // Custom category section (2026-12-25 weave):
+    // guest CustomDestinations type-0 destinations
+    // cross as section custom, key-only intent.
+    let r = call(&mut st,
+        "jump-add|wordpad|custom|0|Pinned: Doc|\
+         C:\\docs\\a.txt");
+    assert!(r.accepted && r.text.contains(
+        "jump-added wordpad custom 0 jumps=2"),
+        "{}", r.text);
+    let r = call(&mut st, "jump|wordpad|custom|0");
+    assert!(r.accepted && r.text.contains(
+        "jump wordpad:custom:0 route=guest-jump"),
+        "{}", r.text);
     assert!(!r.established);
+}
+
+#[test]
+fn svc86_catalog_truth() {
+    // Guest catalog origination (2026-12-25 weave):
+    // svc88 app| records originate over svc86 exact
+    // nested grammar, re-add updates in place,
+    // snapshot apps segment + app lines byte-exact,
+    // host-claim/bad/stale refuse whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\napps []\n"), "{}", r.text);
+    let r = call(&mut st,
+        "app|notepad|Notepad|notepad|-|guest|guest|\
+         profile:mikal|save:notepad|1");
+    assert!(r.accepted && r.text.contains(
+        "app-added notepad apps=1"), "{}", r.text);
+    let r = call(&mut st,
+        "app|steam|Steam|steam|-|guest|guest|\
+         profile:mikal|save:steam|1");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st,
+        "app|notepad|Notepad 2|notepad|-|guest|guest|\
+         profile:mikal|save:notepad|0");
+    assert!(r.accepted && r.text.contains(
+        "app-updated notepad apps=2"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "\napps [notepad,steam]\n\
+         app|notepad|Notepad 2|notepad|-|guest|guest|\
+         profile:mikal|save:notepad|0\n\
+         app|steam|Steam|steam|-|guest|guest|\
+         profile:mikal|save:steam|1\n"),
+        "{}", r.text);
+    for (rec, want) in [
+        ("app|wordpad|WordPad|wordpad|-|host|host|\
+          profile:mikal|save:wordpad|1", "bad-sides"),
+        ("app|wordpad|WordPad|wordpad|-|guest|host|\
+          profile:mikal|save:wordpad|1",
+         "preferred-not-in-sides"),
+        ("app|WordPad|WordPad|wordpad|-|guest|guest|\
+          profile:mikal|save:wordpad|1",
+         "bad-id WordPad"),
+        ("app|wordpad|WordPad|wordpad|xyz|guest|guest|\
+          profile:mikal|save:wordpad|1",
+         "bad-icon-sha256"),
+        ("app|wordpad|WordPad|wordpad|-|guest|guest|\
+          profile:mikal|save:wordpad|2",
+         "bad-app-record"),
+        ("app-remove|wordpad", "stale-app wordpad"),
+        ("app-remove|WordPad", "bad-id WordPad"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "app-remove|steam");
+    assert!(r.accepted && r.text.contains(
+        "app-removed steam apps=1"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_assoc_truth() {
+    // Assoc origination (2026-12-25 weave): rt-publish
+    // assoc| records originate over svc86 exact nested
+    // grammar, enabled names guest catalog truth,
+    // re-add updates in place, snapshot assocs segment
+    // + assoc lines byte-exact, app-remove cascades,
+    // bad/stale refuse whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("\nassocs []\n"), "{}", r.text);
+    // Enabled assoc before its app refuses stale-app;
+    // disabled naming no app is kept truth.
+    let r = call(&mut st,
+        "assoc|notepad|txt|10|1|text/plain");
+    assert!(!r.accepted && r.text.contains(
+        "stale-app notepad"), "{}", r.text);
+    let r = call(&mut st,
+        "assoc|ghost|xyz|-5|0|application/x-ghost");
+    assert!(r.accepted && r.text.contains(
+        "assoc-added ghost xyz assocs=1"), "{}", r.text);
+    for rec in [
+        "app|notepad|Notepad|notepad|-|guest|guest|\
+         profile:mikal|save:notepad|1",
+        "assoc|notepad|txt|10|1|text/plain",
+        "assoc|notepad|log|3|1|text/plain",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted, "{rec}: {}", r.text);
+    }
+    let r = call(&mut st,
+        "assoc|notepad|txt|20|1|text/plain");
+    assert!(r.accepted && r.text.contains(
+        "assoc-updated notepad txt assocs=3"),
+        "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "\nassocs [ghost:xyz,notepad:txt,notepad:log]\n\
+         assoc|ghost|xyz|-5|0|application/x-ghost\n\
+         assoc|notepad|txt|20|1|text/plain\n\
+         assoc|notepad|log|3|1|text/plain\n"),
+        "{}", r.text);
+    for (rec, want) in [
+        ("assoc|notepad|TXT|1|1|text/plain",
+         "bad-assoc-record"),
+        ("assoc|notepad|txt|01|1|text/plain",
+         "bad-assoc-record"),
+        ("assoc|notepad|txt|-0|1|text/plain",
+         "bad-assoc-record"),
+        ("assoc|notepad|txt|1|2|text/plain",
+         "bad-assoc-record"),
+        ("assoc|notepad|txt|1|1|textplain",
+         "bad-assoc-record"),
+        ("assoc|Notepad|txt|1|1|text/plain",
+         "bad-id Notepad"),
+        ("assoc|notepad|txt|1|1", "bad-assoc-record"),
+        ("assoc-remove|notepad|md",
+         "stale-assoc notepad md"),
+        ("assoc-remove|Notepad|txt", "bad-id Notepad"),
+        ("assoc-remove|notepad|TXT",
+         "bad-assoc-record"),
+        ("assoc-remove|notepad|txt|extra",
+         "unknown-record"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let r = call(&mut st, "assoc-remove|notepad|log");
+    assert!(r.accepted && r.text.contains(
+        "assoc-removed notepad log assocs=2"),
+        "{}", r.text);
+    // App-remove cascades its assocs, ghost disabled
+    // truth survives.
+    let r = call(&mut st, "app-remove|notepad");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "\nassocs [ghost:xyz]\n\
+         assoc|ghost|xyz|-5|0|application/x-ghost\n"),
+        "cascade: {}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_task_order_host_verb() {
+    // Drag-reorder order (2026-12-25 weave): host
+    // task-order| crosses env|host, grammar mirrors
+    // nested intent arm exact, queues kind task-order
+    // latest-wins, win-remove drops it whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:100|notepad|Untitled|1|7",
+        "win|hwnd:200|explorer|Documents|0|8",
+        "win|hwnd:300|notepad|Find|0|9|hwnd:100|owned",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted, "{rec}: {}", r.text);
+    }
+    let r = call(&mut st,
+        "task-order|linux:-a1-|hwnd:200|hwnd:100");
+    assert!(r.accepted && r.text.contains(
+        "task-order linux:-a1-|hwnd:200|hwnd:100 \
+         route=guest-task-order task-order-pending=1"),
+        "{}", r.text);
+    // Newer drag replaces pending in place, count same.
+    let r = call(&mut st, "task-order|hwnd:100|hwnd:200");
+    assert!(r.accepted && r.text.contains(
+        "task-order-pending=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "ids=[task-order:hwnd:100|hwnd:200]"),
+        "latest wins: {}", r.text);
+    for (rec, want) in [
+        ("task-order|linux:-a1-|linux:-b2-",
+         "bad-task-order"),
+        ("task-order|hwnd:100|hwnd:100",
+         "bad-task-order"),
+        ("task-order|tray:start|hwnd:100",
+         "bad-task-order"),
+        ("task-order|hwnd:999", "stale-window hwnd:999"),
+        ("task-order|hwnd:300",
+         "not-task-window hwnd:300"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    // Refusals left pending order untouched; closing a
+    // named window drops the pending order whole.
+    let r = call(&mut st, "win-remove|hwnd:200");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("focus-pending count=0"),
+        "order purged: {}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_focus_flip() {
+    // Guest focus flip (2026-12-25 weave): focus|id
+    // originates over svc86 exact nested _inner /
+    // apply_focus grammar, target sole focused,
+    // minimized+flashing clear, refusals whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:100|notepad|Untitled|1|7",
+        "win|hwnd:200|explorer|Documents|0|8|-|top|0|-|0|1|max:0|flash:1",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted, "{rec}: {}", r.text);
+    }
+    // Already sole focused + not minimized refuses.
+    let r = call(&mut st, "focus|hwnd:100");
+    assert!(!r.accepted && r.text.contains(
+        "already-focused hwnd:100"), "{}", r.text);
+    // Minimized+flashing target: focus restores it,
+    // flashing stops, old focused clears.
+    let r = call(&mut st, "env|guest|1|1|focus|hwnd:200");
+    assert!(r.accepted && r.text.contains(
+        "focus hwnd:200 focused=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains(
+        "win hwnd:100 group=notepad title=Untitled focused=0")
+        && r.text.contains(
+            "win hwnd:200 group=explorer title=Documents focused=1")
+        && !r.text.contains("min=1")
+        && !r.text.contains("flash=1"), "{}", r.text);
+    // Replay of the enveloped flip refuses, no double.
+    let r = call(&mut st, "env|guest|1|1|focus|hwnd:100");
+    assert!(!r.accepted && r.text.contains(
+        "duplicate-lsn guest epoch=1 lsn=1"), "{}", r.text);
+    for (rec, want) in [
+        ("focus|", "empty-id"),
+        ("focus|hwnd:999", "stale-window hwnd:999"),
+        ("focus|hwnd:200|extra", "unknown-record"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let long = format!("focus|{}", "x".repeat(65));
+    let r = call(&mut st, &long);
+    assert!(!r.accepted && r.text.contains(
+        "field-too-long"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_maximize_flip() {
+    // Guest maximized flip (2026-12-25 weave):
+    // maximize|id / unmaximize|id originate over
+    // svc86 exact nested _inner grammar/refusal
+    // order, snapshot max=1 follows guest truth,
+    // refusals whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:100|notepad|Untitled|1|7",
+        "win|hwnd:200|explorer|Documents|0|8|-|top|0|-|0|1|max:0",
+        "win|hwnd:300|notepad|Save As|0|9|hwnd:100|owned",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted, "{rec}: {}", r.text);
+    }
+    // Minimized top refuses maximize whole; owned
+    // refuses both flips not-task-window; plain top
+    // unmaximize refuses not-restorable.
+    for (rec, want) in [
+        ("maximize|hwnd:200", "already-minimized hwnd:200"),
+        ("maximize|hwnd:300", "not-task-window hwnd:300"),
+        ("unmaximize|hwnd:300", "not-task-window hwnd:300"),
+        ("unmaximize|hwnd:100", "not-restorable hwnd:100"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    // Enveloped maximize applies, snapshot paints
+    // max=1, repeat refuses already-maximized,
+    // replay refuses duplicate-lsn.
+    let r = call(&mut st, "env|guest|1|1|maximize|hwnd:100");
+    assert!(r.accepted && r.text.contains(
+        "maximize hwnd:100 max=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("win hwnd:100") &&
+        r.text.contains("max=1"), "{}", r.text);
+    let r = call(&mut st, "maximize|hwnd:100");
+    assert!(!r.accepted && r.text.contains(
+        "already-maximized hwnd:100"), "{}", r.text);
+    let r = call(&mut st, "env|guest|1|1|unmaximize|hwnd:100");
+    assert!(!r.accepted && r.text.contains(
+        "duplicate-lsn guest epoch=1 lsn=1"), "{}", r.text);
+    // Unmaximize clears, snapshot drops max=1.
+    let r = call(&mut st, "unmaximize|hwnd:100");
+    assert!(r.accepted && r.text.contains(
+        "unmaximize hwnd:100 max=0"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("max=1"), "{}", r.text);
+    for (rec, want) in [
+        ("maximize|", "empty-id"),
+        ("maximize|hwnd:999", "stale-window hwnd:999"),
+        ("maximize|hwnd:100|extra", "unknown-record"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let long = format!("unmaximize|{}", "x".repeat(65));
+    let r = call(&mut st, &long);
+    assert!(!r.accepted && r.text.contains(
+        "field-too-long"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn svc86_fullscreen_flip() {
+    // Guest fullscreen flip (2026-12-25 weave):
+    // relevance plain -- seat ring owns shared
+    // window truth both faces paint into; a guest
+    // window going fullscreen itself originates
+    // fullscreen|id / unfullscreen|id + win |fs:0|1
+    // exact maximize grammar/refusal order,
+    // snapshot fs=1 follows guest truth, malformed
+    // fs refuses bad-fullscreen whole.
+    let mut st = ShellState::default();
+    let call = |st: &mut ShellState, rec: &str| {
+        let (status, data) = answer_shell_with_state(
+            st, &encode_shell_request(rec).unwrap());
+        assert_eq!(status, STATUS_OK, "{rec}");
+        parse_shell_result(&data).unwrap()
+    };
+    for rec in [
+        "win|hwnd:100|notepad|Untitled|1|7",
+        "win|hwnd:200|explorer|Documents|0|8|-|top|0|-|0|1|max:0",
+        "win|hwnd:300|notepad|Save As|0|9|hwnd:100|owned",
+    ] {
+        let r = call(&mut st, rec);
+        assert!(r.accepted, "{rec}: {}", r.text);
+    }
+    for (rec, want) in [
+        ("fullscreen|hwnd:200", "already-minimized hwnd:200"),
+        ("fullscreen|hwnd:300", "not-task-window hwnd:300"),
+        ("unfullscreen|hwnd:300", "not-task-window hwnd:300"),
+        ("unfullscreen|hwnd:100", "not-fullscreen hwnd:100"),
+        ("win|hwnd:400|g|T|0|10|-|top|0|-|0|0|max:0|flash:0|fs:2",
+         "bad-fullscreen"),
+        ("win|hwnd:400|g|T|0|10|hwnd:100|owned|0|-|0|0|max:0|flash:0|fs:1",
+         "bad-fullscreen"),
+        ("win|hwnd:400|g|T|0|10|-|top|0|-|0|1|max:0|flash:0|fs:1",
+         "bad-fullscreen"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    // Enveloped fullscreen applies, snapshot paints
+    // fs=1, repeat refuses already-fullscreen,
+    // replay refuses duplicate-lsn.
+    let r = call(&mut st, "env|guest|1|1|fullscreen|hwnd:100");
+    assert!(r.accepted && r.text.contains(
+        "fullscreen hwnd:100 fs=1"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("win hwnd:100") &&
+        r.text.contains("surface=7 fs=1"), "{}", r.text);
+    let r = call(&mut st, "fullscreen|hwnd:100");
+    assert!(!r.accepted && r.text.contains(
+        "already-fullscreen hwnd:100"), "{}", r.text);
+    let r = call(&mut st, "env|guest|1|1|unfullscreen|hwnd:100");
+    assert!(!r.accepted && r.text.contains(
+        "duplicate-lsn guest epoch=1 lsn=1"), "{}", r.text);
+    // Win-add fs:1 truth paints fs=1; minimize
+    // clears fs; unfullscreen clears flip truth.
+    let r = call(&mut st,
+        "win|hwnd:400|game|Game|0|10|-|top|0|0,0,1920,1080|0|0|max:0|flash:0|fs:1");
+    assert!(r.accepted && r.text.contains(
+        "win-added hwnd:400") &&
+        r.text.contains("fs=1"), "{}", r.text);
+    let r = call(&mut st, "minimize|hwnd:400");
+    assert!(r.accepted, "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(r.text.contains("win hwnd:400") &&
+        !r.text.contains("hwnd:400 group=game title=Game focused=0 surface=10 geom=0,0,1920,1080 min=1 fs=1"),
+        "{}", r.text);
+    let r = call(&mut st, "unfullscreen|hwnd:100");
+    assert!(r.accepted && r.text.contains(
+        "unfullscreen hwnd:100 fs=0"), "{}", r.text);
+    let r = call(&mut st, "snapshot");
+    assert!(!r.text.contains("fs=1"), "{}", r.text);
+    for (rec, want) in [
+        ("fullscreen|", "empty-id"),
+        ("fullscreen|hwnd:999", "stale-window hwnd:999"),
+        ("fullscreen|hwnd:100|extra", "unknown-record"),
+    ] {
+        let r = call(&mut st, rec);
+        assert!(!r.accepted && r.text.contains(want),
+            "{rec}: {}", r.text);
+    }
+    let long = format!("unfullscreen|{}", "x".repeat(65));
+    let r = call(&mut st, &long);
+    assert!(!r.accepted && r.text.contains(
+        "field-too-long"), "{}", r.text);
+    assert!(!r.established);
+}
+
+#[test]
+fn horizontal_wheel_flag_encodes_exact() {
+    // flags=8 horizontal, positive delta = right;
+    // vertical flags=0 unchanged; other flag bits and
+    // zero/oversize delta refuse encode whole.
+    let h = InputEvent::mouse_wheel(7001, 10, 12, 120, true);
+    let enc = h.encode().expect("horizontal wheel encodes");
+    assert_eq!(u32::from_le_bytes(enc[24..28].try_into().unwrap()), 120);
+    assert_eq!(u32::from_le_bytes(enc[28..32].try_into().unwrap()),
+               INPUT_FLAG_HORIZONTAL);
+    let v = InputEvent::mouse_wheel(7001, 10, 12, -120, false);
+    let enc = v.encode().expect("vertical wheel encodes");
+    assert_eq!(u32::from_le_bytes(enc[28..32].try_into().unwrap()), 0);
+    for flags in [1u32, 2, 4, 9, 16] {
+        let bad = InputEvent { flags, ..h };
+        assert!(bad.encode().is_none(), "flags={flags}");
+    }
+    assert!(InputEvent::mouse_wheel(7001, 10, 12, 0, true)
+        .encode().is_none());
+    assert!(InputEvent::mouse_wheel(7001, 10, 12, 12001, true)
+        .encode().is_none());
+}
+
+#[test]
+fn xbutton_codes_encode_exact() {
+    // code 3/4 = XBUTTON1/2 side buttons; 5+ refuse.
+    for code in 0..=4u32 {
+        let ev = InputEvent::mouse_button(7001, 10, 12, code, true);
+        let enc = ev.encode().expect("button encodes");
+        assert_eq!(u32::from_le_bytes(enc[24..28].try_into().unwrap()), code);
+    }
+    assert!(InputEvent::mouse_button(7001, 10, 12, 5, true)
+        .encode().is_none());
+}
+
+#[test]
+fn mouse_leave_encodes_exact() {
+    // kind 5 = WM_MOUSELEAVE; code/flags pinned 0.
+    let ev = InputEvent::mouse_leave(7001, 10, 12);
+    let enc = ev.encode().expect("leave encodes");
+    assert_eq!(u32::from_le_bytes(enc[12..16].try_into().unwrap()), 5);
+    for bad in [InputEvent { code: 1, ..ev },
+                InputEvent { flags: 1, ..ev }] {
+        assert!(bad.encode().is_none());
+    }
 }

@@ -65,16 +65,27 @@ int shell_agent_win_apply(void *ctx, int kind,
  * Win32 source honestly originates zero toasts until
  * a listener with owner truth feeds the set. Never
  * an invented owner, labelled exact. Jump entries:
- * the AutomaticDestinations seam (2026-12-24) --
- * destinations are per-AppUserModelID-hash compound
- * files with no proven mapping to a catalog app id
- * yet, so zero jumps originate, never invented.
- * Launch entries
+ * per-user AutomaticDestinations compound files
+ * (2026-12-25) -- filename AppID CRC-64 mapped to a
+ * catalog id through shell_agent_jump_appid_map
+ * against the launch registry, DestList stream read
+ * via structured storage and parsed portable;
+ * CustomDestinations flat files beside them parsed
+ * portable into task entries (2026-12-25);
+ * unmapped/ambiguous/corrupt files skip exact,
+ * never invented. Guest run unproven.
+ * Assoc entries: per-user FileExts/UserChoice ProgId
+ * (fallback HKCR ext default), ProgId shell-open
+ * command + HKCR Content Type mapped through
+ * shell_agent_assoc_map against the launch registry;
+ * unmapped/bad skips, never invented. Launch entries
  * come from
  * the real user + common Start Menu Programs .lnk
  * walk (IShellLink target/args/workdir resolved);
  * unresolvable shortcuts (apps-folder/MSIX, empty
- * target) are not returned, never invented. */
+ * target) are not returned, never invented. Catalog app| records originate in core from the
+ * Start enumeration launch registry (Programs
+ * start=1, pinned-folder start=0). */
 int shell_agent_win_read(void *ctx,
                          struct shell_agent_identity *identity,
                          struct shell_agent_window *wins,
@@ -90,7 +101,10 @@ int shell_agent_win_read(void *ctx,
                          uint32_t *ntoast,
                          struct shell_agent_jump *jump,
                          uint32_t jump_cap,
-                         uint32_t *njump);
+                         uint32_t *njump,
+                         struct shell_agent_assoc *assoc,
+                         uint32_t assoc_cap,
+                         uint32_t *nassoc);
 
 /* shell_agent_launch_fn shape: ShellExecuteA "open"
  * the exact enumerated target with its args/workdir
@@ -121,5 +135,38 @@ int shell_agent_win_pin(
  * originates next poll. Unproven in a real guest. */
 int shell_agent_win_jump(
     void *ctx, const struct shell_agent_jump *jump);
+
+/* shell_agent_capture_fn shape (2026-12-25 frame
+ * origination): PrintWindow(hwnd, memdc,
+ * PW_RENDERFULLCONTENT=2) into a reusable 32bpp
+ * top-down DIB section sized to GetWindowRect.
+ * Full window, not PW_CLIENTONLY: svc86 geometry
+ * is the window rect, frame geometry must match
+ * that truth. PW_RENDERFULLCONTENT (Win8.1+,
+ * undocumented flag; Chromium snapshot_win +
+ * Microsoft Q&A shape) asks DWM/DirectComposition
+ * content to render; without it GPU windows
+ * capture blank. Failure (dead/invisible window,
+ * rect out of bounds, PrintWindow FALSE) refuses
+ * whole -1, pixels untouched; blank all-zero
+ * success is refused by the portable core, never
+ * deposited. Pixels valid until the next capture
+ * call (core downscales immediately). Membrane,
+ * established=false, guest run Mikal exact yes. */
+int shell_agent_win_capture(void *ctx, uint64_t hwnd,
+                            int32_t *x, int32_t *y,
+                            uint32_t *w, uint32_t *h,
+                            const uint8_t **pixels,
+                            uint32_t *stride);
+
+/* shell_agent_cursor_fn shape (2026-12-25 cursor
+ * origination): GetCursorInfo + WindowFromPoint
+ * root; hCursor matched exact against the standard
+ * IDC_* LoadCursor handles (seat SEAT_CURSOR_* codes
+ * 1..14), not-showing/NULL = hidden 0. Custom/
+ * unknown cursor refuses -1 whole, never guessed.
+ * Membrane, established=false, guest run exact yes. */
+int shell_agent_win_cursor(void *ctx, uint64_t *hwnd,
+                           uint32_t *shape);
 
 #endif

@@ -1069,10 +1069,38 @@ for _bad in (
                        or 'bad-win-maximized' in str(e))
 check('task-flashing-malformed-refused', _bad_flash == 4)
 check('task-flashing-js-qml-mirror',
-      'flashing: p.length === 15' in tasks_js
+      'flashing: p.length >= 15' in tasks_js
       and 'flashing: !!w.flashing' in tasks_js
       and 'modelData.flashing' in tasks_qml
       and 'flashOrange' in tasks_qml)
+# Guest fullscreen truth (2026-12-25 weave): state
+# field 16 |fs:0|1 after flash, task button carries
+# fullscreen + pressed follows focus exact,
+# owned/minimized/malformed fs refuses whole
+# bad-win-fullscreen, tasks seat.js mirror.
+sfs = parse_state(
+    'win|hwnd:620|game|Game|1|620|-|top|0|0,0,1920,1080'
+    '|0|0|-|max:0|flash:0|fs:1\n'
+    'win|hwnd:621|notepad|notes|0|621\n'
+    'established=false\n')
+check('task-fullscreen-model',
+      [(b['id'], b['fullscreen'], b['pressed'])
+       for b in task_buttons(sfs)]
+          == [('hwnd:620', True, True),
+              ('hwnd:621', False, False)])
+_bad_fs = 0
+for _bad in (
+    'win|hwnd:622|g|T|0|622|hwnd:620|owned|0|-|0|0|-|max:0|flash:0|fs:1\n',
+    'win|hwnd:622|g|T|0|622|-|top|0|-|0|1|-|max:0|flash:0|fs:1\n',
+    'win|hwnd:622|g|T|0|622|-|top|0|-|0|0|-|max:0|flash:0|fs:2\n'):
+    try:
+        parse_state(_bad)
+    except ValueError as e:
+        _bad_fs += 'bad-win-fullscreen' in str(e)
+check('task-fullscreen-malformed-refused', _bad_fs == 3)
+check('task-fullscreen-js-mirror',
+      'fullscreen: p.length === 16' in tasks_js
+      and 'fullscreen: !!w.fullscreen' in tasks_js)
 # Task-button tooltip (2026-12-24): trailing
 # tooltip:<text|-> after any win form, real full-title
 # hover truth in task button model, tooltip:-/absent
@@ -1967,7 +1995,7 @@ check('toast-qml-stack',
       and 'Seat.toastDismiss(' in tray_qml)
 
 # Taskbar Jump List (2026-12-24): guest profile truth
-# paints Pinned/Recent/Tasks above classic menu, click
+# paints Pinned/Recent/Custom/Tasks above classic menu, click
 # key-only route, markers/asleep/stale/bad refuse whole,
 # JS+QML mirror exact.
 JS_ = ('tray-add|tray:identity|sid=S-1-5-21-1 session=2\n'
@@ -1975,6 +2003,7 @@ JS_ = ('tray-add|tray:identity|sid=S-1-5-21-1 session=2\n'
   'win|hwnd:100|wordpad|notes - WordPad|1|100\n'
   'jump-add|wordpad|recent|1|notes.rtf|C:\\Users\\mikal\\notes.rtf\n'
   'jump-add|wordpad|pinned|0|todo.rtf|C:\\Users\\mikal\\todo.rtf\n'
+  'jump-add|wordpad|custom|0|Pinned: Doc|C:\\docs\\a.txt\n'
   'jump-add|wordpad|task|0|New document|/new\n'
   'jump-add|notepad|recent|0|a.txt|C:\\a.txt\n'
   'guest|awake\nestablished=false\n')
@@ -1984,6 +2013,7 @@ check('jump-list-section-order',
        for e in jump_list(_jst, 'wordpad')]
       == [('pinned', 0, 'todo.rtf', True),
           ('recent', 1, 'notes.rtf', True),
+          ('custom', 0, 'Pinned: Doc', True),
           ('task', 0, 'New document', True)]
       and 'target' not in jump_list(_jst, 'wordpad')[0])
 check('jump-route-key-only',
@@ -2018,7 +2048,8 @@ check('jump-readd-updates-remove',
       [(e['section'], e['label'])
        for e in jump_list(_jupd, 'wordpad')]
       == [('pinned', 'todo.rtf'),
-          ('recent', 'notes v2.rtf')])
+          ('recent', 'notes v2.rtf'),
+          ('custom', 'Pinned: Doc')])
 for _name, _bad in [
     ('jump-bad-section-refused',
      'jump-add|wordpad|frequent|0|X|C:\\x\n'),

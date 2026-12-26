@@ -416,3 +416,305 @@ commit -> screenshot of the real compositor window + histogram.
   wl_keyboard on KWin/PC unproven, not driver-ready,
   not fully built. Next seam: guest agent applies
   drained input; guest/PC run Mikal exact yes.
+- Live wheel queue (2026-12-25 weave): relevance
+  plain -- seat ring owns shared truth; frames paint
+  live and pointer/key queue back, so host scroll must
+  queue into the same ring or guest windows never
+  scroll from the Olive face. wl_pointer axis was
+  print-only (svc87 kind=3 valid, guest SendInput
+  wheel wired, presenter wheel-file scripted only).
+  Real axis_discrete (wl_seat v5 detents, vertical
+  only) on the entered registry surface queues verb 2
+  kind=3 code=-steps*120 (Wayland positive = scroll
+  down, Windows WM_MOUSEWHEEL positive = forward/up;
+  window_host.py pointer_axis precedent), flags=0,
+  focused window only, refusals/seq shared with
+  pointer/key (unfocused/bad-wheel zero/oversize/
+  outside-surface/horizontal-axis refuse exact, zero
+  seat traffic on local refusal). Smooth axis with no
+  discrete steps queues nothing -- no invented detent
+  scale, labelled limit. RT_WINDOW_HOST_WHEEL_TEST=
+  hwnd,x,y,delta[;...] labelled scripted hook, delta
+  Windows-signed (dwm_top RT_FRAME_WHEEL shape),
+  live-seat only; test leg queues down/up detents
+  seq6-7 after pointer+key, unfocused + zero-delta
+  refuse, verb3 drain exact 7 records once then empty.
+  Proof container: gcc -Wall -Wextra -Werror compile
+  clean against generated protocol files in build/
+  (build.sh xml leg pre-existing FAIL here:
+  wayland-protocols xml absent, weston absent so live
+  leg SKIP in this container -- test-window-host.sh
+  PASS=84 FAIL=1, the 1 being that compile-env leg;
+  wheel grep/env-refusal legs pass). Membrane,
+  established=false, scripted hook is not real
+  wl_pointer axis, no PC/VM/guest run, not
+  driver-ready, not fully built. Next seam: guest
+  agent applies drained input; guest/PC run Mikal
+  exact yes.
+- Hi-res wheel value120 (2026-12-25 weave): relevance
+  plain -- seat ring owns shared truth; discrete detents
+  queue live, but seat bound capped wl_seat v5 so
+  wl_pointer axis_value120 (v8, replaces axis_discrete,
+  120 = one detent) never arrived and its handler was a
+  no-op: on a v8 compositor (KWin) hi-res wheel scroll
+  would stop reaching guest windows entirely. Seat now
+  binds up to v8; vertical value120 queues svc87 kind=3
+  code=-value120 exact (same 120ths unit as Windows
+  delta, sub-detent fractions preserved, no accumulation
+  scale invented), horizontal refuses horizontal-axis,
+  zero/oversize bad-wheel, focused/seq/refusal rules
+  shared with discrete wheel. axis_discrete stays for
+  v5-v7 compositors; protocol sends one or the other
+  per client version, no double queue. Smooth touchpad
+  axis still queues nothing -- surface-local length, no
+  detent scale in protocol, labelled limit not guessed.
+  RT_WINDOW_HOST_WHEEL120_TEST=hwnd,x,y,axis,value120
+  [;...] labelled scripted hook, live-seat only; test
+  leg queues value120=30 -> code=-30 seq8 and -240 ->
+  code=240 seq9 after pointer+key+wheel, horizontal +
+  zero refuse, verb3 drain exact 9 records once then
+  empty, summary input-queued=9 input-refused=6 (also
+  fixed stale 5/2 summary from pre-wheel leg).
+  Proof container: build.sh compile clean
+  -Wall -Wextra -Werror (wayland-protocols xml present
+  now), test-window-host.sh PASS=90 FAIL=0, weston
+  absent so live leg SKIP -- drain assertions unrun
+  here, scripted hook is not real axis_value120.
+  Membrane, established=false, no PC/VM/guest run, not
+  driver-ready, not fully built. Next seam: guest
+  agent applies drained input; guest/PC run Mikal
+  exact yes.
+- Native chunked pull (2026-12-25 weave): relevance
+  plain -- seat ring owns shared truth; guest frames
+  now originate native size, so presenter snapshot
+  caps raised to native (dims <=8192, <=33177600
+  bytes) and surfaces past the 61440 inline cap
+  pull svc87 verb 10 slices assembled whole,
+  bound/pixels/chunk lines + checksum/nonzero
+  verified exact before paint, drift/torn refuses
+  whole last good kept, never fake/zero pixels.
+  No real IVSHMEM surface in tree; existing wire
+  chunks, labelled exact. Proof container: build.sh
+  compile clean, test-window-host.sh PASS=90
+  FAIL=0, weston absent so live leg SKIP -- chunked
+  pull unrun against a live compositor here.
+  Membrane, established=false, no PC/VM/guest run,
+  not driver-ready, not fully built. Next seam:
+  dwm-top/shell_bridge native mirror; guest/PC run
+  Mikal exact yes.
+- Horizontal wheel (2026-12-25 weave): axis=1
+  discrete/value120 queues kind=3 flags=8
+  code=+steps*120/+value120 (positive = right both
+  Wayland and WM_MOUSEHWHEEL, no sign flip); axis>1
+  refuses bad-axis. Seat/guest/bridge/dwm mirrors in
+  plasma-shell README. Proof: build clean, test
+  PASS=90 FAIL=0, weston absent live leg SKIP.
+  Membrane, established=false, no PC/VM/guest run,
+  not driver-ready, not fully built.
+
+X buttons (2026-12-25 weave): real wl_pointer
+BTN_SIDE/BTN_EXTRA (0x113/0x114) map button code
+3/4 (Windows XBUTTON1/2) both registry and frame
+modes, previously bad-button refused; registry
+pointer hook takes optional ,code 0..4 (code 5
+refuses before display), live leg queues code=4
+seq1 svc87 verb2 + verb3 drain exact. Proof:
+PASS=94 FAIL=0, weston absent live leg SKIP.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Mouse-leave (2026-12-25 weave): real wl_pointer leave
+queues svc87 kind=5 (WM_MOUSELEAVE, code/flags 0, x/y
+last inside) both registry and frame modes before the
+window drops; focused/binding gates refuse exact.
+Hooks RT_WINDOW_HOST_POINTER_TEST=hwnd,x,y,leave and
+RT_FRAME_POINTER_TEST=x,y,leave scripted; bad suffix
+refuses before display. Proof: PASS=97 FAIL=0, weston
+absent live leg SKIP (real leave unrun live).
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Hover move (2026-12-25 weave): real wl_pointer enter +
+motion queue svc87 kind=1 hover both registry and frame
+modes (previously motion queued only while button held,
+guest hover/tooltips/menus starved); same-pos coalesced
+host-side, unfocused live hover suppressed+counted
+(hover-suppressed on leave), leave resets coalescing,
+seat tail-move coalescing accepted exact in live reply
+validator. Hooks RT_WINDOW_HOST_POINTER_TEST=hwnd,x,y,move
+and RT_FRAME_POINTER_TEST=x,y,move scripted. Proof:
+build clean -Wall -Wextra -Werror, test PASS=176
+FAIL=28 (28 live-seat legs fail identical at HEAD
+172/28 in this weston-present container, pre-existing;
++4 grep legs mine). Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully built.
+
+Cursor shape (2026-12-25 weave): svc87 snapshot
+cursor lines parse exact (name must match code, dup
+refuses whole), per-window shape truth, applied via
+wp_cursor_shape_manager_v1 set_shape with pointer
+enter serial while focused+inside (hidden =
+set_cursor NULL), reset default on leave/close/
+focus-loss, no-manager labelled refused never fake
+applied. Frame mode pixel-header cursor= parse +
+apply on enter/change. Build generates cursor-shape
++ tablet protocols. Proof: build clean, live-seat
+cursor deposit legs in suite; set_shape unrun live
+(weston headless no real enter). Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Key release-all (2026-12-25 weave): held evdev set
+from queued kind=4 down/up; real wl_keyboard leave
+queues svc87 kind=6 release-all before dropping the
+window (seat focused-gate exempt, guest KEYUP all),
+enter syncs held-keys array down source=real-enter;
+snapshot keys-down lines parse exact + log on
+change; hook RT_WINDOW_HOST_KEY_TEST states 2
+release-all (evdev 0) / 3 enter-sync. Proof: build
+clean, live-seat hook legs in suite; real kbd
+leave/enter unrun live (weston headless no seat).
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Button release-all (2026-12-25 weave): held button
+codes from queued kind=2 down/up per hwnd; real
+wl_pointer leave queues svc87 kind=7 release-all
+before kind=5 when buttons held (seat focused-gate
+exempt, guest button-up all, never foregrounds);
+snapshot buttons-down lines parse exact + log on
+change; hooks ,release-all pointer suffix and
+RT_WINDOW_HOST_BUTTON_RELEASE_TEST=hwnd live-seat.
+Membrane, established=false, no PC/VM/guest run,
+real ptr leave unrun live (weston headless no seat),
+not driver-ready, not fully built.
+
+Key repeat (2026-12-25 weave): wl_keyboard
+repeat_info rate/delay stored (was ignored);
+most-recent repeatable held evdev re-queues svc87
+kind=4 flags down|16 on a dispatch-loop timer
+(poll capped to next repeat, delay first then
+rate, rate clamp 100/s), modifiers/locks/meta
+excluded, up/leave/release-all/rate=0/refusal stop
+it exact; hook state 4 scripted repeat held-only
+(repeat-not-held local refusal). Proof: build
+clean -Werror, suite PASS=190 FAIL=36 (pre-existing
+live-seat family from pull seq1, +4 new live
+repeat legs same root); real repeat_info timer
+unrun live (weston headless no seat). Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Char-text (2026-12-25 weave): record_reg_char
+queues svc87 kind=8 code=Unicode scalar focused
+only, bad-char/unfocused refuse exact zero seat
+traffic; RT_WINDOW_HOST_CHAR_TEST=hwnd,cp[;...]
+scripted hook (real xkb keymap/text-input decode
+not in tree yet, never faked real). Proof: build
+clean -Werror, suite PASS=193 FAIL=40 (pre-existing
+live-seat family; +5 new live char legs same root).
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Focus-request (2026-12-25 weave): wl_keyboard enter
+on a guest-unfocused window queues svc87 kind=9
+seat-exempt (already-focused enter queues nothing);
+RT_WINDOW_HOST_FOCUS_TEST=hwnd[;...] scripted hook.
+Guest foregrounds verified, svc86 originates flip,
+then keys queue. Proof: suite PASS=196 FAIL=42
+(193+3; live-seat family +2 focus legs same root
+as char live legs in container). Membrane,
+established=false, no
+PC/VM/guest run, not driver-ready, not fully built.
+
+Close-request (2026-12-25 weave): xdg_toplevel
+close / popup done on a known window queues svc87
+kind=10 once seat-exempt (was print-only "-> WM_CLOSE
+to guest", queued nothing); guest posts WM_CLOSE,
+app may refuse, svc86 win-remove is closed truth.
+RT_WINDOW_HOST_CLOSE_TEST=hwnd[;...] scripted hook.
+Proof: build clean -Werror, suite PASS=119 FAIL=0
+with weston live legs skipped (not installed this
+container; prior 196/42 was with weston), close env
+refusal legs pass, live close queue unrun here.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Resize-request (2026-12-25 weave): toplevel
+configure with size differing from frame truth
+and last queued resize queues svc87 kind=11
+x=width y=height seat-exempt (was print-only,
+queued nothing; 0/oversize/repeat queues
+nothing, no resize loop); guest SetWindowPos
+no-move/no-zorder/no-activate (app may clamp),
+frame/svc86 geometry is size truth.
+RT_WINDOW_HOST_RESIZE_TEST=hwnd,WxH[;...]
+scripted hook. Proof: build clean -Werror,
+suite PASS=202 FAIL=46 (live-seat family fails
+whole in this container from svc87 pull onward,
+focus/close live legs same root; resize env +
+hook-label legs pass, live resize queue legs
+same family). Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully
+built.
+
+Maximize/unmaximize-request (2026-12-25 weave):
+toplevel configure states now parsed; maximized
+flip queues svc87 kind=12, cleared flip kind=13
+seat-exempt (was states ignored; first configure
+maximized queues, unmaximize only after presenter
+saw maximized so guest-originated maximize never
+self-unmaximizes, flip suppresses kind=11 resize
+that configure); guest ShowWindow SW_MAXIMIZE/
+SW_RESTORE verified, svc86 max= is truth.
+RT_WINDOW_HOST_MAXIMIZE_TEST=hwnd:max|unmax[;...]
+scripted hook. Proof: build clean -Werror,
+suite PASS=205 FAIL=48 (202+3 maximize env/
+hook-label legs; live-seat family fails whole
+in this container from svc87 pull onward,
+maximize live legs same root, +2 FAIL). Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Fullscreen/unfullscreen-request (2026-12-25
+weave): toplevel configure fullscreen state now
+parsed; fullscreen flip queues svc87 kind=14,
+cleared flip kind=15 seat-exempt (was state
+ignored; first configure fullscreen queues,
+unfullscreen only after presenter saw fullscreen
+so guest-originated fullscreen never
+self-unfullscreens, flip suppresses kind=11
+resize that configure); guest saves
+style+placement, strips caption/thickframe/
+min/max/sysmenu, covers rcMonitor verified
+exact / restores saved verified not-fullscreen.
+No svc86 fs= truth yet, labelled limit.
+RT_WINDOW_HOST_FULLSCREEN_TEST=hwnd:fs|unfs[;...]
+scripted hook. Proof: build clean -Werror,
+suite PASS=208 FAIL=50 (205+3 fullscreen env/
+hook-label legs; live-seat family fails whole
+in this container from svc87 pull onward,
+fullscreen live legs same root, +2 FAIL).
+Membrane, established=false, no PC/VM/guest
+run, not driver-ready, not fully built.
+
+Guest fullscreen truth fs= consumption
+(2026-12-25 weave): relevance plain -- seat ring
+owns shared window truth both faces paint into,
+one root/session/shell/profile; a guest window
+going fullscreen itself originates svc86 fs=1
+and this presenter drives the host toplevel
+xdg_toplevel_set/unset_fullscreen from that
+truth exact once per flip (no-change no-spam).
+Echo guard: compositor already in seat fs state
+(host kind14/15 re-originated) records truth,
+calls/queues nothing; configure ack of an
+applied fs is echo-suppressed, mismatch is
+compositor-refused (seat fs stands, no retry,
+no kind14/15 bounce). Malformed/owned/min fs=
+refuses whole snapshot. Proof: weston headless
+fs apply/echo/clear/malformed legs pass, suite
+PASS=221 FAIL=50 (live-seat family pre-existing
+in this container, baseline 208/50). Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

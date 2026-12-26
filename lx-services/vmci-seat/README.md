@@ -453,7 +453,8 @@ frame (64x48 nonzero=3072 checksum=aec6b1a1), membrane
 pattern not a real Windows window. svc72/73/74 stay
 wired beside it, nothing snipped. Tests: 35 roundtrip
 + 12 tcp + 3 bin. established=false always, no PC/VM/
-guest run, guest C answerer does not speak svc87 yet,
+guest run, guest C answerer mirrors svc87 exact
+(2026-12-25 weave, below),
 not driver-ready, not fully built.
 
 ## Sources
@@ -835,3 +836,481 @@ exact. Proof container: vmci-seat cargo 66 passed
 harness RESULT PASS all. Membrane,
 established=false, no PC/VM/guest run, not
 driver-ready, not fully built.
+
+Task-order host verb (2026-12-25 weave): svc86
+task-order|top-id[|top-id...] drag-reorder full
+painted order, grammar mirrors nested vsock intent
+arm / plasma parse_state exact (1..128 ids, no
+duplicates, linux:/hwnd: prefixed, clean fields,
+>=1 hwnd:, else bad-task-order whole; hwnd ids
+current top else stale-window/not-task-window;
+linux: ids host paint positions, relative order
+only). Queues kind task-order id=joined order,
+newer drag replaces pending in place latest-wins,
+win-remove drops a pending order naming the closed
+window whole. sink_to_seat forwards the drag line
+env|host (linux-only stays seat|none). Guest C
+seat_core + shell-merge mirrors landed same day
+(below / shell-merge PASS=44).
+Proof container: vmci-seat cargo 69 passed
+(54+12+3), shell_bridge 421/0, plasma 320/0,
+nested seat_vsock 668/0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Task-order guest C mirror (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth
+both sides paint into, one taskbar; the host drag
+order crossed to the Rust seat last beat but the
+guest C seat_core refused it unknown-record, so
+the guest face never consumed the order. seat_core
+now mirrors the Rust arm exact: task-order|ids
+grammar (1..128, no dup, linux:/hwnd:, >=1 hwnd:,
+else bad-task-order whole), hwnd ids current top
+else stale-window/not-task-window, queues kind 17
+joined order latest-wins in place, snapshot
+task-order:<joined>, win-remove drops a pending
+order naming the closed window whole, drain yields
+kind 17 joined id (pending id buffer record-sized,
+field splitter 129). Guest agent apply fails
+closed: no Explorer taskbar reorder apply wired,
+never claims guest repaint. Proof container:
+guest C harness 619 PASS (605+14 task-order legs),
+mingw guest exe compile clean, vmci-seat cargo 69
+passed (54+12+3). Membrane, established=false,
+no PC/VM/guest run, not driver-ready, not fully
+built. Next seam: guest shell agent svc86 live
+origination / Explorer reorder apply (Mikal exact
+yes for guest run).
+
+Click/tray shell-merge mirror (2026-12-25 weave):
+shell-merge apply_guest now consumes the record-form
+click|id / tray-click|id / tray-context|id /
+tray-dblclick|id / tray-middleclick|id host verbs this
+seat already accepted (Start tray-click|tray:start
+queues kind start in the merged face too; marker/
+stale/empty-id/field-too-long refuse whole).
+Proof container: shell-merge PASS=45 FAIL=0.
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Seat envelope shell-merge mirror (2026-12-25 weave):
+shell-merge apply_guest now consumes the
+env|origin|epoch|lsn|<record> envelope this seat
+already accepted (per-origin epoch/lsn, replay and
+stale-epoch refuse whole, lsn commits only on inner
+accept, bad-envelope exact, bare legacy unchanged),
+so enveloped records reach the merged face instead
+of refusing unknown-record. Proof container:
+shell-merge PASS=46 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Guest C svc87 mirror (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both sides paint
+into; guest frames must reach the host presenter and
+host input must route back to the focused guest
+window under the one armed session, but the guest C
+answerer refused svc87 NOT_IMPLEMENTED, so the ring
+only existed host-side. seat_core now mirrors
+answer_frame_input_with_state exact: binding gate
+(svc82 record + svc86 identity/profile markers,
+unarmed/incomplete/missing/malformed/mismatch refuse
+whole), frame deposit (geometry/format/dirty/torn/
+stale/duplicate-conflict refuse, duplicate identical
+idempotent, hwnd-sorted surfaces, pixel bytes kept),
+input (svc74 validation, focused bound window only,
+queue + poll-input drain, duplicate idempotent),
+snapshot, pull-pixels (seq/checksum exact or
+pixel-drift/unknown-surface whole, deposited bytes
+tail exact), render/header byte-exact, malformed
+INVALID empty. Proof container: guest C harness 645
+PASS (619+26 svc87 legs), mingw guest exe compile
+clean. Membrane, established=false, container
+pattern payload only, no real Windows window/
+IVSHMEM/GPU/Wayland/KWin, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: guest
+shell agent originates real window frames + applies
+drained input in guest (Mikal exact yes for guest
+run).
+
+Guest catalog origination on svc86 (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into; the guest Start Menu app table must
+originate over the seat or host Start paints a
+presenter-injected list the guest never said (nested
+vsock consumer already carried app| truth, this seat
+refused unknown-record). svc86 now accepts
+app|id|name|icon-ref|sha|guest|guest|profile|save|start
+and app-remove|id exact nested _app / catalog.py
+grammar and refusal order (bad-app-record, bad-id,
+bad-icon-sha256, bad-sides, preferred-not-in-sides,
+bad-name/icon-ref/profile-ref/save-ref, too-many-apps
+cap 512, stale-app; re-add updates in place). Snapshot
+carries apps [ids] segment + app| lines byte-exact
+after jumps, before focus-pending; shell_bridge parses
+them fail-closed (segment/line mismatch or host-claim
+refuses whole) into catalog_records merged with the
+host catalog, same id paints host+guest. No assoc
+state on this seat yet, so no assoc cascade here.
+Proof container: vmci-seat cargo 70 passed (55+12+3,
++1 catalog leg), shell_bridge PASS=424 FAIL=0 (+3
+catalog legs), plasma-shell PASS=320 FAIL=0;
+app-catalog PASS=28 FAIL=1 pre-existing at head
+(bridge launch argv would-run, verified clean head).
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: guest C
+seat_core app| mirror / assoc origination on this
+seat; guest agent originates catalog live (Mikal
+exact yes for guest run).
+
+Assoc origination on svc86 (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into; guest file-association truth must
+originate over the seat or host double-click resolves
+a presenter-injected list the guest never said
+(nested vsock consumer already carried assoc| truth,
+this seat refused unknown-record). svc86 now accepts
+assoc|id|ext|priority|enabled|mime and
+assoc-remove|id|ext exact nested _assoc /
+publish_bridge parse_assoc_line grammar and refusal
+order (bad-assoc-record, bad-id, stale-app for
+enabled naming no guest catalog app, too-many-assocs
+cap 512, stale-assoc; disabled may name no app,
+re-add updates in place, app-remove cascades assocs
+naming it). Snapshot carries assocs [id:ext] segment
++ assoc| lines byte-exact after app lines, before
+focus-pending; shell_bridge parses them fail-closed
+(segment/line mismatch or enabled-unknown-app
+refuses whole) into assoc_records merged with caller
+assocs (duplicate key refuses whole at build_state).
+Guest C seat_core mirrors exact. Proof container:
+vmci-seat cargo 71 passed (56+12+3, +1 assoc leg),
+shell_bridge PASS=427 FAIL=0 (+3 assoc legs),
+plasma-shell PASS=320 FAIL=0, nested seat_vsock
+668/0, guest C harness 691 PASS, mingw guest exe
+compile clean. Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: guest agent originates catalog+assoc live
+(Mikal exact yes for guest run).
+
+Shell-merge catalog mirror (2026-12-25 weave): the
+merged face now consumes app|/app-remove| exact as
+this seat (grammar/refusal order/cap 512/re-add in
+place/stale-app), taskbar apps=[ids] guest stack
+order; no assoc state there yet, no assoc cascade,
+labelled exact. Proof container: shell-merge
+PASS=47 FAIL=0. Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: assoc mirror in shell-merge.
+
+Shell-merge assoc mirror (2026-12-25 weave): the
+merged face now consumes assoc|/assoc-remove| exact
+as this seat (grammar/refusal order/cap 512/re-add
+in place/stale-assoc/enabled stale-app), app-remove
+cascades there too, taskbar assocs=[id:ext] guest
+stack order. Proof container: shell-merge PASS=48
+FAIL=0, vmci-seat cargo 71 passed. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: guest
+agent originates catalog+assoc live (Mikal exact
+yes for guest run).
+
+Focus flip on svc86 (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one taskbar; nested vsock consumer already
+accepted guest focus|id, this seat refused it
+unknown-record, so svc86 snapshot kept painting the
+old window pressed after the guest applied a host
+click. svc86 now accepts focus|id exact nested
+_inner/apply_focus grammar and refusal order
+(empty-id, field-too-long, stale-window,
+already-focused sole+not-minimized; target sole
+focused, minimized clears, flashing stops on
+foreground). Shell-merge mirror same beat (linux:
+ids stale-window there). Proof container: vmci-seat
+cargo 72 passed (57+12+3, +1 focus leg), shell-merge
+PASS=49 FAIL=0, nested seat_vsock PASS=668 FAIL=0.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built. Next seam: guest
+C seat_core focus| mirror / maximize|unmaximize|
+guest flips (same gap family).
+
+Maximize flip on svc86 (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one taskbar; nested vsock consumer already
+accepted guest maximize|id / unmaximize|id, this seat
+refused them unknown-record, so svc86 snapshot kept
+painting max= truth from win-add only after the guest
+applied a host task-maximize/task-restore. svc86 now
+accepts both exact nested _inner grammar and refusal
+order (empty-id, field-too-long, stale-window,
+not-task-window; maximize already-minimized before
+already-maximized; unmaximize not-restorable; refusals
+whole, enveloped flip applies, replay refuses).
+Shell-merge mirror same beat (linux: ids stale-window
+there). Proof container: vmci-seat cargo 73 passed
+(58+12+3, +1 maximize leg), shell-merge PASS=50
+FAIL=0, nested seat_vsock PASS=668 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: guest C
+seat_core focus|/maximize|/unmaximize| mirrors (same
+gap family).
+
+Guest C focus/maximize mirror (2026-12-25 weave):
+guest seat_core now consumes focus|id and
+maximize|id / unmaximize|id exact as this seat
+(refusal order, sole focused, minimized/flashing
+clear on focus, max= flip, detail byte-exact), so
+the flip family is wired on all three faces
+(vmci-seat, shell-merge, guest C). Proof container:
+guest C harness 710 PASS (691+19), mingw clean,
+vmci-seat cargo 73 passed (58+12+3), shell-merge
+PASS=50 FAIL=0. Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: guest agent originates flips live /
+drained-close apply (Mikal exact yes for guest run).
+
+Agent focus flip origination (2026-12-25 weave):
+guest shell agent poll now originates one focus|id
+for a focus-only diff (identical window set/fields
+except focused, sole cur focused, target not
+minimized/flashing) instead of win-remove+win pairs,
+so this seat's focus arm is fed live by the agent
+shape; other diffs fall through remove+add exact.
+Proof container: guest C harness 713 PASS, mingw
+clean, test_shell_agent.sh PASS=59 FAIL=10 identical
+at clean HEAD (presenter legs pre-existing).
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: agent
+maximize/minimize flip origination same shape.
+
+Agent maximize flip origination (2026-12-25 weave):
+guest shell agent poll now originates one maximize|id
+/ unmaximize|id per differing top window for a
+maximized-only diff (identical set/fields except
+maximized, geometry included; minimized target or
+non-top falls through remove+add exact) instead of
+win-remove+win teardown, so this seat's maximize arm
+is fed live by the agent shape. Proof container:
+guest C harness 718 PASS (713+5), mingw clean.
+Membrane, established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: agent
+minimize/restore flip origination same shape.
+
+Agent minimize flip origination (2026-12-25 weave):
+guest shell agent poll now originates one minimize|id
+/ restore|id per differing window for a minimized-
+only diff (identical set/fields except minimized,
+geometry/focused included; any other change falls
+through remove+add exact) instead of win-remove+win
+teardown, so this seat's minimize arm is fed live by
+the agent shape. Flip family complete: focus/
+maximize/minimize all originate live. Proof
+container: guest C harness 722 PASS (718+4), mingw
+clean. Membrane, established=false, no PC/VM/guest
+run, not driver-ready, not fully built. Next seam:
+drained-close apply / agent catalog+assoc live
+(Mikal exact yes for guest run).
+
+Agent catalog+assoc live origination (2026-12-25
+weave): guest shell agent poll now originates
+app|/app-remove| from its real Start enumeration
+launch registry and assoc|/assoc-remove| from its
+source assoc set exact this seat's grammar, after
+identity/profile markers + pins, so this seat's
+catalog/assoc arms are fed live by the agent shape
+instead of hand-fed records. Win32 assoc source
+honestly zero until UserChoice/ProgId mapping is
+proven. Proof container: guest C harness 731 PASS
+(722+9, seat closed loop incl.), mingw clean.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built. Next seam:
+Win32 assoc enumeration / guest run (Mikal exact
+yes).
+
+Win32 assoc enumeration (2026-12-25 weave): guest
+shell agent Win32 source now feeds this seat's assoc
+arm live: per-user FileExts/UserChoice ProgId
+(fallback HKCR ext default), ProgId shell-open
+command + HKCR Content Type mapped portable-side
+(command exe basename = catalog id exact, named
+launch entry required, prio 0 enabled 1, bad/unmapped
+skip never invented). Proof container: guest C
+harness 734 PASS (731+3), mingw clean. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: guest run
+(Mikal exact yes) / Jump List app-id mapping.
+
+Guest frame origination (2026-12-25 weave): guest
+shell agent now captures current windows
+(PrintWindow PW_RENDERFULLCONTENT), downscales to
+the svc87 inline cap, and deposits through
+seat_frame_deposit -- the exact verb 1 payload
+through the same binding gate as the wire, no
+side door -- so this seat's surfaces can originate
+from the guest arm instead of stub deposits only.
+Proof container: guest C harness 766 PASS,
+cross_e2e portable PASS; mingw absent, guest exe
+not compiled here. Membrane, established=false,
+no PC/VM/guest run, not driver-ready, not fully
+built.
+
+Native chunked frame transport (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into; guest frames originated downscaled
+to the 61440 inline cap because no real IVSHMEM
+host/guest surface exists in tree (descriptor shape
+only, pixels rode the container payload), so native
+windows could never paint native size on the Olive
+face. svc87 verbs 6-10 now carry native frames over
+the existing wire, clipboard stream shape glued
+as-is: frame-begin (dims <=8192, pixel-bytes
+=w*h*4 <=33177600, checksum named), frame-chunk
+(sequential offset, <=61440, mismatch discards
+staging last good kept), frame-finish (complete+
+checksum or torn-frame, seq stale/duplicate exact
+verb 1, surface replaced only at finish),
+frame-abort, pull-chunk (slice exact, drift/
+unknown/out-of-range refuse empty tail). Verb 5 on
+native refuses frame-too-large-for-pull. Guest C
+mirror exact (heap surface pixels, staging per
+hwnd), agent deposits native (downscale only past
+native cap), wl presenter pulls chunked assembled
++ checksum/nonzero verified before paint. Proof
+container: vmci-seat cargo 73 passed (58+12+3,
+native 256x192 legs in svc87 test), guest C harness
+769 PASS, cross_e2e portable PASS, window-host
+PASS=90 FAIL=0 (weston absent, live leg SKIP);
+mingw absent, guest exe not compiled here.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built. Next seam:
+dwm-top/shell_bridge native snapshot+pull mirror /
+drained guest run (Mikal exact yes).
+
+Hover-move coalescing (2026-12-25 weave): svc87 verb2
+kind=1 move replacing an undrained tail move same hwnd
+in place (input-coalesced detail, newer seq/pos wins,
+drain order kept, queue length unchanged); full 64-deep
+queue still accepts a coalescable move, other kinds
+refuse input-queue-full exact. Guest C seat_core mirror
+exact. Proof container: cargo 61+12+3, guest harness
+784 PASS. Membrane, established=false, no PC/VM/guest
+run, not driver-ready, not fully built. Next seam:
+drained guest run (Mikal exact yes) / cursor shape.
+
+Cursor shape (2026-12-25 weave): svc87 verb 11
+guest->host shape codes standard IDC_* only (0 hidden
+.. 14 help, cursor_shape_name), unknown refuses
+unknown-cursor-shape whole, known window only, seq
+rules as input, snapshot cursor lines live windows
+only (closed purged), mouse-leave input clears.
+Guest C mirror exact. Proof: cargo 61+12+3, harness
+798 PASS. Membrane, established=false, no PC/VM/
+guest run, not driver-ready, not fully built.
+
+Key release-all (2026-12-25 weave): svc87 input
+kind 6 (x/y/code/flags 0) keyboard focus-loss reset;
+pressed VKs tracked per hwnd from accepted kind=4
+down/up, snapshot keys-down lines sorted codes
+e=extended live only (closed purged), kind 6 clears;
+kind 6 + tracked kind=4 up exempt focused gate
+(known window only). Guest C mirror exact. Proof:
+cargo pass (roundtrip legs added), harness 810 PASS.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Button release-all (2026-12-25 weave): svc87 input
+kind 7 (x/y/code/flags 0) pointer/focus-loss reset,
+mirror of kind 6; pressed buttons tracked per hwnd
+from accepted kind=2 down/up (codes 0..4), snapshot
+buttons-down lines sorted live only (closed purged),
+kind 7 clears (kind=5 leave alone does not); kind 7
++ tracked kind=2 up exempt focused gate (known
+window only). Guest C mirror exact. Proof: cargo
+61+12+3 pass (roundtrip legs added), harness 824
+PASS. Membrane, established=false, no PC/VM/guest
+run, not driver-ready, not fully built.
+
+Key repeat (2026-12-25 weave): INPUT_FLAG_REPEAT=16
+kind=4 down only; encode refuses repeat+up, seat
+queues repeat only for a VK in pressed truth
+(refusal repeat-not-pressed), pressed set unchanged,
+key_repeat constructor. Guest C mirror exact.
+Proof: cargo 61+12+3 pass, harness 832 PASS.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Char-text (2026-12-25 weave): INPUT_CHAR_TEXT=8,
+code = Unicode scalar (0x20..=0x10FFFF except 0x7F/
+surrogates), x/y/flags 0, char_text constructor,
+focused gate exact, no pressed truth. Guest C
+mirror exact. Proof: cargo 61+12+3 pass, harness
+838 PASS. Membrane, established=false, no PC/VM/
+guest run, not driver-ready, not fully built.
+
+Focus-request (2026-12-25 weave):
+INPUT_FOCUS_REQUEST=9, x/y/code/flags 0, hwnd
+required, focus_request constructor, exempt from
+focused gate (known unfocused target), focused truth
+unchanged. Guest C mirror exact. Proof: cargo
+61+12+3 pass, harness 846 PASS. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Close-request (2026-12-25 weave):
+INPUT_CLOSE_REQUEST=10, x/y/code/flags 0, hwnd
+required, close_request constructor, exempt from
+focused gate (known unfocused X-button target),
+window truth unchanged. Guest C mirror exact.
+Proof: cargo 61+12+3 pass, harness 854 PASS.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Resize-request (2026-12-25 weave):
+INPUT_RESIZE_REQUEST=11, x=width y=height
+1..=8192, code/flags 0, hwnd required,
+resize_request constructor, exempt from focused
+gate (known unfocused configure target), tail
+resize coalesces like hover move, geometry truth
+unchanged. Guest C mirror exact. Proof: cargo
+61+12+3 pass, harness 864 PASS. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Maximize/unmaximize-request (2026-12-25 weave):
+INPUT_MAXIMIZE_REQUEST=12 /
+INPUT_UNMAXIMIZE_REQUEST=13, x/y/code/flags 0,
+hwnd required, constructors, exempt from focused
+gate (known unfocused configure target),
+maximized truth unchanged. Guest C mirror exact.
+Proof: cargo 61+12+3 pass, harness 872 PASS.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.
+
+Fullscreen/unfullscreen-request (2026-12-25
+weave): INPUT_FULLSCREEN_REQUEST=14 /
+INPUT_UNFULLSCREEN_REQUEST=15, x/y/code/flags
+0, hwnd required, constructors, exempt from
+focused gate (known unfocused configure
+target), seat truth unchanged -- no svc86 fs=
+field yet, labelled limit, intent never fakes
+fullscreen. Distinct from shell pending pin/
+unpin kind 14/15 (svc86 channel). Guest C
+mirror exact. Proof: cargo 61+12+3 pass,
+harness 880 PASS. Membrane, established=false,
+no PC/VM/guest run, not driver-ready, not
+fully built.
+
+Guest fullscreen truth fs= (2026-12-25 weave):
+svc86 win 15-field |fs:0|1 after flash (fs:1 top
+only, never minimized, bad-fullscreen whole),
+fullscreen|id / unfullscreen|id flips mirror
+maximize refusal order exact, snapshot/win-added
+fs=1 after flash=1, reply fs=0|1, minimize
+clears fs. Seat ring owns shared window truth
+both faces paint into; presenter drives host
+fullscreen from this truth, intent never fakes
+it. Proof: cargo 62+12+3 pass, harness 899 PASS.
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built.

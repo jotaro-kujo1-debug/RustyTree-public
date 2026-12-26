@@ -885,7 +885,13 @@ static unsigned char gen_shell_focus[NFRAMES + 1];
  * malformed file = REFUSED panel, never fake pixels.
  * Membrane: stub seat is not a guest, no Wayland/KWin
  * surface, established=false always. */
-#define FRAME_PIXEL_MAX 61440 /* vmci-seat FRAME_MAX_PIXEL_BYTES */
+/* Native mirror (2026-12-25 weave): bridge now pulls
+ * native surfaces verb 10 chunked; this presenter was
+ * capped at the 61440 inline size, so native guest
+ * frames painted REFUSED. Cap mirrors vmci-seat
+ * FRAME_NATIVE_MAX_PIXEL_BYTES exact; buffers heap,
+ * allocated once, never 33MB of BSS x3. */
+#define FRAME_PIXEL_MAX 33177600L /* 3840x2160x4 */
 static int frame_mode = 0;
 static int frame_state = 0; /* 0 painted, 1 refused */
 static char frame_reason[64] = "";
@@ -896,7 +902,30 @@ static int frame_format = 0;
 static long frame_nonzero = 0, frame_pixel_bytes = 0;
 static unsigned frame_checksum = 0;
 static char frame_source[16] = "";
-static unsigned char frame_pixels[FRAME_PIXEL_MAX];
+/* Cursor shape (2026-12-25 weave): bridge pixel-file
+ * header carries cursor=<name> from svc87 verb 11
+ * guest shape truth (standard IDC_* names only,
+ * unknown refuses the file whole); absent = legacy
+ * default. This PPM presenter has no X/Wayland
+ * cursor to set, so it validates + reports exact;
+ * window-host applies the real Wayland shape. A
+ * recorded mouse-leave resets it to default. */
+static char frame_cursor[16] = "default";
+static int frame_cursor_ok(const char *name)
+{
+    static const char *names[] = {
+        "hidden", "default", "text", "wait", "crosshair",
+        "vertical-text", "nwse-resize", "nesw-resize",
+        "ew-resize", "ns-resize", "all-scroll",
+        "not-allowed", "pointer", "progress", "help",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strcmp(name, names[i]) == 0)
+            return 1;
+    return 0;
+}
+static unsigned char *frame_pixels = NULL;
 /* Live presenter reload + pointer route (2026-12-24):
  * relevance plain -- seat ring owns shared truth both
  * sides paint into, one root/session/shell/profile;
@@ -907,7 +936,12 @@ static unsigned char frame_pixels[FRAME_PIXEL_MAX];
  * of the bridge-repainted pixel file: seq change reloads
  * (revalidated exact by load_frame_pixels), torn/drift
  * reload keeps the old frame exact and counts refused,
- * never fake/zero pixels. RT_FRAME_POINTER=x,y is
+ * never fake/zero pixels. RT_FRAME_POINTER=x,y[,code|,leave
+ * |,move|,release-all] (code 0..4, 3/4 = XBUTTON1/2,
+ * default 0 left; ,leave records kind=5 mouse-leave
+ * WM_MOUSELEAVE; ,release-all records kind=7 button
+ * release-all x/y/code/flags 0, pointer/focus-loss
+ * reset, seat-exempt, guest button-ups pressed) is
  * scripted harness input (labelled exact, no real
  * Wayland pointer claim): a click inside the painted
  * surface appends one frame-pointer record (surface-
@@ -919,12 +953,14 @@ static int frame_reload_checked = 0, frame_reload_changed = 0;
 static int frame_reload_refused = 0;
 static int pointer_mode = 0, pointer_state = 1;
 static char pointer_reason[64] = "none";
-static int pointer_x = 0, pointer_y = 0;
+static int pointer_x = 0, pointer_y = 0, pointer_code = 0;
+static int pointer_kind = 2; /* 2 btn, 5 leave, 1 move, 7 rel */
 static unsigned long long pointer_seq = 1;
 /* Keyboard hop (2026-12-24 weave): RT_FRAME_KEY=code,flags
  * scripted harness input (labelled exact, no real Wayland
  * keyboard claim), mirror of pointer: VK code 1..255,
- * flags down(1)/up(2) exclusive (+4 modifier), appends one
+ * flags down(1)/up(2) exclusive (+4 modifier, +16
+ * key repeat down-only of a pressed VK), appends one
  * frame-key kind=4 record to RT_FRAME_KEY_FILE for the
  * bridge presenter loop to route into the svc87 queue
  * under the same seat-fetched binding; refused frame or
@@ -933,12 +969,15 @@ static unsigned long long pointer_seq = 1;
 static int key_mode = 0, key_state = 1;
 static char key_reason[64] = "none";
 static int key_code = 0, key_flags = 0;
+static int key_x = 0, key_y = 0; /* kind 11 size */
+static int key_kind = 4; /* 6 rel 8 char 9 foc 10 close 11 resize 12 max 13 unmax 14 fs 15 unfs */
 static unsigned long long key_seq = 1;
 /* Wheel hop (2026-12-25 weave): RT_FRAME_WHEEL=x,y,delta
  * scripted harness input (labelled exact, no real Wayland
  * wheel claim), mirror of pointer/key: svc87 kind 3,
  * delta signed nonzero -12000..12000 (vmci-seat
- * InputEvent wheel rule exact), flags pinned 0, appends
+ * InputEvent wheel rule exact), optional ,h suffix =
+ * horizontal (flags 8, positive delta = right), appends
  * one frame-wheel record to RT_FRAME_WHEEL_FILE for the
  * bridge presenter loop to route into the svc87 queue
  * under the same seat-fetched binding; refused frame,
@@ -947,6 +986,7 @@ static unsigned long long key_seq = 1;
 static int wheel_mode = 0, wheel_state = 1;
 static char wheel_reason[64] = "none";
 static int wheel_x = 0, wheel_y = 0, wheel_delta = 0;
+static int wheel_flags = 0;
 static unsigned long long wheel_seq = 1;
 static unsigned frame_px_color(long i)
 {
@@ -4480,8 +4520,15 @@ static void load_shell(const char *helper)
 
 static void load_frame_pixels(const char *path)
 {
-    static unsigned char buf[FRAME_PIXEL_MAX + 1024];
+    static unsigned char *buf = NULL;
+    if (!buf) buf = malloc(FRAME_PIXEL_MAX + 1024);
+    if (!frame_pixels) frame_pixels = malloc(FRAME_PIXEL_MAX);
     frame_state = 1;
+    if (!buf || !frame_pixels) {
+        snprintf(frame_reason, sizeof frame_reason,
+                 "pixel-alloc-failed");
+        return;
+    }
     snprintf(frame_reason, sizeof frame_reason,
              "malformed-pixel-file");
     FILE *f = fopen(path, "rb");
@@ -4490,7 +4537,7 @@ static void load_frame_pixels(const char *path)
                  "missing-pixel-file");
         return;
     }
-    size_t used = fread(buf, 1, sizeof buf, f);
+    size_t used = fread(buf, 1, FRAME_PIXEL_MAX + 1024, f);
     int extra = fgetc(f);
     fclose(f);
     if (extra != EOF) {
@@ -4505,7 +4552,20 @@ static void load_frame_pixels(const char *path)
     *nl = 0;
     char sumhex[16] = "";
     int consumed = 0;
-    if (sscanf((char *)buf,
+    strcpy(frame_cursor, "default");
+    if ((sscanf((char *)buf,
+               "rt-frame-pixels hwnd=%llu rail=%llu "
+               "seq=%llu geometry=%d,%d %dx%d format=%d "
+               "nonzero=%ld checksum=%8[0-9a-f] "
+               "pixel-bytes=%ld cursor=%15s "
+               "binding=bound source=%15s "
+               "established=false%n",
+               &frame_hwnd, &frame_rail, &frame_seq,
+               &frame_x, &frame_y, &frame_w, &frame_h,
+               &frame_format, &frame_nonzero, sumhex,
+               &frame_pixel_bytes, frame_cursor,
+               frame_source, &consumed) != 13 &&
+         sscanf((char *)buf,
                "rt-frame-pixels hwnd=%llu rail=%llu "
                "seq=%llu geometry=%d,%d %dx%d format=%d "
                "nonzero=%ld checksum=%8[0-9a-f] "
@@ -4515,16 +4575,17 @@ static void load_frame_pixels(const char *path)
                &frame_x, &frame_y, &frame_w, &frame_h,
                &frame_format, &frame_nonzero, sumhex,
                &frame_pixel_bytes, frame_source,
-               &consumed) != 12 ||
+               &consumed) != 12) ||
+        !frame_cursor_ok(frame_cursor) ||
         consumed != (int)strlen((char *)buf) ||
         strlen(sumhex) != 8 ||
         (strcmp(frame_source, "seat") != 0 &&
          strcmp(frame_source, "env-fallback") != 0) ||
         frame_hwnd < 1 || frame_rail < 1 || frame_seq < 1 ||
-        frame_x < -1024 || frame_x > 1024 ||
-        frame_y < -1024 || frame_y > 1024 ||
-        frame_w < 1 || frame_w > 1024 ||
-        frame_h < 1 || frame_h > 1024 ||
+        frame_x < -16384 || frame_x > 16384 ||
+        frame_y < -16384 || frame_y > 16384 ||
+        frame_w < 1 || frame_w > 8192 ||
+        frame_h < 1 || frame_h > 8192 ||
         (frame_format != 1 && frame_format != 2) ||
         frame_pixel_bytes != (long)frame_w * frame_h * 4 ||
         frame_pixel_bytes > FRAME_PIXEL_MAX ||
@@ -4565,7 +4626,9 @@ static void load_frame_pixels(const char *path)
 static void reload_frame_pixels(const char *path, int ticks,
                                 int interval_ms)
 {
-    static unsigned char keep_pixels[FRAME_PIXEL_MAX];
+    static unsigned char *keep_pixels = NULL;
+    if (!keep_pixels) keep_pixels = malloc(FRAME_PIXEL_MAX);
+    if (!keep_pixels || !frame_pixels) return;
     for (int t = 0; t < ticks; t++) {
         if (interval_ms > 0) {
             struct timespec ts = {interval_ms / 1000,
@@ -4578,10 +4641,16 @@ static void reload_frame_pixels(const char *path, int ticks,
         unsigned long long k_seq = frame_seq;
         long k_nonzero = frame_nonzero, k_bytes = frame_pixel_bytes;
         unsigned k_sum = frame_checksum;
-        char k_reason[64], k_source[16];
+        char k_reason[64], k_source[16], k_cursor[16];
         strcpy(k_reason, frame_reason);
         strcpy(k_source, frame_source);
-        memcpy(keep_pixels, frame_pixels, FRAME_PIXEL_MAX);
+        strcpy(k_cursor, frame_cursor);
+        /* refused frame paints nothing; copy only a
+         * painted frame's validated byte count exact */
+        long k_copy = (k_state == 0 && k_bytes > 0 &&
+                       k_bytes <= FRAME_PIXEL_MAX)
+                          ? k_bytes : 0;
+        memcpy(keep_pixels, frame_pixels, (size_t)k_copy);
         load_frame_pixels(path);
         frame_reload_checked++;
         if (frame_state != 0) {
@@ -4593,7 +4662,8 @@ static void reload_frame_pixels(const char *path, int ticks,
             frame_pixel_bytes = k_bytes; frame_checksum = k_sum;
             strcpy(frame_reason, k_reason);
             strcpy(frame_source, k_source);
-            memcpy(frame_pixels, keep_pixels, FRAME_PIXEL_MAX);
+            strcpy(frame_cursor, k_cursor);
+            memcpy(frame_pixels, keep_pixels, (size_t)k_copy);
         } else if (k_state != 0 || frame_seq != k_seq ||
                    frame_hwnd != k_hwnd)
             frame_reload_changed++;
@@ -4603,10 +4673,16 @@ static void reload_frame_pixels(const char *path, int ticks,
 /* Scripted pointer click -> frame-pointer record file.
  * Inside the painted surface only; surface-local coords.
  * Refused/outside appends nothing, queues nothing. */
-static void record_frame_pointer(int cx, int cy,
-                                 const char *path)
+static void record_frame_pointer(int cx, int cy, int code,
+                                 int leave, const char *path)
 {
+    /* code -1 = hover move kind=1 code/flags 0;
+     * code -2 = button release-all kind=7 x/y/code/
+     * flags 0 (pointer/focus-loss reset). */
     pointer_state = 1;
+    pointer_code = (leave || code < 0) ? 0 : code;
+    pointer_kind = leave ? 5 : code == -2 ? 7 :
+                   code < 0 ? 1 : 2;
     if (frame_state != 0) {
         snprintf(pointer_reason, sizeof pointer_reason,
                  "frame-refused");
@@ -4619,37 +4695,101 @@ static void record_frame_pointer(int cx, int cy,
                  "outside-surface");
         return;
     }
-    pointer_x = cx - frame_x;
-    pointer_y = cy - frame_y;
+    pointer_x = code == -2 ? 0 : cx - frame_x;
+    pointer_y = code == -2 ? 0 : cy - frame_y;
     FILE *f = fopen(path, "a");
     if (!f ||
-        fprintf(f, "frame-pointer hwnd=%llu seq=%llu kind=2 "
-                   "x=%d y=%d code=0 flags=1 "
+        fprintf(f, "frame-pointer hwnd=%llu seq=%llu kind=%d "
+                   "x=%d y=%d code=%d flags=%d "
                    "established=false\n",
-                frame_hwnd, pointer_seq, pointer_x,
-                pointer_y) < 0 ||
+                frame_hwnd, pointer_seq, pointer_kind,
+                pointer_x, pointer_y, pointer_code,
+                (leave || code < 0) ? 0 : 1) < 0 ||
         fclose(f) != 0) {
         snprintf(pointer_reason, sizeof pointer_reason,
                  "pointer-file-unwritable");
         return;
     }
     pointer_state = 0;
+    if (leave)
+        strcpy(frame_cursor, "default"); /* leave reset */
     snprintf(pointer_reason, sizeof pointer_reason, "none");
 }
 
 /* Scripted key -> frame-key record file. Painted surface
- * only (frame_state 0); bad VK/flags appends nothing. */
-static void record_frame_key(int code, int flags,
-                             const char *path)
+ * only (frame_state 0); bad VK/flags appends nothing.
+ * Release-all (2026-12-25 weave): code 0 flags 0 with
+ * kind 6 = keyboard focus-loss reset record, bridge
+ * routes it seat-exempt, guest KEYUPs pressed VKs.
+ * Char-text (2026-12-25 weave): flags -1 sentinel from
+ * RT_FRAME_KEY=char:<codepoint> records kind 8 code =
+ * Unicode scalar flags 0, bridge routes it, guest
+ * KEYEVENTF_UNICODE -> WM_CHAR.
+ * Focus-request (2026-12-25 weave): flags -2 sentinel
+ * from RT_FRAME_KEY=focus records kind 9 code/flags 0,
+ * bridge routes it seat-exempt, guest foregrounds
+ * verified, svc86 originates real focus flip.
+ * Close-request (2026-12-25 weave): flags -3 sentinel
+ * from RT_FRAME_KEY=close records kind 10 code/flags
+ * 0, bridge routes it seat-exempt, guest posts
+ * WM_CLOSE (app may refuse), svc86 win-remove truth.
+ * Resize-request (2026-12-25 weave): flags -4 sentinel
+ * from RT_FRAME_KEY=resize:WxH records kind 11
+ * x=width y=height code/flags 0, bridge routes it
+ * seat-exempt, guest SetWindowPos no-move/no-zorder/
+ * no-activate (app may clamp), frame/svc86 geometry
+ * truth. */
+static void record_frame_key(int x, int y, int code,
+                             int flags, const char *path)
 {
     key_state = 1;
+    key_kind = flags == -8 ? 15 : flags == -7 ? 14 :
+        flags == -6 ? 13 : flags == -5 ? 12 :
+        flags == -4 ? 11 : flags == -3 ? 10 :
+        flags == -2 ? 9 : flags == -1 ? 8 :
+        (code == 0 && flags == 0) ? 6 : 4;
+    key_x = key_kind == 11 ? x : 0;
+    key_y = key_kind == 11 ? y : 0;
     if (frame_state != 0) {
         snprintf(key_reason, sizeof key_reason,
                  "frame-refused");
         return;
     }
-    if (code < 1 || code > 255 || (flags & ~7) ||
-        !(flags & 1) == !(flags & 2)) {
+    if (key_kind == 11) {
+        if (code != 0 || x < 1 || x > 8192 ||
+            y < 1 || y > 8192) {
+            snprintf(key_reason, sizeof key_reason,
+                     "bad-resize");
+            return;
+        }
+        flags = 0;
+    } else if (key_kind == 9 || key_kind == 10 ||
+               key_kind == 12 || key_kind == 13 ||
+               key_kind == 14 || key_kind == 15) {
+        if (code != 0) {
+            snprintf(key_reason, sizeof key_reason,
+                     key_kind == 9 ? "bad-focus" :
+                     key_kind == 10 ? "bad-close" :
+                     key_kind == 12 ? "bad-maximize" :
+                     key_kind == 13 ? "bad-unmaximize" :
+                     key_kind == 14 ? "bad-fullscreen"
+                                    : "bad-unfullscreen");
+            return;
+        }
+        flags = 0;
+    } else if (key_kind == 8) {
+        if (code < 0x20 || code > 0x10ffff ||
+            code == 0x7f ||
+            (code >= 0xd800 && code <= 0xdfff)) {
+            snprintf(key_reason, sizeof key_reason,
+                     "bad-char");
+            return;
+        }
+        flags = 0;
+    } else if (key_kind == 4 &&
+        (code < 1 || code > 255 || (flags & ~23) ||
+         !(flags & 1) == !(flags & 2) ||
+         ((flags & 16) && !(flags & 1)))) {
         snprintf(key_reason, sizeof key_reason, "bad-key");
         return;
     }
@@ -4657,10 +4797,11 @@ static void record_frame_key(int code, int flags,
     key_flags = flags;
     FILE *f = fopen(path, "a");
     if (!f ||
-        fprintf(f, "frame-key hwnd=%llu seq=%llu kind=4 "
-                   "x=0 y=0 code=%d flags=%d "
+        fprintf(f, "frame-key hwnd=%llu seq=%llu kind=%d "
+                   "x=%d y=%d code=%d flags=%d "
                    "established=false\n",
-                frame_hwnd, key_seq, code, flags) < 0 ||
+                frame_hwnd, key_seq, key_kind, key_x,
+                key_y, code, flags) < 0 ||
         fclose(f) != 0) {
         snprintf(key_reason, sizeof key_reason,
                  "key-file-unwritable");
@@ -4674,9 +4815,10 @@ static void record_frame_key(int code, int flags,
  * painted surface only; surface-local coords. Refused/
  * outside/bad-delta appends nothing, queues nothing. */
 static void record_frame_wheel(int cx, int cy, int delta,
-                               const char *path)
+                               int flags, const char *path)
 {
     wheel_state = 1;
+    wheel_flags = flags;
     if (frame_state != 0) {
         snprintf(wheel_reason, sizeof wheel_reason,
                  "frame-refused");
@@ -4697,13 +4839,14 @@ static void record_frame_wheel(int cx, int cy, int delta,
     wheel_x = cx - frame_x;
     wheel_y = cy - frame_y;
     wheel_delta = delta;
+    wheel_flags = flags;
     FILE *f = fopen(path, "a");
     if (!f ||
         fprintf(f, "frame-wheel hwnd=%llu seq=%llu kind=3 "
-                   "x=%d y=%d code=%d flags=0 "
+                   "x=%d y=%d code=%d flags=%d "
                    "established=false\n",
                 frame_hwnd, wheel_seq, wheel_x,
-                wheel_y, delta) < 0 ||
+                wheel_y, delta, flags) < 0 ||
         fclose(f) != 0) {
         snprintf(wheel_reason, sizeof wheel_reason,
                  "wheel-file-unwritable");
@@ -5296,17 +5439,37 @@ int main(int argc, char **argv)
                 }
                 pointer_seq = (unsigned long long)v;
             }
-            if (sscanf(eptr, "%d,%d%n", &cx, &cy,
-                       &consumed) != 2 ||
-                consumed != (int)strlen(eptr) ||
+            int pcode = 0, code_consumed = 0;
+            int pshape = sscanf(eptr, "%d,%d%n", &cx, &cy,
+                                &consumed) == 2 &&
+                (consumed == (int)strlen(eptr) ||
+                 !strcmp(eptr + consumed, ",leave") ||
+                 !strcmp(eptr + consumed, ",move") ||
+                 !strcmp(eptr + consumed,
+                         ",release-all") ||
+                 (sscanf(eptr + consumed, ",%d%n", &pcode,
+                         &code_consumed) == 1 &&
+                  eptr[consumed + code_consumed] == '\0' &&
+                  pcode >= 0 && pcode <= 4));
+            if (!pshape ||
                 cx < 0 || cx >= W || cy < 0 || cy >= H) {
                 fprintf(stderr, "RT_FRAME_POINTER %s bad "
-                                "(want x,y in %dx%d); "
-                                "refusing\n", eptr, W, H);
+                                "(want x,y[,code 0..4|,leave|,move"
+                                "|,release-all] "
+                                "in %dx%d); refusing\n",
+                        eptr, W, H);
                 return 1;
             }
             pointer_mode = 1;
-            record_frame_pointer(cx, cy, epfile);
+            record_frame_pointer(cx, cy,
+                consumed < (int)strlen(eptr) &&
+                !strcmp(eptr + consumed, ",release-all")
+                    ? -2 :
+                consumed < (int)strlen(eptr) &&
+                !strcmp(eptr + consumed, ",move") ? -1 : pcode,
+                consumed < (int)strlen(eptr) &&
+                !strcmp(eptr + consumed, ",leave"),
+                epfile);
         }
         const char *ekey = getenv("RT_FRAME_KEY");
         if (ekey) {
@@ -5319,6 +5482,7 @@ int main(int argc, char **argv)
                 return 1;
             }
             int code = 0, flags = 0, consumed = 0;
+            int key_w = 0, key_h = 0;
             const char *ekseq = getenv("RT_FRAME_KEY_SEQ");
             if (ekseq) {
                 char *end = NULL;
@@ -5330,16 +5494,66 @@ int main(int argc, char **argv)
                 }
                 key_seq = (unsigned long long)v;
             }
-            if (sscanf(ekey, "%d,%d%n", &code, &flags,
-                       &consumed) != 2 ||
-                consumed != (int)strlen(ekey)) {
+            if (strcmp(ekey, "release-all") == 0) {
+                code = 0;
+                flags = 0;
+            } else if (strcmp(ekey, "focus") == 0) {
+                code = 0;
+                flags = -2;
+            } else if (strcmp(ekey, "close") == 0) {
+                code = 0;
+                flags = -3;
+            } else if (strcmp(ekey, "maximize") == 0) {
+                code = 0;
+                flags = -5;
+            } else if (strcmp(ekey, "unmaximize") == 0) {
+                code = 0;
+                flags = -6;
+            } else if (strcmp(ekey, "fullscreen") == 0) {
+                code = 0;
+                flags = -7;
+            } else if (strcmp(ekey, "unfullscreen") == 0) {
+                code = 0;
+                flags = -8;
+            } else if (!strncmp(ekey, "resize:", 7)) {
+                /* resize:WxH kind 11 resize-request */
+                if (sscanf(ekey + 7, "%dx%d%n", &key_w,
+                           &key_h, &consumed) != 2 ||
+                    consumed != (int)strlen(ekey) - 7) {
+                    fprintf(stderr, "RT_FRAME_KEY %s bad "
+                                    "(want resize:WxH); "
+                                    "refusing\n", ekey);
+                    return 1;
+                }
+                code = 0;
+                flags = -4;
+            } else if (!strncmp(ekey, "char:", 5)) {
+                /* char:<codepoint> kind 8 char-text */
+                if (sscanf(ekey + 5, "%d%n", &code,
+                           &consumed) != 1 ||
+                    consumed != (int)strlen(ekey) - 5) {
+                    fprintf(stderr, "RT_FRAME_KEY %s bad "
+                                    "(want char:codepoint); "
+                                    "refusing\n", ekey);
+                    return 1;
+                }
+                flags = -1;
+            } else if (sscanf(ekey, "%d,%d%n", &code,
+                              &flags, &consumed) != 2 ||
+                       consumed != (int)strlen(ekey)) {
                 fprintf(stderr, "RT_FRAME_KEY %s bad "
-                                "(want code,flags); "
+                                "(want code,flags or "
+                                "release-all, focus, close, "
+                                "maximize, unmaximize, "
+                                "fullscreen, unfullscreen, "
+                                "resize:WxH or "
+                                "char:codepoint); "
                                 "refusing\n", ekey);
                 return 1;
             }
             key_mode = 1;
-            record_frame_key(code, flags, ekfile);
+            record_frame_key(key_w, key_h, code, flags,
+                             ekfile);
         }
         const char *ewheel = getenv("RT_FRAME_WHEEL");
         if (ewheel) {
@@ -5363,17 +5577,22 @@ int main(int argc, char **argv)
                 }
                 wheel_seq = (unsigned long long)v;
             }
+            int horiz = 0;
             if (sscanf(ewheel, "%d,%d,%d%n", &cx, &cy,
                        &delta, &consumed) != 3 ||
-                consumed != (int)strlen(ewheel) ||
-                cx < 0 || cx >= W || cy < 0 || cy >= H) {
+                cx < 0 || cx >= W || cy < 0 || cy >= H ||
+                !(consumed == (int)strlen(ewheel) ||
+                  (strcmp(ewheel + consumed, ",h") == 0 &&
+                   (horiz = 1)))) {
                 fprintf(stderr, "RT_FRAME_WHEEL %s bad "
-                                "(want x,y,delta in %dx%d); "
-                                "refusing\n", ewheel, W, H);
+                                "(want x,y,delta[,h] in "
+                                "%dx%d); refusing\n",
+                        ewheel, W, H);
                 return 1;
             }
             wheel_mode = 1;
-            record_frame_wheel(cx, cy, delta, ewfile);
+            record_frame_wheel(cx, cy, delta,
+                               horiz ? 8 : 0, ewfile);
         }
     } else if (getenv("RT_FRAME_RELOAD_TICKS") ||
                getenv("RT_FRAME_POINTER") ||
@@ -6115,7 +6334,8 @@ int main(int argc, char **argv)
         printf("framepixels state=%s hwnd=%llu rail=%llu "
                "seq=%llu geometry=%d,%d %dx%d format=%d "
                "nonzero=%ld checksum=%08x pixel_bytes=%ld "
-               "binding=bound source=%s painted_px=%ld "
+               "cursor=%s binding=bound source=%s "
+               "painted_px=%ld "
                "exact_px=%ld diff_px=%ld text_px=%ld "
                "reason=%s established=false "
                "reload_checked=%d reload_changed=%d "
@@ -6124,7 +6344,7 @@ int main(int argc, char **argv)
                frame_hwnd, frame_rail, frame_seq,
                frame_x, frame_y, frame_w, frame_h,
                frame_format, frame_nonzero, frame_checksum,
-               frame_pixel_bytes,
+               frame_pixel_bytes, frame_cursor,
                frame_source[0] ? frame_source : "none",
                frame_px, frame_exact_px, frame_diff_px,
                frame_text_px,
@@ -6133,25 +6353,27 @@ int main(int argc, char **argv)
                frame_reload_refused);
     if (pointer_mode)
         printf("framepointer state=%s hwnd=%llu seq=%llu "
-               "kind=2 x=%d y=%d code=0 flags=1 reason=%s "
+               "kind=%d x=%d y=%d code=%d flags=%d reason=%s "
                "scripted=1 established=false\n",
                pointer_state ? "refused" : "recorded",
-               frame_hwnd, pointer_seq, pointer_x, pointer_y,
-               pointer_reason);
+               frame_hwnd, pointer_seq, pointer_kind,
+               pointer_x, pointer_y, pointer_code,
+               pointer_kind == 2 ? 1 : 0, pointer_reason);
     if (key_mode)
         printf("framekey state=%s hwnd=%llu seq=%llu "
-               "kind=4 x=0 y=0 code=%d flags=%d reason=%s "
-               "scripted=1 established=false\n",
+               "kind=%d x=%d y=%d code=%d flags=%d "
+               "reason=%s scripted=1 "
+               "established=false\n",
                key_state ? "refused" : "recorded",
-               frame_hwnd, key_seq, key_code, key_flags,
-               key_reason);
+               frame_hwnd, key_seq, key_kind, key_x,
+               key_y, key_code, key_flags, key_reason);
     if (wheel_mode)
         printf("framewheel state=%s hwnd=%llu seq=%llu "
-               "kind=3 x=%d y=%d code=%d flags=0 reason=%s "
+               "kind=3 x=%d y=%d code=%d flags=%d reason=%s "
                "scripted=1 established=false\n",
                wheel_state ? "refused" : "recorded",
                frame_hwnd, wheel_seq, wheel_x, wheel_y,
-               wheel_delta, wheel_reason);
+               wheel_delta, wheel_flags, wheel_reason);
     if (sp_mode)
         printf("startpinned state=%s count=%d skipped=%d reason=%s "
                "index=%d rendered=%d overflow=%d clipped=%d "

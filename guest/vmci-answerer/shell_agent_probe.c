@@ -4,15 +4,22 @@
  *   identity|<sid>|<session>|<profile>|<start 0/1>
  *   win|<hwnd>|<pid>|<group>|<title>|<focused 0/1>
  *   launch|<name>|<target>|<args>|<workdir>
- *       [|<pinned 0/1>|<pin order>]
+ *       [|<pinned 0/1>|<pin order>[|<start 0/1>]]
+ *   assoc|<app>|<ext>|<prio>|<enabled 0/1>|<mime>
  *   toast|<slug>|<owner hwnd>|<title>
  *   jump|<app>|<pinned|recent|task>|<order>|<label>|<target>
  * Toast fixture entries feed the notification set
  * (stderr toasts= count); the agent originates
  * toast-add exact host grammar after markers.
  * Launch fixture entries feed the registry (stderr
- * launch=/launch_skipped= counts); target truth is
- * guest-local and originates no svc86 record.
+ * launch=/launch_skipped=/apps= counts) and originate
+ * catalog app| records (2026-12-25; plain launch =
+ * Start entry start=1, pinned suffix start=0 unless
+ * the optional start field says otherwise); target
+ * truth itself stays guest-local. Assoc fixture
+ * entries feed the assoc set (stderr assocs= count)
+ * and originate assoc| exact; Win32 source honestly
+ * zero until UserChoice/ProgId mapping is proven.
  * and prints the svc86 records the agent originates, one
  * per line, through the real diff/sanitize/fail-closed
  * code path. The fixture is a labelled stand-in for the
@@ -40,6 +47,9 @@ static uint32_t ntoasts;
 static struct shell_agent_jump
     jump[SHELL_AGENT_MAX_JUMPS];
 static uint32_t njumps;
+static struct shell_agent_assoc
+    assoc[SHELL_AGENT_MAX_ASSOCS];
+static uint32_t nassocs;
 static int have_identity;
 
 static int probe_read(void *ctx,
@@ -56,7 +66,10 @@ static int probe_read(void *ctx,
                       uint32_t *out_ntoast,
                       struct shell_agent_jump *out_jump,
                       uint32_t jump_cap,
-                      uint32_t *out_njump)
+                      uint32_t *out_njump,
+                      struct shell_agent_assoc *out_assoc,
+                      uint32_t assoc_cap,
+                      uint32_t *out_nassoc)
 {
     uint32_t i;
     (void)ctx;
@@ -78,6 +91,9 @@ static int probe_read(void *ctx,
     for (i = 0; i < njumps && i < jump_cap; i++)
         out_jump[i] = jump[i];
     *out_njump = njumps;
+    for (i = 0; i < nassocs && i < assoc_cap; i++)
+        out_assoc[i] = assoc[i];
+    *out_nassoc = nassocs;
     return 0;
 }
 
@@ -178,7 +194,7 @@ int main(void)
             if (n == 11 && strcmp(f[10], "-") != 0)
                 snprintf(t->tooltip, sizeof(t->tooltip),
                          "%s", f[10]);
-        } else if ((n == 5 || n == 7) &&
+        } else if ((n == 5 || n == 7 || n == 8) &&
                    strcmp(f[0], "launch") == 0) {
             struct shell_agent_launch *l;
             if (nlaunch >= SHELL_AGENT_MAX_LAUNCH)
@@ -191,11 +207,30 @@ int main(void)
             snprintf(l->args, sizeof(l->args), "%s", f[3]);
             snprintf(l->workdir, sizeof(l->workdir), "%s",
                      f[4]);
-            if (n == 7) {
+            /* Plain launch = Start entry; pinned
+             * suffix = pinned-folder entry start=0
+             * unless optional start field exact. */
+            l->start = n == 5;
+            if (n >= 7) {
                 l->pinned = strcmp(f[5], "1") == 0;
                 l->pin_order = (uint32_t)strtoul(
                     f[6], NULL, 10);
             }
+            if (n == 8)
+                l->start = strcmp(f[7], "1") == 0;
+        } else if (n == 6 &&
+                   strcmp(f[0], "assoc") == 0) {
+            struct shell_agent_assoc *as;
+            if (nassocs >= SHELL_AGENT_MAX_ASSOCS)
+                return 2;
+            as = &assoc[nassocs++];
+            memset(as, 0, sizeof(*as));
+            snprintf(as->app, sizeof(as->app), "%s", f[1]);
+            snprintf(as->ext, sizeof(as->ext), "%s", f[2]);
+            as->prio = (int32_t)strtol(f[3], NULL, 10);
+            as->enabled = strcmp(f[4], "1") == 0;
+            snprintf(as->mime, sizeof(as->mime), "%s",
+                     f[5]);
         } else if (n == 4 &&
                    strcmp(f[0], "toast") == 0) {
             struct shell_agent_toast *t;
@@ -237,12 +272,13 @@ int main(void)
             "probe rc=%d originated=%u refused=%u "
             "skipped=%u clipped=%u launch=%u "
             "launch_skipped=%u pins=%u toasts=%u "
-            "jumps=%u "
+            "jumps=%u apps=%u assocs=%u "
             "established=false\n",
             rc, res.originated, res.refused, res.skipped,
             res.clipped, res.launch_registered,
             res.launch_skipped, res.pins_registered,
             res.toasts_registered,
-            res.jumps_registered);
+            res.jumps_registered, res.apps_registered,
+            res.assocs_registered);
     return rc == 0 ? 0 : 2;
 }

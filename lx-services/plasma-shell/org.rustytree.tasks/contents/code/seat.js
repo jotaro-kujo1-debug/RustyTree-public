@@ -27,7 +27,8 @@ function parseState(text) {
                         && p.length - 1 !== 12
                         && p.length - 1 !== 13
                         && p.length - 1 !== 14
-                        && p.length - 1 !== 15)
+                        && p.length - 1 !== 15
+                        && p.length - 1 !== 16)
                         || (wr !== "-" && (!wr
                             || wr.length > 128
                             || wr.trim() !== wr
@@ -48,7 +49,8 @@ function parseState(text) {
                 || p.length === 10 || p.length === 12
                 || p.length === 13
                 || p.length === 14
-                || p.length === 15)
+                || p.length === 15
+                || p.length === 16)
                 && !seen[p[1]]) {
             seen[p[1]] = true;
             wins.push({id: p[1], group: p[2], title: p[3],
@@ -64,8 +66,13 @@ function parseState(text) {
                            && p[13] === "max:1",
                        // Attention truth field 15
                        // (plasma_shell mirror).
-                       flashing: p.length === 15
+                       flashing: p.length >= 15
                            && p[14] === "flash:1",
+                       // Fullscreen truth field 16
+                       // (2026-12-25 weave, guest fs=
+                       // mirror; task button carries it).
+                       fullscreen: p.length === 16
+                           && p[15] === "fs:1",
                        tooltip: wtt,
                        icon: p.length >= 13 && p[12] !== "-"
                            ? p[12] : "-",
@@ -184,7 +191,7 @@ function parseState(text) {
                     || p[0] === "jump-remove")) {
             // Jump List truth (2026-12-24, plasma
             // mirror): key app|section|order, section
-            // pinned/recent/task, order canonical
+            // pinned/recent/custom/task, order canonical
             // 0..15, label 1..128 target 1..256 trim/
             // no-control, cap 64, re-add updates in
             // place; bad/stale skipped whole here
@@ -196,6 +203,7 @@ function parseState(text) {
                 && p[1].length <= 64
                 && /^[a-z0-9][a-z0-9._-]*$/.test(p[1])
                 && (p[2] === "pinned" || p[2] === "recent"
+                    || p[2] === "custom"
                     || p[2] === "task")
                 && /^[0-9]+$/.test(p[3])
                 && !(p[3].length > 1 && p[3][0] === "0")
@@ -545,13 +553,13 @@ function taskClickKind(button, shift) {
 // Taskbar Jump List (plasma_shell.py jump_list /
 // jump_route mirror exact): guest profile truth,
 // markers gate paint whole, classic section order
-// Pinned/Recent/Tasks then guest order, asleep
+// Pinned/Recent/Custom/Tasks then guest order, asleep
 // paints disabled; click carries the key only,
 // guest kind 16 executes its originated target.
 function jumpList(state, appId) {
     if (!pinMarkersOk(state)) return [];
     var app = (appId || "").toLowerCase();
-    var rank = {pinned: 0, recent: 1, task: 2};
+    var rank = {pinned: 0, recent: 1, custom: 2, task: 3};
     return (state.jumps || []).filter(function (j) {
         return j.app === app;
     }).sort(function (a, b) {
@@ -573,6 +581,7 @@ function jumpRoute(state, appId, section, order) {
     if (refusal) return refusal;
     var app = (appId || "").toLowerCase();
     if ((section !== "pinned" && section !== "recent"
+            && section !== "custom"
             && section !== "task")
             || typeof order !== "number"
             || order % 1 !== 0 || order < 0 || order >= 16)
@@ -644,6 +653,7 @@ function taskButtons(state) {
                   pressed: (w.focused || !!pressedOwner[w.id])
                       && !w.minimized,
                   flashing: !!w.flashing,
+                  fullscreen: !!w.fullscreen,
                   tooltip: w.tooltip || "-",
                   side: w.side});
     }
@@ -958,6 +968,7 @@ function altTab(state) {
                   current: w.id === current,
                   observed: !!observed[w.id],
                   minimized: !!w.minimized,
+                  fullscreen: !!w.fullscreen,
                   flashing: !!w.flashing});
     }
     return out;

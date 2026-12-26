@@ -247,3 +247,172 @@ bad-win-tooltip whole, stored tooltip truth).
 PASS=39 FAIL=0 (was 38). Membrane,
 established=false, no PC/VM/guest run, not
 driver-ready, not fully built.
+
+Task-order host verb (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both sides paint
+into, one taskbar; vmci-seat + guest C seat_core
+consumed the host drag order (kind 17) but this mirror
+refused task-order| unknown-record, so the merged face
+never queued the order both taskbars paint.
+apply_guest now mirrors the vmci-seat arm exact:
+1..128 ids, no duplicates, linux:/hwnd: prefixed,
+clean fields, >=1 hwnd:, else bad-task-order whole;
+hwnd ids current top else stale-window/
+not-task-window; linux: ids host paint positions,
+relative order only. Queues kind task-order joined
+order, newer drag replaces pending in place
+latest-wins, win-remove drops a pending order naming
+the closed window whole. Proof container: shell-merge
+PASS=44 FAIL=0 (43+1 task-order leg). Membrane,
+established=false, no PC/VM/guest run, guest agent
+Explorer reorder apply still fail-closed, not
+driver-ready, not fully built. Next seam: guest shell
+agent svc86 live origination / Explorer reorder apply
+(Mikal exact yes for guest run).
+
+Click/tray record verbs (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one taskbar; vmci-seat, guest C seat_core, nested
+intent arm and shell_bridge sink_to_seat all consume
+click|id / tray-click|id records, but this mirror's
+apply_guest refused them unknown-record (methods
+click_route/tray_* existed, record dispatch did not),
+so a Start click (tray-click|tray:start) or task click
+arriving as a seat record never queued its focus/start
+intent in the merged face. apply_guest now mirrors the
+vmci-seat arms exact: click|id, tray-click|id,
+tray-context|id, tray-dblclick|id, tray-middleclick|id
+delegate to the existing methods (modal redirect,
+toggle-minimize, restore chain, distinct pending kinds
+focus/start/tray/tray-context/tray-dblclick/
+tray-middleclick, marker incl. tray:start context/
+dbl/middle and stale refuse whole), id bounds mirror
+vmci-seat id_ok (empty-id / field-too-long >64), bad
+shape stays unknown-record. Proof container:
+shell-merge PASS=45 FAIL=0 (44+1 click/tray record
+leg). Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built. Next seam: guest
+shell agent svc86 live origination / guest C svc87
+frame/input (Mikal exact yes for guest run).
+
+Seat envelope mirror (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one taskbar; vmci-seat, guest C seat_core,
+nested intent arm and shell_bridge all consume
+env|origin|epoch|lsn|<record> with per-origin replay
+refusal, but this mirror refused enveloped records
+unknown-record, so records in the normal seat wire
+form never reached the merged face. apply_guest now
+mirrors vmci-seat apply exact: per-origin monotonic
+lsn inside an epoch, newer epoch resets lsn, stale
+epoch / duplicate-or-older lsn refuses whole state
+untouched (no double intent), lsn commits only when
+the inner record is accepted (refused inner retries
+same lsn), snapshot/nested env/malformed =
+bad-envelope, bare legacy records unchanged. Proof
+container: shell-merge PASS=46 FAIL=0 (45+1 envelope
+leg). Membrane, established=false, no PC/VM/guest
+run, not driver-ready, not fully built. Next seam:
+guest shell agent svc86 live origination / guest C
+svc87 frame/input (Mikal exact yes for guest run).
+
+Catalog app records (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one Start; vmci-seat, guest C seat_core and
+shell_bridge consume app|/app-remove| guest catalog
+truth, but this mirror refused them unknown-record,
+so the merged face never painted the guest Start list
+the seat already accepted. apply_guest now mirrors
+the vmci-seat arm exact: 10-field shape + start 0|1
+(bad-app-record), id slug capped 64 (bad-id), icon
+sha '-' or 64 lower hex (bad-icon-sha256), sides
+exactly guest (bad-sides), preferred guest
+(preferred-not-in-sides), clean name/icon-ref/
+profile-ref/save-ref (bad-<what>), cap 512
+(too-many-apps, re-add at cap updates in place
+keeping paint position); app-remove shape
+unknown-record, bad-id, stale-app. Taskbar paints
+apps=[ids] in guest stack order. No assoc state on
+this face yet, so no assoc cascade on app-remove,
+labelled exact; launch stale check still none,
+mirror vmci-seat. Proof container: shell-merge
+PASS=47 FAIL=0 (46+1 catalog leg). Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: assoc
+mirror in shell-merge (catalog now present, assoc
+cascade becomes wireable) or guest shell agent
+svc86 live origination (Mikal exact yes).
+
+Assoc records mirror (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one catalog; vmci-seat, guest C seat_core and
+shell_bridge consume assoc|/assoc-remove| guest
+file-association truth, but this mirror refused them
+unknown-record, so the merged face never painted the
+associations the seat already accepted. apply_guest
+now mirrors the vmci-seat arm exact: remove shape
+unknown-record, bad-id, ext bad-assoc-record,
+stale-assoc; add shape/ext/priority canonical/
+enabled/mime bad-assoc-record, bad-id, enabled
+naming no guest catalog app stale-app (disabled may
+name none), cap 512 too-many-assocs, re-add updates
+in place keeping paint position; app-remove now
+cascades assocs naming it. Taskbar paints
+assocs=[id:ext] after apps=[..] in guest stack order.
+Proof container: shell-merge PASS=48 FAIL=0 (47+1
+assoc leg), vmci-seat cargo 71 passed (56+12+3).
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built. Next seam: guest
+shell agent svc86 live origination of catalog+assoc
+(Mikal exact yes for guest run).
+
+Focus flip mirror (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one taskbar; nested vsock consumer accepts
+guest focus|id (guest-applied host click
+re-originates it) but vmci-seat and this mirror
+refused it unknown-record, so both host faces kept
+painting the old window pressed. apply_guest now
+mirrors nested _inner/apply_focus exact: empty-id /
+field-too-long / stale-window (linux: ids are host
+paint, never guest focus truth) / already-focused
+(sole guest focused, not minimized) refuse whole;
+target sole guest focused, minimized clears,
+flashing stops on foreground. Proof container:
+shell-merge PASS=49 FAIL=0 (48+1 focus leg),
+vmci-seat cargo 72 passed (57+12+3, +1 focus leg),
+nested seat_vsock PASS=668 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: guest C
+seat_core focus| mirror / maximize|unmaximize|
+guest flips on vmci+shell-merge (same gap family).
+
+Maximize flip mirror (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into, one taskbar; nested vsock consumer accepts guest
+maximize|id / unmaximize|id but vmci-seat and this
+mirror refused them unknown-record, so both host faces
+kept painting max= truth from win-add only. apply_guest
+now mirrors nested _inner exact: empty-id /
+field-too-long / stale-window (linux: ids are host
+paint, never guest max truth) / not-task-window, then
+maximize already-minimized before already-maximized,
+unmaximize not-restorable; refusals whole, enveloped
+flip applies, replay refuses. Proof container:
+shell-merge PASS=50 FAIL=0 (49+1 maximize leg),
+vmci-seat cargo 73 passed (58+12+3), nested seat_vsock
+PASS=668 FAIL=0. Membrane, established=false, no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: guest C seat_core focus|/maximize|/
+unmaximize| mirrors (same gap family).
+
+Guest fullscreen truth fs= (2026-12-25 weave):
+apply_guest mirrors vmci-seat/nested exact --
+win |fs:0|1 field 15, fullscreen|id /
+unfullscreen|id flips, bad-fullscreen /
+already-fullscreen / not-fullscreen refusals
+whole, linux: paint never guest fs truth,
+enveloped flip applies, replay refuses. Proof:
+shell-merge PASS=51 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

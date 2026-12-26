@@ -99,6 +99,8 @@ struct fake_shell_source {
     uint32_t ntoasts;
     struct shell_agent_jump jump[8];
     uint32_t njumps;
+    struct shell_agent_assoc assoc[8];
+    uint32_t nassocs;
     uint32_t nlaunch_report; /* 0 = report nlaunch */
     int read_error;
     int overflow; /* report nwins > cap */
@@ -117,7 +119,10 @@ static int fake_shell_read(void *ctx,
                            uint32_t *ntoast,
                            struct shell_agent_jump *jump,
                            uint32_t jump_cap,
-                           uint32_t *njump)
+                           uint32_t *njump,
+                           struct shell_agent_assoc *assoc,
+                           uint32_t assoc_cap,
+                           uint32_t *nassoc)
 {
     struct fake_shell_source *f = ctx;
     uint32_t i, n = f->nwins < cap ? f->nwins : cap;
@@ -150,12 +155,89 @@ static int fake_shell_read(void *ctx,
     for (i = 0; i < f->njumps && i < jump_cap; i++)
         jump[i] = f->jump[i];
     *njump = f->njumps;
+    for (i = 0; i < f->nassocs && i < assoc_cap; i++)
+        assoc[i] = f->assoc[i];
+    *nassoc = f->nassocs;
     return 0;
 }
 static int seat_sink(void *ctx, const char *record)
 {
     (void)ctx;
     return seat_shell_apply(record);
+}
+/* Fake frame capture (2026-12-25 frame origination):
+ * pattern BGRA at a set size/seed, or blank/fail.
+ * Real capture is PrintWindow in shell_agent_win.c,
+ * unrun here. */
+struct fake_capture {
+    uint32_t w, h;
+    uint8_t seed;
+    int blank;
+    int fail;
+    int calls;
+};
+static uint8_t fake_capture_buf[256 * 192 * 4];
+static int fake_capture_fn(void *ctx, uint64_t hwnd,
+                           int32_t *x, int32_t *y,
+                           uint32_t *w, uint32_t *h,
+                           const uint8_t **pixels,
+                           uint32_t *stride)
+{
+    struct fake_capture *f = ctx;
+    uint32_t i, n;
+    (void)hwnd;
+    f->calls++;
+    if (f->fail)
+        return -1;
+    *x = 10;
+    *y = 20;
+    *w = f->w;
+    *h = f->h;
+    n = f->w * f->h * 4u;
+    for (i = 0; i < n; i++)
+        fake_capture_buf[i] = f->blank ? 0
+            : (uint8_t)(f->seed + i * 7u);
+    *pixels = fake_capture_buf;
+    *stride = f->w * 4u;
+    return 0;
+}
+static int frame_sink_fn(void *ctx, uint32_t session,
+                         const char *sid, uint64_t hwnd,
+                         uint64_t seq, int32_t x,
+                         int32_t y, uint32_t w,
+                         uint32_t h,
+                         const uint8_t *pixels,
+                         size_t pixel_len)
+{
+    (void)ctx;
+    return seat_frame_deposit(session, sid, hwnd, seq,
+                              x, y, w, h, pixels,
+                              pixel_len);
+}
+struct fake_cursor {
+    uint64_t hwnd;
+    uint32_t shape;
+    int fail;
+    int calls;
+};
+static int fake_cursor_fn(void *ctx, uint64_t *hwnd,
+                          uint32_t *shape)
+{
+    struct fake_cursor *f = ctx;
+    f->calls++;
+    if (f->fail)
+        return -1;
+    *hwnd = f->hwnd;
+    *shape = f->shape;
+    return 0;
+}
+static int cursor_sink_fn(void *ctx, uint32_t session,
+                          const char *sid, uint64_t hwnd,
+                          uint64_t seq, uint32_t shape)
+{
+    (void)ctx;
+    return seat_cursor_deposit(session, sid, hwnd, seq,
+                               shape);
 }
 struct counting_sink {
     int calls;
@@ -179,10 +261,13 @@ struct capture_sink { char text[8192]; int calls; };
 static int capture_sink_fn(void *ctx, const char *record)
 {
     struct capture_sink *c = ctx;
+    size_t used = strlen(c->text);
     c->calls++;
-    strncat(c->text, record,
-            sizeof(c->text) - strlen(c->text) - 2);
-    strcat(c->text, "\n");
+    if (used + 2 < sizeof(c->text)) {
+        strncat(c->text, record,
+                sizeof(c->text) - used - 2);
+        strcat(c->text, "\n");
+    }
     return 1;
 }
 static void fake_shell_win(struct fake_shell_source *f,
@@ -1035,6 +1120,104 @@ static size_t build_doorbell(uint8_t *dst, uint32_t version,
     return build_frame(dst, SVC_DOORBELL, pl, 12 + name_len);
 }
 
+/* CustomDestinations fixture LNK (2026-12-25):
+ * MS-SHLLINK shortcut, LinkInfo ANSI local path,
+ * optional description/arguments StringData
+ * (unicode), optional PKEY_Title property-store
+ * ExtraData block, terminal block. Returns bytes
+ * written at dst. */
+static size_t build_task_lnk(unsigned char *dst,
+                             const char *target,
+                             const char *desc,
+                             const char *args,
+                             const char *title)
+{
+    static const unsigned char clsid[16] = {
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+    };
+    static const unsigned char fmtid[16] = {
+        0xe0, 0x85, 0x9f, 0xf2, 0xf9, 0x4f, 0x68, 0x10,
+        0xab, 0x91, 0x08, 0x00, 0x2b, 0x27, 0xb3, 0xd9
+    };
+    size_t p = 0, li, k;
+    uint32_t flags = 0x2u | 0x80u; /* LinkInfo|Unicode */
+    if (desc) flags |= 0x4u;
+    if (args) flags |= 0x20u;
+    memset(dst, 0, 1024);
+    dst[p] = 0x4c; p += 4;
+    memcpy(dst + p, clsid, 16); p += 16;
+    memcpy(dst + p, &flags, 4); p += 4;
+    p = 76;
+    /* LinkInfo: header 0x1c, local base at 0x1c. */
+    li = p;
+    {
+        uint32_t v;
+        v = 0x1cu + (uint32_t)strlen(target) + 1;
+        memcpy(dst + p, &v, 4); p += 4;
+        v = 0x1c; memcpy(dst + p, &v, 4); p += 4;
+        v = 1; memcpy(dst + p, &v, 4); p += 4;
+        p += 4; /* VolumeID offset 0 */
+        v = 0x1c; memcpy(dst + p, &v, 4); p += 4;
+        p += 4; /* network offset 0 */
+        p += 4; /* suffix offset 0 */
+        memcpy(dst + p, target, strlen(target) + 1);
+        p += strlen(target) + 1;
+        (void)li;
+    }
+    if (desc) {
+        uint16_t n = (uint16_t)strlen(desc);
+        memcpy(dst + p, &n, 2); p += 2;
+        for (k = 0; k < n; k++) {
+            dst[p] = (unsigned char)desc[k];
+            p += 2;
+        }
+    }
+    if (args) {
+        uint16_t n = (uint16_t)strlen(args);
+        memcpy(dst + p, &n, 2); p += 2;
+        for (k = 0; k < n; k++) {
+            dst[p] = (unsigned char)args[k];
+            p += 2;
+        }
+    }
+    if (title) {
+        /* PropertyStoreDataBlock: storage (size,
+         * version, fmtid, value) + terminator. */
+        size_t blk = p, vpos, i;
+        uint32_t v;
+        uint16_t t;
+        p += 8;
+        vpos = p;
+        p += 24; /* storage header */
+        {
+            size_t val = p;
+            p += 12;
+            for (i = 0; title[i]; i++) {
+                dst[p] = (unsigned char)title[i];
+                p += 2;
+            }
+            p += 2; /* NUL */
+            v = (uint32_t)(p - val);
+            memcpy(dst + val, &v, 4);
+            v = 2; memcpy(dst + val + 4, &v, 4);
+            t = 31; memcpy(dst + val + 8, &t, 2);
+        }
+        v = (uint32_t)(p - vpos);
+        memcpy(dst + vpos, &v, 4);
+        v = 0x53505331u;
+        memcpy(dst + vpos + 4, &v, 4);
+        memcpy(dst + vpos + 8, fmtid, 16);
+        p += 4; /* storage terminator 0 */
+        v = (uint32_t)(p - blk);
+        memcpy(dst + blk, &v, 4);
+        v = 0xA0000009u;
+        memcpy(dst + blk + 4, &v, 4);
+    }
+    p += 4; /* ExtraData terminal block 0 */
+    return p;
+}
+
 int main(void)
 {
     uint8_t in[4096];
@@ -1732,6 +1915,65 @@ int main(void)
           input_rec.last.y == 200 && input_rec.last.code == 0,
           "input 74 mouse button hit count 2");
 
+    /* XBUTTON1 side button code 3: accepted exact */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 12345, SEAT_INPUT_MOUSE_BUTTON, 100, 200,
+                    3, SEAT_INPUT_FLAG_DOWN);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          m.out[12] == 2 && input_rec.calls == 1 &&
+          input_rec.last.code == 3,
+          "input 74 XBUTTON1 code3 hit count 2");
+
+    /* Mouse-leave kind 5: accepted exact, count 1
+     * (PostMessage WM_MOUSELEAVE in guest). */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 12345, SEAT_INPUT_MOUSE_LEAVE,
+                    100, 200, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          m.out[12] == 1 && input_rec.calls == 1 &&
+          input_rec.last.kind == SEAT_INPUT_MOUSE_LEAVE,
+          "input 74 mouse-leave kind5 hit count 1");
+
+    /* Button release-all kind 7: accepted exact,
+     * count 1 fake; nonzero x refuses no inject. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 12345,
+                    SEAT_INPUT_BUTTON_RELEASE_ALL,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          m.out[12] == 1 && input_rec.calls == 1 &&
+          input_rec.last.kind ==
+              SEAT_INPUT_BUTTON_RELEASE_ALL,
+          "input 74 button release-all kind7 hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 12345,
+                    SEAT_INPUT_BUTTON_RELEASE_ALL,
+                    5, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 button release-all x nonzero no inject");
+
     /* input key tap down: VK_RETURN 13, count 1 */
     input_rec.calls = 0;
     n = build_input(in, 1, 0, SEAT_INPUT_KEY, 0, 0, 13,
@@ -1744,6 +1986,335 @@ int main(void)
     CHECK(rc == 0 && resp_status(&m) == STATUS_OK && m.out[12] == 1 &&
           input_rec.calls == 1 && input_rec.last.code == 13,
           "input 74 key down hit count 1");
+
+    /* Key repeat flag 16: down|repeat accepted exact
+     * (guest re-KEYDOWNs), repeat+up shape refuses
+     * whole no inject. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_KEY, 0, 0, 13,
+                    SEAT_INPUT_FLAG_DOWN |
+                    SEAT_INPUT_FLAG_REPEAT);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          m.out[12] == 1 && input_rec.calls == 1 &&
+          input_rec.last.flags ==
+              (SEAT_INPUT_FLAG_DOWN |
+               SEAT_INPUT_FLAG_REPEAT),
+          "input 74 key repeat down|16 hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_KEY, 0, 0, 13,
+                    SEAT_INPUT_FLAG_UP |
+                    SEAT_INPUT_FLAG_REPEAT);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 key repeat+up no inject");
+
+    /* Char-text kind 8: scalar accepted exact,
+     * surrogate/control refuse whole no inject. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_CHAR_TEXT, 0, 0,
+                    128512, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind == SEAT_INPUT_CHAR_TEXT &&
+          input_rec.last.code == 128512,
+          "input 74 char-text non-BMP hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_CHAR_TEXT, 0, 0,
+                    0xd800, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 char-text surrogate no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_CHAR_TEXT, 0, 0,
+                    9, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 char-text control no inject");
+
+    /* Focus-request kind 9: hwnd hit exact, hwnd 0 /
+     * bad flags refuse whole no inject. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242, SEAT_INPUT_FOCUS_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind == SEAT_INPUT_FOCUS_REQUEST &&
+          input_rec.last.hwnd == 4242,
+          "input 74 focus-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_FOCUS_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 focus-request hwnd0 no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242, SEAT_INPUT_FOCUS_REQUEST,
+                    0, 0, 0, 1);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 focus-request bad flags no inject");
+
+    /* Close-request kind 10: hwnd hit exact, hwnd 0 /
+     * bad code refuse whole no inject. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242, SEAT_INPUT_CLOSE_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind == SEAT_INPUT_CLOSE_REQUEST &&
+          input_rec.last.hwnd == 4242,
+          "input 74 close-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_CLOSE_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 close-request hwnd0 no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242, SEAT_INPUT_CLOSE_REQUEST,
+                    0, 0, 1, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 close-request bad code no inject");
+
+    /* Resize-request kind 11: size hit exact,
+     * hwnd 0 / oversize / bad code refuse whole. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_RESIZE_REQUEST,
+                    800, 600, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind ==
+              SEAT_INPUT_RESIZE_REQUEST &&
+          input_rec.last.hwnd == 4242 &&
+          input_rec.last.x == 800 &&
+          input_rec.last.y == 600,
+          "input 74 resize-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0, SEAT_INPUT_RESIZE_REQUEST,
+                    800, 600, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 resize-request hwnd0 no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_RESIZE_REQUEST,
+                    8193, 600, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 resize-request oversize no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_RESIZE_REQUEST,
+                    800, 600, 1, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 resize-request bad code no inject");
+
+    /* Maximize/unmaximize-request kind 12/13:
+     * shape hit exact, hwnd 0 / bad x refuse whole. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_MAXIMIZE_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind ==
+              SEAT_INPUT_MAXIMIZE_REQUEST &&
+          input_rec.last.hwnd == 4242,
+          "input 74 maximize-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_UNMAXIMIZE_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind ==
+              SEAT_INPUT_UNMAXIMIZE_REQUEST &&
+          input_rec.last.hwnd == 4242,
+          "input 74 unmaximize-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0,
+                    SEAT_INPUT_MAXIMIZE_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 maximize-request hwnd0 no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_UNMAXIMIZE_REQUEST,
+                    1, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 unmaximize-request bad x no inject");
+
+    /* Fullscreen/unfullscreen kind 14/15: shape
+     * hit exact, hwnd 0 / bad flags refuse whole.
+     * Distinct from shell pending pin/unpin 14/15. */
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_FULLSCREEN_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind ==
+              SEAT_INPUT_FULLSCREEN_REQUEST &&
+          input_rec.last.hwnd == 4242,
+          "input 74 fullscreen-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_UNFULLSCREEN_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+          input_rec.calls == 1 &&
+          input_rec.last.kind ==
+              SEAT_INPUT_UNFULLSCREEN_REQUEST &&
+          input_rec.last.hwnd == 4242,
+          "input 74 unfullscreen-request hit count 1");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 0,
+                    SEAT_INPUT_FULLSCREEN_REQUEST,
+                    0, 0, 0, 0);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 fullscreen-request hwnd0 no inject");
+    input_rec.calls = 0;
+    n = build_input(in, 1, 4242,
+                    SEAT_INPUT_UNFULLSCREEN_REQUEST,
+                    0, 0, 0, 1);
+    memset(&m, 0, sizeof(m)); m.in = in; m.in_len = n;
+    rc = seat_serve(mem_read, mem_write, &m, fake_reg, NULL, fake_reg_set, &reg_store,
+                   fake_win_list, &win_mode, fake_surface_list, &win_mode,
+                   fake_event, &events, fake_spawn, &spawner,
+                   fake_input, &input_rec, fake_file, &file_store, fake_state, &state_rec, fake_reg_enum, &enum_rec);
+    CHECK(rc == 0 &&
+          resp_status(&m) == STATUS_INVALID_PARAMETER &&
+          input_rec.calls == 0,
+          "input 74 unfullscreen bad flags no inject");
 
     /* input bad kind/version/flags/button: fail closed, no inject */
     input_rec.calls = 0;
@@ -4074,6 +4645,8 @@ int main(void)
                     "pinned []\n"
                     "toasts []\n"
                     "jumps []\n"
+                    "apps []\n"
+                    "assocs []\n"
                     "focus-pending count=0 ids=[]\n"
                     "shell binding state=unarmed "
                     "established=false\n"
@@ -4165,6 +4738,8 @@ int main(void)
                     "pinned []\n"
                     "toasts []\n"
                     "jumps []\n"
+                    "apps []\n"
+                    "assocs []\n"
                     "focus-pending count=2 "
                     "ids=[minimize:hwnd:1001,tray:tray:volume]\n"
                     "shell binding state=unarmed "
@@ -4533,9 +5108,11 @@ int main(void)
                 arc = shell_agent_poll(&ag, fake_shell_read,
                                        &fs, seat_sink, NULL,
                                        &res);
-                CHECK(arc == 0 && res.originated == 4 &&
+                /* Focus-only diff originates one focus|
+                 * flip, not win-remove+win pairs. */
+                CHECK(arc == 0 && res.originated == 1 &&
                       res.established == 0,
-                      "shell poll originates new focus diff");
+                      "shell poll originates focus flip");
                 SHELL_CHECK("snapshot", 1, 4, 3,
                             "win hwnd:7001 group=notepad "
                             "title=agent notes v2 - Notepad "
@@ -4547,6 +5124,86 @@ int main(void)
                             "surface=7002 "
                             "tooltip=Documents\n",
                             "shell snapshot focus synced exact");
+                /* Flip back and forth: each focus-only
+                 * poll is exactly one record, unchanged
+                 * repoll silent, ends focused 7001. */
+                fs.wins[0].focused = 0;
+                fs.wins[1].focused = 1;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1,
+                      "shell poll focus flip back one record");
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 0,
+                      "shell poll focus flip repoll silent");
+                fs.wins[0].focused = 1;
+                fs.wins[1].focused = 0;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1,
+                      "shell poll focus flip restore one");
+                /* Maximize-only diff originates one
+                 * maximize| flip, not win-remove+win;
+                 * repoll silent, unmaximize one record,
+                 * ends unmaximized exact. */
+                fs.wins[0].maximized = 1;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1 &&
+                      res.established == 0,
+                      "shell poll originates maximize flip");
+                SHELL_CHECK("snapshot", 1, 4, 3,
+                            "win hwnd:7001 group=notepad "
+                            "title=agent notes v2 - Notepad "
+                            "focused=1 surface=7001 "
+                            "max=1 tooltip=agent notes v2 - "
+                            "Notepad\n",
+                            "shell snapshot max synced exact");
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 0,
+                      "shell poll maximize repoll silent");
+                fs.wins[0].maximized = 0;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1,
+                      "shell poll unmaximize flip one");
+                /* Minimize-only diff originates one
+                 * minimize| flip, not win-remove+win;
+                 * repoll silent, restore one record,
+                 * ends unminimized exact. */
+                fs.wins[0].minimized = 1;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1 &&
+                      res.established == 0,
+                      "shell poll originates minimize flip");
+                SHELL_CHECK("snapshot", 1, 4, 3,
+                            "win hwnd:7001 group=notepad "
+                            "title=agent notes v2 - Notepad "
+                            "focused=1 surface=7001 "
+                            "min=1 tooltip=agent notes v2 - "
+                            "Notepad\n",
+                            "shell snapshot min synced exact");
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 0,
+                      "shell poll minimize repoll silent");
+                fs.wins[0].minimized = 0;
+                arc = shell_agent_poll(&ag, fake_shell_read,
+                                       &fs, seat_sink, NULL,
+                                       &res);
+                CHECK(arc == 0 && res.originated == 1,
+                      "shell poll restore flip one");
                 /* Start intent: marker back, click queues,
                  * drain+apply, remove purges nothing left. */
                 fs.ident.start_present = 1;
@@ -5808,6 +6465,402 @@ int main(void)
         SHELL_CHECK("snapshot", 1, 24, 4,
                     "\njumps []\n",
                     "shell 86 jump remove purges exact");
+        /* Unified catalog (2026-12-25 weave, guest C
+         * mirror of Rust svc86_catalog_truth): app|
+         * originates, re-add updates in place, snapshot
+         * apps segment + pipe lines exact, host-claim/
+         * bad/stale refuse whole, cap 512. */
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\napps []\n",
+                    "shell 86 catalog empty exact");
+        SHELL_CHECK("app|notepad|Notepad|notepad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:notepad|1",
+                    1, 24, 4, "app-added notepad apps=1",
+                    "shell 86 app originates");
+        SHELL_CHECK("app|steam|Steam|steam|-|guest|"
+                    "guest|profile:mikal|save:steam|1",
+                    1, 24, 4, "app-added steam apps=2",
+                    "shell 86 app second originates");
+        SHELL_CHECK("app|notepad|Notepad 2|notepad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:notepad|0",
+                    1, 24, 4,
+                    "app-updated notepad apps=2",
+                    "shell 86 app re-add updates in place");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\napps [notepad,steam]\n"
+                    "app|notepad|Notepad 2|notepad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:notepad|0\n"
+                    "app|steam|Steam|steam|-|guest|"
+                    "guest|profile:mikal|save:steam|1\n",
+                    "shell 86 snapshot apps exact");
+        SHELL_CHECK("app|wordpad|WordPad|wordpad|-|"
+                    "host|host|profile:mikal|"
+                    "save:wordpad|1",
+                    0, 24, 4, "shell refusal: bad-sides\n",
+                    "shell 86 app host sides refused");
+        SHELL_CHECK("app|wordpad|WordPad|wordpad|-|"
+                    "guest|host|profile:mikal|"
+                    "save:wordpad|1",
+                    0, 24, 4,
+                    "shell refusal: "
+                    "preferred-not-in-sides\n",
+                    "shell 86 app preferred refused");
+        SHELL_CHECK("app|WordPad|WordPad|wordpad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:wordpad|1",
+                    0, 24, 4,
+                    "shell refusal: bad-id WordPad\n",
+                    "shell 86 app bad id refused");
+        SHELL_CHECK("app|wordpad|WordPad|wordpad|xyz|"
+                    "guest|guest|profile:mikal|"
+                    "save:wordpad|1",
+                    0, 24, 4,
+                    "shell refusal: bad-icon-sha256\n",
+                    "shell 86 app bad sha refused");
+        SHELL_CHECK("app|wordpad|WordPad|wordpad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:wordpad|2",
+                    0, 24, 4,
+                    "shell refusal: bad-app-record\n",
+                    "shell 86 app bad start refused");
+        SHELL_CHECK("app|wordpad|WordPad|wordpad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:wordpad",
+                    0, 24, 4,
+                    "shell refusal: bad-app-record\n",
+                    "shell 86 app short shape refused");
+        SHELL_CHECK("app|wordpad| WordPad|wordpad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:wordpad|1",
+                    0, 24, 4,
+                    "shell refusal: bad-name\n",
+                    "shell 86 app edge-space name refused");
+        SHELL_CHECK("app|wordpad|WordPad||-|guest|"
+                    "guest|profile:mikal|save:wordpad|1",
+                    0, 24, 4,
+                    "shell refusal: bad-icon-ref\n",
+                    "shell 86 app empty icon-ref refused");
+        SHELL_CHECK("app-remove|wordpad", 0, 24, 4,
+                    "shell refusal: stale-app wordpad\n",
+                    "shell 86 app-remove stale refused");
+        SHELL_CHECK("app-remove|WordPad", 0, 24, 4,
+                    "shell refusal: bad-id WordPad\n",
+                    "shell 86 app-remove bad id refused");
+        SHELL_CHECK("app-remove|steam|extra", 0, 24, 4,
+                    "shell refusal: unknown-record "
+                    "app-remove|steam|extra\n",
+                    "shell 86 app-remove shape refused");
+        SHELL_CHECK("app-remove|steam", 1, 24, 4,
+                    "app-removed steam apps=1",
+                    "shell 86 app-remove truth");
+        {
+            /* Cap 512 exact: fill app0..app510 beside
+             * notepad, 513th refuses too-many-apps,
+             * re-add at cap updates, snapshot carries
+             * last pipe line, remove-all restores
+             * empty catalog for later legs. */
+            char rec[128];
+            int ai, cap_ok = 1;
+            for (ai = 0; ai < 511 && cap_ok; ai++) {
+                snprintf(rec, sizeof(rec),
+                         "app|app%d|N|i|-|guest|guest|"
+                         "p|s|1", ai);
+                n = 0;
+                n += ARM_FRAME(SVC_SHELL, 1, rec);
+                SERVE();
+                cap_ok = rc == 0 &&
+                    resp_status(&m) == STATUS_OK &&
+                    resp_u32(&m, 1) == 1;
+            }
+            CHECK(cap_ok, "shell 86 catalog fills 512");
+        }
+        SHELL_CHECK("app|overflow|N|i|-|guest|guest|"
+                    "p|s|1",
+                    0, 24, 4,
+                    "shell refusal: too-many-apps\n",
+                    "shell 86 catalog cap 512 refused");
+        SHELL_CHECK("app|app510|N2|i|-|guest|guest|"
+                    "p|s|0",
+                    1, 24, 4,
+                    "app-updated app510 apps=512",
+                    "shell 86 catalog re-add at cap");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\napp|app510|N2|i|-|guest|guest|"
+                    "p|s|0\n",
+                    "shell 86 catalog snapshot at cap");
+        {
+            char rec[64];
+            int ai, rm_ok = 1;
+            snprintf(rec, sizeof(rec),
+                     "app-remove|notepad");
+            n = 0;
+            n += ARM_FRAME(SVC_SHELL, 1, rec);
+            SERVE();
+            rm_ok = rc == 0 &&
+                resp_status(&m) == STATUS_OK &&
+                resp_u32(&m, 1) == 1;
+            for (ai = 0; ai < 511 && rm_ok; ai++) {
+                snprintf(rec, sizeof(rec),
+                         "app-remove|app%d", ai);
+                n = 0;
+                n += ARM_FRAME(SVC_SHELL, 1, rec);
+                SERVE();
+                rm_ok = rc == 0 &&
+                    resp_status(&m) == STATUS_OK &&
+                    resp_u32(&m, 1) == 1;
+            }
+            CHECK(rm_ok, "shell 86 catalog removes all");
+        }
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\napps []\n",
+                    "shell 86 catalog empty restored");
+        /* Assoc origination (2026-12-25 weave, guest
+         * C mirror of Rust svc86_assoc_truth): assoc|
+         * originates, enabled names guest catalog
+         * truth, re-add updates in place, snapshot
+         * assocs segment + pipe lines exact, bad/
+         * stale refuse whole, app-remove cascades. */
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\nassocs []\n",
+                    "shell 86 assocs empty exact");
+        SHELL_CHECK("assoc|notepad|txt|10|1|text/plain",
+                    0, 24, 4,
+                    "shell refusal: stale-app notepad\n",
+                    "shell 86 assoc enabled unknown app");
+        SHELL_CHECK("assoc|ghost|xyz|-5|0|"
+                    "application/x-ghost",
+                    1, 24, 4,
+                    "assoc-added ghost xyz assocs=1",
+                    "shell 86 assoc disabled originates");
+        SHELL_CHECK("app|notepad|Notepad|notepad|-|"
+                    "guest|guest|profile:mikal|"
+                    "save:notepad|1",
+                    1, 24, 4, "app-added notepad apps=1",
+                    "shell 86 assoc app originates");
+        SHELL_CHECK("assoc|notepad|txt|10|1|text/plain",
+                    1, 24, 4,
+                    "assoc-added notepad txt assocs=2",
+                    "shell 86 assoc originates");
+        SHELL_CHECK("assoc|notepad|log|3|1|text/plain",
+                    1, 24, 4,
+                    "assoc-added notepad log assocs=3",
+                    "shell 86 assoc second originates");
+        SHELL_CHECK("assoc|notepad|txt|20|1|text/plain",
+                    1, 24, 4,
+                    "assoc-updated notepad txt assocs=3",
+                    "shell 86 assoc re-add updates");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\nassocs [ghost:xyz,notepad:txt,"
+                    "notepad:log]\n"
+                    "assoc|ghost|xyz|-5|0|"
+                    "application/x-ghost\n"
+                    "assoc|notepad|txt|20|1|text/plain\n"
+                    "assoc|notepad|log|3|1|text/plain\n",
+                    "shell 86 snapshot assocs exact");
+        SHELL_CHECK("assoc|notepad|TXT|1|1|text/plain",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc bad ext refused");
+        SHELL_CHECK("assoc|notepad|txt|01|1|text/plain",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc leading zero refused");
+        SHELL_CHECK("assoc|notepad|txt|-0|1|text/plain",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc minus zero refused");
+        SHELL_CHECK("assoc|notepad|txt|1|2|text/plain",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc bad enabled refused");
+        SHELL_CHECK("assoc|notepad|txt|1|1|textplain",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc bad mime refused");
+        SHELL_CHECK("assoc|Notepad|txt|1|1|text/plain",
+                    0, 24, 4,
+                    "shell refusal: bad-id Notepad\n",
+                    "shell 86 assoc bad id refused");
+        SHELL_CHECK("assoc|notepad|txt|1|1",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc short shape refused");
+        SHELL_CHECK("assoc-remove|notepad|md",
+                    0, 24, 4,
+                    "shell refusal: stale-assoc "
+                    "notepad md\n",
+                    "shell 86 assoc-remove stale refused");
+        SHELL_CHECK("assoc-remove|Notepad|txt",
+                    0, 24, 4,
+                    "shell refusal: bad-id Notepad\n",
+                    "shell 86 assoc-remove bad id");
+        SHELL_CHECK("assoc-remove|notepad|TXT",
+                    0, 24, 4,
+                    "shell refusal: bad-assoc-record\n",
+                    "shell 86 assoc-remove bad ext");
+        SHELL_CHECK("assoc-remove|notepad|txt|extra",
+                    0, 24, 4,
+                    "shell refusal: unknown-record "
+                    "assoc-remove|notepad|txt|extra\n",
+                    "shell 86 assoc-remove shape refused");
+        SHELL_CHECK("assoc-remove|notepad|log",
+                    1, 24, 4,
+                    "assoc-removed notepad log assocs=2",
+                    "shell 86 assoc-remove truth");
+        SHELL_CHECK("app-remove|notepad",
+                    1, 24, 4,
+                    "app-removed notepad apps=0",
+                    "shell 86 assoc cascade app-remove");
+        SHELL_CHECK("snapshot", 1, 24, 4,
+                    "\nassocs [ghost:xyz]\n"
+                    "assoc|ghost|xyz|-5|0|"
+                    "application/x-ghost\n",
+                    "shell 86 assoc cascade exact");
+        SHELL_CHECK("assoc-remove|ghost|xyz",
+                    1, 24, 4,
+                    "assoc-removed ghost xyz assocs=0",
+                    "shell 86 assoc cleanup truth");
+        /* Focus/maximize guest flips (2026-12-25
+         * weave, C mirror of Rust svc86 focus| /
+         * maximize| / unmaximize|): sole focused,
+         * minimized clears on focus, flashing stops,
+         * max truth flips, refusals whole exact. */
+        SHELL_CHECK("win|hwnd:9951|notepad|Flip|0|9951",
+                    1, 25, 4, "win-added hwnd:9951",
+                    "shell 86 flip win recorded");
+        SHELL_CHECK("win|hwnd:9952|g|Owned|0|9952|"
+                    "hwnd:9951|owned",
+                    1, 26, 4, "win-added hwnd:9952",
+                    "shell 86 flip owned recorded");
+        SHELL_CHECK("focus|", 0, 26, 4,
+                    "shell refusal: empty-id\n",
+                    "shell 86 focus empty id");
+        SHELL_CHECK("focus|hwnd:9999", 0, 26, 4,
+                    "shell refusal: stale-window "
+                    "hwnd:9999\n",
+                    "shell 86 focus stale refused");
+        SHELL_CHECK("focus|hwnd:9951", 1, 26, 4,
+                    "shell verb=focus\n"
+                    "focus hwnd:9951 focused=1\n",
+                    "shell 86 focus flip truth");
+        SHELL_CHECK("focus|hwnd:9951", 0, 26, 4,
+                    "shell refusal: already-focused "
+                    "hwnd:9951\n",
+                    "shell 86 focus already refused");
+        SHELL_CHECK("minimize|hwnd:9951", 1, 26, 4,
+                    "minimize hwnd:9951 min=1",
+                    "shell 86 flip minimize truth");
+        SHELL_CHECK("maximize|hwnd:9951", 0, 26, 4,
+                    "shell refusal: already-minimized "
+                    "hwnd:9951\n",
+                    "shell 86 maximize minimized refused");
+        SHELL_CHECK("focus|hwnd:9951", 1, 26, 4,
+                    "focus hwnd:9951 focused=1",
+                    "shell 86 focus restores minimized");
+        SHELL_CHECK("maximize|hwnd:9951", 1, 26, 4,
+                    "shell verb=maximize\n"
+                    "maximize hwnd:9951 max=1\n",
+                    "shell 86 maximize flip truth");
+        SHELL_CHECK("maximize|hwnd:9951", 0, 26, 4,
+                    "shell refusal: already-maximized "
+                    "hwnd:9951\n",
+                    "shell 86 maximize already refused");
+        SHELL_CHECK("unmaximize|hwnd:9951", 1, 26, 4,
+                    "shell verb=unmaximize\n"
+                    "unmaximize hwnd:9951 max=0\n",
+                    "shell 86 unmaximize flip truth");
+        SHELL_CHECK("unmaximize|hwnd:9951", 0, 26, 4,
+                    "shell refusal: not-restorable "
+                    "hwnd:9951\n",
+                    "shell 86 unmaximize plain refused");
+        SHELL_CHECK("maximize|hwnd:9952", 0, 26, 4,
+                    "shell refusal: not-task-window "
+                    "hwnd:9952\n",
+                    "shell 86 maximize owned refused");
+        SHELL_CHECK("unmaximize|hwnd:9999", 0, 26, 4,
+                    "shell refusal: stale-window "
+                    "hwnd:9999\n",
+                    "shell 86 unmaximize stale refused");
+        SHELL_CHECK("focus|hwnd:9951|extra", 0, 26, 4,
+                    "shell refusal: unknown-record "
+                    "focus|hwnd:9951|extra\n",
+                    "shell 86 focus shape refused");
+        SHELL_CHECK("snapshot", 1, 26, 4,
+                    "hwnd:9951",
+                    "shell 86 flip snapshot paints");
+        /* Fullscreen guest flip (2026-12-25 weave):
+         * fs= truth flips in place, snapshot fs=1
+         * after flash order, refusals whole exact,
+         * malformed fs field bad-fullscreen. */
+        SHELL_CHECK("unfullscreen|hwnd:9951", 0, 26, 4,
+                    "shell refusal: not-fullscreen "
+                    "hwnd:9951\n",
+                    "shell 86 unfullscreen plain refused");
+        SHELL_CHECK("fullscreen|hwnd:9951", 1, 26, 4,
+                    "shell verb=fullscreen\n"
+                    "fullscreen hwnd:9951 fs=1\n",
+                    "shell 86 fullscreen flip truth");
+        SHELL_CHECK("fullscreen|hwnd:9951", 0, 26, 4,
+                    "shell refusal: already-fullscreen "
+                    "hwnd:9951\n",
+                    "shell 86 fullscreen already refused");
+        SHELL_CHECK("snapshot", 1, 26, 4,
+                    "surface=9951 fs=1\n",
+                    "shell 86 snapshot fs truth");
+        SHELL_CHECK("fullscreen|hwnd:9952", 0, 26, 4,
+                    "shell refusal: not-task-window "
+                    "hwnd:9952\n",
+                    "shell 86 fullscreen owned refused");
+        SHELL_CHECK("minimize|hwnd:9951", 1, 26, 4,
+                    "minimize hwnd:9951 min=1",
+                    "shell 86 minimize clears fs");
+        SHELL_CHECK("fullscreen|hwnd:9951", 0, 26, 4,
+                    "shell refusal: already-minimized "
+                    "hwnd:9951\n",
+                    "shell 86 fullscreen min refused");
+        SHELL_CHECK("restore|hwnd:9951", 1, 26, 4,
+                    "restore hwnd:9951 min=0",
+                    "shell 86 restore after fs clear");
+        SHELL_CHECK("win|hwnd:9953|game|Game|1|9953|"
+                    "-|top|0|0,0,1920,1080|0|0|max:0|"
+                    "flash:0|fs:1",
+                    1, 27, 4,
+                    "win-added hwnd:9953 group=game "
+                    "rail_surface=9953 geom=0,0,1920,1080 "
+                    "fs=1\n",
+                    "shell 86 fs win truth added");
+        SHELL_CHECK("win|hwnd:9954|g|T|0|9954|-|top|0|"
+                    "-|0|0|max:0|flash:0|fs:2",
+                    0, 27, 4,
+                    "shell refusal: bad-fullscreen\n",
+                    "shell 86 malformed fs refused");
+        SHELL_CHECK("win|hwnd:9954|g|T|0|9954|"
+                    "hwnd:9951|owned|0|-|0|0|max:0|"
+                    "flash:0|fs:1",
+                    0, 27, 4,
+                    "shell refusal: bad-fullscreen\n",
+                    "shell 86 owned fs refused");
+        SHELL_CHECK("win|hwnd:9954|g|T|0|9954|-|top|0|"
+                    "-|0|1|max:0|flash:0|fs:1",
+                    0, 27, 4,
+                    "shell refusal: bad-fullscreen\n",
+                    "shell 86 minimized fs refused");
+        SHELL_CHECK("unfullscreen|hwnd:9953", 1, 27, 4,
+                    "shell verb=unfullscreen\n"
+                    "unfullscreen hwnd:9953 fs=0\n",
+                    "shell 86 unfullscreen flip truth");
+        SHELL_CHECK("win-remove|hwnd:9953", 1, 26, 4,
+                    "win-removed hwnd:9953",
+                    "shell 86 fs win cleanup");
+        SHELL_CHECK("win-remove|hwnd:9951", 1, 25, 4,
+                    "win-removed hwnd:9951",
+                    "shell 86 flip win cleanup");
+        SHELL_CHECK("win-remove|hwnd:9952", 1, 24, 4,
+                    "win-removed hwnd:9952",
+                    "shell 86 flip owned cleanup");
         /* Guest launcher truth (2026-12-24): poll
          * registers Start enumeration entries, id from
          * target exe basename exact; exact duplicate
@@ -6220,6 +7273,555 @@ int main(void)
                       &resj) == 1 && capj.calls == 0,
                   "shell jump bad section refuses whole");
         }
+        /* Catalog+assoc live origination (2026-12-25):
+         * launch registry truth originates app| exact
+         * after identity/profile markers, assoc set
+         * originates assoc| after its app, unchanged
+         * repoll silent, name/prio change re-adds,
+         * gone sends assoc-remove before app-remove,
+         * enabled assoc naming no catalog app / bad
+         * mime / dup key refuse whole poll zero
+         * records, disabled may name none. Closed
+         * loop into seat truth proves seat accepts. */
+        {
+            static struct shell_agent agc;
+            static struct fake_shell_source fsc;
+            static struct capture_sink capc;
+            struct shell_agent_result resc;
+            shell_agent_init(&agc);
+            memset(&fsc, 0, sizeof(fsc));
+            memset(&capc, 0, sizeof(capc));
+            snprintf(fsc.ident.sid, sizeof(fsc.ident.sid),
+                     "S-1-5-21-111-222-333-1001");
+            fsc.ident.session = 1;
+            fsc.ident.start_present = 1;
+            snprintf(fsc.ident.profile,
+                     sizeof(fsc.ident.profile),
+                     "C:\\Users\\mikal");
+            fake_shell_launch_entry(
+                &fsc, "CatalogPad",
+                "C:\\Apps\\catalogpad.exe", "",
+                "C:\\Users\\mikal");
+            fsc.launch[0].start = 1;
+            fake_shell_launch_entry(
+                &fsc, "PinnedOnly",
+                "C:\\Apps\\pinnedonly.exe", "",
+                "C:\\Users\\mikal");
+            fsc.launch[1].pinned = 1;
+            fsc.launch[1].pin_order = 0;
+            fsc.nassocs = 1;
+            snprintf(fsc.assoc[0].app,
+                     sizeof(fsc.assoc[0].app),
+                     "catalogpad");
+            snprintf(fsc.assoc[0].ext,
+                     sizeof(fsc.assoc[0].ext), "txt");
+            fsc.assoc[0].prio = 10;
+            fsc.assoc[0].enabled = 1;
+            snprintf(fsc.assoc[0].mime,
+                     sizeof(fsc.assoc[0].mime),
+                     "text/plain");
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 0 &&
+                  resc.apps_registered == 2 &&
+                  resc.assocs_registered == 1 &&
+                  agc.nprev_app == 2 &&
+                  agc.nprev_assoc == 1 &&
+                  strstr(capc.text,
+                      "app|catalogpad|CatalogPad|"
+                      "catalogpad|-|guest|guest|"
+                      "C:\\Users\\mikal|save:catalogpad|1\n")
+                      != NULL &&
+                  strstr(capc.text,
+                      "app|pinnedonly|PinnedOnly|"
+                      "pinnedonly|-|guest|guest|"
+                      "C:\\Users\\mikal|save:pinnedonly|0\n")
+                      != NULL &&
+                  strstr(capc.text,
+                      "assoc|catalogpad|txt|10|1|"
+                      "text/plain\n") != NULL &&
+                  strstr(capc.text, "tray:identity") <
+                      strstr(capc.text, "app|catalogpad|") &&
+                  strstr(capc.text, "app|catalogpad|") <
+                      strstr(capc.text,
+                             "assoc|catalogpad|"),
+                  "shell catalog assoc origination exact");
+            capc.text[0] = '\0'; capc.calls = 0;
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 0 && capc.calls == 0,
+                  "shell catalog assoc repoll silent");
+            snprintf(fsc.launch[0].name,
+                     sizeof(fsc.launch[0].name),
+                     "CatalogPad 2");
+            fsc.assoc[0].prio = 20;
+            capc.text[0] = '\0'; capc.calls = 0;
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 0 && capc.calls == 2 &&
+                  strstr(capc.text,
+                      "app|catalogpad|CatalogPad 2|")
+                      != NULL &&
+                  strstr(capc.text,
+                      "assoc|catalogpad|txt|20|1|")
+                      != NULL,
+                  "shell catalog assoc update re-adds");
+            fsc.nlaunch = 0;
+            fsc.nassocs = 0;
+            capc.text[0] = '\0'; capc.calls = 0;
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 0 &&
+                  agc.nprev_app == 0 &&
+                  agc.nprev_assoc == 0 &&
+                  strstr(capc.text,
+                      "assoc-remove|catalogpad|txt\n")
+                      != NULL &&
+                  strstr(capc.text,
+                      "assoc-remove|catalogpad|txt") <
+                      strstr(capc.text,
+                             "app-remove|catalogpad\n") &&
+                  strstr(capc.text,
+                      "app-remove|pinnedonly\n") != NULL,
+                  "shell catalog assoc remove order exact");
+            /* Enabled assoc naming no catalog app
+             * refuses whole, zero records. */
+            fsc.nassocs = 1;
+            capc.text[0] = '\0'; capc.calls = 0;
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 1 && capc.calls == 0,
+                  "shell assoc enabled stale app refuses");
+            /* Disabled may name none, originates exact;
+             * bad mime then refuses whole. */
+            fsc.assoc[0].enabled = 0;
+            capc.text[0] = '\0'; capc.calls = 0;
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 0 &&
+                  strstr(capc.text,
+                      "assoc|catalogpad|txt|20|0|"
+                      "text/plain\n") != NULL,
+                  "shell assoc disabled none originates");
+            snprintf(fsc.assoc[0].mime,
+                     sizeof(fsc.assoc[0].mime), "badmime");
+            capc.text[0] = '\0'; capc.calls = 0;
+            CHECK(shell_agent_poll(&agc, fake_shell_read,
+                      &fsc, capture_sink_fn, &capc,
+                      &resc) == 1 && capc.calls == 0,
+                  "shell assoc bad mime refuses whole");
+            /* Closed loop: agent records land in seat
+             * truth exact, gone poll removes exact. */
+            {
+                static struct shell_agent agd;
+                static struct fake_shell_source fsd;
+                struct shell_agent_result resd;
+                shell_agent_init(&agd);
+                /* Markers already seat truth from
+                 * earlier legs: seed last-accepted
+                 * marker prev exact, no re-add. */
+                agd.start_present = 1;
+                agd.identity_present = 1;
+                snprintf(agd.identity_tip,
+                         sizeof(agd.identity_tip),
+                         "sid=S-1-5-21-111-222-333-1001"
+                         " session=1");
+                agd.profile_present = 1;
+                snprintf(agd.profile_tip,
+                         sizeof(agd.profile_tip),
+                         "C:\\Users\\mikal");
+                memset(&fsd, 0, sizeof(fsd));
+                snprintf(fsd.ident.sid,
+                         sizeof(fsd.ident.sid),
+                         "S-1-5-21-111-222-333-1001");
+                fsd.ident.session = 1;
+                fsd.ident.start_present = 1;
+                snprintf(fsd.ident.profile,
+                         sizeof(fsd.ident.profile),
+                         "C:\\Users\\mikal");
+                fake_shell_launch_entry(
+                    &fsd, "SeatPad",
+                    "C:\\Apps\\seatpad.exe", "",
+                    "C:\\Users\\mikal");
+                fsd.launch[0].start = 1;
+                fsd.nassocs = 1;
+                snprintf(fsd.assoc[0].app,
+                         sizeof(fsd.assoc[0].app),
+                         "seatpad");
+                snprintf(fsd.assoc[0].ext,
+                         sizeof(fsd.assoc[0].ext), "rtx");
+                fsd.assoc[0].prio = 5;
+                fsd.assoc[0].enabled = 1;
+                snprintf(fsd.assoc[0].mime,
+                         sizeof(fsd.assoc[0].mime),
+                         "text/x-seatpad");
+                CHECK(shell_agent_poll(&agd,
+                          fake_shell_read, &fsd,
+                          seat_sink, NULL, &resd) == 0 &&
+                      resd.refused == 0 &&
+                      resd.apps_registered == 1 &&
+                      resd.assocs_registered == 1 &&
+                      seat_shell_apply(
+                          "assoc|seatpad|rtx|5|1|"
+                          "text/x-seatpad") == 1,
+                      "shell catalog assoc seat closed loop");
+                fsd.nlaunch = 0;
+                fsd.nassocs = 0;
+                CHECK(shell_agent_poll(&agd,
+                          fake_shell_read, &fsd,
+                          seat_sink, NULL, &resd) == 0 &&
+                      resd.refused == 0 &&
+                      agd.nprev_app == 0 &&
+                      agd.nprev_assoc == 0 &&
+                      seat_shell_apply(
+                          "app-remove|seatpad") == 0,
+                      "shell catalog assoc seat remove loop");
+            }
+        }
+        /* Assoc mapper (2026-12-25 UserChoice/ProgId):
+         * quoted + unquoted command exe derives catalog
+         * id exact, ext/mime lowercased; unmapped app,
+         * nameless launch entry, bad mime/ext, non-exe
+         * command all skip (never invented). */
+        {
+            struct shell_agent_launch ml[2];
+            struct shell_agent_assoc mo;
+            memset(ml, 0, sizeof(ml));
+            snprintf(ml[0].name, sizeof(ml[0].name),
+                     "MapPad");
+            snprintf(ml[0].target, sizeof(ml[0].target),
+                     "C:\\Apps\\MapPad.exe");
+            snprintf(ml[1].target, sizeof(ml[1].target),
+                     "C:\\Apps\\nameless.exe");
+            CHECK(shell_agent_assoc_map(
+                      ".TXT",
+                      "\"C:\\Apps\\MapPad.exe\" \"%1\"",
+                      "Text/Plain", ml, 2, &mo) == 1 &&
+                  strcmp(mo.app, "mappad") == 0 &&
+                  strcmp(mo.ext, "txt") == 0 &&
+                  mo.prio == 0 && mo.enabled == 1 &&
+                  strcmp(mo.mime, "text/plain") == 0,
+                  "shell assoc map quoted exact");
+            CHECK(shell_agent_assoc_map(
+                      "log",
+                      "C:\\Program Files\\MapPad.exe %1",
+                      "text/plain", ml, 2, &mo) == 1 &&
+                  strcmp(mo.app, "mappad") == 0 &&
+                  strcmp(mo.ext, "log") == 0,
+                  "shell assoc map unquoted exact");
+            CHECK(shell_agent_assoc_map(
+                      ".txt", "\"C:\\Apps\\other.exe\" %1",
+                      "text/plain", ml, 2, &mo) == 0 &&
+                  shell_agent_assoc_map(
+                      ".txt",
+                      "\"C:\\Apps\\nameless.exe\" %1",
+                      "text/plain", ml, 2, &mo) == 0 &&
+                  shell_agent_assoc_map(
+                      ".txt",
+                      "\"C:\\Apps\\MapPad.exe\" %1",
+                      "badmime", ml, 2, &mo) == 0 &&
+                  shell_agent_assoc_map(
+                      ".t|t",
+                      "\"C:\\Apps\\MapPad.exe\" %1",
+                      "text/plain", ml, 2, &mo) == 0 &&
+                  shell_agent_assoc_map(
+                      ".txt", "rundll32 shell32.dll,Open",
+                      "text/plain", ml, 2, &mo) == 0,
+                  "shell assoc map skips unmapped bad");
+        }
+        /* Jump app-id mapping + DestList parse
+         * (2026-12-25 AutomaticDestinations): published
+         * Notepad x64/x86 AppIDs map through the
+         * System/SystemX86 known-folder candidates to
+         * catalog id notepad; Program Files + raw-path
+         * forms map exact; unmapped/bad/nameless skip.
+         * DestList v3 pinned+recent and v1 recent parse
+         * exact; truncated/bad-version/trailing refuse
+         * whole; empty stream zero ok. */
+        {
+            struct shell_agent_launch jl[4];
+            char japp[65];
+            static unsigned char dl[1024];
+            struct shell_agent_jump jo[4];
+            uint32_t jn = 99, dp;
+            memset(jl, 0, sizeof(jl));
+            snprintf(jl[0].name, sizeof(jl[0].name),
+                     "Notepad");
+            snprintf(jl[0].target, sizeof(jl[0].target),
+                     "C:\\Windows\\System32\\notepad.exe");
+            snprintf(jl[1].name, sizeof(jl[1].name),
+                     "MapPad");
+            snprintf(jl[1].target, sizeof(jl[1].target),
+                     "C:\\Program Files\\MapPad\\"
+                     "MapPad.exe");
+            snprintf(jl[2].target, sizeof(jl[2].target),
+                     "C:\\Apps\\nameless.exe");
+            snprintf(jl[3].name, sizeof(jl[3].name),
+                     "UserPad");
+            snprintf(jl[3].target, sizeof(jl[3].target),
+                     "C:\\Users\\mikal\\Apps\\"
+                     "UserPad.exe");
+            CHECK(shell_agent_jump_appid_map(
+                      "9b9cdc69c1c24e2b."
+                      "automaticDestinations-ms",
+                      jl, 4, japp, sizeof(japp)) == 1 &&
+                  strcmp(japp, "notepad") == 0 &&
+                  shell_agent_jump_appid_map(
+                      "918e0ecb43d17e23", jl, 4,
+                      japp, sizeof(japp)) == 1 &&
+                  strcmp(japp, "notepad") == 0,
+                  "shell jump appid notepad known exact");
+            CHECK(shell_agent_jump_appid_map(
+                      "5cc6585fa9b7fde4."
+                      "automaticDestinations-ms",
+                      jl, 4, japp, sizeof(japp)) == 1 &&
+                  strcmp(japp, "mappad") == 0 &&
+                  shell_agent_jump_appid_map(
+                      "16dfb6cf68c6c7a9", jl, 4,
+                      japp, sizeof(japp)) == 1 &&
+                  strcmp(japp, "userpad") == 0,
+                  "shell jump appid knownfolder exact");
+            /* Explicit AppUserModelID (2026-12-25):
+             * shortcut System.AppUserModel.ID string
+             * hashes to the filename exact (CRC shape
+             * already pinned by published Notepad ids
+             * above); same ID on two catalog apps is
+             * ambiguous skip; space-bearing bad shape
+             * never maps even at its own hash. */
+            snprintf(jl[1].app_user_model_id,
+                     sizeof(jl[1].app_user_model_id),
+                     "Contoso.MapPad");
+            CHECK(shell_agent_jump_appid_map(
+                      "5c3d5eb3bc60603b."
+                      "automaticDestinations-ms",
+                      jl, 4, japp, sizeof(japp)) == 1 &&
+                  strcmp(japp, "mappad") == 0,
+                  "shell jump explicit aumid exact");
+            snprintf(jl[3].app_user_model_id,
+                     sizeof(jl[3].app_user_model_id),
+                     "Contoso.MapPad");
+            CHECK(shell_agent_jump_appid_map(
+                      "5c3d5eb3bc60603b", jl, 4,
+                      japp, sizeof(japp)) == 0,
+                  "shell jump explicit aumid ambiguous");
+            jl[3].app_user_model_id[0] = '\0';
+            snprintf(jl[1].app_user_model_id,
+                     sizeof(jl[1].app_user_model_id),
+                     "Contoso MapPad");
+            CHECK(shell_agent_jump_appid_map(
+                      "cc152d50b8d872e3", jl, 4,
+                      japp, sizeof(japp)) == 0,
+                  "shell jump bad aumid shape skips");
+            jl[1].app_user_model_id[0] = '\0';
+            CHECK(shell_agent_jump_appid_map(
+                      "0000000000000000", jl, 4,
+                      japp, sizeof(japp)) == 0 &&
+                  shell_agent_jump_appid_map(
+                      "not-hex-at-all!!", jl, 4,
+                      japp, sizeof(japp)) == 0 &&
+                  shell_agent_jump_appid_map(
+                      "9b9cdc69c1c24e2b.bogus-ms",
+                      jl, 4, japp, sizeof(japp)) == 0 &&
+                  shell_agent_jump_appid_map(
+                      "9b9cdc69c1c24e2b."
+                      "customDestinations-ms",
+                      jl, 4, japp, sizeof(japp)) == 1 &&
+                  strcmp(japp, "notepad") == 0,
+                  "shell jump appid skips unmapped bad");
+            /* DestList v3: header + pinned + recent. */
+            memset(dl, 0, sizeof(dl));
+            dl[0] = 3; dl[4] = 2; dl[8] = 1;
+            dp = 32;
+            {
+                const char *paths[2] = {
+                    "C:\\Users\\mikal\\todo.txt",
+                    "C:\\Users\\mikal\\notes.txt" };
+                int pins[2] = {0, -1};
+                int e;
+                for (e = 0; e < 2; e++) {
+                    size_t pl = strlen(paths[e]), k;
+                    dl[dp + 88] = (unsigned char)(e + 1);
+                    memcpy(dl + dp + 108, &pins[e], 4);
+                    dl[dp + 128] = (unsigned char)pl;
+                    for (k = 0; k < pl; k++)
+                        dl[dp + 130 + k * 2] =
+                            (unsigned char)paths[e][k];
+                    dp += 130 + (uint32_t)pl * 2 + 4;
+                }
+            }
+            CHECK(shell_agent_jump_destlist_parse(
+                      dl, dp, "notepad", jo, 4, &jn) == 0 &&
+                  jn == 2 &&
+                  strcmp(jo[0].section, "pinned") == 0 &&
+                  jo[0].order == 0 &&
+                  strcmp(jo[0].label, "todo.txt") == 0 &&
+                  strcmp(jo[1].section, "recent") == 0 &&
+                  strcmp(jo[1].target,
+                      "C:\\Users\\mikal\\notes.txt") == 0,
+                  "shell jump destlist v3 exact");
+            CHECK(shell_agent_jump_destlist_parse(
+                      dl, dp - 1, "notepad", jo, 4,
+                      &jn) == -1 && jn == 0 &&
+                  shell_agent_jump_destlist_parse(
+                      dl, 0, "notepad", jo, 4, &jn) == 0 &&
+                  jn == 0,
+                  "shell jump destlist truncated empty");
+            dl[0] = 9;
+            CHECK(shell_agent_jump_destlist_parse(
+                      dl, dp, "notepad", jo, 4, &jn) == -1,
+                  "shell jump destlist bad version refuses");
+            /* DestList v1: path at 114, no trailer. */
+            memset(dl, 0, sizeof(dl));
+            dl[0] = 1; dl[4] = 1;
+            {
+                const char *p = "D:\\docs\\a.rtf";
+                size_t pl = strlen(p), k;
+                int pin = -1;
+                memcpy(dl + 32 + 108, &pin, 4);
+                dl[32 + 112] = (unsigned char)pl;
+                for (k = 0; k < pl; k++)
+                    dl[32 + 114 + k * 2] =
+                        (unsigned char)p[k];
+                dp = 32 + 114 + (uint32_t)pl * 2;
+            }
+            CHECK(shell_agent_jump_destlist_parse(
+                      dl, dp, "wordpad", jo, 4, &jn) == 0 &&
+                  jn == 1 &&
+                  strcmp(jo[0].label, "a.rtf") == 0 &&
+                  strcmp(jo[0].section, "recent") == 0,
+                  "shell jump destlist v1 exact");
+            /* CustomDestinations tasks (2026-12-25):
+             * known category walked, custom
+             * categories emit section custom with
+             * category-prefixed label, type-2 tasks
+             * emit; task label is PKEY_Title
+             * (description tooltip never label),
+             * args ride quoted target; separator
+             * (no title) and indirect title skip. */
+            {
+                static unsigned char cd[8192];
+                static const unsigned char clsid[16] = {
+                    0x01, 0x14, 0x02, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                    0xc0, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x46
+                };
+                size_t cp = 0;
+                uint32_t v;
+                memset(cd, 0, sizeof(cd));
+                v = 2; memcpy(cd + cp, &v, 4); cp += 4;
+                v = 4; memcpy(cd + cp, &v, 4); cp += 4;
+                cp += 4; /* unknown empty */
+                /* known recent category */
+                v = 1; memcpy(cd + cp, &v, 4); cp += 4;
+                v = 2; memcpy(cd + cp, &v, 4); cp += 4;
+                v = 0xbabffbabU;
+                memcpy(cd + cp, &v, 4); cp += 4;
+                /* custom category, one destination */
+                v = 0; memcpy(cd + cp, &v, 4); cp += 4;
+                cd[cp] = 6; cp += 2;
+                {
+                    const char *nm = "Pinned";
+                    size_t k;
+                    for (k = 0; k < 6; k++) {
+                        cd[cp] =
+                            (unsigned char)nm[k];
+                        cp += 2;
+                    }
+                }
+                v = 1; memcpy(cd + cp, &v, 4); cp += 4;
+                cp += build_task_lnk(cd + cp,
+                    "C:\\docs\\a.txt", NULL, NULL,
+                    "Doc");
+                v = 0xbabffbabU;
+                memcpy(cd + cp, &v, 4); cp += 4;
+                /* second custom category, no title:
+                 * label falls back to target
+                 * basename, order continues across
+                 * custom categories */
+                v = 0; memcpy(cd + cp, &v, 4); cp += 4;
+                cd[cp] = 11; cp += 2;
+                {
+                    const char *nm = "Recent docs";
+                    size_t k;
+                    for (k = 0; k < 11; k++) {
+                        cd[cp] =
+                            (unsigned char)nm[k];
+                        cp += 2;
+                    }
+                }
+                v = 1; memcpy(cd + cp, &v, 4); cp += 4;
+                cp += build_task_lnk(cd + cp,
+                    "C:\\docs\\b.txt", NULL, NULL,
+                    NULL);
+                v = 0xbabffbabU;
+                memcpy(cd + cp, &v, 4); cp += 4;
+                /* tasks: titled+args, separator,
+                 * indirect title */
+                v = 2; memcpy(cd + cp, &v, 4); cp += 4;
+                v = 3; memcpy(cd + cp, &v, 4); cp += 4;
+                memcpy(cd + cp, clsid, 16); cp += 16;
+                cp += build_task_lnk(cd + cp,
+                    "C:\\Windows\\System32\\"
+                    "notepad.exe",
+                    "tooltip text", "/new",
+                    "New window");
+                cp += build_task_lnk(cd + cp,
+                    "C:\\Windows\\System32\\"
+                    "notepad.exe",
+                    NULL, NULL, NULL);
+                cp += build_task_lnk(cd + cp,
+                    "C:\\Windows\\System32\\"
+                    "notepad.exe",
+                    NULL, NULL, "@shell32.dll,-123");
+                v = 0xbabffbabU;
+                memcpy(cd + cp, &v, 4); cp += 4;
+                CHECK(shell_agent_jump_custom_parse(
+                          cd, cp, "notepad", jo, 4,
+                          &jn) == 0 && jn == 3 &&
+                      strcmp(jo[0].section,
+                             "custom") == 0 &&
+                      jo[0].order == 0 &&
+                      strcmp(jo[0].label,
+                             "Pinned: Doc") == 0 &&
+                      strcmp(jo[0].target,
+                          "C:\\docs\\a.txt") == 0 &&
+                      strcmp(jo[1].section,
+                             "custom") == 0 &&
+                      jo[1].order == 1 &&
+                      strcmp(jo[1].label,
+                             "Recent docs: b.txt")
+                          == 0 &&
+                      strcmp(jo[2].section,
+                             "task") == 0 &&
+                      jo[2].order == 0 &&
+                      strcmp(jo[2].label,
+                             "New window") == 0 &&
+                      strcmp(jo[2].target,
+                          "\"C:\\Windows\\System32\\"
+                          "notepad.exe\" /new") == 0,
+                      "shell jump custom task exact");
+                cd[cp - 1] ^= 0xff; /* bad footer */
+                CHECK(shell_agent_jump_custom_parse(
+                          cd, cp, "notepad", jo, 4,
+                          &jn) == -1 && jn == 0,
+                      "shell jump custom bad footer");
+                cd[cp - 1] ^= 0xff;
+                CHECK(shell_agent_jump_custom_parse(
+                          cd, cp - 8, "notepad", jo, 4,
+                          &jn) == -1 && jn == 0 &&
+                      shell_agent_jump_custom_parse(
+                          cd, 0, "notepad", jo, 4,
+                          &jn) == 0 && jn == 0,
+                      "shell jump custom truncated empty");
+                cd[0] = 9; /* bad version */
+                CHECK(shell_agent_jump_custom_parse(
+                          cd, cp, "notepad", jo, 4,
+                          &jn) == -1 && jn == 0,
+                      "shell jump custom bad version");
+                cd[0] = 2;
+            }
+        }
         /* Agent tray origination diff: fake source icon
          * with owner originates tray-add suffix exact,
          * tip change tray-update, gone tray-remove;
@@ -6471,39 +8073,91 @@ int main(void)
                                     &cap6, &res6);
             CHECK(arc6 == 1 && cap6.calls == 0,
                   "shell agent top grab refuses whole");
-            /* Maximized flip originates max:1 exact
-             * (remove+add, no win-update verb). */
+            /* Minimized clear alone originates one
+             * restore| record exact, then maximized
+             * flip originates one maximize| record
+             * exact (no win-remove+win teardown;
+             * seat min=/max= truth flips in place). */
             fs6.wins[0].grab = 0;
             fs6.wins[0].minimized = 0;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 && res6.originated == 1 &&
+                  strcmp(cap6.text,
+                      "restore|hwnd:9401\n") == 0,
+                  "shell agent originates min cleared");
             fs6.wins[0].maximized = 1;
             memset(&cap6, 0, sizeof(cap6));
             arc6 = shell_agent_poll(&ag6, fake_shell_read,
                                     &fs6, capture_sink_fn,
                                     &cap6, &res6);
-            CHECK(arc6 == 0 &&
-                  strstr(cap6.text,
-                      "win|hwnd:9401|notepad|notes|0|"
-                      "9401|-|top|0|-|0|0|max:1|"
-                      "tooltip:notes\n") &&
-                  strstr(cap6.text,
-                      "win-remove|hwnd:9401\n"),
+            CHECK(arc6 == 0 && res6.originated == 1 &&
+                  strcmp(cap6.text,
+                      "maximize|hwnd:9401\n") == 0,
                   "shell agent originates maximized");
             /* Restore clearing flip: max 1->0
-             * re-originates remove+add with no max:1
+             * originates one unmaximize| record
              * (seat maximized truth clears exact). */
             fs6.wins[0].maximized = 0;
             memset(&cap6, 0, sizeof(cap6));
             arc6 = shell_agent_poll(&ag6, fake_shell_read,
                                     &fs6, capture_sink_fn,
                                     &cap6, &res6);
-            CHECK(arc6 == 0 &&
-                  strstr(cap6.text,
-                      "win-remove|hwnd:9401\n") &&
-                  strstr(cap6.text,
-                      "win|hwnd:9401|notepad|notes|0|"
-                      "9401|tooltip:notes\n") &&
-                  !strstr(cap6.text, "max:1"),
+            CHECK(arc6 == 0 && res6.originated == 1 &&
+                  strcmp(cap6.text,
+                      "unmaximize|hwnd:9401\n") == 0,
                   "shell agent originates max cleared");
+            /* Fullscreen flip (2026-12-25 weave):
+             * fs 0->1 originates one fullscreen|
+             * record exact (no teardown), unchanged
+             * poll originates nothing (no spam), 1->0
+             * one unfullscreen|; fs+minimized and
+             * popup fs refuse whole zero records. */
+            fs6.wins[0].fullscreen = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 && res6.originated == 1 &&
+                  strcmp(cap6.text,
+                      "fullscreen|hwnd:9401\n") == 0,
+                  "shell agent originates fullscreen");
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 && res6.originated == 0 &&
+                  cap6.calls == 0,
+                  "shell agent fullscreen no-change");
+            fs6.wins[0].fullscreen = 0;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 0 && res6.originated == 1 &&
+                  strcmp(cap6.text,
+                      "unfullscreen|hwnd:9401\n") == 0,
+                  "shell agent originates fs cleared");
+            fs6.wins[0].fullscreen = 1;
+            fs6.wins[0].minimized = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 1 && cap6.calls == 0,
+                  "shell agent min fullscreen refuses");
+            fs6.wins[0].fullscreen = 0;
+            fs6.wins[0].minimized = 0;
+            fs6.wins[1].fullscreen = 1;
+            memset(&cap6, 0, sizeof(cap6));
+            arc6 = shell_agent_poll(&ag6, fake_shell_read,
+                                    &fs6, capture_sink_fn,
+                                    &cap6, &res6);
+            CHECK(arc6 == 1 && cap6.calls == 0,
+                  "shell agent popup fullscreen refuses");
+            fs6.wins[1].fullscreen = 0;
             /* Flashing flip originates |flash:1 after
              * max exact; focused flashing refuses whole
              * zero records; clear re-originates plain. */
@@ -6744,6 +8398,1208 @@ int main(void)
                   "shell envelope host epoch=2 lsn=1 "
                   "established=false",
                   "envelope host truth in snapshot");
+        /* Task-order guest C mirror (2026-12-25
+         * weave), mirror Rust svc86_task_order test:
+         * drag order queues kind 17 latest-wins,
+         * grammar/stale/not-task refuse whole,
+         * win-remove drops pending order, drain
+         * yields kind 17 joined id exact. */
+        CHECK(seat_shell_apply(
+                  "win|hwnd:9911|notepad|Order A|1|7")
+                  == 1 &&
+              seat_shell_apply(
+                  "win|hwnd:9912|explorer|Order B|0|8")
+                  == 1 &&
+              seat_shell_apply(
+                  "win|hwnd:9913|notepad|Order Find|0|9"
+                  "|hwnd:9911|owned") == 1,
+              "task-order guest wins originate");
+        ENV_CHECK("env|host|2|2|task-order|linux:-a1-"
+                  "|hwnd:9912|hwnd:9911", 1,
+                  "task-order linux:-a1-|hwnd:9912|"
+                  "hwnd:9911 route=guest-task-order "
+                  "task-order-pending=",
+                  "task-order env host accepts queues");
+        ENV_CHECK("task-order|hwnd:9911|hwnd:9912", 1,
+                  "shell verb=task-order",
+                  "task-order newer drag replaces");
+        ENV_CHECK("snapshot", 1,
+                  "task-order:hwnd:9911|hwnd:9912",
+                  "task-order latest wins in snapshot");
+        ENV_CHECK("task-order|linux:-a1-|linux:-b2-",
+                  0, "shell refusal: bad-task-order",
+                  "task-order linux-only refuses");
+        ENV_CHECK("task-order|hwnd:9911|hwnd:9911",
+                  0, "shell refusal: bad-task-order",
+                  "task-order duplicate refuses");
+        ENV_CHECK("task-order|tray:start|hwnd:9911",
+                  0, "shell refusal: bad-task-order",
+                  "task-order bad prefix refuses");
+        ENV_CHECK("task-order", 0,
+                  "shell refusal: bad-task-order",
+                  "task-order empty refuses");
+        ENV_CHECK("task-order|hwnd:9999", 0,
+                  "shell refusal: stale-window "
+                  "hwnd:9999",
+                  "task-order stale refuses");
+        ENV_CHECK("task-order|hwnd:9913", 0,
+                  "shell refusal: not-task-window "
+                  "hwnd:9913",
+                  "task-order owned refuses");
+        {
+            char iid[4096];
+            int k, seen17 = 0;
+            while ((k = seat_shell_drain_intent(
+                        iid, sizeof(iid))) > 0)
+                if (k == 17 &&
+                    strcmp(iid, "hwnd:9911|hwnd:9912")
+                        == 0)
+                    seen17 = 1;
+            CHECK(seen17,
+                  "task-order drain kind 17 joined id");
+        }
+        ENV_CHECK("task-order|hwnd:9911|hwnd:9912", 1,
+                  "task-order-pending=1",
+                  "task-order requeue after drain");
+        ENV_CHECK("win-remove|hwnd:9912", 1,
+                  "win-removed hwnd:9912",
+                  "task-order win-remove accepts");
+        ENV_CHECK("snapshot", 1,
+                  "focus-pending count=0 ids=[]",
+                  "task-order purged on win-remove");
+        /* Service 87 frame/input ring guest C mirror
+         * (2026-12-25 weave), mirror Rust svc87 tests:
+         * binding gate, frame deposit/duplicate/torn/
+         * stale, input queue/poll, pull-pixels exact
+         * tail, snapshot. Logon is disarmed here (svc84
+         * leg above); re-arm + markers + focused win
+         * first. Membrane, established=false. */
+        {
+            static uint8_t fp[1024];
+            static const char fsid[] =
+                "S-1-5-21-111-222-333-1001";
+            uint8_t px[32];
+            uint32_t cks = 0x811c9dc5u;
+            size_t fo;
+            int i;
+            #define FPUT32(off, v) do { uint32_t _v = (v); \
+                fp[off] = _v & 0xff; \
+                fp[(off)+1] = (_v >> 8) & 0xff; \
+                fp[(off)+2] = (_v >> 16) & 0xff; \
+                fp[(off)+3] = (_v >> 24) & 0xff; } while (0)
+            #define FPUT64(off, v) do { uint64_t _w = (v); \
+                FPUT32(off, (uint32_t)_w); \
+                FPUT32((off)+4, (uint32_t)(_w >> 32)); \
+                } while (0)
+            #define F87(verb, sess, sid) do { \
+                FPUT32(0, 1); FPUT32(4, verb); \
+                FPUT32(8, sess); \
+                FPUT32(12, (uint32_t)strlen(sid)); \
+                memcpy(fp + 16, sid, strlen(sid)); \
+                fo = 16 + strlen(sid); } while (0)
+            #define FCHECK(acc, verb, count, needle, name) \
+                do { SERVE(); \
+                    CHECK(rc == 0 && \
+                          resp_service(&m) == \
+                              SVC_FRAME_INPUT && \
+                          resp_status(&m) == STATUS_OK && \
+                          resp_u32(&m, 0) == 1 && \
+                          resp_u32(&m, 1) == (acc) && \
+                          resp_u32(&m, 2) == (verb) && \
+                          resp_u32(&m, 3) == 0 && \
+                          resp_u32(&m, 4) == (count) && \
+                          OUT_HAS(needle) && \
+                          OUT_HAS("frame-input " \
+                              "established=false " \
+                              "(membrane pattern/" \
+                              "container payload only; " \
+                              "no real Windows window") && \
+                          !OUT_HAS("established=true"), \
+                          name); } while (0)
+            for (i = 0; i < 32; i++)
+                px[i] = (uint8_t)(i * 7 + 1);
+            for (i = 0; i < 32; i++) {
+                cks ^= px[i];
+                cks *= 0x01000193u;
+            }
+            /* Unarmed binding refuses whole. */
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(0, 4, 0,
+                   "frame-input refusal: unarmed-session\n",
+                   "frame 87 unarmed refuses whole");
+            /* Malformed verb: INVALID, empty, no state. */
+            F87(9, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            SERVE();
+            CHECK(rc == 0 && m.out_len == 12 &&
+                  resp_service(&m) == SVC_FRAME_INPUT &&
+                  resp_status(&m) ==
+                      STATUS_INVALID_PARAMETER,
+                  "frame 87 bad verb INVALID empty");
+            /* Re-arm + markers + focused/unfocused wins. */
+            n = 0;
+            n += ARM_FRAME(SVC_LOGON_ARM, 1, logon_cfg);
+            SERVE();
+            CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+                  OUT_HAS("logon-arm step validate ok\n"),
+                  "frame 87 re-arm for binding");
+            if (seat_shell_apply(
+                    "tray-update|tray:identity|"
+                    "sid=S-1-5-21-111-222-333-1001 "
+                    "session=1") != 1)
+                seat_shell_apply(
+                    "tray-add|tray:identity|"
+                    "sid=S-1-5-21-111-222-333-1001 "
+                    "session=1");
+            if (seat_shell_apply(
+                    "tray-update|tray:profile|"
+                    "C:\\Users\\mikal") != 1)
+                seat_shell_apply(
+                    "tray-add|tray:profile|"
+                    "C:\\Users\\mikal");
+            CHECK(seat_shell_apply(
+                      "win|hwnd:8801|notepad|Frame Doc|1|88")
+                      == 1 &&
+                  seat_shell_apply(
+                      "win|hwnd:8802|explorer|Docs|0|89")
+                      == 1,
+                  "frame 87 wins originate");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 4, 0,
+                   "snapshot bound sid="
+                   "S-1-5-21-111-222-333-1001 session=1 "
+                   "profile=C:\\Users\\mikal "
+                   "established=false\n",
+                   "frame 87 snapshot bound empty");
+            /* Frame deposit seq1 4x2 inline. */
+            #define FFRAME(hwnd, seq, w, h, ck, dw) \
+                do { F87(1, 1, fsid); \
+                    FPUT64(fo, hwnd); FPUT64(fo+8, seq); \
+                    FPUT32(fo+16, 10); FPUT32(fo+20, 20); \
+                    FPUT32(fo+24, w); FPUT32(fo+28, h); \
+                    FPUT32(fo+32, 1); \
+                    FPUT32(fo+36, (w) * 4); \
+                    FPUT32(fo+40, 1); FPUT32(fo+44, 1); \
+                    FPUT64(fo+48, 0); FPUT64(fo+56, 0); \
+                    FPUT64(fo+64, 32); \
+                    FPUT32(fo+72, ck); FPUT32(fo+76, 0); \
+                    FPUT32(fo+80, 0); FPUT32(fo+84, 0); \
+                    FPUT32(fo+88, dw); FPUT32(fo+92, 2); \
+                    memcpy(fp + fo + 96, px, 32); \
+                    n = 0; \
+                    n += build_frame(in + n, \
+                        SVC_FRAME_INPUT, fp, fo + 128); \
+                } while (0)
+            FFRAME(8801, 1, 4, 2, cks, 4);
+            FCHECK(1, 1, 1,
+                   "frame hwnd=8801 rail_surface=88 seq=1 "
+                   "geometry=10,20 4x2 format=1 dirty=1 "
+                   "transport=inline nonzero-pixels=8 ",
+                   "frame 87 deposit accepts");
+            FFRAME(8801, 1, 4, 2, cks, 4);
+            FCHECK(1, 1, 1,
+                   "frame-duplicate hwnd=8801 seq=1 "
+                   "duplicates=1 repainted=0",
+                   "frame 87 duplicate idempotent");
+            px[0] ^= 0xff;
+            {
+                uint32_t c2 = 0x811c9dc5u;
+                for (i = 0; i < 32; i++) {
+                    c2 ^= px[i];
+                    c2 *= 0x01000193u;
+                }
+                FFRAME(8801, 1, 4, 2, c2, 4);
+            }
+            FCHECK(0, 1, 0,
+                   "frame-input refusal: "
+                   "duplicate-seq-conflict\n",
+                   "frame 87 duplicate conflict refuses");
+            px[0] ^= 0xff;
+            FFRAME(8801, 2, 4, 2, cks ^ 1, 4);
+            FCHECK(0, 1, 0,
+                   "frame-input refusal: torn-frame\n",
+                   "frame 87 torn checksum refuses");
+            FFRAME(8801, 2, 4, 2, cks, 4);
+            FCHECK(1, 1, 1, "frames=2\n",
+                   "frame 87 seq2 accepts");
+            FFRAME(8801, 1, 4, 2, cks, 4);
+            FCHECK(0, 1, 0,
+                   "frame-input refusal: stale-seq\n",
+                   "frame 87 stale seq refuses");
+            FFRAME(9999, 1, 4, 2, cks, 4);
+            FCHECK(0, 1, 0,
+                   "frame-input refusal: unknown-window\n",
+                   "frame 87 unknown window refuses");
+            FFRAME(8801, 3, 4, 2, cks, 9);
+            FCHECK(0, 1, 0,
+                   "frame-input refusal: bad-dirty-rect\n",
+                   "frame 87 bad dirty refuses");
+            /* Input: focused only, queue + poll drain. */
+            #define FINPUT(hwnd, seq, kind, code, flags) \
+                do { F87(2, 1, fsid); \
+                    FPUT64(fo, hwnd); FPUT64(fo+8, seq); \
+                    FPUT32(fo+16, kind); \
+                    FPUT32(fo+20, 5); FPUT32(fo+24, 6); \
+                    FPUT32(fo+28, code); \
+                    FPUT32(fo+32, flags); \
+                    FPUT32(fo+36, 0); \
+                    n = 0; \
+                    n += build_frame(in + n, \
+                        SVC_FRAME_INPUT, fp, fo + 40); \
+                } while (0)
+            FINPUT(8801, 1, 4, 65, 1);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=1 kind=4 x=5 y=6 "
+                   "code=65 flags=1 queued=1\n",
+                   "frame 87 input queues focused");
+            FINPUT(8801, 1, 4, 65, 1);
+            FCHECK(1, 2, 1,
+                   "input-duplicate hwnd=8801 seq=1 "
+                   "requeued=0 queued=1\n",
+                   "frame 87 input duplicate idempotent");
+            FINPUT(8801, 1, 4, 66, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "duplicate-input-seq-conflict\n",
+                   "frame 87 input conflict refuses");
+            FINPUT(8802, 1, 4, 65, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 unfocused input refuses");
+            FINPUT(8801, 2, 9, 65, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 bad input event refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "drained=1\ninput-record hwnd=8801 "
+                   "seq=1 kind=4 x=5 y=6 code=65 flags=1\n",
+                   "frame 87 poll drains exact");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 0, "drained=0\n",
+                   "frame 87 poll empty drains 0");
+            /* In-process guest drain: same queue, FIFO
+             * exact, bad args untouched, wire poll then
+             * sees 0 (record applies once, never both). */
+            FINPUT(8801, 2, 3, (uint32_t)-30, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=2 kind=3 x=5 y=6 "
+                   "code=4294967266 flags=0 queued=1\n",
+                   "frame 87 wheel queues for guest drain");
+            FINPUT(8801, 3, 4, 65, 2);
+            FCHECK(1, 2, 2, "queued=2\n",
+                   "frame 87 key-up queues for guest drain");
+            {
+                struct seat_input_event dev;
+                uint64_t dseq = 0;
+                CHECK(seat_frame_drain_input(NULL, &dseq)
+                          == -1 &&
+                      seat_frame_drain_input(&dev, NULL)
+                          == -1,
+                      "frame 87 guest drain bad args");
+                CHECK(seat_frame_drain_input(&dev, &dseq)
+                          == 1 && dev.hwnd == 8801 &&
+                      dseq == 2 && dev.kind == 3 &&
+                      dev.x == 5 && dev.y == 6 &&
+                      (int32_t)dev.code == -30 &&
+                      dev.flags == 0,
+                      "frame 87 guest drain wheel FIFO exact");
+                CHECK(seat_frame_drain_input(&dev, &dseq)
+                          == 1 && dseq == 3 &&
+                      dev.kind == 4 && dev.code == 65 &&
+                      dev.flags == 2 &&
+                      seat_frame_drain_input(&dev, &dseq)
+                          == 0,
+                      "frame 87 guest drain key then empty");
+            }
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 0, "drained=0\n",
+                   "frame 87 wire poll after guest drain 0");
+            /* Horizontal wheel: flags=8 queues delta
+             * positive=right exact, flags=1 refuses
+             * bad-input-event whole, drain carries 8. */
+            FINPUT(8801, 4, 3, 120, 8);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=4 kind=3 x=5 y=6 "
+                   "code=120 flags=8 queued=1\n",
+                   "frame 87 horizontal wheel queues");
+            FINPUT(8801, 5, 3, 120, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 wheel flags=1 refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "drained=1\ninput-record hwnd=8801 "
+                   "seq=4 kind=3 x=5 y=6 code=120 flags=8\n",
+                   "frame 87 horizontal drain exact");
+            /* XBUTTON2: code 4 queues exact, code 5
+             * refuses bad-input-event whole. */
+            FINPUT(8801, 5, 2, 4, 2);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=5 kind=2 x=5 y=6 "
+                   "code=4 flags=2 queued=1\n",
+                   "frame 87 XBUTTON2 queues");
+            FINPUT(8801, 6, 2, 5, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 button code5 refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "drained=1\ninput-record hwnd=8801 "
+                   "seq=5 kind=2 x=5 y=6 code=4 flags=2\n",
+                   "frame 87 XBUTTON2 drain exact");
+            /* Mouse-leave kind 5 queues/drains exact;
+             * code 1 refuses bad-input-event whole. */
+            FINPUT(8801, 7, 5, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=7 kind=5 x=5 y=6 "
+                   "code=0 flags=0 queued=1\n",
+                   "frame 87 mouse-leave queues");
+            FINPUT(8801, 8, 5, 1, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 mouse-leave code1 refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "drained=1\ninput-record hwnd=8801 "
+                   "seq=7 kind=5 x=5 y=6 code=0 flags=0\n",
+                   "frame 87 mouse-leave drain exact");
+            /* Hover-move coalescing: tail move replaced
+             * in place (seq9 wins, queued stays 1),
+             * button tail breaks it, drain exact no seq8. */
+            FINPUT(8801, 8, 1, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=8 kind=1 x=5 y=6 "
+                   "code=0 flags=0 queued=1\n",
+                   "frame 87 hover move queues");
+            FINPUT(8801, 9, 1, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input-coalesced hwnd=8801 seq=9 "
+                   "kind=1 x=5 y=6 queued=1\n",
+                   "frame 87 hover move coalesces tail");
+            FINPUT(8801, 10, 2, 0, 1);
+            FCHECK(1, 2, 2,
+                   "input hwnd=8801 seq=10 kind=2 x=5 y=6 "
+                   "code=0 flags=1 queued=2\n",
+                   "frame 87 button after move queues");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 2,
+                   "drained=2\ninput-record hwnd=8801 "
+                   "seq=9 kind=1 x=5 y=6 code=0 flags=0\n"
+                   "input-record hwnd=8801 seq=10 kind=2 "
+                   "x=5 y=6 code=0 flags=1\n",
+                   "frame 87 coalesced drain exact");
+            /* Cursor shape verb 11: standard shape
+             * crosses + snapshot renders it, unknown
+             * shape/window + duplicate-conflict refuse
+             * whole, duplicate exact idempotent,
+             * mouse-leave clears (leave reset). */
+            #define FCURSOR(hwnd, seq, shape) do { \
+                F87(11, 1, fsid); \
+                FPUT64(fo, hwnd); FPUT64(fo+8, seq); \
+                FPUT32(fo+16, shape); FPUT32(fo+20, 0); \
+                FPUT32(fo+24, 0); FPUT32(fo+28, 0); \
+                n = 0; \
+                n += build_frame(in + n, \
+                                 SVC_FRAME_INPUT, fp, \
+                                 fo + 32); } while (0)
+            FCURSOR(8801, 1, SEAT_CURSOR_TEXT);
+            FCHECK(1, 11, 1,
+                   "cursor hwnd=8801 seq=1 shape=2 "
+                   "name=text\n",
+                   "frame 87 cursor text crosses");
+            FCURSOR(8801, 1, SEAT_CURSOR_TEXT);
+            FCHECK(1, 11, 1,
+                   "cursor-duplicate hwnd=8801 seq=1 "
+                   "shape=2 name=text reapplied=0\n",
+                   "frame 87 cursor duplicate idempotent");
+            FCURSOR(8801, 2, 99);
+            FCHECK(0, 11, 0,
+                   "frame-input refusal: "
+                   "unknown-cursor-shape\n",
+                   "frame 87 cursor unknown shape refuses");
+            FCURSOR(8899, 1, SEAT_CURSOR_WAIT);
+            FCHECK(0, 11, 0,
+                   "frame-input refusal: "
+                   "unknown-window\n",
+                   "frame 87 cursor unknown window refuses");
+            FCURSOR(8801, 1, SEAT_CURSOR_WAIT);
+            FCHECK(0, 11, 0,
+                   "frame-input refusal: "
+                   "duplicate-cursor-seq-conflict\n",
+                   "frame 87 cursor dup conflict refuses");
+            CHECK(seat_cursor_deposit(
+                      1, fsid, 8801, 2,
+                      SEAT_CURSOR_WAIT) == 1 &&
+                  seat_cursor_deposit(
+                      1, fsid, 8801, 3, 99) == -1,
+                  "frame 87 cursor deposit in-process");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 4, 1,
+                   "cursor hwnd=8801 seq=2 shape=3 "
+                   "name=wait\n",
+                   "frame 87 snapshot cursor line");
+            FINPUT(8801, 11, 5, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=11 kind=5 x=5 y=6 "
+                   "code=0 flags=0 queued=1\n",
+                   "frame 87 leave after cursor queues");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            SERVE();
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
+                  !OUT_HAS("cursor hwnd="),
+                  "frame 87 leave clears cursor");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1, "drained=1\n",
+                   "frame 87 leave drain after cursor");
+            #undef FCURSOR
+            /* Key release-all kind 6 (2026-12-25 weave):
+             * pressed VKs tracked from kind=4 down/up,
+             * snapshot keys-down exact sorted + extended
+             * suffix, bad shape (x=5) refuses whole;
+             * focus flip away: down refuses unfocused,
+             * tracked up + kind 6 queue exempt, untracked
+             * up refuses; kind 6 clears + drains exact. */
+            #define FINPUT0(hwnd, seq, kind, code, flags) \
+                do { F87(2, 1, fsid); \
+                    FPUT64(fo, hwnd); FPUT64(fo+8, seq); \
+                    FPUT32(fo+16, kind); \
+                    FPUT32(fo+20, 0); FPUT32(fo+24, 0); \
+                    FPUT32(fo+28, code); \
+                    FPUT32(fo+32, flags); \
+                    FPUT32(fo+36, 0); \
+                    n = 0; \
+                    n += build_frame(in + n, \
+                        SVC_FRAME_INPUT, fp, fo + 40); \
+                } while (0)
+            FINPUT0(8801, 12, 4, 160, 1);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=12 kind=4 x=0 y=0 "
+                   "code=160 flags=1 queued=1\n",
+                   "frame 87 shift down queues");
+            FINPUT0(8801, 13, 4, 38, 5);
+            FCHECK(1, 2, 2, "queued=2\n",
+                   "frame 87 ext arrow down queues");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 4, 1,
+                   "keys-down hwnd=8801 count=2 "
+                   "codes=38e,160\n",
+                   "frame 87 snapshot keys-down exact");
+            FINPUT(8801, 14, 6, 0, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 release-all x nonzero refuses");
+            CHECK(seat_shell_apply("focus|hwnd:8802") == 1,
+                  "frame 87 focus flip for release legs");
+            FINPUT0(8801, 14, 4, 66, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 unfocused key down refuses");
+            FINPUT0(8801, 14, 4, 160, 2);
+            FCHECK(1, 2, 3,
+                   "input hwnd=8801 seq=14 kind=4 x=0 y=0 "
+                   "code=160 flags=2 queued=3\n",
+                   "frame 87 tracked key up exempt queues");
+            FINPUT0(8801, 15, 4, 66, 2);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 untracked key up refuses");
+            FINPUT0(8801, 15, 6, 0, 0);
+            FCHECK(1, 2, 4,
+                   "input hwnd=8801 seq=15 kind=6 x=0 y=0 "
+                   "code=0 flags=0 queued=4\n",
+                   "frame 87 release-all exempt queues");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            SERVE();
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
+                  !OUT_HAS("keys-down hwnd="),
+                  "frame 87 release-all clears keys-down");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 4,
+                   "input-record hwnd=8801 seq=15 kind=6 "
+                   "x=0 y=0 code=0 flags=0\n",
+                   "frame 87 release-all drain exact");
+            CHECK(seat_shell_apply("focus|hwnd:8801") == 1,
+                  "frame 87 focus back after release legs");
+            /* Button release-all kind 7 (2026-12-25
+             * weave): pressed buttons tracked from
+             * kind=2 down/up, snapshot buttons-down
+             * exact sorted, bad shape (x=5) refuses
+             * whole; focus flip away: down refuses
+             * unfocused, tracked up + kind 7 queue
+             * exempt, untracked up refuses; kind 7
+             * clears + drains exact. */
+            FINPUT(8801, 16, 2, 0, 1);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=16 kind=2 x=5 y=6 "
+                   "code=0 flags=1 queued=1\n",
+                   "frame 87 left down queues");
+            FINPUT(8801, 17, 2, 4, 1);
+            FCHECK(1, 2, 2, "queued=2\n",
+                   "frame 87 XBUTTON2 down queues");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 4, 1,
+                   "buttons-down hwnd=8801 count=2 "
+                   "codes=0,4\n",
+                   "frame 87 snapshot buttons-down exact");
+            FINPUT(8801, 18, 7, 0, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 button release-all x nonzero "
+                   "refuses");
+            CHECK(seat_shell_apply("focus|hwnd:8802") == 1,
+                  "frame 87 focus flip for button legs");
+            FINPUT(8801, 18, 2, 1, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 unfocused button down refuses");
+            FINPUT(8801, 18, 2, 4, 2);
+            FCHECK(1, 2, 3,
+                   "input hwnd=8801 seq=18 kind=2 x=5 y=6 "
+                   "code=4 flags=2 queued=3\n",
+                   "frame 87 tracked button up exempt queues");
+            FINPUT(8801, 19, 2, 1, 2);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 untracked button up refuses");
+            FINPUT0(8801, 19, 7, 0, 0);
+            FCHECK(1, 2, 4,
+                   "input hwnd=8801 seq=19 kind=7 x=0 y=0 "
+                   "code=0 flags=0 queued=4\n",
+                   "frame 87 button release-all exempt queues");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            SERVE();
+            CHECK(rc == 0 && resp_u32(&m, 1) == 1 &&
+                  !OUT_HAS("buttons-down hwnd="),
+                  "frame 87 button release-all clears "
+                  "buttons-down");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 4,
+                   "input-record hwnd=8801 seq=19 kind=7 "
+                   "x=0 y=0 code=0 flags=0\n",
+                   "frame 87 button release-all drain exact");
+            CHECK(seat_shell_apply("focus|hwnd:8801") == 1,
+                  "frame 87 focus back after button legs");
+            /* Key repeat flag 16 (2026-12-25 weave):
+             * down A, repeat A queues flags=17 pressed
+             * truth unchanged count=1, repeat of
+             * unpressed B refuses repeat-not-pressed,
+             * repeat+up shape refuses bad-input-event,
+             * drain carries repeat record exact. */
+            FINPUT0(8801, 20, 4, 65, 1);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=20 kind=4 x=0 y=0 "
+                   "code=65 flags=1 queued=1\n",
+                   "frame 87 A down before repeat queues");
+            FINPUT0(8801, 21, 4, 65, 17);
+            FCHECK(1, 2, 2,
+                   "input hwnd=8801 seq=21 kind=4 x=0 y=0 "
+                   "code=65 flags=17 queued=2\n",
+                   "frame 87 A repeat flags=17 queues");
+            FINPUT0(8801, 22, 4, 66, 17);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "repeat-not-pressed\n",
+                   "frame 87 repeat unpressed refuses");
+            FINPUT0(8801, 22, 4, 65, 18);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 repeat+up shape refuses");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 4, 1,
+                   "keys-down hwnd=8801 count=1 codes=65\n",
+                   "frame 87 repeat keeps keys-down count=1");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 2,
+                   "input-record hwnd=8801 seq=21 kind=4 "
+                   "x=0 y=0 code=65 flags=17\n",
+                   "frame 87 repeat drain exact");
+            /* Char-text kind 8 (2026-12-25 weave):
+             * scalar queues, surrogate shape refuses
+             * bad-input-event, drain exact. */
+            FINPUT0(8801, 23, 8, 233, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8801 seq=23 kind=8 x=0 y=0 "
+                   "code=233 flags=0 queued=1\n",
+                   "frame 87 char-text queues");
+            FINPUT0(8801, 24, 8, 55296, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 char surrogate refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "input-record hwnd=8801 seq=23 kind=8 "
+                   "x=0 y=0 code=233 flags=0\n",
+                   "frame 87 char-text drain exact");
+            /* Focus-request kind 9 (2026-12-25 weave):
+             * known unfocused 8802 queues seat-exempt,
+             * bad shape / unknown refuse, focused truth
+             * unchanged (key still unfocused), drain. */
+            FINPUT0(8802, 1, 9, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8802 seq=1 kind=9 x=0 y=0 "
+                   "code=0 flags=0 queued=1\n",
+                   "frame 87 focus-request unfocused queues");
+            FINPUT0(8802, 2, 9, 1, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 focus bad shape refuses");
+            FINPUT0(8899, 1, 9, 0, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: unknown-window\n",
+                   "frame 87 focus unknown refuses");
+            FINPUT0(8802, 2, 4, 65, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 focus truth unchanged key refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "input-record hwnd=8802 seq=1 kind=9 "
+                   "x=0 y=0 code=0 flags=0\n",
+                   "frame 87 focus-request drain exact");
+            /* Close-request kind 10 (2026-12-25 weave):
+             * known unfocused 8802 queues seat-exempt,
+             * bad shape / unknown refuse, window truth
+             * unchanged (key still unfocused), drain. */
+            FINPUT0(8802, 2, 10, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8802 seq=2 kind=10 x=0 y=0 "
+                   "code=0 flags=0 queued=1\n",
+                   "frame 87 close-request unfocused queues");
+            FINPUT0(8802, 3, 10, 1, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 close bad shape refuses");
+            FINPUT0(8899, 1, 10, 0, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: unknown-window\n",
+                   "frame 87 close unknown refuses");
+            FINPUT0(8802, 3, 4, 65, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 close truth unchanged key refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "input-record hwnd=8802 seq=2 kind=10 "
+                   "x=0 y=0 code=0 flags=0\n",
+                   "frame 87 close-request drain exact");
+            /* Resize-request kind 11 (2026-12-25
+             * weave): known unfocused 8802 queues
+             * seat-exempt x=w y=h, tail resize
+             * coalesces, bad size/unknown refuse,
+             * truth unchanged, drain newest only. */
+            #define FINPUTXY(hwnd, seq, kind, x, y) \
+                do { F87(2, 1, fsid); \
+                    FPUT64(fo, hwnd); FPUT64(fo+8, seq); \
+                    FPUT32(fo+16, kind); \
+                    FPUT32(fo+20, x); FPUT32(fo+24, y); \
+                    FPUT32(fo+28, 0); \
+                    FPUT32(fo+32, 0); \
+                    FPUT32(fo+36, 0); \
+                    n = 0; \
+                    n += build_frame(in + n, \
+                        SVC_FRAME_INPUT, fp, fo + 40); \
+                } while (0)
+            FINPUTXY(8802, 3, 11, 800, 600);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8802 seq=3 kind=11 x=800 "
+                   "y=600 code=0 flags=0 queued=1\n",
+                   "frame 87 resize-request unfocused queues");
+            FINPUTXY(8802, 4, 11, 1024, 768);
+            FCHECK(1, 2, 1,
+                   "input-coalesced hwnd=8802 seq=4 "
+                   "kind=11 x=1024 y=768 queued=1\n",
+                   "frame 87 resize tail coalesces");
+            FINPUTXY(8802, 5, 11, 8193, 600);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: bad-input-event\n",
+                   "frame 87 resize oversize refuses");
+            FINPUTXY(8899, 1, 11, 800, 600);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: unknown-window\n",
+                   "frame 87 resize unknown refuses");
+            FINPUT0(8802, 5, 4, 65, 1);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: "
+                   "unfocused-input-target\n",
+                   "frame 87 resize truth unchanged key refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 1,
+                   "input-record hwnd=8802 seq=4 kind=11 "
+                   "x=1024 y=768 code=0 flags=0\n",
+                   "frame 87 resize-request drain newest exact");
+            #undef FINPUTXY
+            /* Maximize/unmaximize kind 12/13
+             * (2026-12-25 weave): known unfocused
+             * 8802 queues seat-exempt, bad shape/
+             * unknown refuse, drain exact. */
+            FINPUT0(8802, 6, 12, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8802 seq=6 kind=12 "
+                   "x=0 y=0 code=0 flags=0 queued=1\n",
+                   "frame 87 maximize unfocused queues");
+            FINPUT0(8802, 7, 13, 0, 0);
+            FCHECK(1, 2, 2,
+                   "input hwnd=8802 seq=7 kind=13 "
+                   "x=0 y=0 code=0 flags=0 queued=2\n",
+                   "frame 87 unmaximize unfocused queues");
+            FINPUT0(8899, 1, 12, 0, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: unknown-window\n",
+                   "frame 87 maximize unknown refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 2,
+                   "input-record hwnd=8802 seq=6 kind=12 "
+                   "x=0 y=0 code=0 flags=0\n"
+                   "input-record hwnd=8802 seq=7 kind=13 "
+                   "x=0 y=0 code=0 flags=0\n",
+                   "frame 87 maximize/unmaximize drain exact");
+            /* Fullscreen/unfullscreen kind 14/15
+             * (2026-12-25 weave): known unfocused
+             * 8802 queues seat-exempt, unknown
+             * refuses, drain exact. Shell pending
+             * pin/unpin 14/15 is a distinct channel. */
+            FINPUT0(8802, 8, 14, 0, 0);
+            FCHECK(1, 2, 1,
+                   "input hwnd=8802 seq=8 kind=14 "
+                   "x=0 y=0 code=0 flags=0 queued=1\n",
+                   "frame 87 fullscreen unfocused queues");
+            FINPUT0(8802, 9, 15, 0, 0);
+            FCHECK(1, 2, 2,
+                   "input hwnd=8802 seq=9 kind=15 "
+                   "x=0 y=0 code=0 flags=0 queued=2\n",
+                   "frame 87 unfullscreen unfocused queues");
+            FINPUT0(8899, 1, 14, 0, 0);
+            FCHECK(0, 2, 0,
+                   "frame-input refusal: unknown-window\n",
+                   "frame 87 fullscreen unknown refuses");
+            F87(3, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 3, 2,
+                   "input-record hwnd=8802 seq=8 kind=14 "
+                   "x=0 y=0 code=0 flags=0\n"
+                   "input-record hwnd=8802 seq=9 kind=15 "
+                   "x=0 y=0 code=0 flags=0\n",
+                   "frame 87 fullscreen/unfullscreen drain exact");
+            #undef FINPUT0
+            /* Pull-pixels exact tail + drift refusal. */
+            F87(5, 1, fsid);
+            FPUT64(fo, 8801); FPUT64(fo+8, 2);
+            FPUT32(fo+16, cks); FPUT32(fo+20, 0);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp,
+                             fo + 24);
+            SERVE();
+            CHECK(rc == 0 && resp_status(&m) == STATUS_OK &&
+                  resp_u32(&m, 1) == 1 &&
+                  resp_u32(&m, 2) == 5 &&
+                  resp_u32(&m, 4) == 1 &&
+                  m.out_len == 12 + 24 + resp_u32(&m, 5) + 32 &&
+                  OUT_HAS("pixels hwnd=8801 "
+                      "rail_surface=88 seq=2 "
+                      "geometry=10,20 4x2 format=1 "
+                      "nonzero-pixels=8") &&
+                  memcmp(m.out + m.out_len - 32, px, 32) == 0,
+                  "frame 87 pull pixels exact tail");
+            F87(5, 1, fsid);
+            FPUT64(fo, 8801); FPUT64(fo+8, 1);
+            FPUT32(fo+16, cks); FPUT32(fo+20, 0);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp,
+                             fo + 24);
+            FCHECK(0, 5, 0,
+                   "frame-input refusal: pixel-drift\n",
+                   "frame 87 pull drift refuses");
+            F87(5, 1, fsid);
+            FPUT64(fo, 8802); FPUT64(fo+8, 1);
+            FPUT32(fo+16, cks); FPUT32(fo+20, 0);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp,
+                             fo + 24);
+            FCHECK(0, 5, 0,
+                   "frame-input refusal: unknown-surface\n",
+                   "frame 87 pull unknown refuses");
+            /* Record sid/session mismatch refuse whole. */
+            F87(4, 1, "S-1-5-21-999-888-777-1002");
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(0, 4, 0,
+                   "frame-input refusal: sid-mismatch\n",
+                   "frame 87 sid mismatch refuses");
+            F87(4, 2, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(0, 4, 0,
+                   "frame-input refusal: session-mismatch\n",
+                   "frame 87 session mismatch refuses");
+            F87(4, 1, fsid);
+            n = 0;
+            n += build_frame(in + n, SVC_FRAME_INPUT, fp, fo);
+            FCHECK(1, 4, 1,
+                   "surface hwnd=8801 rail_surface=88 seq=2 "
+                   "geometry=10,20 4x2 format=1 "
+                   "nonzero-pixels=8",
+                   "frame 87 snapshot surface exact");
+            #undef FFRAME
+            #undef FINPUT
+            #undef FCHECK
+            #undef F87
+            #undef FPUT64
+            #undef FPUT32
+        }
+        /* Guest frame origination (2026-12-25 weave):
+         * agent captures current windows, downscales
+         * to the svc87 inline cap, deposits through
+         * seat_frame_deposit under the originated
+         * identity; seat state above is armed
+         * session 1 + markers + hwnd:8801/8802.
+         * Agent prev truth set white-box to those
+         * windows (8802 minimized). Membrane,
+         * established=false, fake capture only. */
+        {
+            static struct shell_agent fag;
+            struct fake_capture fc;
+            struct shell_agent_frame_result fres;
+            uint32_t ow = 0, oh = 0;
+            int frc;
+            CHECK(shell_agent_frame_fit(64, 48, &ow,
+                                        &oh) == 0 &&
+                  ow == 64 && oh == 48,
+                  "frame fit native size unchanged");
+            CHECK(shell_agent_frame_fit(1920, 1080,
+                                        &ow, &oh) == 0 &&
+                  ow == 160 && oh == 90,
+                  "frame fit 1080p downscales to cap");
+            CHECK(shell_agent_frame_fit(16384, 16,
+                                        &ow, &oh) == 0 &&
+                  ow == 1024 && oh == 1,
+                  "frame fit wide strip dim cap");
+            CHECK(shell_agent_frame_fit(0, 48, &ow,
+                                        &oh) == -1,
+                  "frame fit zero refuses");
+            shell_agent_init(&fag);
+            memset(&fc, 0, sizeof(fc));
+            fc.w = 256;
+            fc.h = 192;
+            fc.seed = 3;
+            /* No identity originated: whole poll
+             * refused, zero captures. */
+            frc = shell_agent_frame_poll(
+                &fag, fake_capture_fn, &fc,
+                frame_sink_fn, NULL, &fres);
+            CHECK(frc == 1 && fc.calls == 0 &&
+                  fres.deposited == 0 &&
+                  fres.established == 0,
+                  "frame poll no identity refuses whole");
+            snprintf(fag.identity_tip,
+                     sizeof(fag.identity_tip),
+                     "sid=S-1-5-21-111-222-333-1001 "
+                     "session=1");
+            fag.identity_present = 1;
+            fag.nprev = 3;
+            snprintf(fag.prev[0].id,
+                     sizeof(fag.prev[0].id),
+                     "hwnd:8801");
+            snprintf(fag.prev[1].id,
+                     sizeof(fag.prev[1].id),
+                     "hwnd:8802");
+            fag.prev[1].minimized = 1;
+            snprintf(fag.prev[2].id,
+                     sizeof(fag.prev[2].id),
+                     "hwnd:9999");
+            /* 8801 deposits native 256x192 seq1 (seat
+             * surface seq was 2 from wire legs, so
+             * seq1 refuses stale whole: sink refusal
+             * counted, seq not advanced), 8802 skips
+             * minimized, 9999 unknown-window refuses. */
+            frc = shell_agent_frame_poll(
+                &fag, fake_capture_fn, &fc,
+                frame_sink_fn, NULL, &fres);
+            CHECK(frc == 0 && fres.deposited == 0 &&
+                  fres.refused == 2 &&
+                  fres.skipped == 1 &&
+                  fag.nprev_frame == 0,
+                  "frame poll stale+unknown refuse exact");
+            /* Seat surface seq2 held; agent seq must
+             * pass it: seed prev_frame seq2, changed
+             * capture deposits seq3 exact. */
+            fag.prev_frame[0].hwnd = 8801;
+            fag.prev_frame[0].seq = 2;
+            fag.nprev_frame = 1;
+            fag.nprev = 2;
+            frc = shell_agent_frame_poll(
+                &fag, fake_capture_fn, &fc,
+                frame_sink_fn, NULL, &fres);
+            CHECK(frc == 0 && fres.deposited == 1 &&
+                  fres.refused == 0 &&
+                  fres.skipped == 1 &&
+                  fag.prev_frame[0].seq == 3 &&
+                  fag.prev_frame[0].w == 256 &&
+                  fag.prev_frame[0].h == 192,
+                  "frame poll deposits native seq3");
+            /* Unchanged capture: no deposit. */
+            frc = shell_agent_frame_poll(
+                &fag, fake_capture_fn, &fc,
+                frame_sink_fn, NULL, &fres);
+            CHECK(frc == 0 && fres.deposited == 0 &&
+                  fres.unchanged == 1 &&
+                  fag.prev_frame[0].seq == 3,
+                  "frame poll unchanged deposits nothing");
+            /* Blank capture refuses, seq held. */
+            fc.blank = 1;
+            frc = shell_agent_frame_poll(
+                &fag, fake_capture_fn, &fc,
+                frame_sink_fn, NULL, &fres);
+            CHECK(frc == 0 && fres.deposited == 0 &&
+                  fres.refused == 1 &&
+                  fag.prev_frame[0].seq == 3,
+                  "frame poll blank capture refused");
+            /* Changed capture deposits seq4; wire
+             * snapshot shows the originated surface. */
+            fc.blank = 0;
+            fc.seed = 9;
+            frc = shell_agent_frame_poll(
+                &fag, fake_capture_fn, &fc,
+                frame_sink_fn, NULL, &fres);
+            CHECK(frc == 0 && fres.deposited == 1 &&
+                  fag.prev_frame[0].seq == 4,
+                  "frame poll changed deposits seq4");
+            /* Cursor origination: shape change deposits
+             * verb 11, unchanged nothing, unknown/custom
+             * refuses whole, pointer over desktop
+             * deposits default reset. Seat cursor truth
+             * was leave-cleared above, seq starts 1. */
+            {
+                struct fake_cursor fcu;
+                struct shell_agent_cursor_result cres;
+                memset(&fcu, 0, sizeof(fcu));
+                fcu.hwnd = 8801;
+                fcu.shape = SEAT_CURSOR_TEXT;
+                frc = shell_agent_cursor_poll(
+                    &fag, fake_cursor_fn, &fcu,
+                    cursor_sink_fn, NULL, &cres);
+                CHECK(frc == 0 && cres.deposited == 1 &&
+                      cres.established == 0 &&
+                      fag.prev_cursor.seq == 1,
+                      "cursor poll deposits text seq1");
+                frc = shell_agent_cursor_poll(
+                    &fag, fake_cursor_fn, &fcu,
+                    cursor_sink_fn, NULL, &cres);
+                CHECK(frc == 0 && cres.unchanged == 1 &&
+                      fag.prev_cursor.seq == 1,
+                      "cursor poll unchanged deposits nothing");
+                fcu.fail = 1;
+                frc = shell_agent_cursor_poll(
+                    &fag, fake_cursor_fn, &fcu,
+                    cursor_sink_fn, NULL, &cres);
+                CHECK(frc == 0 && cres.refused == 1 &&
+                      fag.prev_cursor.seq == 1 &&
+                      fag.prev_cursor.shape ==
+                          SEAT_CURSOR_TEXT,
+                      "cursor poll unknown refuses whole");
+                fcu.fail = 0;
+                fcu.hwnd = 0; /* desktop */
+                frc = shell_agent_cursor_poll(
+                    &fag, fake_cursor_fn, &fcu,
+                    cursor_sink_fn, NULL, &cres);
+                CHECK(frc == 0 && cres.reset == 1 &&
+                      fag.prev_cursor.seq == 2 &&
+                      fag.prev_cursor.shape ==
+                          SEAT_CURSOR_DEFAULT,
+                      "cursor poll desktop resets default");
+            }
+            {
+                static uint8_t sp[64];
+                const char *ssid =
+                    "S-1-5-21-111-222-333-1001";
+                size_t sn = strlen(ssid);
+                memset(sp, 0, sizeof(sp));
+                sp[0] = 1;
+                sp[4] = 4;
+                sp[8] = 1;
+                sp[12] = (uint8_t)sn;
+                memcpy(sp + 16, ssid, sn);
+                n = 0;
+                n += build_frame(in + n,
+                                 SVC_FRAME_INPUT, sp,
+                                 16 + sn);
+                SERVE();
+                CHECK(rc == 0 &&
+                      resp_status(&m) == STATUS_OK &&
+                      OUT_HAS("surface hwnd=8801 "
+                              "rail_surface=88 seq=4 "
+                              "geometry=10,20 256x192 "
+                              "format=1"),
+                      "frame originated surface snapshot");
+            }
+            /* Native wire legs (2026-12-25 weave):
+             * verb 5 refuses the native surface whole
+             * (frame-too-large-for-pull), pull-chunk
+             * tail slice exact, abort no-staging.
+             * Surface seq4 256x192 seed9 above, alpha
+             * forced opaque by the agent. */
+            {
+                static uint8_t wp[256];
+                const char *wsid =
+                    "S-1-5-21-111-222-333-1001";
+                size_t wn = strlen(wsid);
+                uint32_t csum = 0x811c9dc5u, i2;
+                for (i2 = 0; i2 < 256u * 192u * 4u;
+                     i2++) {
+                    uint8_t b = (i2 % 4u == 3u) ? 255
+                        : (uint8_t)(9u + i2 * 7u);
+                    csum ^= b;
+                    csum *= 0x01000193u;
+                }
+                memset(wp, 0, sizeof(wp));
+                wp[0] = 1; wp[4] = 5; wp[8] = 1;
+                wp[12] = (uint8_t)wn;
+                memcpy(wp + 16, wsid, wn);
+                wp[16 + wn] = 0x61; wp[17 + wn] = 0x22;
+                wp[24 + wn] = 4;
+                memcpy(wp + 32 + wn, &csum, 4);
+                n = 0;
+                n += build_frame(in + n,
+                                 SVC_FRAME_INPUT, wp,
+                                 16 + wn + 24);
+                SERVE();
+                CHECK(rc == 0 &&
+                      OUT_HAS("frame-input refusal: "
+                              "frame-too-large-for-pull"),
+                      "native verb5 pull too large");
+                /* Pull-chunk last 100 bytes exact. */
+                memset(wp, 0, sizeof(wp));
+                wp[0] = 1; wp[4] = 10; wp[8] = 1;
+                wp[12] = (uint8_t)wn;
+                memcpy(wp + 16, wsid, wn);
+                wp[16 + wn] = 0x61; wp[17 + wn] = 0x22;
+                wp[24 + wn] = 4;
+                memcpy(wp + 32 + wn, &csum, 4);
+                {
+                    uint64_t off = 256ull * 192 * 4 - 100;
+                    uint32_t ln = 100;
+                    memcpy(wp + 40 + wn, &off, 8);
+                    memcpy(wp + 48 + wn, &ln, 4);
+                }
+                n = 0;
+                n += build_frame(in + n,
+                                 SVC_FRAME_INPUT, wp,
+                                 16 + wn + 40);
+                SERVE();
+                {
+                    int tail_ok = rc == 0 &&
+                        OUT_HAS("frame-input verb="
+                                "pull-chunk") &&
+                        OUT_HAS("chunk hwnd=8801 seq=4 "
+                                "offset=196508 "
+                                "chunk-bytes=100") &&
+                        m.out_len >= 100;
+                    if (tail_ok) {
+                        const uint8_t *tail =
+                            m.out + m.out_len - 100;
+                        uint32_t k2;
+                        for (k2 = 0; k2 < 100; k2++) {
+                            uint32_t idx =
+                                256u * 192u * 4u - 100 + k2;
+                            uint8_t want =
+                                (idx % 4u == 3u) ? 255
+                                : (uint8_t)(9u +
+                                            idx * 7u);
+                            if (tail[k2] != want)
+                                tail_ok = 0;
+                        }
+                    }
+                    CHECK(tail_ok,
+                          "native pull-chunk tail exact");
+                }
+                /* Abort with no staging refuses exact. */
+                memset(wp, 0, sizeof(wp));
+                wp[0] = 1; wp[4] = 9; wp[8] = 1;
+                wp[12] = (uint8_t)wn;
+                memcpy(wp + 16, wsid, wn);
+                wp[16 + wn] = 0x61; wp[17 + wn] = 0x22;
+                wp[24 + wn] = 5;
+                n = 0;
+                n += build_frame(in + n,
+                                 SVC_FRAME_INPUT, wp,
+                                 16 + wn + 16);
+                SERVE();
+                CHECK(rc == 0 &&
+                      OUT_HAS("frame-input refusal: "
+                              "no-staging"),
+                      "frame abort no staging refuses");
+            }
+            /* Direct deposit malformed args refuse
+             * -1, nothing touched. */
+            CHECK(seat_frame_deposit(
+                      1, "S-1-5-21-111-222-333-1001",
+                      8801, 5, 10, 20, 4, 2, NULL,
+                      32) == -1 &&
+                  seat_frame_deposit(
+                      0, "S-1-5-21-111-222-333-1001",
+                      8801, 5, 10, 20, 4, 2,
+                      fake_capture_buf, 32) == -1,
+                  "frame deposit malformed refuses");
+        }
         #undef ENV_CHECK
         #undef SHELL_CHECK
         #undef CLIP_CHECK

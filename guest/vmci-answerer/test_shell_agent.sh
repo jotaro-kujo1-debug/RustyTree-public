@@ -152,18 +152,21 @@ sed 's/win|7003|4244|brave.exe|RustyTree - Brave|0/win|7003|4244|brave.exe|-|0/'
   "$TMP/rec-wintooltip.txt"
 leg "probe win tooltip clear originates tooltip:- exact" $?
 
-# Launch fixture registers exact, originates no record:
-# target truth is guest-local, records stay the same 7.
+# Launch fixture registers exact and originates the
+# catalog app| record (2026-12-25); target truth stays
+# guest-local, other records stay the same 7.
 { cat "$TMP/fixture.txt"
   printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal\n'
   printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal\n'
   printf 'launch|Rel|notepad.exe||\n'
 } | "$TMP/shell_agent_probe" > "$TMP/rec-launch.txt" \
     2> "$TMP/probe-launch.log"; rc=$?
-[ $rc = 0 ] && cmp -s "$TMP/rec-launch.txt" \
-    "$TMP/expected-records.txt" && \
-    has "$TMP/probe-launch.log" "launch=1 launch_skipped=2"
-leg "probe launch registry exact no record" $?
+[ $rc = 0 ] && grep -qxF \
+    'app|notepad|Notepad|notepad|-|guest|guest|C:\Users\mikal|save:notepad|1' \
+    "$TMP/rec-launch.txt" && \
+    has "$TMP/probe-launch.log" "launch=1 launch_skipped=2" && \
+    has "$TMP/probe-launch.log" "apps=1 assocs=0"
+leg "probe launch registry originates catalog app" $?
 
 # Pinned fixture originates pin-add truth after markers
 # (guest pinned-folder stand-in, labelled): Start entry
@@ -180,6 +183,20 @@ leg "probe launch registry exact no record" $?
     has "$TMP/probe-pin.log" "launch=2" && \
     has "$TMP/probe-pin.log" "pins=2"
 leg "probe pinned truth originates pin-add exact" $?
+
+# Catalog+assoc fixture originates app| then assoc|
+# exact after markers (assoc source stand-in, labelled;
+# Win32 UserChoice/ProgId seam originates zero).
+{ cat "$TMP/fixture.txt"
+  printf 'launch|Notepad|C:\\Windows\\System32\\notepad.exe||C:\\Users\\mikal\n'
+  printf 'assoc|notepad|txt|10|1|text/plain\n'
+} | "$TMP/shell_agent_probe" > "$TMP/rec-assoc.txt" \
+    2> "$TMP/probe-assoc.log"; rc=$?
+[ $rc = 0 ] && grep -qxF \
+    'assoc|notepad|txt|10|1|text/plain' \
+    "$TMP/rec-assoc.txt" && \
+    has "$TMP/probe-assoc.log" "apps=1 assocs=1"
+leg "probe catalog assoc originates exact" $?
 
 # Toast fixture originates toast-add exact host grammar
 # after markers (notification source stand-in, labelled;

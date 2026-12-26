@@ -1172,6 +1172,21 @@ pub fn answer_clipboard(payload: &[u8]) -> (i32, Vec<u8>) {
 /// flash=1 only when set. Guest originates from
 /// HSHELL_FLASH shell-hook truth, clears on
 /// activation; host paints attention, never faked.
+/// Fullscreen (2026-12-25 weave): relevance plain --
+/// seat ring owns shared window truth both faces
+/// paint into, one root/session/shell/profile; host
+/// kind14/15 could ask the guest to strip style to
+/// rcMonitor, but a guest window going fullscreen
+/// itself never told the host presenter. Optional
+/// trailing |fs:0|1 after |flash:0|1 (15-field
+/// svc86 win; fs:1 top only, never minimized,
+/// bad-fullscreen otherwise, misplaced/malformed
+/// refuses whole). Snapshot/win-added append fs=1
+/// after flash=1 only when set. Guest originates
+/// from style-strip + rect==rcMonitor truth
+/// (fullscreen|id / unfullscreen|id flips, reply
+/// fs=0|1); presenter drives host fullscreen from
+/// this truth, intent never fakes it.
 /// Task-button tooltip (2026-12-24 weave): hovering
 /// the host Olive task button shows the guest
 /// window's real full title (button label elides),
@@ -1195,6 +1210,8 @@ pub const SHELL_MAX_PENDING: usize = 16;
 pub const SHELL_MAX_PINS: usize = 64;
 pub const SHELL_MAX_TOASTS: usize = 8;
 pub const SHELL_MAX_JUMPS: usize = 64;
+pub const SHELL_MAX_APPS: usize = 512;
+pub const SHELL_MAX_ASSOCS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellResult {
@@ -1275,6 +1292,10 @@ struct ShellWin {
     /// Maximized (guest truth, top only); host menu
     /// paints Maximize enabled from this, never faked.
     maximized: bool,
+    /// Fullscreen (guest truth, top only, never
+    /// minimized); presenter set_fullscreen from
+    /// this, never faked.
+    fullscreen: bool,
     /// Flashing/attention (guest truth, top +
     /// unfocused only); host task button paints
     /// attention from this, never faked.
@@ -1391,6 +1412,22 @@ pub struct ShellState {
     /// key updates in place, cap 64. Host jump|
     /// intent queues kind 16 by key only.
     jumps: Vec<(String, String, u32, String, String)>,
+    /// Unified catalog, guest-originated truth
+    /// (2026-12-25 weave, svc88 record on svc86):
+    /// (id, name, icon-ref, icon-sha256|-, profile-ref,
+    /// save-ref, start) insertion order, re-add updates
+    /// in place, cap 512. Guest authority only: sides
+    /// and preferred are exactly guest on the wire,
+    /// host catalog merge unions sides presenter-side.
+    apps: Vec<(String, String, String, String, String,
+               String, bool)>,
+    /// File associations, guest-originated truth
+    /// (2026-12-25 weave, rt-publish assoc record on
+    /// svc86): (app id, ext, priority canonical,
+    /// enabled, mime) insertion order, re-add updates
+    /// in place, cap 512. Enabled must name current
+    /// guest catalog truth; app-remove cascades.
+    assocs: Vec<(String, String, String, bool, String)>,
     /// Pending host->guest intents, FIFO: ("focus", win id)
     /// from click|id, ("start", "tray:start") / ("tray",
     /// icon id) from tray-click|id. Guest drains in-process.
@@ -1559,7 +1596,7 @@ fn parse_win_tooltip(f: &[&str])
         }
         return Ok(None);
     };
-    if !matches!(f.len() - 1, 6 | 8 | 10 | 12 | 13 | 14) {
+    if !matches!(f.len() - 1, 6 | 8 | 10 | 12 | 13 | 14 | 15) {
         return Err(());
     }
     if r == "-" { return Ok(Some(None)); }
@@ -1688,6 +1725,7 @@ impl ShellState {
             if w.minimized { out.push_str(" min=1"); }
             if w.maximized { out.push_str(" max=1"); }
             if w.flashing { out.push_str(" flash=1"); }
+            if w.fullscreen { out.push_str(" fs=1"); }
             if self.hidden(id) { out.push_str(" hidden=1"); }
             if let Some(tooltip) = &w.tooltip {
                 out.push_str(&format!(" tooltip={tooltip}"));
@@ -1732,6 +1770,27 @@ impl ShellState {
         for (a, s, o, label, target) in &self.jumps {
             out.push_str(&format!(
                 "\njump {a}|{s}|{o}|{label}|{target}"));
+        }
+        let app_seg: Vec<&str> = self.apps.iter()
+            .map(|(id, ..)| id.as_str()).collect();
+        out.push_str(&format!(
+            "\napps [{}]", app_seg.join(",")));
+        for (id, name, icon, sha, profile, save, start)
+            in &self.apps {
+            out.push_str(&format!(
+                "\napp|{id}|{name}|{icon}|{sha}|guest|guest|\
+                 {profile}|{save}|{}",
+                *start as u32));
+        }
+        let assoc_seg: Vec<String> = self.assocs.iter()
+            .map(|(id, ext, ..)| format!("{id}:{ext}"))
+            .collect();
+        out.push_str(&format!(
+            "\nassocs [{}]", assoc_seg.join(",")));
+        for (id, ext, prio, enabled, mime) in &self.assocs {
+            out.push_str(&format!(
+                "\nassoc|{id}|{ext}|{prio}|{}|{mime}",
+                *enabled as u32));
         }
         let ids: Vec<String> = self.pending.iter()
             .map(|(k, id)| format!("{k}:{id}")).collect();
@@ -1898,7 +1957,7 @@ impl ShellState {
                         .starts_with("tooltip:")
                     { f.len() - 1 } else { f.len() };
                     if matches!(base, 6 | 8 | 10 | 12
-                                | 13 | 14) {
+                                | 13 | 14 | 15) {
                         return self.refuse(
                             "bad-win-tooltip".into());
                     }
@@ -1912,51 +1971,57 @@ impl ShellState {
         // Normalize win 6-field (top) / 8-field
         // (|owner|kind) into one arm; other counts fall
         // to unknown-record exact as before.
-        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
+        let win_fields: Option<(&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str,&str)> =
             match f_win.as_slice() {
                 ["win", id, group, title, focused, surface] =>
                     Some((id, group, title, focused, surface,
                           "-", "top", "0", "-", "0", "0",
-                          "max:0", "flash:0")),
+                          "max:0", "flash:0", "fs:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind] =>
                     Some((id, group, title, focused, surface,
                           owner, kind, "0", "-", "0", "0",
-                          "max:0", "flash:0")),
+                          "max:0", "flash:0", "fs:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom] =>
                     Some((id, group, title, focused, surface,
                           owner, kind, modal, geom, "0", "0",
-                          "max:0", "flash:0")),
+                          "max:0", "flash:0", "fs:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom, grab, min] =>
                     Some((id, group, title, focused, surface,
                           owner, kind, modal, geom, grab, min,
-                          "max:0", "flash:0")),
+                          "max:0", "flash:0", "fs:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom, grab, min, max] =>
                     Some((id, group, title, focused, surface,
                           owner, kind, modal, geom, grab, min,
-                          max, "flash:0")),
+                          max, "flash:0", "fs:0")),
                 ["win", id, group, title, focused, surface,
                  owner, kind, modal, geom, grab, min, max,
                  flash] =>
                     Some((id, group, title, focused, surface,
                           owner, kind, modal, geom, grab, min,
-                          max, flash)),
+                          max, flash, "fs:0")),
+                ["win", id, group, title, focused, surface,
+                 owner, kind, modal, geom, grab, min, max,
+                 flash, fs] =>
+                    Some((id, group, title, focused, surface,
+                          owner, kind, modal, geom, grab, min,
+                          max, flash, fs)),
                 _ => None,
             };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
                      owner, kind, modal, geom, grab, min, max,
-                     flash) = win_fields.unwrap();
+                     flash, fs) = win_fields.unwrap();
                 let (id, group, title, focused, surface,
                      owner, kind, modal, geom, grab, min, max,
-                     flash) =
+                     flash, fs) =
                     (&id, &group, &title, &focused, &surface,
                      &owner, &kind, &modal, &geom, &grab, &min,
-                     &max, &flash);
+                     &max, &flash, &fs);
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
                 if group.len() > SHELL_MAX_GROUP
                     || title.len() > SHELL_MAX_TITLE
@@ -2032,6 +2097,13 @@ impl ShellState {
                     _ => return self.refuse(
                         "bad-flashing".into()),
                 };
+                let fs_flag = match *fs {
+                    "fs:0" => false,
+                    "fs:1" if kind_static == "top"
+                        && !min_flag => true,
+                    _ => return self.refuse(
+                        "bad-fullscreen".into()),
+                };
                 let win_tooltip = match win_tooltip {
                     Some(Some(t)) if kind_static == "top" =>
                         Some(t),
@@ -2049,6 +2121,7 @@ impl ShellState {
                     modal: modal_flag, geom: geom_val,
                     grab: grab_flag, minimized: min_flag,
                     maximized: max_flag, flashing: flash_flag,
+                    fullscreen: fs_flag,
                     tooltip: win_tooltip.clone(),
                 });
                 let mut detail = format!(
@@ -2066,6 +2139,7 @@ impl ShellState {
                 if min_flag { detail.push_str(" min=1"); }
                 if max_flag { detail.push_str(" max=1"); }
                 if flash_flag { detail.push_str(" flash=1"); }
+                if fs_flag { detail.push_str(" fs=1"); }
                 if self.hidden(id) {
                     detail.push_str(" hidden=1");
                 }
@@ -2105,7 +2179,13 @@ impl ShellState {
                            || *k == "minimize"
                            || *k == "maximize"
                            || *k == "task-restore"
-                           || *k == "close") && i == id));
+                           || *k == "close") && i == id)
+                        // Pending drag order naming the
+                        // closed window is stale whole
+                        // (nested drain precedent).
+                        && !(*k == "task-order"
+                             && i.split('|')
+                                 .any(|x| x == *id)));
                     let mut detail = format!("win-removed {id}");
                     if let Some(owner) = focus_return {
                         // Checked above: cannot be full.
@@ -2537,6 +2617,144 @@ impl ShellState {
                         "intent-queue-full".into()),
                 }
             }
+            ["focus", id] => {
+                // Guest-originated focus flip (2026-12-25
+                // weave): relevance plain -- seat ring
+                // owns shared truth both faces paint
+                // into, one taskbar; nested vsock
+                // consumer already accepts focus|id
+                // (guest-applied host click re-originates
+                // it), but this seat refused it
+                // unknown-record, so svc86 snapshot kept
+                // painting the old window pressed.
+                // Mirror nested _inner/apply_focus exact:
+                // empty-id / field-too-long /
+                // stale-window / already-focused (sole
+                // focused, not minimized) refuse whole;
+                // target sole focused, minimized clears
+                // (restore if iconic), every other
+                // focused flag clears, flashing stops on
+                // foreground (bad-flashing invariant).
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                let foc: Vec<&String> = self.wins.iter()
+                    .filter(|(_, w)| w.focused)
+                    .map(|(i, _)| i).collect();
+                if foc.len() == 1 && foc[0] == *id
+                    && !self.wins[*id].minimized
+                {
+                    return self.refuse(
+                        format!("already-focused {id}"));
+                }
+                for (i, w) in self.wins.iter_mut() {
+                    w.focused = i == *id;
+                    if i == *id {
+                        w.minimized = false;
+                        w.flashing = false;
+                    }
+                }
+                let detail = format!("focus {id} focused=1");
+                (true, self.render("shell verb=focus", &detail))
+            }
+            ["maximize", id] | ["unmaximize", id] => {
+                // Guest-originated maximized flip
+                // (2026-12-25 weave): relevance plain --
+                // seat ring owns shared truth both faces
+                // paint into, one taskbar; nested vsock
+                // consumer already accepts maximize|id /
+                // unmaximize|id (guest-applied task-
+                // maximize/task-restore re-originates
+                // it), but this seat refused it unknown-
+                // record, so svc86 snapshot kept painting
+                // max= truth from win-add only. Mirror
+                // nested _inner exact refusal order:
+                // empty-id / field-too-long /
+                // stale-window / not-task-window, then
+                // maximize: already-minimized before
+                // already-maximized; unmaximize:
+                // not-restorable. Refusals whole.
+                let verb = f[0];
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                let w = &self.wins[*id];
+                if w.kind != "top" {
+                    return self.refuse(
+                        format!("not-task-window {id}"));
+                }
+                if verb == "maximize" && w.minimized {
+                    return self.refuse(
+                        format!("already-minimized {id}"));
+                }
+                if verb == "maximize" && w.maximized {
+                    return self.refuse(
+                        format!("already-maximized {id}"));
+                }
+                if verb == "unmaximize" && !w.maximized {
+                    return self.refuse(
+                        format!("not-restorable {id}"));
+                }
+                let maximized = verb == "maximize";
+                self.wins.get_mut(*id).unwrap().maximized =
+                    maximized;
+                let detail = format!(
+                    "{verb} {id} max={}",
+                    maximized as u32);
+                (true, self.render(
+                    &format!("shell verb={verb}"), &detail))
+            }
+            ["fullscreen", id] | ["unfullscreen", id] => {
+                // Guest-originated fullscreen flip
+                // (2026-12-25 weave): relevance plain --
+                // seat ring owns shared window truth
+                // both faces paint into, one
+                // root/session/shell/profile; host
+                // kind14/15 asked, but a guest window
+                // going fullscreen itself never told
+                // the host presenter. Mirror the
+                // maximize arm exact refusal order:
+                // empty-id / field-too-long /
+                // stale-window / not-task-window, then
+                // fullscreen already-minimized before
+                // already-fullscreen; unfullscreen
+                // not-fullscreen. Reply fs=1 / fs=0.
+                let verb = f[0];
+                if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
+                if !self.wins.contains_key(*id) {
+                    return self.refuse(
+                        format!("stale-window {id}"));
+                }
+                let w = &self.wins[*id];
+                if w.kind != "top" {
+                    return self.refuse(
+                        format!("not-task-window {id}"));
+                }
+                if verb == "fullscreen" && w.minimized {
+                    return self.refuse(
+                        format!("already-minimized {id}"));
+                }
+                if verb == "fullscreen" && w.fullscreen {
+                    return self.refuse(
+                        format!("already-fullscreen {id}"));
+                }
+                if verb == "unfullscreen" && !w.fullscreen {
+                    return self.refuse(
+                        format!("not-fullscreen {id}"));
+                }
+                let fullscreen = verb == "fullscreen";
+                self.wins.get_mut(*id).unwrap().fullscreen =
+                    fullscreen;
+                let detail = format!(
+                    "{verb} {id} fs={}",
+                    fullscreen as u32);
+                (true, self.render(
+                    &format!("shell verb={verb}"), &detail))
+            }
             ["minimize", id] | ["restore", id] => {
                 let verb = f[0];
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
@@ -2545,8 +2763,11 @@ impl ShellState {
                         format!("stale-window {id}"));
                 }
                 let minimized = verb == "minimize";
-                self.wins.get_mut(*id).unwrap().minimized =
-                    minimized;
+                let w = self.wins.get_mut(*id).unwrap();
+                w.minimized = minimized;
+                // Minimized is never fullscreen (win
+                // fs:1 rule exact): minimize clears fs.
+                if minimized { w.fullscreen = false; }
                 // Coupling count: owned/popup descendants
                 // hidden (minimize) or shown (restore)
                 // with this owner, modal chain included.
@@ -2667,7 +2888,7 @@ impl ShellState {
             | ["jump", app, section, order] => {
                 // Jump List truth + jump intent
                 // (2026-12-24): guest-originated per-app
-                // pinned/recent/task destinations, key
+                // pinned/recent/custom/task destinations, key
                 // (app,section,order 0..15), cap 64,
                 // re-add updates in place; host jump|
                 // queues kind 16 only when the key is
@@ -2696,7 +2917,7 @@ impl ShellState {
                     } else { None };
                 if app_bad
                     || !matches!(*section,
-                        "pinned" | "recent" | "task")
+                        "pinned" | "recent" | "custom" | "task")
                     || order_v.is_none() {
                     return self.refuse(format!("bad-jump {app} {section} {order}"));
                 }
@@ -2914,8 +3135,9 @@ impl ShellState {
                 // bound; markers are session truth, not
                 // apps. Catalog/side-availability/guest-
                 // awake truth is the host sink's (catalog
-                // is not svc86 state, no stale check or
-                // purge source here -- labelled exact);
+                // truth rides svc86 app| records since
+                // 2026-12-25, but no stale check or purge
+                // source here yet -- labelled exact);
                 // guest apply fails closed with no real
                 // launcher truth, never a faked launch.
                 if let Some(r) = id_ok(id) { return self.refuse(r.into()); }
@@ -3014,6 +3236,371 @@ impl ShellState {
                     }
                 } else {
                     self.refuse(format!("stale-tray {id}"))
+                }
+            }
+            ["task-order", ..] => {
+                // Drag-reorder order (2026-12-25 weave):
+                // host task-order|top-id[|top-id...] full
+                // painted order crosses env|host (sink
+                // task-reorder expansion; previously this
+                // seat refused unknown-record and
+                // sink_to_seat dropped the line seat|none,
+                // so the guest taskbar face never consumed
+                // the order both faces paint -- nested
+                // vsock intent arm already carried it).
+                // Grammar mirrors nested intent arm /
+                // plasma parse_state exact: 1..128 ids,
+                // no duplicates, linux:/hwnd: prefixed,
+                // clean fields, at least one hwnd: id,
+                // else bad-task-order whole. Every hwnd:
+                // id must be a current top window
+                // (stale-window / not-task-window, task
+                // arm names); linux: ids are host-owned
+                // paint positions kept for relative order
+                // only, never applied guest-side. Queues
+                // kind task-order, id the joined order; a
+                // newer drag replaces a pending order in
+                // place (latest wins, nested precedent),
+                // win-remove drops a pending order naming
+                // the closed window whole.
+                let ids = &f[1..];
+                let mut seen: Vec<&str> = Vec::new();
+                let mut bad = ids.is_empty()
+                    || ids.len() > SHELL_MAX_WINS
+                    || !ids.iter().any(|x|
+                        x.starts_with("hwnd:"));
+                for x in ids {
+                    if x.len() > SHELL_MAX_ID
+                        || x.trim() != *x
+                        || !(x.starts_with("linux:")
+                             || x.starts_with("hwnd:"))
+                        || seen.contains(x)
+                    {
+                        bad = true;
+                    }
+                    seen.push(x);
+                }
+                if bad {
+                    return self.refuse(
+                        "bad-task-order".into());
+                }
+                for x in ids {
+                    if !x.starts_with("hwnd:") {
+                        continue;
+                    }
+                    match self.wins.get(*x) {
+                        None => return self.refuse(
+                            format!("stale-window {x}")),
+                        Some(w) if w.kind != "top" =>
+                            return self.refuse(format!(
+                                "not-task-window {x}")),
+                        Some(_) => {}
+                    }
+                }
+                let joined = ids.join("|");
+                let n = if let Some(slot) = self.pending
+                    .iter_mut()
+                    .find(|(k, _)| *k == "task-order")
+                {
+                    slot.1 = joined.clone();
+                    self.pending.len()
+                } else {
+                    match self.queue_intent(
+                        "task-order", &joined)
+                    {
+                        Ok(n) => n,
+                        Err(()) => return self.refuse(
+                            "intent-queue-full".into()),
+                    }
+                };
+                let detail = format!(
+                    "task-order {joined} \
+                     route=guest-task-order \
+                     task-order-pending={n}");
+                (true, self.render(
+                    "shell verb=task-order", &detail))
+            }
+            ["app", ..] | ["app-remove", ..] => {
+                // Unified catalog origination
+                // (2026-12-25 weave): relevance plain --
+                // seat ring owns shared truth both sides
+                // paint into; the guest Start Menu app
+                // table must originate over the seat or
+                // host Start paints a presenter-injected
+                // list the guest never said (nested vsock
+                // consumer already carried app| truth,
+                // this seat refused unknown-record).
+                // Grammar/refusal order mirror nested
+                // _app / app-catalog catalog.py exact:
+                // shape, id slug capped at seat id bound,
+                // icon sha '-' or 64 lower hex, sides
+                // exactly guest (bad-sides), preferred
+                // guest (preferred-not-in-sides), clean
+                // name/icon-ref/profile-ref/save-ref,
+                // cap 512 (too-many-apps). Re-add
+                // updates in place keeping paint
+                // position; app-remove stale refuses
+                // stale-app; app-remove cascades assocs
+                // naming it (assoc arm below, nested
+                // exact) so seat truth stays paintable.
+                // Membrane, established=false.
+                let app_id_ok = |id: &str| -> bool {
+                    let mut chars = id.chars();
+                    id.len() <= SHELL_MAX_ID
+                        && matches!(chars.next(),
+                            Some(c) if c.is_ascii_lowercase()
+                                || c.is_ascii_digit())
+                        && chars.all(|c|
+                            c.is_ascii_lowercase()
+                            || c.is_ascii_digit()
+                            || matches!(c, '.' | '_' | '-'))
+                };
+                if f[0] == "app-remove" {
+                    if f.len() != 2 {
+                        return self.refuse(format!(
+                            "unknown-record {rec}"));
+                    }
+                    let id = f[1];
+                    if !app_id_ok(id) {
+                        return self.refuse(format!(
+                            "bad-id {id}"));
+                    }
+                    match self.apps.iter().position(
+                        |(a, ..)| a == id) {
+                        Some(i) => {
+                            self.apps.remove(i);
+                            self.assocs.retain(
+                                |(a, ..)| a != id);
+                            let detail = format!(
+                                "app-removed {id} apps={}",
+                                self.apps.len());
+                            (true, self.render(
+                                "shell verb=app-remove",
+                                &detail))
+                        }
+                        None => self.refuse(format!(
+                            "stale-app {id}")),
+                    }
+                } else {
+                    if f.len() != 10
+                        || !matches!(f[9], "0" | "1") {
+                        return self.refuse(
+                            "bad-app-record".into());
+                    }
+                    let (id, name, icon, sha, sides,
+                         preferred, profile, save, start) =
+                        (f[1], f[2], f[3], f[4], f[5],
+                         f[6], f[7], f[8], f[9]);
+                    if !app_id_ok(id) {
+                        return self.refuse(format!(
+                            "bad-id {id}"));
+                    }
+                    if sha != "-"
+                        && !(sha.len() == 64
+                            && sha.bytes().all(|b|
+                                b.is_ascii_digit()
+                                || (b'a'..=b'f')
+                                    .contains(&b))) {
+                        return self.refuse(
+                            "bad-icon-sha256".into());
+                    }
+                    if sides != "guest" {
+                        return self.refuse(
+                            "bad-sides".into());
+                    }
+                    if preferred != "guest" {
+                        return self.refuse(
+                            "preferred-not-in-sides"
+                                .into());
+                    }
+                    for (value, what) in [
+                        (name, "name"),
+                        (icon, "icon-ref"),
+                        (profile, "profile-ref"),
+                        (save, "save-ref"),
+                    ] {
+                        if value.is_empty()
+                            || value.len() > 256
+                            || value.trim() != value {
+                            return self.refuse(format!(
+                                "bad-{what}"));
+                        }
+                    }
+                    let at = self.apps.iter().position(
+                        |(a, ..)| a == id);
+                    if at.is_none()
+                        && self.apps.len()
+                            >= SHELL_MAX_APPS {
+                        return self.refuse(
+                            "too-many-apps".into());
+                    }
+                    let entry = (
+                        id.to_string(), name.to_string(),
+                        icon.to_string(), sha.to_string(),
+                        profile.to_string(),
+                        save.to_string(), start == "1");
+                    let updated = at.is_some();
+                    match at {
+                        Some(i) => self.apps[i] = entry,
+                        None => self.apps.push(entry),
+                    }
+                    let detail = format!(
+                        "{} {id} apps={}",
+                        if updated { "app-updated" }
+                        else { "app-added" },
+                        self.apps.len());
+                    (true, self.render(
+                        "shell verb=app", &detail))
+                }
+            }
+            ["assoc", ..] | ["assoc-remove", ..] => {
+                // Assoc origination (2026-12-25 weave):
+                // relevance plain -- seat ring owns
+                // shared truth both sides paint into;
+                // guest file-association truth must
+                // originate over the seat or host
+                // double-click resolves a presenter-
+                // injected list the guest never said
+                // (nested vsock consumer already carried
+                // assoc| truth, this seat refused
+                // unknown-record). Grammar/refusal order
+                // mirror nested _assoc / publish_bridge
+                // parse_assoc_line exact: remove shape
+                // (unknown-record), bad-id, ext
+                // (bad-assoc-record), stale-assoc; add
+                // shape/ext/priority canonical/enabled/
+                // mime (bad-assoc-record), bad-id,
+                // enabled naming no guest catalog app
+                // (stale-app, paint stays paintable;
+                // disabled may name none), cap 512
+                // (too-many-assocs). Re-add updates in
+                // place keeping paint position.
+                // Membrane, established=false.
+                let id_ok = |id: &str| -> bool {
+                    let mut chars = id.chars();
+                    id.len() <= SHELL_MAX_ID
+                        && matches!(chars.next(),
+                            Some(c) if c.is_ascii_lowercase()
+                                || c.is_ascii_digit())
+                        && chars.all(|c|
+                            c.is_ascii_lowercase()
+                            || c.is_ascii_digit()
+                            || matches!(c, '.' | '_' | '-'))
+                };
+                let ext_ok = |e: &str| -> bool {
+                    let mut chars = e.chars();
+                    (1..=32).contains(&e.len())
+                        && matches!(chars.next(),
+                            Some(c) if c.is_ascii_lowercase()
+                                || c.is_ascii_digit())
+                        && chars.all(|c|
+                            c.is_ascii_lowercase()
+                            || c.is_ascii_digit()
+                            || matches!(c, '.' | '_' | '+'
+                                        | '-'))
+                };
+                if f[0] == "assoc-remove" {
+                    if f.len() != 3 {
+                        return self.refuse(format!(
+                            "unknown-record {rec}"));
+                    }
+                    let (id, ext) = (f[1], f[2]);
+                    if !id_ok(id) {
+                        return self.refuse(format!(
+                            "bad-id {id}"));
+                    }
+                    if !ext_ok(ext) {
+                        return self.refuse(
+                            "bad-assoc-record".into());
+                    }
+                    match self.assocs.iter().position(
+                        |(a, e, ..)| a == id && e == ext) {
+                        Some(i) => {
+                            self.assocs.remove(i);
+                            let detail = format!(
+                                "assoc-removed {id} {ext} \
+                                 assocs={}",
+                                self.assocs.len());
+                            (true, self.render(
+                                "shell verb=assoc-remove",
+                                &detail))
+                        }
+                        None => self.refuse(format!(
+                            "stale-assoc {id} {ext}")),
+                    }
+                } else {
+                    if f.len() != 6 {
+                        return self.refuse(
+                            "bad-assoc-record".into());
+                    }
+                    let (id, ext, prio, enabled, mime) =
+                        (f[1], f[2], f[3], f[4], f[5]);
+                    let digits = prio.strip_prefix('-')
+                        .unwrap_or(prio);
+                    let mime_ok = {
+                        let parts: Vec<&str> =
+                            mime.split('/').collect();
+                        parts.len() == 2 && parts.iter()
+                            .all(|part| {
+                                let mut chars =
+                                    part.chars();
+                                matches!(chars.next(),
+                                    Some(c) if c
+                                        .is_ascii_lowercase()
+                                        || c.is_ascii_digit())
+                                    && chars.all(|c| c
+                                        .is_ascii_lowercase()
+                                        || c.is_ascii_digit()
+                                        || matches!(c, '.'
+                                            | '+' | '-'))
+                            })
+                    };
+                    if !ext_ok(ext)
+                        || digits.is_empty()
+                        || digits.len() > 10
+                        || !digits.bytes().all(
+                            |b| b.is_ascii_digit())
+                        || (digits.len() > 1
+                            && digits.starts_with('0'))
+                        || prio == "-0"
+                        || !matches!(enabled, "0" | "1")
+                        || !mime_ok {
+                        return self.refuse(
+                            "bad-assoc-record".into());
+                    }
+                    if !id_ok(id) {
+                        return self.refuse(format!(
+                            "bad-id {id}"));
+                    }
+                    if enabled == "1"
+                        && !self.apps.iter().any(
+                            |(a, ..)| a == id) {
+                        return self.refuse(format!(
+                            "stale-app {id}"));
+                    }
+                    let at = self.assocs.iter().position(
+                        |(a, e, ..)| a == id && e == ext);
+                    if at.is_none()
+                        && self.assocs.len()
+                            >= SHELL_MAX_ASSOCS {
+                        return self.refuse(
+                            "too-many-assocs".into());
+                    }
+                    let entry = (id.to_string(),
+                        ext.to_string(), prio.to_string(),
+                        enabled == "1", mime.to_string());
+                    let updated = at.is_some();
+                    match at {
+                        Some(i) => self.assocs[i] = entry,
+                        None => self.assocs.push(entry),
+                    }
+                    let detail = format!(
+                        "{} {id} {ext} assocs={}",
+                        if updated { "assoc-updated" }
+                        else { "assoc-added" },
+                        self.assocs.len());
+                    (true, self.render(
+                        "shell verb=assoc", &detail))
                 }
             }
             _ => self.refuse(format!("unknown-record {rec}")),
@@ -3145,6 +3732,93 @@ pub fn shell_session_binding(
 /// pixel bytes exact (bounded FRAME_MAX_PIXEL_BYTES),
 /// only when seq/checksum equal the surface record exact
 /// (drift/unknown refuse whole, no fake/zero pixels).
+/// Native-size chunked transport (2026-12-25 weave):
+/// no real IVSHMEM host/guest surface exists in tree
+/// (descriptor shape only, pixels still rode the
+/// container payload), so native frames cross the
+/// existing seat wire in bounded chunks, clipboard
+/// stream-begin/chunk/finish shape glued as-is.
+/// Verb 6 frame-begin: hwnd/seq u64, x/y i32, w/h,
+/// format, stride=w*4 (u32 each), pixel_bytes u64
+/// (=w*h*4 exact, <=FRAME_NATIVE_MAX_PIXEL_BYTES,
+/// dims <=FRAME_NATIVE_MAX_DIM), checksum u32 FNV of
+/// full pixel bytes, reserved u32=0; full-frame dirty
+/// implied. Verb 7 frame-chunk: hwnd/seq/offset u64 +
+/// 1..=FRAME_CHUNK_MAX pixel bytes, sequential offset
+/// only; mismatch/overflow refuses + discards staging,
+/// last good surface kept. Verb 8 frame-finish:
+/// hwnd/seq u64; complete+checksum exact or torn-frame
+/// + staging discarded; seq stale/duplicate rules exact
+/// as verb 1, surface replaced only at finish. Verb 9
+/// frame-abort: hwnd/seq u64, discards matching
+/// staging. Verb 10 pull-chunk: hwnd/seq u64, checksum
+/// u32, reserved u32=0, offset u64, len u32
+/// (1..=FRAME_CHUNK_MAX), reserved u32=0; reply tail =
+/// that slice exact, drift/unknown/out-of-range refuse
+/// whole empty tail. Verb 5 on a native surface past
+/// the inline cap refuses frame-too-large-for-pull.
+/// One staging per hwnd; a new begin supersedes it.
+/// Cursor shape (2026-12-25 weave): verb 11 cursor
+/// (guest->host): hwnd/seq u64, shape u32, flags/
+/// reserved/reserved u32=0 (32B body). Shape codes are
+/// the standard IDC_* set only (0 hidden, 1 default/
+/// IDC_ARROW .. 14 help/IDC_HELP; cursor_shape_name);
+/// unknown/custom shape refuses whole
+/// unknown-cursor-shape, never guessed/defaulted
+/// seat-side. Known svc86 window only (hover shape is
+/// not focus truth, so no focused gate); seq stale/
+/// duplicate rules exact as input. Snapshot renders
+/// `cursor hwnd= seq= shape= name=` lines for windows
+/// still in svc86 truth (closed window purged at
+/// snapshot = reset); an accepted kind=5 mouse-leave
+/// input clears that hwnd's cursor (leave reset).
+/// Presenters apply the name (Wayland cursor-shape /
+/// pixel-file header) and reset default on leave/
+/// close/focus-loss locally.
+/// Key release-all (2026-12-25 weave): input kind 6
+/// (x/y/code/flags pinned 0) is the keyboard focus-loss
+/// reset mirror of mouse-leave/cursor reset: host
+/// wl_keyboard leave queued nothing, so a key held
+/// through focus loss stayed down in the guest forever
+/// (SendInput state is global). Seat tracks pressed
+/// VKs per hwnd from accepted kind=4 down/up (extended
+/// bit kept); snapshot renders `keys-down hwnd=
+/// count= codes=` (sorted, `e` suffix = extended) for
+/// live windows with keys held, closed purged at
+/// snapshot. Kind 6 queues like any input (seq truth
+/// exact) and clears that hwnd's pressed set; it and a
+/// kind=4 up for a seat-tracked pressed key are exempt
+/// from the focused gate (known window only, like the
+/// cursor verb) -- focus already left, that is the
+/// point. Guest agent releases every pressed VK via
+/// SendInput KEYUP, never foregrounds. Host faces:
+/// window-host kbd leave queues kind 6 when keys held,
+/// kbd enter syncs held keys down; bridge frame-key
+/// kind=6 records route; dwm_top RT_FRAME_KEY=
+/// release-all emits one.
+/// Button release-all (2026-12-25 weave): input kind 7
+/// (x/y/code/flags pinned 0) is the pointer mirror of
+/// kind 6: wl_pointer leave queued only kind=5, so a
+/// button held through pointer/focus loss (drag out)
+/// stayed down in the guest forever (SendInput button
+/// state is global, stuck drag). Seat tracks pressed
+/// buttons per hwnd from accepted kind=2 down/up
+/// (codes 0..4); snapshot renders `buttons-down hwnd=
+/// count= codes=` (sorted) for live windows with
+/// buttons held, closed purged at snapshot. Kind 7
+/// queues like any input and clears that hwnd's
+/// pressed set; it and a kind=2 up for a seat-tracked
+/// pressed button are exempt from the focused gate
+/// (known window only) -- pointer/focus already left,
+/// that is the point. Kind=5 leave alone does NOT
+/// clear buttons-down: the guest button is still
+/// down until kind 7 lands, seat truth stays exact.
+/// Guest agent releases every pressed button via
+/// SendInput button-up (XUP for XBUTTON1/2), never
+/// foregrounds. Host faces: window-host pointer leave
+/// queues kind 7 before kind=5 when buttons held,
+/// bridge frame-pointer kind=7 records route, dwm_top
+/// RT_FRAME_POINTER=x,y,release-all emits one.
 /// Every verb binds
 /// first: shell_session_binding(logon, shell) must pass
 /// and the record sid/session must equal the armed
@@ -3160,8 +3834,9 @@ pub fn shell_session_binding(
 /// shape as svc83-86. Malformed structure = STATUS_
 /// INVALID_PARAMETER + empty, no state touched.
 /// Membrane: container pattern frames only, NOT a real
-/// Windows window, no Wayland/KWin surface, no guest C
-/// answerer speaks svc87 yet; established=false always.
+/// Windows window, no Wayland/KWin surface; guest C
+/// answerer mirrors svc87 exact (2026-12-25 weave);
+/// established=false always.
 pub const SVC_FRAME_INPUT: u32 = 87;
 pub const FRAME_INPUT_VERSION: u32 = 1;
 pub const FRAME_INPUT_MAX: usize = MAX_FRAME;
@@ -3171,6 +3846,52 @@ pub const FRAME_VERB_INPUT: u32 = 2;
 pub const FRAME_VERB_POLL_INPUT: u32 = 3;
 pub const FRAME_VERB_SNAPSHOT: u32 = 4;
 pub const FRAME_VERB_PULL_PIXELS: u32 = 5;
+pub const FRAME_VERB_FRAME_BEGIN: u32 = 6;
+pub const FRAME_VERB_FRAME_CHUNK: u32 = 7;
+pub const FRAME_VERB_FRAME_FINISH: u32 = 8;
+pub const FRAME_VERB_FRAME_ABORT: u32 = 9;
+pub const FRAME_VERB_PULL_CHUNK: u32 = 10;
+pub const FRAME_VERB_CURSOR: u32 = 11;
+/// Cursor shape codes (standard IDC_* only).
+pub const CURSOR_HIDDEN: u32 = 0;
+pub const CURSOR_DEFAULT: u32 = 1;
+pub const CURSOR_TEXT: u32 = 2;
+pub const CURSOR_WAIT: u32 = 3;
+pub const CURSOR_CROSSHAIR: u32 = 4;
+pub const CURSOR_VERTICAL_TEXT: u32 = 5;
+pub const CURSOR_NWSE_RESIZE: u32 = 6;
+pub const CURSOR_NESW_RESIZE: u32 = 7;
+pub const CURSOR_EW_RESIZE: u32 = 8;
+pub const CURSOR_NS_RESIZE: u32 = 9;
+pub const CURSOR_ALL_SCROLL: u32 = 10;
+pub const CURSOR_NOT_ALLOWED: u32 = 11;
+pub const CURSOR_POINTER: u32 = 12;
+pub const CURSOR_PROGRESS: u32 = 13;
+pub const CURSOR_HELP: u32 = 14;
+pub fn cursor_shape_name(shape: u32) -> Option<&'static str> {
+    Some(match shape {
+        CURSOR_HIDDEN => "hidden",
+        CURSOR_DEFAULT => "default",
+        CURSOR_TEXT => "text",
+        CURSOR_WAIT => "wait",
+        CURSOR_CROSSHAIR => "crosshair",
+        CURSOR_VERTICAL_TEXT => "vertical-text",
+        CURSOR_NWSE_RESIZE => "nwse-resize",
+        CURSOR_NESW_RESIZE => "nesw-resize",
+        CURSOR_EW_RESIZE => "ew-resize",
+        CURSOR_NS_RESIZE => "ns-resize",
+        CURSOR_ALL_SCROLL => "all-scroll",
+        CURSOR_NOT_ALLOWED => "not-allowed",
+        CURSOR_POINTER => "pointer",
+        CURSOR_PROGRESS => "progress",
+        CURSOR_HELP => "help",
+        _ => return None,
+    })
+}
+pub const FRAME_NATIVE_MAX_DIM: u32 = 8192;
+pub const FRAME_NATIVE_MAX_PIXEL_BYTES: usize =
+    33_177_600; // 3840*2160*4
+pub const FRAME_CHUNK_MAX: usize = 61_440;
 pub const FRAME_FORMAT_BGRA8: u32 = 1;
 pub const FRAME_FORMAT_RGBA8: u32 = 2;
 pub const FRAME_PAYLOAD_INLINE: u32 = 1;
@@ -3325,6 +4046,116 @@ pub fn encode_frame_pull_request(
     Some(v)
 }
 
+/// Encode one svc87 frame-begin record (native chunked
+/// deposit). None = cannot ride the wire, fail closed.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_frame_begin_request(
+    sid: &str, session: u32, hwnd: u64, seq: u64,
+    x: i32, y: i32, w: u32, h: u32, format: u32,
+    pixel_bytes: u64, checksum: u32,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || hwnd == 0 || seq == 0 || w == 0 || h == 0
+        || w > FRAME_NATIVE_MAX_DIM
+        || h > FRAME_NATIVE_MAX_DIM
+        || pixel_bytes != (w as u64) * (h as u64) * 4
+        || pixel_bytes as usize
+            > FRAME_NATIVE_MAX_PIXEL_BYTES
+        || !matches!(format,
+            FRAME_FORMAT_BGRA8 | FRAME_FORMAT_RGBA8)
+    { return None; }
+    let mut v = frame_common(
+        FRAME_VERB_FRAME_BEGIN, sid, session);
+    v.extend_from_slice(&hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    for n in [x as u32, y as u32, w, h, format, w * 4] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    v.extend_from_slice(&pixel_bytes.to_le_bytes());
+    v.extend_from_slice(&checksum.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    Some(v)
+}
+
+/// Encode one svc87 frame-chunk record: sequential
+/// offset + 1..=FRAME_CHUNK_MAX pixel bytes.
+pub fn encode_frame_chunk_request(
+    sid: &str, session: u32, hwnd: u64, seq: u64,
+    offset: u64, bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || hwnd == 0 || seq == 0 || bytes.is_empty()
+        || bytes.len() > FRAME_CHUNK_MAX
+    { return None; }
+    let mut v = frame_common(
+        FRAME_VERB_FRAME_CHUNK, sid, session);
+    v.extend_from_slice(&hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    v.extend_from_slice(&offset.to_le_bytes());
+    v.extend_from_slice(bytes);
+    if v.len() > FRAME_INPUT_MAX { return None; }
+    Some(v)
+}
+
+/// Encode frame-finish (verb 8) / frame-abort (verb 9).
+pub fn encode_frame_finish_request(
+    sid: &str, session: u32, verb: u32, hwnd: u64,
+    seq: u64,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || hwnd == 0 || seq == 0
+        || !matches!(verb, FRAME_VERB_FRAME_FINISH
+            | FRAME_VERB_FRAME_ABORT)
+    { return None; }
+    let mut v = frame_common(verb, sid, session);
+    v.extend_from_slice(&hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    Some(v)
+}
+
+/// Encode one svc87 pull-chunk record (native presenter
+/// pull): slice offset/len of the deposited pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_frame_pull_chunk_request(
+    sid: &str, session: u32, hwnd: u64, seq: u64,
+    checksum: u32, offset: u64, len: u32,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || hwnd == 0 || seq == 0 || len == 0
+        || len as usize > FRAME_CHUNK_MAX
+    { return None; }
+    let mut v = frame_common(
+        FRAME_VERB_PULL_CHUNK, sid, session);
+    v.extend_from_slice(&hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    v.extend_from_slice(&checksum.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&offset.to_le_bytes());
+    v.extend_from_slice(&len.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    Some(v)
+}
+
+/// Encode one svc87 cursor record (guest->host shape).
+/// None = cannot ride the wire (unknown shape etc),
+/// fail closed before sending.
+pub fn encode_frame_cursor_request(
+    sid: &str, session: u32, hwnd: u64, seq: u64,
+    shape: u32,
+) -> Option<Vec<u8>> {
+    if !nk_logon::valid_sid(sid) || session == 0
+        || hwnd == 0 || seq == 0
+        || cursor_shape_name(shape).is_none()
+    { return None; }
+    let mut v = frame_common(FRAME_VERB_CURSOR, sid, session);
+    v.extend_from_slice(&hwnd.to_le_bytes());
+    v.extend_from_slice(&seq.to_le_bytes());
+    for n in [shape, 0, 0, 0] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    Some(v)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameInputResult {
     pub accepted: bool,
@@ -3342,11 +4173,12 @@ pub fn parse_frame_input_result(
     let f = |i: usize|
         u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
     if f(0) != FRAME_INPUT_VERSION || f(1) > 1
-        || !(FRAME_VERB_FRAME..=FRAME_VERB_PULL_PIXELS)
+        || !(FRAME_VERB_FRAME..=FRAME_VERB_CURSOR)
             .contains(&f(2))
-        // Accepted pull-pixels replies carry a binary pixel
-        // tail; parse_frame_pull_result owns those exact.
-        || (f(1) == 1 && f(2) == FRAME_VERB_PULL_PIXELS)
+        // Accepted pull replies carry a binary pixel
+        // tail; the pull parsers own those exact.
+        || (f(1) == 1 && matches!(f(2),
+            FRAME_VERB_PULL_PIXELS | FRAME_VERB_PULL_CHUNK))
         || f(3) != 0
         || d.len() != FRAME_INPUT_HDR_SIZE + f(5) as usize
     { return None; }
@@ -3460,6 +4292,89 @@ pub fn parse_frame_pull_result(
     })
 }
 
+/// Parse one svc87 pull-chunk reply exact: header +
+/// render + chunk tail. Accepted replies must name
+/// geometry/format/nonzero/checksum/pixel-bytes and
+/// chunk offset/chunk-bytes in the render, tail length
+/// must equal chunk-bytes within the native caps, else
+/// None -- torn/drifted slices never reach a presenter.
+/// Whole-frame checksum/nonzero verification is the
+/// caller's, after assembling every chunk exact.
+pub fn parse_frame_chunk_result(
+    d: &[u8],
+) -> Option<FramePullResult> {
+    if d.len() < FRAME_INPUT_HDR_SIZE { return None; }
+    let f = |i: usize|
+        u32::from_le_bytes(d[i*4..i*4+4].try_into().unwrap());
+    if f(0) != FRAME_INPUT_VERSION || f(1) > 1
+        || f(2) != FRAME_VERB_PULL_CHUNK || f(3) != 0
+        || d.len() < FRAME_INPUT_HDR_SIZE + f(5) as usize
+    { return None; }
+    let (accepted, count) = (f(1) == 1, f(4));
+    let text = std::str::from_utf8(
+        &d[FRAME_INPUT_HDR_SIZE
+           ..FRAME_INPUT_HDR_SIZE + f(5) as usize])
+        .ok()?.to_string();
+    let pixels = &d[FRAME_INPUT_HDR_SIZE + f(5) as usize..];
+    if !text.contains("frame-input established=false")
+        || !text.contains("membrane pattern/container payload only")
+        || !text.contains("no real Windows window")
+    { return None; }
+    if !accepted {
+        if count != 0 || !pixels.is_empty()
+            || !text.contains("frame-input refusal: ")
+            || text.contains("frame-input verb=")
+        { return None; }
+        return Some(FramePullResult {
+            accepted, count, established: false,
+            text, pixels: Vec::new(),
+        });
+    }
+    if count != 1
+        || !text.contains("frame-input verb=pull-chunk")
+        || text.contains("frame-input refusal")
+    { return None; }
+    let line = text.lines().find(
+        |l| l.starts_with("pixels hwnd="))?;
+    let field = |key: &str| -> Option<&str> {
+        line.split(' ').find_map(
+            |t| t.strip_prefix(key))
+    };
+    let toks: Vec<&str> = line.split(' ').collect();
+    let gi = toks.iter().position(
+        |t| t.starts_with("geometry="))?;
+    let (w, h) = toks.get(gi + 1)?.split_once('x')?;
+    let (w, h): (u32, u32) =
+        (w.parse().ok()?, h.parse().ok()?);
+    let format: u32 = field("format=")?.parse().ok()?;
+    let pixel_bytes: usize =
+        field("pixel-bytes=")?.parse().ok()?;
+    let cline = text.lines().find(
+        |l| l.starts_with("chunk hwnd="))?;
+    let cfield = |key: &str| -> Option<&str> {
+        cline.split(' ').find_map(
+            |t| t.strip_prefix(key))
+    };
+    let offset: usize = cfield("offset=")?.parse().ok()?;
+    let chunk_bytes: usize =
+        cfield("chunk-bytes=")?.parse().ok()?;
+    if w == 0 || h == 0 || w > FRAME_NATIVE_MAX_DIM
+        || h > FRAME_NATIVE_MAX_DIM
+        || !matches!(format,
+            FRAME_FORMAT_BGRA8 | FRAME_FORMAT_RGBA8)
+        || pixel_bytes != (w as usize) * (h as usize) * 4
+        || pixel_bytes > FRAME_NATIVE_MAX_PIXEL_BYTES
+        || chunk_bytes == 0
+        || chunk_bytes > FRAME_CHUNK_MAX
+        || offset + chunk_bytes > pixel_bytes
+        || pixels.len() != chunk_bytes
+    { return None; }
+    Some(FramePullResult {
+        accepted, count, established: false,
+        text, pixels: pixels.to_vec(),
+    })
+}
+
 #[derive(Clone)]
 struct PresentedSurface {
     seq: u64, x: i32, y: i32, w: u32, h: u32,
@@ -3505,10 +4420,28 @@ struct QueuedInput {
 /// Answerer state for svc87: presenter surfaces + queued
 /// host->guest input + per-hwnd seq truth, persistent
 /// across calls on the one seat.
+/// One in-flight native chunked deposit per hwnd;
+/// surface truth changes only at frame-finish.
+struct FrameStaging {
+    seq: u64, x: i32, y: i32, w: u32, h: u32,
+    format: u32, rail_surface: u32, checksum: u32,
+    pixel_bytes: usize, pixels: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct FrameInputState {
     pub presenter: FramePresenter,
+    staging: std::collections::BTreeMap<u64, FrameStaging>,
     queue: std::collections::VecDeque<QueuedInput>,
+    cursors: std::collections::BTreeMap<u64, (u64, u32)>,
+    // Pressed VKs per hwnd: (vk, extended) set from
+    // accepted kind=4 down/up; kind 6 clears.
+    keys_down: std::collections::BTreeMap<
+        u64, std::collections::BTreeSet<(u32, bool)>>,
+    // Pressed buttons per hwnd: codes 0..4 from
+    // accepted kind=2 down/up; kind 7 clears.
+    buttons_down: std::collections::BTreeMap<
+        u64, std::collections::BTreeSet<u32>>,
     last_input: std::collections::BTreeMap<u64, QueuedInput>,
     refused: u64,
     gen: u64,
@@ -3543,6 +4476,12 @@ impl FrameInputState {
             FRAME_VERB_INPUT => "input",
             FRAME_VERB_POLL_INPUT => "poll-input",
             FRAME_VERB_PULL_PIXELS => "pull-pixels",
+            FRAME_VERB_FRAME_BEGIN => "frame-begin",
+            FRAME_VERB_FRAME_CHUNK => "frame-chunk",
+            FRAME_VERB_FRAME_FINISH => "frame-finish",
+            FRAME_VERB_FRAME_ABORT => "frame-abort",
+            FRAME_VERB_PULL_CHUNK => "pull-chunk",
+            FRAME_VERB_CURSOR => "cursor",
             _ => "snapshot",
         };
         let text = self.render(
@@ -3583,7 +4522,7 @@ pub fn answer_frame_input_with_state(
         (u32le(0), u32le(4), u32le(8), u32le(12))
     else { return bad };
     if version != FRAME_INPUT_VERSION
-        || !(FRAME_VERB_FRAME..=FRAME_VERB_PULL_PIXELS)
+        || !(FRAME_VERB_FRAME..=FRAME_VERB_CURSOR)
             .contains(&verb)
         || sid_len == 0 || sid_len > 128
         || payload.len() < 16 + sid_len as usize
@@ -3601,6 +4540,14 @@ pub fn answer_frame_input_with_state(
         FRAME_VERB_FRAME => body.len() >= 80,
         FRAME_VERB_INPUT => body.len() == 40,
         FRAME_VERB_PULL_PIXELS => body.len() == 24,
+        FRAME_VERB_FRAME_BEGIN => body.len() == 56,
+        FRAME_VERB_FRAME_CHUNK =>
+            body.len() > 24
+                && body.len() <= 24 + FRAME_CHUNK_MAX,
+        FRAME_VERB_FRAME_FINISH
+        | FRAME_VERB_FRAME_ABORT => body.len() == 16,
+        FRAME_VERB_PULL_CHUNK => body.len() == 40,
+        FRAME_VERB_CURSOR => body.len() == 32,
         _ => body.is_empty(),
     };
     if !body_ok { return bad; }
@@ -3747,9 +4694,54 @@ pub fn answer_frame_input_with_state(
                 &format!("hwnd:{}", ev.hwnd)) else {
                 return st.refuse(verb, "unknown-window");
             };
-            if !win.focused {
+            // Focus-loss reset + focus/close/resize-
+            // request exemption: kind 6/7/9/10/11 and
+            // a kind=4 up for a seat-tracked pressed
+            // key queue to a known unfocused window
+            // (focus already left / focus gain / host
+            // X-button / host resize target).
+            // Everything else keeps the focused gate
+            // exact. Kind 9/10/11 never set focused,
+            // closed, or geometry truth: guest
+            // applies, svc86/frame originates real.
+            let release_exempt = ev.kind
+                == INPUT_KEY_RELEASE_ALL
+                || ev.kind == INPUT_BUTTON_RELEASE_ALL
+                || ev.kind == INPUT_FOCUS_REQUEST
+                || ev.kind == INPUT_CLOSE_REQUEST
+                || ev.kind == INPUT_RESIZE_REQUEST
+                || ev.kind == INPUT_MAXIMIZE_REQUEST
+                || ev.kind == INPUT_UNMAXIMIZE_REQUEST
+                || ev.kind == INPUT_FULLSCREEN_REQUEST
+                || ev.kind == INPUT_UNFULLSCREEN_REQUEST
+                || (ev.kind == INPUT_KEY
+                    && ev.flags & INPUT_FLAG_UP != 0
+                    && st.keys_down.get(&ev.hwnd).is_some_and(
+                        |set| set.contains(&(
+                            ev.code,
+                            ev.flags & INPUT_FLAG_EXTENDED
+                                != 0))))
+                || (ev.kind == INPUT_MOUSE_BUTTON
+                    && ev.flags & INPUT_FLAG_UP != 0
+                    && st.buttons_down.get(&ev.hwnd)
+                        .is_some_and(|set| {
+                            set.contains(&ev.code)
+                        }));
+            if !win.focused && !release_exempt {
                 return st.refuse(
                     verb, "unfocused-input-target");
+            }
+            // Key repeat truth: re-down only of a VK the
+            // seat already tracks pressed for this hwnd.
+            if ev.kind == INPUT_KEY
+                && ev.flags & INPUT_FLAG_REPEAT != 0
+                && !st.keys_down.get(&ev.hwnd).is_some_and(
+                    |set| set.contains(&(
+                        ev.code,
+                        ev.flags & INPUT_FLAG_EXTENDED
+                            != 0))) {
+                return st.refuse(
+                    verb, "repeat-not-pressed");
             }
             let q = QueuedInput {
                 hwnd: ev.hwnd, seq, kind: ev.kind,
@@ -3773,8 +4765,78 @@ pub fn answer_frame_input_with_state(
                         verb, "duplicate-input-seq-conflict");
                 }
             }
+            // Hover-move / resize coalescing: an
+            // undrained tail move or resize-request
+            // for the same hwnd is replaced in place
+            // by the newer same-kind record (seq/x/y
+            // exact, drain order kept), so pointer
+            // motion / configure storm cannot fill
+            // the 64-deep queue and starve clicks/
+            // keys. Any other tail kind breaks
+            // coalescing; full queue still accepts a
+            // coalescable record, refuses the rest.
+            if ev.kind == INPUT_MOUSE_MOVE
+                || ev.kind == INPUT_RESIZE_REQUEST {
+                if let Some(tail) = st.queue.back_mut() {
+                    if tail.kind == ev.kind
+                        && tail.hwnd == ev.hwnd {
+                        *tail = q.clone();
+                        st.last_input.insert(ev.hwnd, q);
+                        let detail = format!(
+                            "input-coalesced hwnd={} seq={seq} \
+                             kind={} x={} y={} queued={}",
+                            ev.hwnd, ev.kind, ev.x, ev.y,
+                            st.queue.len());
+                        return st.accept(
+                            verb, st.queue.len() as u32, &detail);
+                    }
+                }
+            }
             if st.queue.len() >= FRAME_MAX_QUEUED_INPUT {
                 return st.refuse(verb, "input-queue-full");
+            }
+            if ev.kind == INPUT_MOUSE_LEAVE {
+                // Leave reset: host pointer left, guest
+                // cursor shape for this hwnd is stale.
+                st.cursors.remove(&ev.hwnd);
+            }
+            // Pressed-key truth follows queued records
+            // exact (duplicate/coalesced paths returned
+            // above, never double-counted).
+            match ev.kind {
+                INPUT_KEY => {
+                    let key = (ev.code,
+                        ev.flags & INPUT_FLAG_EXTENDED != 0);
+                    if ev.flags & INPUT_FLAG_DOWN != 0 {
+                        st.keys_down.entry(ev.hwnd)
+                            .or_default().insert(key);
+                    } else if let Some(set) =
+                        st.keys_down.get_mut(&ev.hwnd) {
+                        set.remove(&key);
+                        if set.is_empty() {
+                            st.keys_down.remove(&ev.hwnd);
+                        }
+                    }
+                }
+                INPUT_KEY_RELEASE_ALL => {
+                    st.keys_down.remove(&ev.hwnd);
+                }
+                INPUT_MOUSE_BUTTON => {
+                    if ev.flags & INPUT_FLAG_DOWN != 0 {
+                        st.buttons_down.entry(ev.hwnd)
+                            .or_default().insert(ev.code);
+                    } else if let Some(set) =
+                        st.buttons_down.get_mut(&ev.hwnd) {
+                        set.remove(&ev.code);
+                        if set.is_empty() {
+                            st.buttons_down.remove(&ev.hwnd);
+                        }
+                    }
+                }
+                INPUT_BUTTON_RELEASE_ALL => {
+                    st.buttons_down.remove(&ev.hwnd);
+                }
+                _ => {}
             }
             st.last_input.insert(ev.hwnd, q.clone());
             st.queue.push_back(q);
@@ -3813,6 +4875,10 @@ pub fn answer_frame_input_with_state(
             if seq != s.seq || want_checksum != s.checksum {
                 return st.refuse(verb, "pixel-drift");
             }
+            if s.pixels.len() > FRAME_MAX_PIXEL_BYTES {
+                return st.refuse(
+                    verb, "frame-too-large-for-pull");
+            }
             let (nonzero, _, _, _) =
                 st.presenter.pixel_read(hwnd).unwrap();
             let detail = format!(
@@ -3834,7 +4900,269 @@ pub fn answer_frame_input_with_state(
                 &st.presenter.surfaces[&hwnd].pixels);
             (status, reply)
         }
+        FRAME_VERB_FRAME_BEGIN => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            let (x, y, w, h) =
+                (bi32(16), bi32(20), bu32(24), bu32(28));
+            let (format, stride) = (bu32(32), bu32(36));
+            let pixel_bytes = bu64(40);
+            let (checksum, reserved) = (bu32(48), bu32(52));
+            if hwnd == 0 || seq == 0 || reserved != 0 {
+                return bad;
+            }
+            let Some(win) = shell.wins.get(
+                &format!("hwnd:{hwnd}")) else {
+                return st.refuse(verb, "unknown-window");
+            };
+            let rail_surface = win.surface;
+            if w == 0 || h == 0
+                || w > FRAME_NATIVE_MAX_DIM
+                || h > FRAME_NATIVE_MAX_DIM
+                || pixel_bytes != (w as u64) * (h as u64) * 4
+                || pixel_bytes as usize
+                    > FRAME_NATIVE_MAX_PIXEL_BYTES
+                || stride != w * 4
+            { return st.refuse(verb, "bad-geometry"); }
+            if !matches!(format,
+                FRAME_FORMAT_BGRA8 | FRAME_FORMAT_RGBA8)
+            { return st.refuse(verb, "bad-format"); }
+            if !st.presenter.surfaces.contains_key(&hwnd)
+                && !st.staging.contains_key(&hwnd)
+                && st.presenter.surfaces.len()
+                    + st.staging.len() >= FRAME_MAX_SURFACES
+            { return st.refuse(verb, "too-many-surfaces"); }
+            st.staging.insert(hwnd, FrameStaging {
+                seq, x, y, w, h, format, rail_surface,
+                checksum,
+                pixel_bytes: pixel_bytes as usize,
+                pixels: Vec::new(),
+            });
+            let detail = format!(
+                "frame-begin hwnd={hwnd} \
+                 rail_surface={rail_surface} seq={seq} \
+                 geometry={x},{y} {w}x{h} format={format} \
+                 pixel-bytes={pixel_bytes} \
+                 checksum={checksum:08x} \
+                 transport=chunked-native staged=0");
+            st.accept(verb, 1, &detail)
+        }
+        FRAME_VERB_FRAME_CHUNK => {
+            let (hwnd, seq, offset) =
+                (bu64(0), bu64(8), bu64(16));
+            if hwnd == 0 || seq == 0 {
+                return bad;
+            }
+            let bytes = &body[24..];
+            let Some(g) = st.staging.get(&hwnd) else {
+                return st.refuse(verb, "no-staging");
+            };
+            if seq != g.seq {
+                return st.refuse(verb, "staging-mismatch");
+            }
+            if offset != g.pixels.len() as u64
+                || g.pixels.len() + bytes.len()
+                    > g.pixel_bytes
+            {
+                st.staging.remove(&hwnd);
+                return st.refuse(
+                    verb, "chunk-offset-mismatch");
+            }
+            let g = st.staging.get_mut(&hwnd).unwrap();
+            g.pixels.extend_from_slice(bytes);
+            let detail = format!(
+                "frame-chunk hwnd={hwnd} seq={seq} \
+                 offset={offset} chunk-bytes={} staged={} \
+                 pixel-bytes={}",
+                bytes.len(), g.pixels.len(), g.pixel_bytes);
+            st.accept(verb, 1, &detail)
+        }
+        FRAME_VERB_FRAME_FINISH => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            if hwnd == 0 || seq == 0 {
+                return bad;
+            }
+            let Some(g) = st.staging.get(&hwnd) else {
+                return st.refuse(verb, "no-staging");
+            };
+            if seq != g.seq {
+                return st.refuse(verb, "staging-mismatch");
+            }
+            let g = st.staging.remove(&hwnd).unwrap();
+            if g.pixels.len() != g.pixel_bytes
+                || frame_checksum(&g.pixels) != g.checksum
+            { return st.refuse(verb, "torn-frame"); }
+            if let Some(surf) =
+                st.presenter.surfaces.get(&hwnd)
+            {
+                if seq < surf.seq {
+                    return st.refuse(verb, "stale-seq");
+                }
+                if seq == surf.seq {
+                    if g.checksum == surf.checksum
+                        && g.w == surf.w && g.h == surf.h
+                        && g.x == surf.x && g.y == surf.y
+                        && g.format == surf.format
+                    {
+                        let surf = st.presenter.surfaces
+                            .get_mut(&hwnd).unwrap();
+                        surf.duplicates += 1;
+                        let detail = format!(
+                            "frame-duplicate hwnd={hwnd} \
+                             seq={seq} duplicates={} \
+                             repainted=0 \
+                             checksum={:08x}",
+                            surf.duplicates, g.checksum);
+                        return st.accept(verb, 1, &detail);
+                    }
+                    return st.refuse(
+                        verb, "duplicate-seq-conflict");
+                }
+            }
+            let frames = st.presenter.surfaces.get(&hwnd)
+                .map(|s| s.frames + 1).unwrap_or(1);
+            let duplicates = st.presenter.surfaces
+                .get(&hwnd).map(|s| s.duplicates)
+                .unwrap_or(0);
+            let (x, y, w, h, format, rail_surface,
+                 checksum) = (g.x, g.y, g.w, g.h,
+                 g.format, g.rail_surface, g.checksum);
+            st.presenter.surfaces.insert(hwnd,
+                PresentedSurface {
+                    seq, x, y, w, h, format,
+                    rail_surface, checksum,
+                    pixels: g.pixels, frames, duplicates,
+                });
+            let (nonzero, _, corner, center) =
+                st.presenter.pixel_read(hwnd).unwrap();
+            let detail = format!(
+                "frame hwnd={hwnd} \
+                 rail_surface={rail_surface} seq={seq} \
+                 geometry={x},{y} {w}x{h} \
+                 format={format} dirty=1 \
+                 transport=chunked-native \
+                 nonzero-pixels={nonzero} \
+                 checksum={checksum:08x} \
+                 corner-bgra={corner:?} \
+                 center-bgra={center:?} frames={frames}");
+            st.accept(verb, 1, &detail)
+        }
+        FRAME_VERB_FRAME_ABORT => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            if hwnd == 0 || seq == 0 {
+                return bad;
+            }
+            let Some(g) = st.staging.get(&hwnd) else {
+                return st.refuse(verb, "no-staging");
+            };
+            if seq != g.seq {
+                return st.refuse(verb, "staging-mismatch");
+            }
+            let g = st.staging.remove(&hwnd).unwrap();
+            let detail = format!(
+                "frame-abort hwnd={hwnd} seq={seq} \
+                 discarded={} pixel-bytes={}",
+                g.pixels.len(), g.pixel_bytes);
+            st.accept(verb, 1, &detail)
+        }
+        FRAME_VERB_PULL_CHUNK => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            let (want_checksum, reserved) =
+                (bu32(16), bu32(20));
+            let offset = bu64(24);
+            let (len, reserved2) = (bu32(32), bu32(36));
+            if hwnd == 0 || seq == 0 || reserved != 0
+                || reserved2 != 0
+            { return bad; }
+            let Some(surf) =
+                st.presenter.surfaces.get(&hwnd) else {
+                return st.refuse(verb, "unknown-surface");
+            };
+            if seq != surf.seq
+                || want_checksum != surf.checksum
+            { return st.refuse(verb, "pixel-drift"); }
+            if len == 0 || len as usize > FRAME_CHUNK_MAX
+                || offset > surf.pixels.len() as u64
+                || offset + len as u64
+                    > surf.pixels.len() as u64
+            { return st.refuse(verb, "chunk-out-of-range"); }
+            let (nonzero, _, _, _) =
+                st.presenter.pixel_read(hwnd).unwrap();
+            let detail = format!(
+                "pull bound sid={} session={} \
+                 profile={} established=false\n\
+                 pixels hwnd={hwnd} \
+                 rail_surface={} seq={seq} \
+                 geometry={},{} {}x{} format={} \
+                 nonzero-pixels={nonzero} \
+                 checksum={:08x} pixel-bytes={}\n\
+                 chunk hwnd={hwnd} seq={seq} \
+                 offset={offset} chunk-bytes={len}",
+                bound.sid, bound.session, bound.profile,
+                surf.rail_surface, surf.x, surf.y, surf.w,
+                surf.h, surf.format, surf.checksum,
+                surf.pixels.len());
+            let text = st.render(
+                "frame-input verb=pull-chunk", &detail);
+            let (status, mut reply) =
+                frame_input_reply(true, verb, 1, &text);
+            reply.extend_from_slice(
+                &st.presenter.surfaces[&hwnd].pixels
+                    [offset as usize
+                     ..offset as usize + len as usize]);
+            (status, reply)
+        }
+        FRAME_VERB_CURSOR => {
+            let (hwnd, seq) = (bu64(0), bu64(8));
+            let shape = bu32(16);
+            if hwnd == 0 || seq == 0 || bu32(20) != 0
+                || bu32(24) != 0 || bu32(28) != 0 {
+                return bad;
+            }
+            let Some(name) = cursor_shape_name(shape)
+            else {
+                return st.refuse(
+                    verb, "unknown-cursor-shape");
+            };
+            if !shell.wins.contains_key(
+                &format!("hwnd:{hwnd}")) {
+                return st.refuse(verb, "unknown-window");
+            }
+            if let Some(&(lseq, lshape)) =
+                st.cursors.get(&hwnd) {
+                if seq < lseq {
+                    return st.refuse(
+                        verb, "stale-cursor-seq");
+                }
+                if seq == lseq {
+                    if shape == lshape {
+                        let detail = format!(
+                            "cursor-duplicate hwnd={hwnd} \
+                             seq={seq} shape={shape} \
+                             name={name} reapplied=0");
+                        return st.accept(verb, 1, &detail);
+                    }
+                    return st.refuse(
+                        verb, "duplicate-cursor-seq-conflict");
+                }
+            }
+            st.cursors.insert(hwnd, (seq, shape));
+            let detail = format!(
+                "cursor hwnd={hwnd} seq={seq} \
+                 shape={shape} name={name}");
+            st.accept(verb, 1, &detail)
+        }
         _ => {
+            // Close reset: cursor truth for a window no
+            // longer in svc86 truth is purged, never
+            // rendered stale to a presenter.
+            st.cursors.retain(|hwnd, _| shell.wins
+                .contains_key(&format!("hwnd:{hwnd}")));
+            // Same close reset for pressed-key truth.
+            st.keys_down.retain(|hwnd, _| shell.wins
+                .contains_key(&format!("hwnd:{hwnd}")));
+            // Same close reset for pressed-button truth.
+            st.buttons_down.retain(|hwnd, _| shell.wins
+                .contains_key(&format!("hwnd:{hwnd}")));
             let mut lines = vec![format!(
                 "snapshot bound sid={} session={} \
                  profile={} established=false",
@@ -3850,6 +5178,39 @@ pub fn answer_frame_input_with_state(
                     s.rail_surface, s.seq, s.x, s.y, s.w,
                     s.h, s.format, s.checksum, s.frames,
                     s.duplicates));
+            }
+            for (hwnd, (seq, shape)) in &st.cursors {
+                lines.push(format!(
+                    "cursor hwnd={hwnd} seq={seq} \
+                     shape={shape} name={}",
+                    cursor_shape_name(*shape).unwrap()));
+            }
+            for (hwnd, set) in &st.keys_down {
+                if set.is_empty() {
+                    continue;
+                }
+                let codes: Vec<String> = set.iter()
+                    .map(|(vk, ext)| if *ext {
+                        format!("{vk}e")
+                    } else {
+                        format!("{vk}")
+                    }).collect();
+                lines.push(format!(
+                    "keys-down hwnd={hwnd} count={} \
+                     codes={}",
+                    set.len(), codes.join(",")));
+            }
+            for (hwnd, set) in &st.buttons_down {
+                if set.is_empty() {
+                    continue;
+                }
+                let codes: Vec<String> = set.iter()
+                    .map(|code| format!("{code}"))
+                    .collect();
+                lines.push(format!(
+                    "buttons-down hwnd={hwnd} count={} \
+                     codes={}",
+                    set.len(), codes.join(",")));
             }
             let count = st.presenter.surfaces.len() as u32;
             st.accept(verb, count, &lines.join("\n"))
@@ -3946,10 +5307,40 @@ pub fn parse_doorbell(data: &[u8]) -> Option<Doorbell> {
 /// Input injection stub: 32-byte payload (version u32=1, hwnd
 /// u64, kind u32, x i32, y i32 guest screen px, code u32,
 /// flags u32), guest injects via SendInput, response u32 LE
-/// injected count. Kinds 1 move / 2 button (code L/R/M=0/1/2) /
+/// injected count. Kinds 1 move / 2 button (code L/R/M/X1/X2=0/1/2/3/4) /
 /// 3 wheel (code = signed delta) / 4 key (code = VK 1..255).
 /// Flags bit0 down, bit1 up (exactly one for button/key),
-/// bit2 extended key. hwnd 0 = current focus/pointer.
+/// bit2 extended key, bit3 horizontal wheel (kind 3 only,
+/// positive delta = right, WM_MOUSEHWHEEL shape), bit4
+/// key repeat (kind 4 down only, pressed VK only),
+/// 8 char-text (code = Unicode scalar, x/y/flags 0;
+/// guest KEYEVENTF_UNICODE -> VK_PACKET/WM_CHAR, for
+/// composed/non-ASCII text no VK carries), 9 focus-
+/// request (x/y/code/flags 0, hwnd required, exempt
+/// from focused gate, guest foregrounds verified),
+/// 10 close-request (x/y/code/flags 0, hwnd required,
+/// exempt from focused gate, guest posts WM_CLOSE;
+/// app may prompt/refuse, svc86 win-remove is truth),
+/// 11 resize-request (x=width y=height 1..=8192,
+/// code/flags 0, hwnd required, exempt from focused
+/// gate, guest SetWindowPos no-move/no-zorder/
+/// no-activate; app min/max may clamp, frame/svc86
+/// geometry is truth, intent never fakes size),
+/// 12 maximize-request / 13 unmaximize-request
+/// (x/y/code/flags 0, hwnd required, exempt from
+/// focused gate, guest ShowWindow SW_MAXIMIZE /
+/// SW_RESTORE verified IsZoomed / not-IsZoomed+
+/// not-IsIconic; svc86 max= is truth, intent never
+/// fakes maximized), 14 fullscreen-request / 15
+/// unfullscreen-request (x/y/code/flags 0, hwnd
+/// required, exempt from focused gate, guest saves
+/// style+placement, strips caption/thickframe/
+/// min/max/sysmenu, SetWindowPos covers rcMonitor
+/// verified exact / restores saved verified
+/// not-fullscreen; svc86 fs= is truth from the
+/// guest agent's next poll, intent never fakes
+/// fullscreen).
+/// hwnd 0 = current focus/pointer.
 pub const SVC_INPUT: u32 = 74;
 pub const INPUT_VERSION: u32 = 1;
 pub const INPUT_SIZE: usize = 32;
@@ -3957,9 +5348,100 @@ pub const INPUT_MOUSE_MOVE: u32 = 1;
 pub const INPUT_MOUSE_BUTTON: u32 = 2;
 pub const INPUT_MOUSE_WHEEL: u32 = 3;
 pub const INPUT_KEY: u32 = 4;
+/// Pointer left the host surface (WM_MOUSELEAVE shape);
+/// code/flags pinned 0, x/y = last inside position.
+pub const INPUT_MOUSE_LEAVE: u32 = 5;
+/// Keyboard focus lost host-side: release every pressed
+/// key guest-side (SendInput KEYUP all); x/y/code/flags
+/// pinned 0. Seat-tracked pressed set clears; exempt
+/// from the svc87 focused gate (known window only).
+pub const INPUT_KEY_RELEASE_ALL: u32 = 6;
+/// Pointer/focus lost host-side with a button held:
+/// release every pressed button guest-side (SendInput
+/// button-up all); x/y/code/flags pinned 0.
+/// Seat-tracked pressed set clears; exempt from the
+/// svc87 focused gate (known window only).
+pub const INPUT_BUTTON_RELEASE_ALL: u32 = 7;
+/// Char-text: one Unicode scalar value (0x20..=0x10FFFF
+/// except 0x7F and surrogates D800..DFFF; controls ride
+/// kind 4 VKs), x/y/flags pinned 0, focused gate exact,
+/// no pressed truth. Guest SendInputs KEYEVENTF_UNICODE
+/// down/up per UTF-16 unit (wVk=0, wScan=unit).
+pub const INPUT_CHAR_TEXT: u32 = 8;
+/// Focus-request: host focus gain (wl_keyboard enter)
+/// for a known window, x/y/code/flags pinned 0, hwnd
+/// required. Exempt from svc87 focused gate (target
+/// is unfocused by definition); seat focused truth
+/// unchanged -- guest foregrounds verified exact and
+/// svc86 originates the real flip, intent never fakes.
+pub const INPUT_FOCUS_REQUEST: u32 = 9;
+/// Close-request: host X button (xdg_toplevel close /
+/// popup done) for a known window, x/y/code/flags
+/// pinned 0, hwnd required. Exempt from svc87 focused
+/// gate (X on an unfocused window still closes); seat
+/// window truth unchanged -- guest posts WM_CLOSE
+/// exact (ask, never force; app may prompt/refuse)
+/// and svc86 originates win-remove only when the
+/// window is really gone, intent never fakes close.
+pub const INPUT_CLOSE_REQUEST: u32 = 10;
+/// Resize-request: host toplevel configure size
+/// (KWin drag-resize / maximize configure) for a
+/// known window, x=width y=height each 1..=8192
+/// (frame native max dim; bigger could not paint),
+/// code/flags pinned 0, hwnd required. Exempt from
+/// svc87 focused gate (host resizes unfocused too);
+/// seat geometry truth unchanged -- guest
+/// SetWindowPos(SWP_NOMOVE|NOZORDER|NOACTIVATE)
+/// exact, app WM_GETMINMAXINFO may clamp, next
+/// frame/svc86 poll originates real geometry.
+/// Undrained tail resize same hwnd coalesces in
+/// place like hover move (configure storm).
+pub const INPUT_RESIZE_REQUEST: u32 = 11;
+/// Maximize-request: host toplevel configure
+/// maximized state flip (KWin maximize) for a known
+/// window, x/y/code/flags pinned 0, hwnd required.
+/// Exempt from svc87 focused gate (host maximizes
+/// unfocused too); seat maximized truth unchanged --
+/// guest ShowWindow(SW_MAXIMIZE) verified IsZoomed
+/// exact, next svc86 poll originates max=1. Distinct
+/// from task-menu pending kind 12 (shell intent
+/// channel); this is presenter configure truth.
+pub const INPUT_MAXIMIZE_REQUEST: u32 = 12;
+/// Unmaximize-request: host configure maximized
+/// state cleared for a window this presenter saw
+/// maximized, x/y/code/flags pinned 0, hwnd
+/// required, exempt like kind 12; guest
+/// ShowWindow(SW_RESTORE) verified not-IsZoomed
+/// and not-IsIconic, svc86 max=0 is truth.
+pub const INPUT_UNMAXIMIZE_REQUEST: u32 = 13;
+/// Fullscreen-request: host toplevel configure
+/// fullscreen state flip for a known window,
+/// x/y/code/flags pinned 0, hwnd required. Exempt
+/// from svc87 focused gate; seat truth unchanged --
+/// guest style-strip + rcMonitor cover verified
+/// exact, next svc86 poll originates fs=1.
+/// Distinct from shell pending kind 14 (pin intent
+/// channel); this is presenter configure truth.
+pub const INPUT_FULLSCREEN_REQUEST: u32 = 14;
+/// Unfullscreen-request: host configure fullscreen
+/// state cleared for a window this presenter saw
+/// fullscreen, x/y/code/flags pinned 0, hwnd
+/// required, exempt like kind 14; guest restores
+/// saved style+placement verified not-fullscreen,
+/// svc86 fs=0 is truth.
+pub const INPUT_UNFULLSCREEN_REQUEST: u32 = 15;
 pub const INPUT_FLAG_DOWN: u32 = 1;
 pub const INPUT_FLAG_UP: u32 = 2;
 pub const INPUT_FLAG_EXTENDED: u32 = 4;
+/// Wheel kind only: horizontal axis (WM_MOUSEHWHEEL,
+/// positive delta = right); absent = vertical.
+pub const INPUT_FLAG_HORIZONTAL: u32 = 8;
+/// Key kind only, down only: host-synthesized repeat
+/// of a VK already pressed (wl_keyboard repeat_info
+/// timer host-side). Seat queues it only while the
+/// VK is in pressed truth (refusal repeat-not-pressed
+/// otherwise); guest SendInputs another KEYDOWN.
+pub const INPUT_FLAG_REPEAT: u32 = 16;
 
 /// One service-74 input event. code is button index, wheel
 /// delta (as i32 bits), or virtual-key, per kind.
@@ -3981,9 +5463,72 @@ impl InputEvent {
         InputEvent { hwnd, kind: INPUT_MOUSE_BUTTON, x, y, code: button,
                      flags: if down { INPUT_FLAG_DOWN } else { INPUT_FLAG_UP } }
     }
+    pub fn mouse_wheel(hwnd: u64, x: i32, y: i32,
+                       delta: i32, horizontal: bool) -> Self {
+        InputEvent { hwnd, kind: INPUT_MOUSE_WHEEL, x, y,
+                     code: delta as u32,
+                     flags: if horizontal {
+                         INPUT_FLAG_HORIZONTAL } else { 0 } }
+    }
+    pub fn mouse_leave(hwnd: u64, x: i32, y: i32) -> Self {
+        InputEvent { hwnd, kind: INPUT_MOUSE_LEAVE, x, y,
+                     code: 0, flags: 0 }
+    }
+    pub fn key_release_all(hwnd: u64) -> Self {
+        InputEvent { hwnd, kind: INPUT_KEY_RELEASE_ALL,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
+    pub fn button_release_all(hwnd: u64) -> Self {
+        InputEvent { hwnd,
+                     kind: INPUT_BUTTON_RELEASE_ALL,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
     pub fn key(hwnd: u64, vk: u32, down: bool) -> Self {
         InputEvent { hwnd, kind: INPUT_KEY, x: 0, y: 0, code: vk,
                      flags: if down { INPUT_FLAG_DOWN } else { INPUT_FLAG_UP } }
+    }
+    pub fn key_repeat(hwnd: u64, vk: u32) -> Self {
+        InputEvent { hwnd, kind: INPUT_KEY, x: 0, y: 0, code: vk,
+                     flags: INPUT_FLAG_DOWN | INPUT_FLAG_REPEAT }
+    }
+    pub fn char_text(hwnd: u64, codepoint: u32) -> Self {
+        InputEvent { hwnd, kind: INPUT_CHAR_TEXT,
+                     x: 0, y: 0, code: codepoint, flags: 0 }
+    }
+    pub fn focus_request(hwnd: u64) -> Self {
+        InputEvent { hwnd, kind: INPUT_FOCUS_REQUEST,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
+    pub fn close_request(hwnd: u64) -> Self {
+        InputEvent { hwnd, kind: INPUT_CLOSE_REQUEST,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
+    pub fn resize_request(hwnd: u64, width: i32,
+                          height: i32) -> Self {
+        InputEvent { hwnd,
+                     kind: INPUT_RESIZE_REQUEST,
+                     x: width, y: height,
+                     code: 0, flags: 0 }
+    }
+    pub fn maximize_request(hwnd: u64) -> Self {
+        InputEvent { hwnd,
+                     kind: INPUT_MAXIMIZE_REQUEST,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
+    pub fn unmaximize_request(hwnd: u64) -> Self {
+        InputEvent { hwnd,
+                     kind: INPUT_UNMAXIMIZE_REQUEST,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
+    pub fn fullscreen_request(hwnd: u64) -> Self {
+        InputEvent { hwnd,
+                     kind: INPUT_FULLSCREEN_REQUEST,
+                     x: 0, y: 0, code: 0, flags: 0 }
+    }
+    pub fn unfullscreen_request(hwnd: u64) -> Self {
+        InputEvent { hwnd,
+                     kind: INPUT_UNFULLSCREEN_REQUEST,
+                     x: 0, y: 0, code: 0, flags: 0 }
     }
     /// Client-side validation mirroring the guest core; invalid
     /// events never reach the wire. None = fail closed.
@@ -3992,17 +5537,45 @@ impl InputEvent {
             return None;
         }
         let ok = match self.kind {
-            INPUT_MOUSE_MOVE => self.code == 0 && self.flags == 0,
-            INPUT_MOUSE_BUTTON => self.code <= 2
+            INPUT_MOUSE_MOVE | INPUT_MOUSE_LEAVE =>
+                self.code == 0 && self.flags == 0,
+            INPUT_KEY_RELEASE_ALL
+            | INPUT_BUTTON_RELEASE_ALL =>
+                self.x == 0 && self.y == 0
+                    && self.code == 0 && self.flags == 0,
+            INPUT_FOCUS_REQUEST | INPUT_CLOSE_REQUEST
+            | INPUT_MAXIMIZE_REQUEST
+            | INPUT_UNMAXIMIZE_REQUEST
+            | INPUT_FULLSCREEN_REQUEST
+            | INPUT_UNFULLSCREEN_REQUEST =>
+                self.hwnd != 0 && self.x == 0
+                    && self.y == 0 && self.code == 0
+                    && self.flags == 0,
+            INPUT_RESIZE_REQUEST =>
+                self.hwnd != 0
+                    && (1..=8192).contains(&self.x)
+                    && (1..=8192).contains(&self.y)
+                    && self.code == 0 && self.flags == 0,
+            INPUT_CHAR_TEXT =>
+                self.x == 0 && self.y == 0
+                    && self.flags == 0
+                    && (0x20..=0x10ffff).contains(&self.code)
+                    && self.code != 0x7f
+                    && !(0xd800..=0xdfff).contains(&self.code),
+            INPUT_MOUSE_BUTTON => self.code <= 4
                 && (self.flags == INPUT_FLAG_DOWN || self.flags == INPUT_FLAG_UP),
             INPUT_MOUSE_WHEEL => {
                 let d = self.code as i32;
-                self.flags == 0 && d != 0 && (-12000..=12000).contains(&d)
+                matches!(self.flags, 0 | INPUT_FLAG_HORIZONTAL)
+                    && d != 0 && (-12000..=12000).contains(&d)
             }
             INPUT_KEY => (1..=255).contains(&self.code)
-                && self.flags & !(INPUT_FLAG_DOWN | INPUT_FLAG_UP | INPUT_FLAG_EXTENDED) == 0
+                && self.flags & !(INPUT_FLAG_DOWN | INPUT_FLAG_UP
+                    | INPUT_FLAG_EXTENDED | INPUT_FLAG_REPEAT) == 0
                 && ((self.flags & INPUT_FLAG_DOWN) != 0)
-                    != ((self.flags & INPUT_FLAG_UP) != 0),
+                    != ((self.flags & INPUT_FLAG_UP) != 0)
+                && (self.flags & INPUT_FLAG_REPEAT == 0
+                    || self.flags & INPUT_FLAG_DOWN != 0),
             _ => false,
         };
         if !ok {

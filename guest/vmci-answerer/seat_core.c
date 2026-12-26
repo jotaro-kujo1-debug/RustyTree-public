@@ -1,6 +1,7 @@
 /* seat_core.c — portable framing + dispatch. See seat_core.h. */
 #include "seat_core.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static uint32_t get_u32le(const uint8_t *p)
@@ -2606,7 +2607,15 @@ int seat_clipboard_host_stream_pull(
  * flashing 2026-12-24 weave: win 14-field trailing
  * |flash:0|1 after max (flash:1 top+unfocused only
  * bad-flashing, HSHELL_FLASH guest truth, snapshot
- * flash=1); task-button tooltip 2026-12-24 weave:
+ * flash=1); fullscreen 2026-12-25 weave: win
+ * 15-field trailing |fs:0|1 after flash (fs:1 top
+ * only, never minimized, bad-fullscreen otherwise,
+ * style-strip+rcMonitor guest truth), snapshot
+ * fs=1 after flash=1, guest fullscreen|id /
+ * unfullscreen|id flips (already-fullscreen /
+ * not-fullscreen / already-minimized /
+ * not-task-window refuse whole), reply fs=0|1;
+ * task-button tooltip 2026-12-24 weave:
  * optional trailing |tooltip:<text|-> after any win
  * form (real full-title hover text, top only,
  * tooltip:- explicit none, absent old-record none,
@@ -2656,6 +2665,7 @@ struct shell_win_rec {
     uint32_t grab; /* popup grab, guest truth */
     uint32_t minimized; /* guest truth */
     uint32_t maximized; /* guest truth, top only */
+    uint32_t fullscreen; /* guest truth, top only */
     uint32_t flashing; /* guest truth, top+unfocused */
     /* Task-button tooltip (2026-12-24): trailing
      * tooltip:<text|-> on win, real full-title hover
@@ -2730,7 +2740,7 @@ static struct shell_toast_rec
     shell_toasts[SEAT_SHELL_MAX_TOASTS];
 static uint32_t shell_ntoasts;
 /* Jump List destinations (2026-12-24): jump-add|
- * <app>|<pinned|recent|task>|<order 0..15>|<label>|
+ * <app>|<pinned|recent|custom|task>|<order 0..15>|<label>|
  * <target> / jump-remove|<app>|<section>|<order>,
  * guest profile truth, insertion order, re-add same
  * key updates in place, cap 64, stale remove
@@ -2749,6 +2759,48 @@ struct shell_jump_rec {
 static struct shell_jump_rec
     shell_jumps[SEAT_SHELL_MAX_JUMPS];
 static uint32_t shell_njumps;
+/* Unified catalog (2026-12-25 weave, guest C mirror
+ * of Rust vmci-seat svc86 app|/app-remove| landed
+ * 3884df5): guest-originated Start Menu app truth,
+ * insertion order, re-add updates in place keeping
+ * paint position, cap 512, sides/preferred exactly
+ * guest on the wire (host merge unions sides
+ * presenter-side), app-remove stale refuses
+ * stale-app. Snapshot `apps [id,...]` plus per-app
+ * pipe lines after jumps, byte-exact Rust.
+ * app-remove cascades assocs naming it (assoc arm
+ * below, nested exact). */
+struct shell_app_rec {
+    char id[SEAT_SHELL_MAX_ID + 1];
+    char name[257];
+    char icon[257];
+    char sha[65]; /* "-" or 64 lower hex */
+    char profile[257];
+    char save[257];
+    uint32_t start;
+};
+static struct shell_app_rec
+    shell_apps[SEAT_SHELL_MAX_APPS];
+static uint32_t shell_napps;
+/* File associations (2026-12-25 weave, guest C
+ * mirror of Rust vmci-seat svc86 assoc|/
+ * assoc-remove|): guest-originated rt-publish
+ * assoc truth, insertion order, re-add updates in
+ * place, cap 512, enabled must name current guest
+ * catalog truth, disabled may name none. Snapshot
+ * `assocs [id:ext,...]` plus per-assoc pipe lines
+ * after app lines, byte-exact Rust. Priority kept
+ * canonical wire form; mime record-bounded. */
+struct shell_assoc_rec {
+    char id[SEAT_SHELL_MAX_ID + 1];
+    char ext[33];
+    char prio[12]; /* canonical, <=10 digits + sign */
+    uint32_t enabled;
+    char mime[SEAT_SHELL_MAX];
+};
+static struct shell_assoc_rec
+    shell_assocs[SEAT_SHELL_MAX_ASSOCS];
+static uint32_t shell_nassocs;
 /* Pending host->guest intents FIFO (focus sync both
  * sides): kind 1 focus window id from click|id, kind 2
  * start from tray-click|tray:start. Deduped, capped,
@@ -2764,9 +2816,13 @@ struct shell_pending_rec {
                      * dblclick, 10 tray middleclick,
                      * 11 launch (Start choose guest),
                      * 12 maximize, 13 task-restore,
-                     * 14 pin, 15 unpin, 16 jump */
-    /* 96: kind 16 id is app:section:order. */
-    char id[97];
+                     * 14 pin, 15 unpin, 16 jump,
+                     * 17 task-order (id = joined
+                     * drag order, mirror Rust) */
+    /* SEAT_SHELL_MAX: kind 17 id is the joined
+     * task-order (record-capped); kind 16 id is
+     * app:section:order. */
+    char id[SEAT_SHELL_MAX];
     /* Kind 7/8 owner snapshot at click time. */
     uint64_t owner_hwnd;
     uint32_t uid, callback, version;
@@ -2790,6 +2846,8 @@ static int shell_queue_intent(uint32_t kind, const char *id,
                               size_t idn)
 {
     uint32_t i;
+    if (idn >= sizeof(shell_pending[0].id))
+        return -1;
     for (i = 0; i < shell_npending; i++)
         if (shell_pending[i].kind == kind &&
             strlen(shell_pending[i].id) == idn &&
@@ -3063,7 +3121,8 @@ static int shell_parse_win_tooltip(const char **f,
     }
     *base = nf - 1;
     if (*base != 6 && *base != 8 && *base != 10 &&
-        *base != 12 && *base != 13 && *base != 14)
+        *base != 12 && *base != 13 && *base != 14 &&
+        *base != 15)
         return 0;
     *ref = f[nf - 1] + 8;
     *reflen = fl[nf - 1] - 8;
@@ -3326,6 +3385,9 @@ static int shell_append_grab_min(char *buf, size_t cap,
     if (shell_wins[pos].flashing)
         ok = ok && text_append_str(buf, cap, len,
                                    " flash=1");
+    if (shell_wins[pos].fullscreen)
+        ok = ok && text_append_str(buf, cap, len,
+                                   " fs=1");
     if (shell_hidden(pos))
         ok = ok && text_append_str(buf, cap, len,
                                    " hidden=1");
@@ -3361,6 +3423,18 @@ static int shell_render(char *buf, size_t cap, size_t *len,
     return ok;
 }
 
+/* Catalog icon sha: exactly 64 lower hex (caller
+ * checked length). Mirror Rust app arm. */
+static int shell_app_sha_ok(const char *f)
+{
+    size_t i;
+    for (i = 0; i < 64; i++)
+        if (!((f[i] >= '0' && f[i] <= '9') ||
+              (f[i] >= 'a' && f[i] <= 'f')))
+            return 0;
+    return 1;
+}
+
 /* Canonical envelope number: digits, no leading zero,
  * 1..19 digits, nonzero. 1 ok. */
 static int shell_env_num(const char *f, size_t n,
@@ -3390,8 +3464,8 @@ static int32_t handle_shell(const uint8_t *payload,
     static char head[4400];
     const char *rec;
     size_t rlen, i, blen = 0, dlen = 0, hlen = 0;
-    const char *f[16];
-    size_t fl[16];
+    const char *f[130];
+    size_t fl[130];
     int nf = 0, accepted = 0, ok;
     uint32_t pos;
     /* Envelope pending commit: origin -1 none, else
@@ -3514,24 +3588,25 @@ static int32_t handle_shell(const uint8_t *payload,
         }
     }
 
-    /* Split on '|' (max 15 fields kept -- 14-field
-     * win + trailing tooltip; more = unknown). */
+    /* Split on '|' (max 129 fields kept -- task-order
+     * verb + 128 ids, 2026-12-25; every other arm
+     * checks its exact field count, more = unknown). */
     f[0] = rec;
     for (i = 0; i < rlen; i++) {
         if (rec[i] == '|') {
-            if (nf < 15) {
+            if (nf < 129) {
                 fl[nf] = (size_t)(rec + i - f[nf]);
                 nf++;
-                if (nf < 15)
+                if (nf < 129)
                     f[nf] = rec + i + 1;
             }
         }
     }
-    if (nf < 15) {
+    if (nf < 129) {
         fl[nf] = (size_t)(rec + rlen - f[nf]);
         nf++;
     } else {
-        nf = 16; /* too many fields: unknown-record */
+        nf = 130; /* too many fields: unknown-record */
     }
 
 #define SHELL_REFUSE(reason) do { \
@@ -3788,6 +3863,80 @@ static int32_t handle_shell(const uint8_t *payload,
                  text_append_str(detail, sizeof(detail),
                      &dlen, shell_jumps[i].target);
         ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "\napps [");
+        for (i = 0; i < shell_napps; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     i ? "," : "") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].id);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "]");
+        for (i = 0; i < shell_napps; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen, "\napp|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].id) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].name) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].icon) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].sha) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|guest|guest|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].profile) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_apps[i].save) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, shell_apps[i].start);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "\nassocs [");
+        for (i = 0; i < shell_nassocs; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     i ? "," : "") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].id) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, ":") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].ext);
+        ok = ok && text_append_str(detail, sizeof(detail),
+                 &dlen, "]");
+        for (i = 0; i < shell_nassocs; i++)
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen, "\nassoc|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].id) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].ext) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].prio) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_u32(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].enabled) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, "|") &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, shell_assocs[i].mime);
+        ok = ok && text_append_str(detail, sizeof(detail),
                  &dlen, "\nfocus-pending count=") &&
              text_append_u32(detail, sizeof(detail), &dlen,
                  shell_npending) &&
@@ -3824,7 +3973,9 @@ static int32_t handle_shell(const uint8_t *payload,
                      : shell_pending[i].kind == 15
                          ? "unpin:"
                      : shell_pending[i].kind == 16
-                         ? "jump:" : "tray:") &&
+                         ? "jump:"
+                     : shell_pending[i].kind == 17
+                         ? "task-order:" : "tray:") &&
                  text_append_str(detail, sizeof(detail), &dlen,
                      shell_pending[i].id);
         ok = ok && text_append_str(detail, sizeof(detail),
@@ -3896,11 +4047,12 @@ static int32_t handle_shell(const uint8_t *payload,
                (nf == 6 || nf == 8 || nf == 10 ||
                 nf == 12 || nf == 13 || nf == 14 ||
                 nf == 7 || nf == 9 || nf == 11 ||
-                nf == 15) &&
+                nf == 15 || nf == 16) &&
                /* Trailing tooltip strips to a known win
                 * shape or this is not the win arm. */
                (nf == 6 || nf == 8 || nf == 10 ||
                 nf == 12 || nf == 13 || nf == 14 ||
+                nf == 15 ||
                 (fl[nf - 1] >= 8 &&
                  memcmp(f[nf - 1], "tooltip:", 8) == 0))) {
         const char *bad;
@@ -3988,7 +4140,7 @@ static int32_t handle_shell(const uint8_t *payload,
                           shell_field_eq(f[7], fl[7],
                                          "top")))) {
                 SHELL_REFUSE("bad-maximized");
-            } else if (nf == 14 &&
+            } else if (nf >= 14 &&
                        !(shell_field_eq(f[13], fl[13],
                                         "flash:0") ||
                          (shell_field_eq(f[13], fl[13],
@@ -3997,6 +4149,15 @@ static int32_t handle_shell(const uint8_t *payload,
                                          "top") &&
                           f[4][0] == '0'))) {
                 SHELL_REFUSE("bad-flashing");
+            } else if (nf == 15 &&
+                       !(shell_field_eq(f[14], fl[14],
+                                        "fs:0") ||
+                         (shell_field_eq(f[14], fl[14],
+                                         "fs:1") &&
+                          shell_field_eq(f[7], fl[7],
+                                         "top") &&
+                          f[11][0] == '0'))) {
+                SHELL_REFUSE("bad-fullscreen");
             } else if (win_tip == 1 && nf >= 8 &&
                        !shell_field_eq(f[7], fl[7],
                                        "top")) {
@@ -4038,9 +4199,14 @@ static int32_t handle_shell(const uint8_t *payload,
                     shell_field_eq(f[12], fl[12], "max:1")
                         ? 1 : 0;
                 shell_wins[pos].flashing =
-                    nf == 14 &&
+                    nf >= 14 &&
                     shell_field_eq(f[13], fl[13],
                                    "flash:1")
+                        ? 1 : 0;
+                shell_wins[pos].fullscreen =
+                    nf == 15 &&
+                    shell_field_eq(f[14], fl[14],
+                                   "fs:1")
                         ? 1 : 0;
                 if (win_tip == 1)
                     shell_copy(shell_wins[pos].tooltip,
@@ -4150,6 +4316,40 @@ static int32_t handle_shell(const uint8_t *payload,
             shell_purge_pending(6, f[1], fl[1]);
             shell_purge_pending(12, f[1], fl[1]);
             shell_purge_pending(13, f[1], fl[1]);
+            /* Pending drag order naming the closed
+             * window is stale whole (mirror Rust). */
+            {
+                uint32_t qi = 0;
+                while (qi < shell_npending) {
+                    int hit = 0;
+                    if (shell_pending[qi].kind == 17) {
+                        const char *seg =
+                            shell_pending[qi].id;
+                        for (;;) {
+                            const char *bar =
+                                strchr(seg, '|');
+                            size_t sn = bar
+                                ? (size_t)(bar - seg)
+                                : strlen(seg);
+                            if (sn == fl[1] &&
+                                memcmp(seg, f[1],
+                                       sn) == 0)
+                                hit = 1;
+                            if (!bar)
+                                break;
+                            seg = bar + 1;
+                        }
+                    }
+                    if (hit) {
+                        memmove(&shell_pending[qi],
+                            &shell_pending[qi + 1],
+                            (shell_npending - qi - 1) *
+                                sizeof(shell_pending[0]));
+                        shell_npending--;
+                    } else
+                        qi++;
+                }
+            }
             if (focus_return[0])
                 npend = shell_queue_intent(1, focus_return,
                     strlen(focus_return));
@@ -4705,6 +4905,157 @@ static int32_t handle_shell(const uint8_t *payload,
             }
         }
     } else if (nf == 2 &&
+               shell_field_eq(f[0], fl[0], "focus")) {
+        /* Guest-originated focus flip (2026-12-25
+         * weave): relevance plain -- seat ring owns
+         * shared truth both faces paint into, one
+         * taskbar; Rust vmci-seat + shell-merge accept
+         * focus|id (241480b) but this answerer refused
+         * it unknown-record, so the guest face kept
+         * painting the old window pressed. Mirror the
+         * Rust arm exact: empty-id / field-too-long /
+         * stale-window / already-focused (sole focused,
+         * not minimized) refuse whole; target sole
+         * focused, minimized clears, flashing stops. */
+        const char *bad;
+        uint32_t wi, nfoc = 0, focpos = 0;
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        for (wi = 0; wi < shell_nwins; wi++)
+            if (shell_wins[wi].focused) {
+                nfoc++;
+                focpos = wi;
+            }
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else if (nfoc == 1 && focpos == pos &&
+                   !shell_wins[pos].minimized) {
+            SHELL_REFUSE_ID("already-focused ",
+                            f[1], fl[1]);
+        } else {
+            for (wi = 0; wi < shell_nwins; wi++)
+                shell_wins[wi].focused =
+                    wi == pos ? 1 : 0;
+            shell_wins[pos].minimized = 0;
+            shell_wins[pos].flashing = 0;
+            SHELL_ACCEPT("focus");
+            dlen = 0;
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen, "focus ") &&
+                 text_append(detail, sizeof(detail),
+                     &dlen, f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, " focused=1");
+        }
+    } else if (nf == 2 &&
+               (shell_field_eq(f[0], fl[0],
+                               "maximize") ||
+                shell_field_eq(f[0], fl[0],
+                               "unmaximize"))) {
+        /* Guest-originated maximized flip (2026-12-25
+         * weave): same gap family -- Rust vmci-seat +
+         * shell-merge accept maximize|id /
+         * unmaximize|id (41741b3), this answerer
+         * refused unknown-record, so guest max= truth
+         * came from win-add only. Mirror Rust exact
+         * refusal order: empty-id / field-too-long /
+         * stale-window / not-task-window, then
+         * maximize already-minimized before already-
+         * maximized; unmaximize not-restorable. */
+        const char *bad;
+        int is_max = shell_field_eq(f[0], fl[0],
+                                    "maximize");
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else if (shell_wins[pos].kind != 0) {
+            SHELL_REFUSE_ID("not-task-window ",
+                            f[1], fl[1]);
+        } else if (is_max && shell_wins[pos].minimized) {
+            SHELL_REFUSE_ID("already-minimized ",
+                            f[1], fl[1]);
+        } else if (is_max && shell_wins[pos].maximized) {
+            SHELL_REFUSE_ID("already-maximized ",
+                            f[1], fl[1]);
+        } else if (!is_max &&
+                   !shell_wins[pos].maximized) {
+            SHELL_REFUSE_ID("not-restorable ",
+                            f[1], fl[1]);
+        } else {
+            shell_wins[pos].maximized = is_max ? 1 : 0;
+            if (is_max) { SHELL_ACCEPT("maximize"); }
+            else { SHELL_ACCEPT("unmaximize"); }
+            dlen = 0;
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     is_max ? "maximize "
+                            : "unmaximize ") &&
+                 text_append(detail, sizeof(detail),
+                     &dlen, f[1], fl[1]) &&
+                 text_append_str(detail, sizeof(detail),
+                     &dlen, is_max ? " max=1" : " max=0");
+        }
+    } else if (nf == 2 &&
+               (shell_field_eq(f[0], fl[0],
+                               "fullscreen") ||
+                shell_field_eq(f[0], fl[0],
+                               "unfullscreen"))) {
+        /* Guest-originated fullscreen flip
+         * (2026-12-25 weave): relevance plain -- seat
+         * ring owns shared window truth both faces
+         * paint into, one root/session/shell/profile;
+         * host kind14/15 asked, but a guest window
+         * going fullscreen itself never told the host
+         * presenter. Mirror the maximize arm exact
+         * refusal order: empty-id / field-too-long /
+         * stale-window / not-task-window, then
+         * fullscreen already-minimized before already-
+         * fullscreen; unfullscreen not-fullscreen.
+         * Reply fs=1 / fs=0 is the truth both faces
+         * paint; intent never fakes it. */
+        const char *bad;
+        int is_fs = shell_field_eq(f[0], fl[0],
+                                   "fullscreen");
+        shell_gen++;
+        bad = SHELL_ID_BAD(f[1], fl[1]);
+        if (bad) {
+            SHELL_REFUSE(bad);
+        } else if (!shell_win_find(f[1], fl[1], &pos)) {
+            SHELL_REFUSE_ID("stale-window ", f[1], fl[1]);
+        } else if (shell_wins[pos].kind != 0) {
+            SHELL_REFUSE_ID("not-task-window ",
+                            f[1], fl[1]);
+        } else if (is_fs && shell_wins[pos].minimized) {
+            SHELL_REFUSE_ID("already-minimized ",
+                            f[1], fl[1]);
+        } else if (is_fs && shell_wins[pos].fullscreen) {
+            SHELL_REFUSE_ID("already-fullscreen ",
+                            f[1], fl[1]);
+        } else if (!is_fs &&
+                   !shell_wins[pos].fullscreen) {
+            SHELL_REFUSE_ID("not-fullscreen ",
+                            f[1], fl[1]);
+        } else {
+            shell_wins[pos].fullscreen = is_fs ? 1 : 0;
+            if (is_fs) { SHELL_ACCEPT("fullscreen"); }
+            else { SHELL_ACCEPT("unfullscreen"); }
+            dlen = 0;
+            ok = ok && text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     is_fs ? "fullscreen "
+                           : "unfullscreen ") &&
+                 text_append(detail, sizeof(detail),
+                     &dlen, f[1], fl[1]) &&
+                 text_append_str(detail,
+                     sizeof(detail), &dlen,
+                     is_fs ? " fs=1" : " fs=0");
+        }
+    } else if (nf == 2 &&
                (shell_field_eq(f[0], fl[0], "minimize") ||
                 shell_field_eq(f[0], fl[0], "restore"))) {
         const char *bad;
@@ -4719,6 +5070,10 @@ static int32_t handle_shell(const uint8_t *payload,
         } else {
             shell_wins[pos].minimized =
                 minimized ? 1 : 0;
+            /* Minimized is never fullscreen (win fs:1
+             * rule exact): minimize clears fs truth. */
+            if (minimized)
+                shell_wins[pos].fullscreen = 0;
             if (minimized) { SHELL_ACCEPT("minimize"); }
             else { SHELL_ACCEPT("restore"); }
             dlen = 0;
@@ -4922,6 +5277,7 @@ static int32_t handle_shell(const uint8_t *payload,
         if (app_bad ||
             !(shell_field_eq(f[2], fl[2], "pinned") ||
               shell_field_eq(f[2], fl[2], "recent") ||
+              shell_field_eq(f[2], fl[2], "custom") ||
               shell_field_eq(f[2], fl[2], "task")) ||
             !ord_ok)
             shape_bad = 1;
@@ -5567,6 +5923,511 @@ static int32_t handle_shell(const uint8_t *payload,
         } else {
             SHELL_REFUSE_ID("stale-tray ", f[1], fl[1]);
         }
+    } else if (shell_field_eq(f[0], fl[0],
+                              "task-order")) {
+        /* Drag-reorder order (2026-12-25 weave, guest
+         * C mirror of Rust vmci-seat task-order arm):
+         * host task-order|top-id[|top-id...] full
+         * painted order; grammar exact -- 1..128 ids,
+         * no duplicates, linux:/hwnd: prefixed, clean
+         * fields, at least one hwnd:, else
+         * bad-task-order whole. Every hwnd: id current
+         * top else stale-window / not-task-window;
+         * linux: ids host paint positions, relative
+         * order only. Queues kind 17, id the joined
+         * order; newer drag replaces pending in place
+         * latest-wins; win-remove drops a pending
+         * order naming the closed window whole. */
+        int bad, npend = -1, a, b;
+        shell_gen++;
+        bad = nf < 2 ||
+            nf - 1 > (int)SEAT_SHELL_MAX_WINS;
+        {
+            int any_hwnd = 0;
+            for (a = 1; a < nf && !bad; a++) {
+                if (fl[a] > SEAT_SHELL_MAX_ID ||
+                    (fl[a] > 0 &&
+                     (f[a][0] == ' ' ||
+                      f[a][fl[a] - 1] == ' ')) ||
+                    (!(fl[a] >= 6 &&
+                       memcmp(f[a], "linux:", 6) == 0) &&
+                     !(fl[a] >= 5 &&
+                       memcmp(f[a], "hwnd:", 5) == 0)))
+                    bad = 1;
+                if (fl[a] >= 5 &&
+                    memcmp(f[a], "hwnd:", 5) == 0)
+                    any_hwnd = 1;
+                for (b = 1; b < a && !bad; b++)
+                    if (fl[b] == fl[a] &&
+                        memcmp(f[b], f[a], fl[a]) == 0)
+                        bad = 1;
+            }
+            if (!any_hwnd)
+                bad = 1;
+        }
+        if (bad) {
+            SHELL_REFUSE("bad-task-order");
+        } else {
+            const char *refuse_id = NULL;
+            size_t refuse_idn = 0;
+            const char *refuse_pre = NULL;
+            for (a = 1; a < nf && !refuse_pre; a++) {
+                if (!(fl[a] >= 5 &&
+                      memcmp(f[a], "hwnd:", 5) == 0))
+                    continue;
+                if (!shell_win_find(f[a], fl[a], &pos)) {
+                    refuse_pre = "stale-window ";
+                    refuse_id = f[a];
+                    refuse_idn = fl[a];
+                } else if (shell_wins[pos].kind != 0) {
+                    refuse_pre = "not-task-window ";
+                    refuse_id = f[a];
+                    refuse_idn = fl[a];
+                }
+            }
+            if (refuse_pre) {
+                /* SHELL_REFUSE_ID takes a literal
+                 * prefix; inline the variable form. */
+                shell_refused++;
+                hlen = 0;
+                ok = text_append_str(head, sizeof(head),
+                         &hlen, "shell refusal: ") &&
+                     text_append_str(head, sizeof(head),
+                         &hlen, refuse_pre) &&
+                     text_append(head, sizeof(head),
+                         &hlen, refuse_id, refuse_idn);
+                accepted = 0;
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         "shell unchanged");
+            } else {
+                /* Joined order = record after verb. */
+                const char *joined = f[1];
+                size_t joinedn =
+                    (size_t)(rec + rlen - joined);
+                uint32_t qi;
+                int replaced = 0;
+                for (qi = 0; qi < shell_npending; qi++)
+                    if (shell_pending[qi].kind == 17) {
+                        memcpy(shell_pending[qi].id,
+                               joined, joinedn);
+                        shell_pending[qi].id[joinedn] =
+                            '\0';
+                        npend = (int)shell_npending;
+                        replaced = 1;
+                    }
+                if (!replaced)
+                    npend = shell_queue_intent(17, joined,
+                                               joinedn);
+                if (npend < 0) {
+                    SHELL_REFUSE("intent-queue-full");
+                } else {
+                    SHELL_ACCEPT("task-order");
+                    dlen = 0;
+                    ok = ok &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            "task-order ") &&
+                        text_append(detail,
+                            sizeof(detail), &dlen,
+                            joined, joinedn) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " route=guest-task-order "
+                            "task-order-pending=") &&
+                        text_append_u32(detail,
+                            sizeof(detail), &dlen,
+                            (uint32_t)npend);
+                }
+            }
+        }
+    } else if (shell_field_eq(f[0], fl[0], "app") ||
+               shell_field_eq(f[0], fl[0],
+                              "app-remove")) {
+        /* Unified catalog origination (2026-12-25
+         * weave, guest C mirror of Rust vmci-seat
+         * svc86 app arm exact): relevance plain --
+         * seat ring owns shared truth both sides
+         * paint into; the guest Start Menu app table
+         * must originate over the seat or host Start
+         * paints a list the guest never said, and
+         * this answerer refused it unknown-record
+         * while the Rust seat accepted it. Grammar/
+         * refusal order exact Rust: app-remove shape
+         * (unknown-record), id slug capped at seat
+         * id bound (bad-id), stale-app; app shape
+         * 10 fields + start 0|1 (bad-app-record),
+         * bad-id, icon sha '-' or 64 lower hex
+         * (bad-icon-sha256), sides exactly guest
+         * (bad-sides), preferred guest
+         * (preferred-not-in-sides), clean name/
+         * icon-ref/profile-ref/save-ref 1..256 no
+         * edge space (bad-<what>), cap 512
+         * (too-many-apps, re-add at cap updates).
+         * Membrane, established=false. */
+        int is_remove = shell_field_eq(f[0], fl[0],
+                                       "app-remove");
+        int id_bad = 0;
+        uint32_t ai, at = SEAT_SHELL_MAX_APPS;
+        size_t ci;
+        shell_gen++;
+        if (is_remove && nf != 2) {
+            SHELL_REFUSE_ID("unknown-record ", rec, rlen);
+        } else if (!is_remove &&
+                   (nf != 10 ||
+                    (!shell_field_eq(f[9], fl[9], "0") &&
+                     !shell_field_eq(f[9], fl[9],
+                                     "1")))) {
+            SHELL_REFUSE("bad-app-record");
+        } else {
+            if (fl[1] == 0 ||
+                fl[1] > SEAT_SHELL_MAX_ID ||
+                !((f[1][0] >= 'a' && f[1][0] <= 'z') ||
+                  (f[1][0] >= '0' && f[1][0] <= '9')))
+                id_bad = 1;
+            for (ci = 1; !id_bad && ci < fl[1]; ci++) {
+                char c = f[1][ci];
+                if (!((c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' || c == '-'))
+                    id_bad = 1;
+            }
+            for (ai = 0; ai < shell_napps; ai++)
+                if (strlen(shell_apps[ai].id) == fl[1] &&
+                    memcmp(shell_apps[ai].id, f[1],
+                           fl[1]) == 0)
+                    at = ai;
+            if (id_bad) {
+                SHELL_REFUSE_ID("bad-id ", f[1], fl[1]);
+            } else if (is_remove) {
+                if (at == SEAT_SHELL_MAX_APPS) {
+                    SHELL_REFUSE_ID("stale-app ",
+                                    f[1], fl[1]);
+                } else {
+                    if (at + 1 < shell_napps)
+                        memmove(&shell_apps[at],
+                            &shell_apps[at + 1],
+                            (shell_napps - at - 1) *
+                                sizeof(shell_apps[0]));
+                    shell_napps--;
+                    /* Assoc cascade exact Rust/nested:
+                     * owner gone = assoc gone. */
+                    {
+                        uint32_t ki = 0;
+                        while (ki < shell_nassocs) {
+                            if (strlen(shell_assocs[ki].id)
+                                    == fl[1] &&
+                                memcmp(shell_assocs[ki].id,
+                                       f[1], fl[1]) == 0) {
+                                if (ki + 1 < shell_nassocs)
+                                    memmove(
+                                        &shell_assocs[ki],
+                                        &shell_assocs[ki + 1],
+                                        (shell_nassocs - ki - 1)
+                                            * sizeof(
+                                                shell_assocs[0]));
+                                shell_nassocs--;
+                            } else
+                                ki++;
+                        }
+                    }
+                    SHELL_ACCEPT("app-remove");
+                    dlen = 0;
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             "app-removed ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[1], fl[1]) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             " apps=") &&
+                         text_append_u32(detail,
+                             sizeof(detail), &dlen,
+                             shell_napps);
+                }
+            } else if (!shell_field_eq(f[4], fl[4],
+                                       "-") &&
+                       !(fl[4] == 64 &&
+                         shell_app_sha_ok(f[4]))) {
+                SHELL_REFUSE("bad-icon-sha256");
+            } else if (!shell_field_eq(f[5], fl[5],
+                                       "guest")) {
+                SHELL_REFUSE("bad-sides");
+            } else if (!shell_field_eq(f[6], fl[6],
+                                       "guest")) {
+                SHELL_REFUSE("preferred-not-in-sides");
+            } else if (fl[2] == 0 || fl[2] > 256 ||
+                       f[2][0] == ' ' ||
+                       f[2][fl[2] - 1] == ' ') {
+                SHELL_REFUSE("bad-name");
+            } else if (fl[3] == 0 || fl[3] > 256 ||
+                       f[3][0] == ' ' ||
+                       f[3][fl[3] - 1] == ' ') {
+                SHELL_REFUSE("bad-icon-ref");
+            } else if (fl[7] == 0 || fl[7] > 256 ||
+                       f[7][0] == ' ' ||
+                       f[7][fl[7] - 1] == ' ') {
+                SHELL_REFUSE("bad-profile-ref");
+            } else if (fl[8] == 0 || fl[8] > 256 ||
+                       f[8][0] == ' ' ||
+                       f[8][fl[8] - 1] == ' ') {
+                SHELL_REFUSE("bad-save-ref");
+            } else if (at == SEAT_SHELL_MAX_APPS &&
+                       shell_napps >=
+                           SEAT_SHELL_MAX_APPS) {
+                SHELL_REFUSE("too-many-apps");
+            } else {
+                int updated =
+                    at != SEAT_SHELL_MAX_APPS;
+                if (!updated)
+                    at = shell_napps++;
+                memcpy(shell_apps[at].id, f[1], fl[1]);
+                shell_apps[at].id[fl[1]] = '\0';
+                memcpy(shell_apps[at].name, f[2], fl[2]);
+                shell_apps[at].name[fl[2]] = '\0';
+                memcpy(shell_apps[at].icon, f[3], fl[3]);
+                shell_apps[at].icon[fl[3]] = '\0';
+                memcpy(shell_apps[at].sha, f[4], fl[4]);
+                shell_apps[at].sha[fl[4]] = '\0';
+                memcpy(shell_apps[at].profile, f[7],
+                       fl[7]);
+                shell_apps[at].profile[fl[7]] = '\0';
+                memcpy(shell_apps[at].save, f[8], fl[8]);
+                shell_apps[at].save[fl[8]] = '\0';
+                shell_apps[at].start =
+                    f[9][0] == '1' ? 1 : 0;
+                SHELL_ACCEPT("app");
+                dlen = 0;
+                ok = ok && text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         updated ? "app-updated "
+                                 : "app-added ") &&
+                     text_append(detail, sizeof(detail),
+                         &dlen, f[1], fl[1]) &&
+                     text_append_str(detail,
+                         sizeof(detail), &dlen,
+                         " apps=") &&
+                     text_append_u32(detail,
+                         sizeof(detail), &dlen,
+                         shell_napps);
+            }
+        }
+    } else if (shell_field_eq(f[0], fl[0], "assoc") ||
+               shell_field_eq(f[0], fl[0],
+                              "assoc-remove")) {
+        /* Assoc origination (2026-12-25 weave, guest
+         * C mirror of Rust vmci-seat svc86 assoc arm
+         * exact): relevance plain -- seat ring owns
+         * shared truth both sides paint into; guest
+         * file-association truth must originate over
+         * the seat or host double-click resolves a
+         * list the guest never said, and this
+         * answerer refused it unknown-record while
+         * the Rust seat accepted it. Grammar/refusal
+         * order exact Rust/nested _assoc: remove
+         * shape (unknown-record), bad-id, ext
+         * (bad-assoc-record), stale-assoc; add shape/
+         * ext/priority canonical/enabled/mime
+         * (bad-assoc-record), bad-id, enabled naming
+         * no guest catalog app (stale-app), cap 512
+         * (too-many-assocs, re-add at cap updates).
+         * Membrane, established=false. */
+        int is_remove = shell_field_eq(f[0], fl[0],
+                                       "assoc-remove");
+        int id_bad = 0, ext_bad = 0, app_present = 0;
+        uint32_t ai, at = SEAT_SHELL_MAX_ASSOCS;
+        size_t ci;
+        shell_gen++;
+        if (is_remove && nf != 3) {
+            SHELL_REFUSE_ID("unknown-record ", rec, rlen);
+        } else if (!is_remove && nf != 6) {
+            SHELL_REFUSE("bad-assoc-record");
+        } else {
+            /* ext field: f[2] both forms */
+            if (fl[2] == 0 || fl[2] > 32 ||
+                !((f[2][0] >= 'a' && f[2][0] <= 'z') ||
+                  (f[2][0] >= '0' && f[2][0] <= '9')))
+                ext_bad = 1;
+            for (ci = 1; !ext_bad && ci < fl[2]; ci++) {
+                char c = f[2][ci];
+                if (!((c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' ||
+                      c == '+' || c == '-'))
+                    ext_bad = 1;
+            }
+            if (fl[1] == 0 ||
+                fl[1] > SEAT_SHELL_MAX_ID ||
+                !((f[1][0] >= 'a' && f[1][0] <= 'z') ||
+                  (f[1][0] >= '0' && f[1][0] <= '9')))
+                id_bad = 1;
+            for (ci = 1; !id_bad && ci < fl[1]; ci++) {
+                char c = f[1][ci];
+                if (!((c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '.' || c == '_' || c == '-'))
+                    id_bad = 1;
+            }
+            for (ai = 0; ai < shell_napps; ai++)
+                if (strlen(shell_apps[ai].id) == fl[1] &&
+                    memcmp(shell_apps[ai].id, f[1],
+                           fl[1]) == 0)
+                    app_present = 1;
+            for (ai = 0; ai < shell_nassocs; ai++)
+                if (strlen(shell_assocs[ai].id) == fl[1] &&
+                    memcmp(shell_assocs[ai].id, f[1],
+                           fl[1]) == 0 &&
+                    strlen(shell_assocs[ai].ext) == fl[2] &&
+                    memcmp(shell_assocs[ai].ext, f[2],
+                           fl[2]) == 0)
+                    at = ai;
+            if (is_remove) {
+                if (id_bad) {
+                    SHELL_REFUSE_ID("bad-id ", f[1], fl[1]);
+                } else if (ext_bad) {
+                    SHELL_REFUSE("bad-assoc-record");
+                } else if (at == SEAT_SHELL_MAX_ASSOCS) {
+                    /* stale-assoc <id> <ext> exact */
+                    shell_refused++;
+                    hlen = 0;
+                    ok = text_append_str(head,
+                             sizeof(head), &hlen,
+                             "shell refusal: stale-assoc ") &&
+                         text_append(head, sizeof(head),
+                             &hlen, f[1], fl[1]) &&
+                         text_append_str(head,
+                             sizeof(head), &hlen, " ") &&
+                         text_append(head, sizeof(head),
+                             &hlen, f[2], fl[2]);
+                    accepted = 0;
+                    dlen = 0;
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             "shell unchanged");
+                } else {
+                    if (at + 1 < shell_nassocs)
+                        memmove(&shell_assocs[at],
+                            &shell_assocs[at + 1],
+                            (shell_nassocs - at - 1) *
+                                sizeof(shell_assocs[0]));
+                    shell_nassocs--;
+                    SHELL_ACCEPT("assoc-remove");
+                    dlen = 0;
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             "assoc-removed ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[1], fl[1]) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen, " ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[2], fl[2]) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             " assocs=") &&
+                         text_append_u32(detail,
+                             sizeof(detail), &dlen,
+                             shell_nassocs);
+                }
+            } else {
+                /* priority canonical + enabled + mime */
+                int bad = ext_bad;
+                size_t pi = (fl[3] > 0 && f[3][0] == '-')
+                    ? 1 : 0;
+                size_t digits = fl[3] - pi;
+                size_t slash = fl[5], mi;
+                if (digits == 0 || digits > 10 ||
+                    (digits > 1 && f[3][pi] == '0') ||
+                    (pi == 1 && digits == 1 &&
+                     f[3][pi] == '0'))
+                    bad = 1;
+                for (ci = pi; !bad && ci < fl[3]; ci++)
+                    if (f[3][ci] < '0' || f[3][ci] > '9')
+                        bad = 1;
+                if (!shell_field_eq(f[4], fl[4], "0") &&
+                    !shell_field_eq(f[4], fl[4], "1"))
+                    bad = 1;
+                for (mi = 0; mi < fl[5]; mi++)
+                    if (f[5][mi] == '/') {
+                        if (slash != fl[5])
+                            bad = 1; /* second slash */
+                        slash = mi;
+                    }
+                if (slash == fl[5] || slash == 0 ||
+                    slash + 1 >= fl[5])
+                    bad = 1;
+                for (mi = 0; !bad && mi < fl[5]; mi++) {
+                    char c = f[5][mi];
+                    if (mi == slash)
+                        continue;
+                    if (mi == 0 || mi == slash + 1) {
+                        if (!((c >= 'a' && c <= 'z') ||
+                              (c >= '0' && c <= '9')))
+                            bad = 1;
+                    } else if (!((c >= 'a' && c <= 'z') ||
+                                 (c >= '0' && c <= '9') ||
+                                 c == '.' || c == '+' ||
+                                 c == '-'))
+                        bad = 1;
+                }
+                if (bad) {
+                    SHELL_REFUSE("bad-assoc-record");
+                } else if (id_bad) {
+                    SHELL_REFUSE_ID("bad-id ", f[1], fl[1]);
+                } else if (f[4][0] == '1' &&
+                           !app_present) {
+                    SHELL_REFUSE_ID("stale-app ",
+                                    f[1], fl[1]);
+                } else if (at == SEAT_SHELL_MAX_ASSOCS &&
+                           shell_nassocs >=
+                               SEAT_SHELL_MAX_ASSOCS) {
+                    SHELL_REFUSE("too-many-assocs");
+                } else {
+                    int updated =
+                        at != SEAT_SHELL_MAX_ASSOCS;
+                    if (!updated)
+                        at = shell_nassocs++;
+                    memcpy(shell_assocs[at].id, f[1],
+                           fl[1]);
+                    shell_assocs[at].id[fl[1]] = '\0';
+                    memcpy(shell_assocs[at].ext, f[2],
+                           fl[2]);
+                    shell_assocs[at].ext[fl[2]] = '\0';
+                    memcpy(shell_assocs[at].prio, f[3],
+                           fl[3]);
+                    shell_assocs[at].prio[fl[3]] = '\0';
+                    shell_assocs[at].enabled =
+                        f[4][0] == '1' ? 1 : 0;
+                    memcpy(shell_assocs[at].mime, f[5],
+                           fl[5]);
+                    shell_assocs[at].mime[fl[5]] = '\0';
+                    SHELL_ACCEPT("assoc");
+                    dlen = 0;
+                    ok = ok && text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             updated ? "assoc-updated "
+                                     : "assoc-added ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[1], fl[1]) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen, " ") &&
+                         text_append(detail,
+                             sizeof(detail), &dlen,
+                             f[2], fl[2]) &&
+                         text_append_str(detail,
+                             sizeof(detail), &dlen,
+                             " assocs=") &&
+                         text_append_u32(detail,
+                             sizeof(detail), &dlen,
+                             shell_nassocs);
+                }
+            }
+        }
     } else {
         shell_gen++;
         shell_refused++;
@@ -5605,6 +6466,1963 @@ static int32_t handle_shell(const uint8_t *payload,
     memcpy(out + SEAT_SHELL_HDR_SIZE, buf, blen);
     *out_len = SEAT_SHELL_HDR_SIZE + blen;
     return STATUS_OK;
+}
+
+/* ---- service 87: frame/input ring (seat arm, membrane) ----
+ * Relevance plain: seat ring owns shared truth both sides
+ * paint into; guest native windows need frames copied to
+ * the host presenter and host input routed back to the
+ * focused guest window, both bound to the one svc82-armed
+ * session, or guest windows cannot paint or take input in
+ * the host Olive shell. Guest mirror exact of Rust
+ * answer_frame_input_with_state (lx-services/vmci-seat
+ * svc87): binding gate (svc82 record + svc86 identity/
+ * profile markers), frame/input/poll-input/snapshot/
+ * pull-pixels verbs, torn/stale/duplicate refusals,
+ * render byte-exact. Membrane: container pattern payload
+ * only, no real Windows window, no real IVSHMEM/GPU, no
+ * Wayland/KWin surface, established=false always, guest
+ * run unproven (Mikal exact yes). */
+struct frame_surface_rec {
+    uint64_t hwnd, seq;
+    int32_t x, y;
+    uint32_t w, h, format, rail_surface, checksum;
+    uint64_t frames, duplicates;
+    /* Heap pixels: inline cap or native chunked size
+     * (2026-12-25 weave); freed on replace. */
+    uint8_t *pixels;
+    uint32_t pixel_len;
+};
+/* Hwnd-sorted (Rust BTreeMap order), persistent across
+ * frames/connections: one presenter truth on one seat. */
+static struct frame_surface_rec
+    frame_surfaces[SEAT_FRAME_MAX_SURFACES];
+static uint32_t frame_nsurfaces;
+/* Native chunked staging, one per hwnd (Rust
+ * FrameStaging mirror): surface truth changes only
+ * at frame-finish, last good kept on abort/torn. */
+struct frame_staging_rec {
+    uint64_t hwnd, seq;
+    int32_t x, y;
+    uint32_t w, h, format, rail_surface, checksum;
+    uint32_t pixel_bytes, staged;
+    uint8_t *pixels;
+};
+static struct frame_staging_rec
+    frame_staging[SEAT_FRAME_MAX_SURFACES];
+static uint32_t frame_nstaging;
+struct frame_input_rec {
+    uint64_t hwnd, seq;
+    uint32_t kind;
+    int32_t x, y;
+    uint32_t code, flags;
+};
+static struct frame_input_rec
+    frame_queue[SEAT_FRAME_MAX_QUEUED_INPUT];
+static uint32_t frame_nqueue;
+/* Per-hwnd last accepted input (seq truth). Rust map is
+ * unbounded; guest cap 1024 distinct hwnds (svc86 wins
+ * cap 128 live), a new hwnd past that refuses whole
+ * input-queue-full rather than dropping seq truth. */
+static struct frame_input_rec frame_last_input[1024];
+static uint32_t frame_nlast;
+static uint64_t frame_gen, frame_refused;
+/* Cursor shape truth per hwnd (Rust cursors mirror,
+ * hwnd-sorted insert like surfaces). */
+struct frame_cursor_rec {
+    uint64_t hwnd, seq;
+    uint32_t shape;
+};
+static struct frame_cursor_rec
+    frame_cursors[SEAT_FRAME_MAX_SURFACES];
+static uint32_t frame_ncursors;
+static const char *cursor_shape_name(uint32_t shape)
+{
+    static const char *names[] = {
+        "hidden", "default", "text", "wait", "crosshair",
+        "vertical-text", "nwse-resize", "nesw-resize",
+        "ew-resize", "ns-resize", "all-scroll",
+        "not-allowed", "pointer", "progress", "help",
+    };
+    return shape < sizeof(names) / sizeof(names[0])
+        ? names[shape] : NULL;
+}
+static void frame_cursor_clear(uint64_t hwnd)
+{
+    uint32_t i;
+    for (i = 0; i < frame_ncursors; i++)
+        if (frame_cursors[i].hwnd == hwnd) {
+            memmove(&frame_cursors[i],
+                    &frame_cursors[i + 1],
+                    (frame_ncursors - i - 1) *
+                        sizeof(frame_cursors[0]));
+            frame_ncursors--;
+            return;
+        }
+}
+/* Pressed-key truth per hwnd (Rust keys_down mirror,
+ * hwnd-sorted records, codes sorted by (vk, extended)
+ * with extended as bit 8). Kind 6 release-all clears;
+ * snapshot keys-down lines render live windows only. */
+struct frame_keys_rec {
+    uint64_t hwnd;
+    uint16_t codes[255];
+    uint32_t count;
+};
+static struct frame_keys_rec
+    frame_keys[SEAT_FRAME_MAX_SURFACES];
+static uint32_t frame_nkeys;
+static struct frame_keys_rec *frame_keys_find(
+    uint64_t hwnd, int create)
+{
+    uint32_t i;
+    for (i = 0; i < frame_nkeys; i++)
+        if (frame_keys[i].hwnd >= hwnd)
+            break;
+    if (i < frame_nkeys && frame_keys[i].hwnd == hwnd)
+        return &frame_keys[i];
+    if (!create ||
+        frame_nkeys >= SEAT_FRAME_MAX_SURFACES)
+        return NULL;
+    memmove(&frame_keys[i + 1], &frame_keys[i],
+            (frame_nkeys - i) * sizeof(frame_keys[0]));
+    memset(&frame_keys[i], 0, sizeof(frame_keys[i]));
+    frame_keys[i].hwnd = hwnd;
+    frame_nkeys++;
+    return &frame_keys[i];
+}
+static void frame_keys_clear(uint64_t hwnd)
+{
+    uint32_t i;
+    for (i = 0; i < frame_nkeys; i++)
+        if (frame_keys[i].hwnd == hwnd) {
+            memmove(&frame_keys[i], &frame_keys[i + 1],
+                    (frame_nkeys - i - 1) *
+                        sizeof(frame_keys[0]));
+            frame_nkeys--;
+            return;
+        }
+}
+static int frame_key_pressed(uint64_t hwnd, uint32_t code,
+                             uint32_t flags)
+{
+    struct frame_keys_rec *r = frame_keys_find(hwnd, 0);
+    uint16_t key = (uint16_t)(code |
+        ((flags & SEAT_INPUT_FLAG_EXTENDED) ? 0x100 : 0));
+    uint32_t i;
+    if (!r)
+        return 0;
+    for (i = 0; i < r->count; i++)
+        if (r->codes[i] == key)
+            return 1;
+    return 0;
+}
+static void frame_keys_apply(const struct frame_input_rec *q)
+{
+    struct frame_keys_rec *r;
+    uint16_t key;
+    uint32_t i;
+    if (q->kind == SEAT_INPUT_KEY_RELEASE_ALL) {
+        frame_keys_clear(q->hwnd);
+        return;
+    }
+    if (q->kind != SEAT_INPUT_KEY)
+        return;
+    key = (uint16_t)(q->code |
+        ((q->flags & SEAT_INPUT_FLAG_EXTENDED) ? 0x100 : 0));
+    if (q->flags & SEAT_INPUT_FLAG_DOWN) {
+        r = frame_keys_find(q->hwnd, 1);
+        if (!r)
+            return; /* cap: svc86 wins cap 128 live */
+        for (i = 0; i < r->count; i++)
+            if ((r->codes[i] & 0xff) > q->code ||
+                ((r->codes[i] & 0xff) == q->code &&
+                 r->codes[i] >= key))
+                break;
+        if (i < r->count && r->codes[i] == key)
+            return;
+        if (r->count >= 255)
+            return;
+        memmove(&r->codes[i + 1], &r->codes[i],
+                (r->count - i) * sizeof(r->codes[0]));
+        r->codes[i] = key;
+        r->count++;
+    } else {
+        r = frame_keys_find(q->hwnd, 0);
+        if (!r)
+            return;
+        for (i = 0; i < r->count; i++)
+            if (r->codes[i] == key) {
+                memmove(&r->codes[i], &r->codes[i + 1],
+                        (r->count - i - 1) *
+                            sizeof(r->codes[0]));
+                r->count--;
+                break;
+            }
+        if (r->count == 0)
+            frame_keys_clear(q->hwnd);
+    }
+}
+
+/* Pressed-button truth per hwnd (Rust buttons_down
+ * mirror, hwnd-sorted records, codes 0..4 sorted).
+ * Kind 7 release-all clears; kind=5 leave does not
+ * (guest button still down until kind 7 lands);
+ * snapshot buttons-down lines live windows only. */
+struct frame_buttons_rec {
+    uint64_t hwnd;
+    uint32_t codes[5];
+    uint32_t count;
+};
+static struct frame_buttons_rec
+    frame_buttons[SEAT_FRAME_MAX_SURFACES];
+static uint32_t frame_nbuttons;
+static struct frame_buttons_rec *frame_buttons_find(
+    uint64_t hwnd, int create)
+{
+    uint32_t i;
+    for (i = 0; i < frame_nbuttons; i++)
+        if (frame_buttons[i].hwnd >= hwnd)
+            break;
+    if (i < frame_nbuttons &&
+        frame_buttons[i].hwnd == hwnd)
+        return &frame_buttons[i];
+    if (!create ||
+        frame_nbuttons >= SEAT_FRAME_MAX_SURFACES)
+        return NULL;
+    memmove(&frame_buttons[i + 1], &frame_buttons[i],
+            (frame_nbuttons - i) *
+                sizeof(frame_buttons[0]));
+    memset(&frame_buttons[i], 0,
+           sizeof(frame_buttons[i]));
+    frame_buttons[i].hwnd = hwnd;
+    frame_nbuttons++;
+    return &frame_buttons[i];
+}
+static void frame_buttons_clear(uint64_t hwnd)
+{
+    uint32_t i;
+    for (i = 0; i < frame_nbuttons; i++)
+        if (frame_buttons[i].hwnd == hwnd) {
+            memmove(&frame_buttons[i],
+                    &frame_buttons[i + 1],
+                    (frame_nbuttons - i - 1) *
+                        sizeof(frame_buttons[0]));
+            frame_nbuttons--;
+            return;
+        }
+}
+static int frame_button_pressed(uint64_t hwnd,
+                                uint32_t code)
+{
+    struct frame_buttons_rec *r =
+        frame_buttons_find(hwnd, 0);
+    uint32_t i;
+    if (!r)
+        return 0;
+    for (i = 0; i < r->count; i++)
+        if (r->codes[i] == code)
+            return 1;
+    return 0;
+}
+static void frame_buttons_apply(
+    const struct frame_input_rec *q)
+{
+    struct frame_buttons_rec *r;
+    uint32_t i;
+    if (q->kind == SEAT_INPUT_BUTTON_RELEASE_ALL) {
+        frame_buttons_clear(q->hwnd);
+        return;
+    }
+    if (q->kind != SEAT_INPUT_MOUSE_BUTTON)
+        return;
+    if (q->flags & SEAT_INPUT_FLAG_DOWN) {
+        r = frame_buttons_find(q->hwnd, 1);
+        if (!r)
+            return; /* cap: svc86 wins cap 128 live */
+        for (i = 0; i < r->count; i++)
+            if (r->codes[i] >= q->code)
+                break;
+        if (i < r->count && r->codes[i] == q->code)
+            return;
+        if (r->count >= 5)
+            return;
+        memmove(&r->codes[i + 1], &r->codes[i],
+                (r->count - i) * sizeof(r->codes[0]));
+        r->codes[i] = q->code;
+        r->count++;
+    } else {
+        r = frame_buttons_find(q->hwnd, 0);
+        if (!r)
+            return;
+        for (i = 0; i < r->count; i++)
+            if (r->codes[i] == q->code) {
+                memmove(&r->codes[i], &r->codes[i + 1],
+                        (r->count - i - 1) *
+                            sizeof(r->codes[0]));
+                r->count--;
+                break;
+            }
+        if (r->count == 0)
+            frame_buttons_clear(q->hwnd);
+    }
+}
+
+static uint64_t get_u64le(const uint8_t *p)
+{
+    return (uint64_t)get_u32le(p) |
+           ((uint64_t)get_u32le(p + 4) << 32);
+}
+static uint32_t frame_checksum(const uint8_t *p, size_t n)
+{
+    uint32_t h = 0x811c9dc5u;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 0x01000193u;
+    }
+    return h;
+}
+static int text_append_hex32(char *buf, size_t cap,
+                             size_t *len, uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+    char tmp[8];
+    int i;
+    for (i = 7; i >= 0; i--) {
+        tmp[i] = hex[v & 0xf];
+        v >>= 4;
+    }
+    return text_append(buf, cap, len, tmp, 8);
+}
+/* Rust FrameInputState::render exact. */
+static int frame_render(char *buf, size_t cap, size_t *len,
+                        const char *head, const char *detail)
+{
+    *len = 0;
+    buf[0] = '\0';
+    return text_append_str(buf, cap, len, head) &&
+        text_append_str(buf, cap, len, "\n") &&
+        text_append_str(buf, cap, len, detail) &&
+        text_append_str(buf, cap, len,
+            "\nframe-input surfaces=") &&
+        text_append_u32(buf, cap, len, frame_nsurfaces) &&
+        text_append_str(buf, cap, len, " queued-input=") &&
+        text_append_u32(buf, cap, len, frame_nqueue) &&
+        text_append_str(buf, cap, len, " refused=") &&
+        text_append_u64(buf, cap, len, frame_refused) &&
+        text_append_str(buf, cap, len, " gen=") &&
+        text_append_u64(buf, cap, len, frame_gen) &&
+        text_append_str(buf, cap, len,
+            "\nframe-input established=false (membrane "
+            "pattern/container payload only; no real "
+            "Windows window, no real IVSHMEM/GPU, no "
+            "Wayland/KWin surface, no PC/VM)\n");
+}
+static int32_t frame_reply(uint8_t *out, size_t out_cap,
+                           size_t *out_len, int accepted,
+                           uint32_t verb, uint32_t count,
+                           const char *head,
+                           const char *detail,
+                           const uint8_t *tail,
+                           size_t tail_len)
+{
+    static char buf[40000];
+    size_t blen = 0;
+    if (!frame_render(buf, sizeof(buf), &blen, head, detail))
+        return STATUS_BUFFER_TOO_SMALL;
+    if (out_cap < SEAT_FRAME_INPUT_HDR_SIZE + blen + tail_len)
+        return STATUS_BUFFER_TOO_SMALL;
+    put_u32le(out, SEAT_FRAME_INPUT_VERSION);
+    put_u32le(out + 4, accepted ? 1 : 0);
+    put_u32le(out + 8, verb);
+    put_u32le(out + 12, 0); /* established=false */
+    put_u32le(out + 16, count);
+    put_u32le(out + 20, (uint32_t)blen);
+    memcpy(out + SEAT_FRAME_INPUT_HDR_SIZE, buf, blen);
+    if (tail_len > 0)
+        memcpy(out + SEAT_FRAME_INPUT_HDR_SIZE + blen,
+               tail, tail_len);
+    *out_len = SEAT_FRAME_INPUT_HDR_SIZE + blen + tail_len;
+    return STATUS_OK;
+}
+static int32_t frame_refuse(uint8_t *out, size_t out_cap,
+                            size_t *out_len, uint32_t verb,
+                            const char *reason)
+{
+    char head[128];
+    size_t hlen = 0;
+    frame_refused++;
+    if (!text_append_str(head, sizeof(head), &hlen,
+                         "frame-input refusal: ") ||
+        !text_append_str(head, sizeof(head), &hlen, reason))
+        return STATUS_BUFFER_TOO_SMALL;
+    return frame_reply(out, out_cap, out_len, 0, verb, 0,
+                       head, "frame-input unchanged",
+                       NULL, 0);
+}
+static int32_t frame_accept(uint8_t *out, size_t out_cap,
+                            size_t *out_len, uint32_t verb,
+                            uint32_t count,
+                            const char *detail)
+{
+    const char *name = verb == SEAT_FRAME_VERB_FRAME
+        ? "frame" : verb == SEAT_FRAME_VERB_INPUT
+        ? "input" : verb == SEAT_FRAME_VERB_POLL_INPUT
+        ? "poll-input" : verb == SEAT_FRAME_VERB_PULL_PIXELS
+        ? "pull-pixels" : verb == SEAT_FRAME_VERB_FRAME_BEGIN
+        ? "frame-begin" : verb == SEAT_FRAME_VERB_FRAME_CHUNK
+        ? "frame-chunk" : verb == SEAT_FRAME_VERB_FRAME_FINISH
+        ? "frame-finish" : verb == SEAT_FRAME_VERB_FRAME_ABORT
+        ? "frame-abort" : verb == SEAT_FRAME_VERB_PULL_CHUNK
+        ? "pull-chunk" : verb == SEAT_FRAME_VERB_CURSOR
+        ? "cursor" : "snapshot";
+    char head[64];
+    size_t hlen = 0;
+    if (!text_append_str(head, sizeof(head), &hlen,
+                         "frame-input verb=") ||
+        !text_append_str(head, sizeof(head), &hlen, name))
+        return STATUS_BUFFER_TOO_SMALL;
+    return frame_reply(out, out_cap, out_len, 1, verb,
+                       count, head, detail, NULL, 0);
+}
+/* Binding gate mirror Rust shell_session_binding: NULL
+ * when bound (bound profile = tray:profile tip), else
+ * the exact refusal reason. */
+static const char *frame_binding_refusal(void)
+{
+    uint32_t pos;
+    const char *tip, *rest, *sess;
+    size_t tip_len, sid_len, sess_len, i;
+    uint64_t sess_v = 0;
+    if (!logon_recorded)
+        return "unarmed-session";
+    if (!logon_recorded_sid[0] || !logon_recorded_profile[0])
+        return "armed-record-incomplete";
+    if (!shell_tray_find("tray:identity", 13, &pos))
+        return "missing-identity-marker";
+    tip = shell_tray[pos].tip;
+    tip_len = strlen(tip);
+    if (tip_len < 4 || memcmp(tip, "sid=", 4) != 0)
+        return "malformed-identity-marker";
+    rest = tip + 4;
+    sess = strstr(rest, " session=");
+    if (!sess)
+        return "malformed-identity-marker";
+    sid_len = (size_t)(sess - rest);
+    sess += 9;
+    sess_len = strlen(sess);
+    if (!bytes_valid_sid((const uint8_t *)rest, sid_len) ||
+        sess_len == 0 ||
+        (sess_len > 1 && sess[0] == '0'))
+        return "malformed-identity-marker";
+    for (i = 0; i < sess_len; i++) {
+        if (sess[i] < '0' || sess[i] > '9')
+            return "malformed-identity-marker";
+        sess_v = sess_v * 10 + (uint64_t)(sess[i] - '0');
+        if (sess_v > 0xffffffffu)
+            return "malformed-identity-marker";
+    }
+    if (sid_len != strlen(logon_recorded_sid) ||
+        memcmp(rest, logon_recorded_sid, sid_len) != 0)
+        return "sid-mismatch";
+    if (sess_v != logon_recorded_session)
+        return "session-mismatch";
+    if (!shell_tray_find("tray:profile", 12, &pos))
+        return "missing-profile-marker";
+    if (!bytes_valid_profile(
+            (const uint8_t *)shell_tray[pos].tip,
+            strlen(shell_tray[pos].tip)))
+        return "malformed-profile-marker";
+    if (strcmp(shell_tray[pos].tip,
+               logon_recorded_profile) != 0)
+        return "profile-mismatch";
+    return NULL;
+}
+/* svc86 win lookup by numeric hwnd ("hwnd:<n>" id). */
+static int frame_win_find(uint64_t hwnd, uint32_t *pos)
+{
+    char id[32];
+    size_t len = 0;
+    if (!text_append_str(id, sizeof(id), &len, "hwnd:") ||
+        !text_append_u64(id, sizeof(id), &len, hwnd))
+        return 0;
+    return shell_win_find(id, len, pos);
+}
+static uint64_t frame_nonzero(const struct frame_surface_rec *s)
+{
+    uint64_t n = 0;
+    uint32_t i;
+    for (i = 0; i + 4 <= s->pixel_len; i += 4)
+        if (s->pixels[i] || s->pixels[i + 1] ||
+            s->pixels[i + 2])
+            n++;
+    return n;
+}
+/* svc74 InputEvent::encode validation exact. */
+static int frame_input_event_ok(uint32_t kind, int32_t x,
+                                int32_t y, uint32_t code,
+                                uint32_t flags)
+{
+    if (x < -32768 || x > 65535 || y < -32768 || y > 65535)
+        return 0;
+    switch (kind) {
+    case SEAT_INPUT_MOUSE_MOVE:
+    case SEAT_INPUT_MOUSE_LEAVE:
+        return code == 0 && flags == 0;
+    case SEAT_INPUT_MOUSE_BUTTON:
+        return code <= 4 && /* 3/4 = XBUTTON1/2 */
+            (flags == SEAT_INPUT_FLAG_DOWN ||
+             flags == SEAT_INPUT_FLAG_UP);
+    case SEAT_INPUT_MOUSE_WHEEL: {
+        int32_t d = (int32_t)code;
+        return (flags == 0 ||
+                flags == SEAT_INPUT_FLAG_HORIZONTAL) &&
+               d != 0 && d >= -12000 && d <= 12000;
+    }
+    case SEAT_INPUT_KEY:
+        return code >= 1 && code <= 255 &&
+            (flags & ~(SEAT_INPUT_FLAG_DOWN |
+                       SEAT_INPUT_FLAG_UP |
+                       SEAT_INPUT_FLAG_EXTENDED |
+                       SEAT_INPUT_FLAG_REPEAT)) == 0 &&
+            ((flags & SEAT_INPUT_FLAG_DOWN) != 0) !=
+            ((flags & SEAT_INPUT_FLAG_UP) != 0) &&
+            /* repeat rides a down, never an up */
+            (!(flags & SEAT_INPUT_FLAG_REPEAT) ||
+             (flags & SEAT_INPUT_FLAG_DOWN));
+    case SEAT_INPUT_KEY_RELEASE_ALL:
+    case SEAT_INPUT_BUTTON_RELEASE_ALL:
+    case SEAT_INPUT_FOCUS_REQUEST:
+    case SEAT_INPUT_CLOSE_REQUEST:
+        return x == 0 && y == 0 && code == 0 &&
+            flags == 0;
+    case SEAT_INPUT_RESIZE_REQUEST:
+        return x >= 1 && x <= 8192 && y >= 1 &&
+            y <= 8192 && code == 0 && flags == 0;
+    case SEAT_INPUT_MAXIMIZE_REQUEST:
+    case SEAT_INPUT_UNMAXIMIZE_REQUEST:
+    case SEAT_INPUT_FULLSCREEN_REQUEST:
+    case SEAT_INPUT_UNFULLSCREEN_REQUEST:
+        return x == 0 && y == 0 && code == 0 &&
+            flags == 0;
+    case SEAT_INPUT_CHAR_TEXT:
+        return x == 0 && y == 0 && flags == 0 &&
+            code >= 0x20 && code <= 0x10ffff &&
+            code != 0x7f &&
+            !(code >= 0xd800 && code <= 0xdfff);
+    default:
+        return 0;
+    }
+}
+
+static int frame_staging_find(uint64_t hwnd)
+{
+    uint32_t i;
+    for (i = 0; i < frame_nstaging; i++)
+        if (frame_staging[i].hwnd == hwnd)
+            return (int)i;
+    return -1;
+}
+static void frame_staging_drop(uint32_t at)
+{
+    free(frame_staging[at].pixels);
+    memmove(&frame_staging[at], &frame_staging[at + 1],
+            (frame_nstaging - at - 1) *
+                sizeof(frame_staging[0]));
+    frame_nstaging--;
+}
+
+static int32_t handle_frame_input(const uint8_t *payload,
+                                  size_t payload_len,
+                                  uint8_t *out,
+                                  size_t out_cap,
+                                  size_t *out_len)
+{
+    static char detail[32768];
+    uint32_t version, verb, session, sid_len;
+    const uint8_t *body;
+    size_t body_len, dlen;
+    const char *bind;
+    int ok;
+    if (payload_len < 17 || payload_len > SEAT_MAX_FRAME)
+        return STATUS_INVALID_PARAMETER;
+    version = get_u32le(payload);
+    verb = get_u32le(payload + 4);
+    session = get_u32le(payload + 8);
+    sid_len = get_u32le(payload + 12);
+    if (version != SEAT_FRAME_INPUT_VERSION ||
+        verb < SEAT_FRAME_VERB_FRAME ||
+        verb > SEAT_FRAME_VERB_CURSOR ||
+        sid_len == 0 || sid_len > 128 ||
+        payload_len < 16 + (size_t)sid_len)
+        return STATUS_INVALID_PARAMETER;
+    if (!bytes_valid_sid(payload + 16, sid_len))
+        return STATUS_INVALID_PARAMETER;
+    body = payload + 16 + sid_len;
+    body_len = payload_len - 16 - sid_len;
+    ok = verb == SEAT_FRAME_VERB_FRAME ? body_len >= 80
+        : verb == SEAT_FRAME_VERB_INPUT ? body_len == 40
+        : verb == SEAT_FRAME_VERB_PULL_PIXELS
+            ? body_len == 24
+        : verb == SEAT_FRAME_VERB_FRAME_BEGIN
+            ? body_len == 56
+        : verb == SEAT_FRAME_VERB_FRAME_CHUNK
+            ? body_len > 24 &&
+                body_len <= 24 + SEAT_FRAME_CHUNK_MAX
+        : verb == SEAT_FRAME_VERB_FRAME_FINISH ||
+                verb == SEAT_FRAME_VERB_FRAME_ABORT
+            ? body_len == 16
+        : verb == SEAT_FRAME_VERB_PULL_CHUNK
+            ? body_len == 40
+        : verb == SEAT_FRAME_VERB_CURSOR
+            ? body_len == 32
+            : body_len == 0;
+    if (!ok)
+        return STATUS_INVALID_PARAMETER;
+    frame_gen++;
+    bind = frame_binding_refusal();
+    if (bind)
+        return frame_refuse(out, out_cap, out_len, verb,
+                            bind);
+    if (sid_len != strlen(logon_recorded_sid) ||
+        memcmp(payload + 16, logon_recorded_sid,
+               sid_len) != 0)
+        return frame_refuse(out, out_cap, out_len, verb,
+                            "sid-mismatch");
+    if (session != logon_recorded_session)
+        return frame_refuse(out, out_cap, out_len, verb,
+                            "session-mismatch");
+    dlen = 0;
+    detail[0] = '\0';
+    if (verb == SEAT_FRAME_VERB_FRAME) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        int32_t x = (int32_t)get_u32le(body + 16);
+        int32_t y = (int32_t)get_u32le(body + 20);
+        uint32_t w = get_u32le(body + 24);
+        uint32_t h = get_u32le(body + 28);
+        uint32_t format = get_u32le(body + 32);
+        uint32_t stride = get_u32le(body + 36);
+        uint32_t dirty_count = get_u32le(body + 40);
+        uint32_t kind = get_u32le(body + 44);
+        uint64_t buffer_id = get_u64le(body + 48);
+        uint64_t buffer_offset = get_u64le(body + 56);
+        uint64_t buffer_len = get_u64le(body + 64);
+        uint32_t checksum = get_u32le(body + 72);
+        uint32_t reserved = get_u32le(body + 76);
+        uint32_t pos, rail_surface, i, at;
+        const uint8_t *pixels;
+        size_t want;
+        struct frame_surface_rec *s;
+        if (hwnd == 0 || seq == 0 || reserved != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!frame_win_find(hwnd, &pos))
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "unknown-window");
+        rail_surface = shell_wins[pos].surface;
+        if (w == 0 || h == 0 || w > SEAT_FRAME_MAX_DIM ||
+            h > SEAT_FRAME_MAX_DIM ||
+            (uint64_t)w * h * 4 >
+                SEAT_FRAME_MAX_PIXEL_BYTES ||
+            stride != w * 4)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "bad-geometry");
+        if ((format != SEAT_FRAME_FORMAT_BGRA8 &&
+             format != SEAT_FRAME_FORMAT_RGBA8) ||
+            (kind != SEAT_FRAME_PAYLOAD_INLINE &&
+             kind != SEAT_FRAME_PAYLOAD_IVSHMEM_SHAPED))
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "bad-format");
+        if (dirty_count == 0 ||
+            dirty_count > SEAT_FRAME_MAX_DIRTY ||
+            body_len < 80 + (size_t)dirty_count * 16)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "bad-dirty-rect");
+        for (i = 0; i < dirty_count; i++) {
+            const uint8_t *r = body + 80 + i * 16;
+            int32_t dx = (int32_t)get_u32le(r);
+            int32_t dy = (int32_t)get_u32le(r + 4);
+            uint32_t dw = get_u32le(r + 8);
+            uint32_t dh = get_u32le(r + 12);
+            if (dx < 0 || dy < 0 || dw == 0 || dh == 0 ||
+                (uint64_t)(uint32_t)dx + dw > w ||
+                (uint64_t)(uint32_t)dy + dh > h)
+                return frame_refuse(out, out_cap, out_len,
+                                    verb, "bad-dirty-rect");
+        }
+        pixels = body + 80 + (size_t)dirty_count * 16;
+        want = (size_t)w * h * 4;
+        if (body_len - 80 - (size_t)dirty_count * 16 !=
+                want ||
+            buffer_len != want ||
+            frame_checksum(pixels, want) != checksum)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "torn-frame");
+        {
+            uint8_t *copy = malloc(want);
+            if (!copy)
+                return STATUS_BUFFER_TOO_SMALL;
+            memcpy(copy, pixels, want);
+            pixels = copy;
+        }
+        at = 0;
+        while (at < frame_nsurfaces &&
+               frame_surfaces[at].hwnd < hwnd)
+            at++;
+        if (at < frame_nsurfaces &&
+            frame_surfaces[at].hwnd == hwnd) {
+            s = &frame_surfaces[at];
+            if (seq < s->seq) {
+                free((void *)pixels);
+                return frame_refuse(out, out_cap, out_len,
+                                    verb, "stale-seq");
+            }
+            if (seq == s->seq) {
+                if (checksum == s->checksum && w == s->w &&
+                    h == s->h && x == s->x && y == s->y &&
+                    format == s->format) {
+                    s->duplicates++;
+                    ok = text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            "frame-duplicate hwnd=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen, hwnd) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen, " seq=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen, seq) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " duplicates=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen,
+                            s->duplicates) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " repainted=0 checksum=") &&
+                        text_append_hex32(detail,
+                            sizeof(detail), &dlen, checksum);
+                    free((void *)pixels);
+                    if (!ok)
+                        return STATUS_BUFFER_TOO_SMALL;
+                    return frame_accept(out, out_cap,
+                                        out_len, verb, 1,
+                                        detail);
+                }
+                free((void *)pixels);
+                return frame_refuse(out, out_cap, out_len,
+                    verb, "duplicate-seq-conflict");
+            }
+        } else {
+            if (frame_nsurfaces >= SEAT_FRAME_MAX_SURFACES) {
+                free((void *)pixels);
+                return frame_refuse(out, out_cap, out_len,
+                                    verb,
+                                    "too-many-surfaces");
+            }
+            memmove(&frame_surfaces[at + 1],
+                    &frame_surfaces[at],
+                    (frame_nsurfaces - at) *
+                        sizeof(frame_surfaces[0]));
+            frame_nsurfaces++;
+            memset(&frame_surfaces[at], 0,
+                   sizeof(frame_surfaces[0]));
+            frame_surfaces[at].hwnd = hwnd;
+        }
+        s = &frame_surfaces[at];
+        s->seq = seq; s->x = x; s->y = y; s->w = w;
+        s->h = h; s->format = format;
+        s->rail_surface = rail_surface;
+        s->checksum = checksum;
+        s->frames++;
+        s->pixel_len = (uint32_t)want;
+        free(s->pixels);
+        s->pixels = (uint8_t *)pixels;
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                "frame hwnd=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            hwnd) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " rail_surface=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            rail_surface) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " seq=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            seq) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " geometry=") &&
+            text_append_i32(detail, sizeof(detail), &dlen,
+                            x) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            ",") &&
+            text_append_i32(detail, sizeof(detail), &dlen,
+                            y) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " ") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            w) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            "x") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            h) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " format=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            format) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " dirty=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            dirty_count) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " transport=");
+        if (ok && kind == SEAT_FRAME_PAYLOAD_INLINE)
+            ok = text_append_str(detail, sizeof(detail),
+                                 &dlen, "inline");
+        else if (ok)
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen,
+                    "ivshmem-shaped-descriptor buffer=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, buffer_id) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " offset=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, buffer_offset) &&
+                text_append_str(detail, sizeof(detail),
+                    &dlen,
+                    " (container payload, no real "
+                    "IVSHMEM)");
+        {
+            const uint8_t *corner = s->pixels;
+            const uint8_t *center = s->pixels +
+                ((size_t)(h / 2) * w + w / 2) * 4;
+            int j;
+            ok = ok && text_append_str(detail,
+                    sizeof(detail), &dlen,
+                    " nonzero-pixels=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, frame_nonzero(s)) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " checksum=") &&
+                text_append_hex32(detail, sizeof(detail),
+                                  &dlen, checksum) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " corner-bgra=[");
+            for (j = 0; ok && j < 4; j++)
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        j ? ", " : "") &&
+                    text_append_u32(detail, sizeof(detail),
+                                    &dlen, corner[j]);
+            ok = ok && text_append_str(detail,
+                    sizeof(detail), &dlen,
+                    "] center-bgra=[");
+            for (j = 0; ok && j < 4; j++)
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        j ? ", " : "") &&
+                    text_append_u32(detail, sizeof(detail),
+                                    &dlen, center[j]);
+            ok = ok && text_append_str(detail,
+                    sizeof(detail), &dlen, "] frames=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, s->frames);
+        }
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb, 1,
+                            detail);
+    }
+    if (verb == SEAT_FRAME_VERB_INPUT) {
+        struct frame_input_rec q;
+        uint32_t pos, i;
+        q.hwnd = get_u64le(body);
+        q.seq = get_u64le(body + 8);
+        q.kind = get_u32le(body + 16);
+        q.x = (int32_t)get_u32le(body + 20);
+        q.y = (int32_t)get_u32le(body + 24);
+        q.code = get_u32le(body + 28);
+        q.flags = get_u32le(body + 32);
+        if (q.hwnd == 0 || q.seq == 0 ||
+            get_u32le(body + 36) != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!frame_input_event_ok(q.kind, q.x, q.y, q.code,
+                                  q.flags))
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "bad-input-event");
+        if (!frame_win_find(q.hwnd, &pos))
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "unknown-window");
+        /* Focus-loss reset + focus/close/resize-
+         * request exemption mirror: kind
+         * 6/7/9/10/11 and a tracked kind=4/kind=2
+         * up queue unfocused (known window only);
+         * rest keep focused gate exact. Kind
+         * 9/10/11 never set focused/closed/
+         * geometry truth: guest applies,
+         * svc86/frame originates real. */
+        if (!shell_wins[pos].focused &&
+            q.kind != SEAT_INPUT_KEY_RELEASE_ALL &&
+            q.kind != SEAT_INPUT_BUTTON_RELEASE_ALL &&
+            q.kind != SEAT_INPUT_FOCUS_REQUEST &&
+            q.kind != SEAT_INPUT_CLOSE_REQUEST &&
+            q.kind != SEAT_INPUT_RESIZE_REQUEST &&
+            q.kind != SEAT_INPUT_MAXIMIZE_REQUEST &&
+            q.kind != SEAT_INPUT_UNMAXIMIZE_REQUEST &&
+            q.kind != SEAT_INPUT_FULLSCREEN_REQUEST &&
+            q.kind != SEAT_INPUT_UNFULLSCREEN_REQUEST &&
+            !(q.kind == SEAT_INPUT_KEY &&
+              (q.flags & SEAT_INPUT_FLAG_UP) &&
+              frame_key_pressed(q.hwnd, q.code, q.flags)) &&
+            !(q.kind == SEAT_INPUT_MOUSE_BUTTON &&
+              (q.flags & SEAT_INPUT_FLAG_UP) &&
+              frame_button_pressed(q.hwnd, q.code)))
+            return frame_refuse(out, out_cap, out_len, verb,
+                                "unfocused-input-target");
+        /* Key repeat truth: a repeat is a re-down of a
+         * VK the seat already tracks pressed for this
+         * hwnd; anything else is invented input. */
+        if (q.kind == SEAT_INPUT_KEY &&
+            (q.flags & SEAT_INPUT_FLAG_REPEAT) &&
+            !frame_key_pressed(q.hwnd, q.code, q.flags))
+            return frame_refuse(out, out_cap, out_len, verb,
+                                "repeat-not-pressed");
+        for (i = 0; i < frame_nlast; i++)
+            if (frame_last_input[i].hwnd == q.hwnd)
+                break;
+        if (i < frame_nlast) {
+            struct frame_input_rec *last =
+                &frame_last_input[i];
+            if (q.seq < last->seq)
+                return frame_refuse(out, out_cap, out_len,
+                                    verb, "stale-input-seq");
+            if (q.seq == last->seq) {
+                if (last->kind == q.kind &&
+                    last->x == q.x && last->y == q.y &&
+                    last->code == q.code &&
+                    last->flags == q.flags) {
+                    ok = text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            "input-duplicate hwnd=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen, q.hwnd) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen, " seq=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen, q.seq) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " requeued=0 queued=") &&
+                        text_append_u32(detail,
+                            sizeof(detail), &dlen,
+                            frame_nqueue);
+                    if (!ok)
+                        return STATUS_BUFFER_TOO_SMALL;
+                    return frame_accept(out, out_cap,
+                        out_len, verb, frame_nqueue, detail);
+                }
+                return frame_refuse(out, out_cap, out_len,
+                    verb, "duplicate-input-seq-conflict");
+            }
+        }
+        /* Hover-move/resize coalescing mirror:
+         * undrained tail move or resize same hwnd
+         * replaced in place (seq/x/y exact, order
+         * kept); full queue still accepts a
+         * coalescable move. */
+        if ((q.kind == SEAT_INPUT_MOUSE_MOVE ||
+             q.kind == SEAT_INPUT_RESIZE_REQUEST) &&
+            frame_nqueue > 0 &&
+            frame_queue[frame_nqueue - 1].kind ==
+                q.kind &&
+            frame_queue[frame_nqueue - 1].hwnd == q.hwnd) {
+            frame_queue[frame_nqueue - 1] = q;
+            if (i >= frame_nlast)
+                i = frame_nlast++;
+            frame_last_input[i] = q;
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "input-coalesced hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                        &dlen, q.hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                        &dlen, " seq=") &&
+                text_append_u64(detail, sizeof(detail),
+                        &dlen, q.seq) &&
+                text_append_str(detail, sizeof(detail),
+                        &dlen, " kind=") &&
+                text_append_u32(detail, sizeof(detail),
+                        &dlen, q.kind) &&
+                text_append_str(detail, sizeof(detail),
+                        &dlen, " x=") &&
+                text_append_i32(detail, sizeof(detail),
+                        &dlen, q.x) &&
+                text_append_str(detail, sizeof(detail),
+                        &dlen, " y=") &&
+                text_append_i32(detail, sizeof(detail),
+                        &dlen, q.y) &&
+                text_append_str(detail, sizeof(detail),
+                        &dlen, " queued=") &&
+                text_append_u32(detail, sizeof(detail),
+                        &dlen, frame_nqueue);
+            if (!ok)
+                return STATUS_BUFFER_TOO_SMALL;
+            return frame_accept(out, out_cap, out_len, verb,
+                                frame_nqueue, detail);
+        }
+        if (frame_nqueue >= SEAT_FRAME_MAX_QUEUED_INPUT ||
+            (i >= frame_nlast &&
+             frame_nlast >=
+                 sizeof(frame_last_input) /
+                     sizeof(frame_last_input[0])))
+            return frame_refuse(out, out_cap, out_len, verb,
+                                "input-queue-full");
+        if (q.kind == SEAT_INPUT_MOUSE_LEAVE)
+            frame_cursor_clear(q.hwnd); /* leave reset */
+        frame_keys_apply(&q);
+        frame_buttons_apply(&q);
+        if (i >= frame_nlast)
+            i = frame_nlast++;
+        frame_last_input[i] = q;
+        frame_queue[frame_nqueue++] = q;
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                "input hwnd=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            q.hwnd) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " seq=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            q.seq) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " kind=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            q.kind) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " x=") &&
+            text_append_i32(detail, sizeof(detail), &dlen,
+                            q.x) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " y=") &&
+            text_append_i32(detail, sizeof(detail), &dlen,
+                            q.y) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " code=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            q.code) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " flags=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            q.flags) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " queued=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            frame_nqueue);
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb,
+                            frame_nqueue, detail);
+    }
+    if (verb == SEAT_FRAME_VERB_POLL_INPUT) {
+        uint32_t drained = frame_nqueue, i;
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                             "drained=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            drained);
+        for (i = 0; ok && i < drained; i++) {
+            struct frame_input_rec *q = &frame_queue[i];
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "\ninput-record hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, q->hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " seq=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, q->seq) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " kind=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, q->kind) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " x=") &&
+                text_append_i32(detail, sizeof(detail),
+                                &dlen, q->x) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " y=") &&
+                text_append_i32(detail, sizeof(detail),
+                                &dlen, q->y) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " code=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, q->code) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " flags=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, q->flags);
+        }
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        frame_nqueue = 0;
+        return frame_accept(out, out_cap, out_len, verb,
+                            drained, detail);
+    }
+    if (verb == SEAT_FRAME_VERB_PULL_PIXELS) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        uint32_t want_checksum = get_u32le(body + 16);
+        uint32_t i;
+        struct frame_surface_rec *s = NULL;
+        if (hwnd == 0 || seq == 0 ||
+            get_u32le(body + 20) != 0)
+            return STATUS_INVALID_PARAMETER;
+        for (i = 0; i < frame_nsurfaces; i++)
+            if (frame_surfaces[i].hwnd == hwnd)
+                s = &frame_surfaces[i];
+        if (!s)
+            return frame_refuse(out, out_cap, out_len, verb,
+                                "unknown-surface");
+        if (seq != s->seq || want_checksum != s->checksum)
+            return frame_refuse(out, out_cap, out_len, verb,
+                                "pixel-drift");
+        if (s->pixel_len > SEAT_FRAME_MAX_PIXEL_BYTES)
+            return frame_refuse(out, out_cap, out_len, verb,
+                                "frame-too-large-for-pull");
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                "pull bound sid=") &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            logon_recorded_sid) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " session=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            logon_recorded_session) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " profile=") &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            logon_recorded_profile) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                " established=false\npixels hwnd=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            hwnd) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " rail_surface=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            s->rail_surface) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " seq=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            seq) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " geometry=") &&
+            text_append_i32(detail, sizeof(detail), &dlen,
+                            s->x) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            ",") &&
+            text_append_i32(detail, sizeof(detail), &dlen,
+                            s->y) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " ") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            s->w) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            "x") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            s->h) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " format=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            s->format) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " nonzero-pixels=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            frame_nonzero(s)) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " checksum=") &&
+            text_append_hex32(detail, sizeof(detail), &dlen,
+                              s->checksum) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " pixel-bytes=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            s->pixel_len);
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_reply(out, out_cap, out_len, 1, verb, 1,
+                           "frame-input verb=pull-pixels",
+                           detail, s->pixels, s->pixel_len);
+    }
+    if (verb == SEAT_FRAME_VERB_FRAME_BEGIN) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        int32_t x = (int32_t)get_u32le(body + 16);
+        int32_t y = (int32_t)get_u32le(body + 20);
+        uint32_t w = get_u32le(body + 24);
+        uint32_t h = get_u32le(body + 28);
+        uint32_t format = get_u32le(body + 32);
+        uint32_t stride = get_u32le(body + 36);
+        uint64_t pixel_bytes = get_u64le(body + 40);
+        uint32_t checksum = get_u32le(body + 48);
+        uint32_t pos, rail_surface;
+        int at;
+        struct frame_staging_rec *g;
+        if (hwnd == 0 || seq == 0 ||
+            get_u32le(body + 52) != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!frame_win_find(hwnd, &pos))
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "unknown-window");
+        rail_surface = shell_wins[pos].surface;
+        if (w == 0 || h == 0 ||
+            w > SEAT_FRAME_NATIVE_MAX_DIM ||
+            h > SEAT_FRAME_NATIVE_MAX_DIM ||
+            pixel_bytes != (uint64_t)w * h * 4 ||
+            pixel_bytes >
+                SEAT_FRAME_NATIVE_MAX_PIXEL_BYTES ||
+            stride != w * 4)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "bad-geometry");
+        if (format != SEAT_FRAME_FORMAT_BGRA8 &&
+            format != SEAT_FRAME_FORMAT_RGBA8)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "bad-format");
+        at = frame_staging_find(hwnd);
+        if (at < 0) {
+            uint32_t i;
+            int have_surface = 0;
+            for (i = 0; i < frame_nsurfaces; i++)
+                if (frame_surfaces[i].hwnd == hwnd)
+                    have_surface = 1;
+            if (!have_surface &&
+                frame_nsurfaces + frame_nstaging >=
+                    SEAT_FRAME_MAX_SURFACES)
+                return frame_refuse(out, out_cap,
+                    out_len, verb, "too-many-surfaces");
+            if (frame_nstaging >=
+                    SEAT_FRAME_MAX_SURFACES)
+                return frame_refuse(out, out_cap,
+                    out_len, verb, "too-many-surfaces");
+            at = (int)frame_nstaging++;
+            memset(&frame_staging[at], 0,
+                   sizeof(frame_staging[0]));
+        }
+        g = &frame_staging[at];
+        free(g->pixels);
+        g->pixels = malloc((size_t)pixel_bytes);
+        if (!g->pixels) {
+            frame_staging_drop((uint32_t)at);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        g->hwnd = hwnd; g->seq = seq; g->x = x; g->y = y;
+        g->w = w; g->h = h; g->format = format;
+        g->rail_surface = rail_surface;
+        g->checksum = checksum;
+        g->pixel_bytes = (uint32_t)pixel_bytes;
+        g->staged = 0;
+        ok = text_append_str(detail, sizeof(detail),
+                &dlen, "frame-begin hwnd=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, hwnd) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " rail_surface=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, rail_surface) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " seq=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, seq) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " geometry=") &&
+            text_append_i32(detail, sizeof(detail),
+                            &dlen, x) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, ",") &&
+            text_append_i32(detail, sizeof(detail),
+                            &dlen, y) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " ") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, w) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, "x") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, h) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " format=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, format) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " pixel-bytes=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, pixel_bytes) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " checksum=") &&
+            text_append_hex32(detail, sizeof(detail),
+                              &dlen, checksum) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                " transport=chunked-native staged=0");
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb,
+                            1, detail);
+    }
+    if (verb == SEAT_FRAME_VERB_FRAME_CHUNK) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        uint64_t offset = get_u64le(body + 16);
+        size_t chunk_len = body_len - 24;
+        int at;
+        struct frame_staging_rec *g;
+        if (hwnd == 0 || seq == 0)
+            return STATUS_INVALID_PARAMETER;
+        at = frame_staging_find(hwnd);
+        if (at < 0)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "no-staging");
+        g = &frame_staging[at];
+        if (seq != g->seq)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "staging-mismatch");
+        if (offset != g->staged ||
+            (uint64_t)g->staged + chunk_len >
+                g->pixel_bytes) {
+            frame_staging_drop((uint32_t)at);
+            return frame_refuse(out, out_cap, out_len,
+                verb, "chunk-offset-mismatch");
+        }
+        memcpy(g->pixels + g->staged, body + 24,
+               chunk_len);
+        g->staged += (uint32_t)chunk_len;
+        ok = text_append_str(detail, sizeof(detail),
+                &dlen, "frame-chunk hwnd=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, hwnd) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " seq=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, seq) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " offset=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, offset) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " chunk-bytes=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, chunk_len) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " staged=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, g->staged) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " pixel-bytes=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, g->pixel_bytes);
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb,
+                            1, detail);
+    }
+    if (verb == SEAT_FRAME_VERB_FRAME_FINISH) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        int at;
+        struct frame_staging_rec g;
+        uint32_t i, sat;
+        struct frame_surface_rec *s;
+        if (hwnd == 0 || seq == 0)
+            return STATUS_INVALID_PARAMETER;
+        at = frame_staging_find(hwnd);
+        if (at < 0)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "no-staging");
+        if (seq != frame_staging[at].seq)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "staging-mismatch");
+        g = frame_staging[at];
+        memmove(&frame_staging[at],
+                &frame_staging[at + 1],
+                (frame_nstaging - (uint32_t)at - 1) *
+                    sizeof(frame_staging[0]));
+        frame_nstaging--;
+        if (g.staged != g.pixel_bytes ||
+            frame_checksum(g.pixels, g.pixel_bytes) !=
+                g.checksum) {
+            free(g.pixels);
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "torn-frame");
+        }
+        sat = 0;
+        while (sat < frame_nsurfaces &&
+               frame_surfaces[sat].hwnd < hwnd)
+            sat++;
+        if (sat < frame_nsurfaces &&
+            frame_surfaces[sat].hwnd == hwnd) {
+            s = &frame_surfaces[sat];
+            if (seq < s->seq) {
+                free(g.pixels);
+                return frame_refuse(out, out_cap,
+                    out_len, verb, "stale-seq");
+            }
+            if (seq == s->seq) {
+                if (g.checksum == s->checksum &&
+                    g.w == s->w && g.h == s->h &&
+                    g.x == s->x && g.y == s->y &&
+                    g.format == s->format) {
+                    s->duplicates++;
+                    free(g.pixels);
+                    ok = text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            "frame-duplicate hwnd=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen, hwnd) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " seq=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen, seq) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " duplicates=") &&
+                        text_append_u64(detail,
+                            sizeof(detail), &dlen,
+                            s->duplicates) &&
+                        text_append_str(detail,
+                            sizeof(detail), &dlen,
+                            " repainted=0 checksum=") &&
+                        text_append_hex32(detail,
+                            sizeof(detail), &dlen,
+                            g.checksum);
+                    if (!ok)
+                        return STATUS_BUFFER_TOO_SMALL;
+                    return frame_accept(out, out_cap,
+                                        out_len, verb, 1,
+                                        detail);
+                }
+                free(g.pixels);
+                return frame_refuse(out, out_cap,
+                    out_len, verb,
+                    "duplicate-seq-conflict");
+            }
+        } else {
+            memmove(&frame_surfaces[sat + 1],
+                    &frame_surfaces[sat],
+                    (frame_nsurfaces - sat) *
+                        sizeof(frame_surfaces[0]));
+            frame_nsurfaces++;
+            memset(&frame_surfaces[sat], 0,
+                   sizeof(frame_surfaces[0]));
+            frame_surfaces[sat].hwnd = hwnd;
+        }
+        s = &frame_surfaces[sat];
+        s->seq = seq; s->x = g.x; s->y = g.y;
+        s->w = g.w; s->h = g.h; s->format = g.format;
+        s->rail_surface = g.rail_surface;
+        s->checksum = g.checksum;
+        s->frames++;
+        s->pixel_len = g.pixel_bytes;
+        free(s->pixels);
+        s->pixels = g.pixels;
+        {
+            const uint8_t *corner = s->pixels;
+            const uint8_t *center = s->pixels +
+                ((size_t)(g.h / 2) * g.w + g.w / 2) * 4;
+            int j;
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "frame hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " rail_surface=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, g.rail_surface) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " seq=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, seq) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " geometry=") &&
+                text_append_i32(detail, sizeof(detail),
+                                &dlen, g.x) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, ",") &&
+                text_append_i32(detail, sizeof(detail),
+                                &dlen, g.y) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " ") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, g.w) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, "x") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, g.h) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " format=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, g.format) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " dirty=1") &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen,
+                                " transport="
+                                "chunked-native") &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen,
+                                " nonzero-pixels=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, frame_nonzero(s)) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " checksum=") &&
+                text_append_hex32(detail, sizeof(detail),
+                                  &dlen, g.checksum) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " corner-bgra=[");
+            for (j = 0; ok && j < 4; j++)
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        j ? ", " : "") &&
+                    text_append_u32(detail,
+                                    sizeof(detail),
+                                    &dlen, corner[j]);
+            ok = ok && text_append_str(detail,
+                    sizeof(detail), &dlen,
+                    "] center-bgra=[");
+            for (j = 0; ok && j < 4; j++)
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        j ? ", " : "") &&
+                    text_append_u32(detail,
+                                    sizeof(detail),
+                                    &dlen, center[j]);
+            ok = ok && text_append_str(detail,
+                    sizeof(detail), &dlen,
+                    "] frames=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, s->frames);
+            (void)i;
+        }
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb,
+                            1, detail);
+    }
+    if (verb == SEAT_FRAME_VERB_FRAME_ABORT) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        int at;
+        uint32_t discarded, pixel_bytes;
+        if (hwnd == 0 || seq == 0)
+            return STATUS_INVALID_PARAMETER;
+        at = frame_staging_find(hwnd);
+        if (at < 0)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "no-staging");
+        if (seq != frame_staging[at].seq)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "staging-mismatch");
+        discarded = frame_staging[at].staged;
+        pixel_bytes = frame_staging[at].pixel_bytes;
+        frame_staging_drop((uint32_t)at);
+        ok = text_append_str(detail, sizeof(detail),
+                &dlen, "frame-abort hwnd=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, hwnd) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " seq=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, seq) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " discarded=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, discarded) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " pixel-bytes=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, pixel_bytes);
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb,
+                            1, detail);
+    }
+    if (verb == SEAT_FRAME_VERB_PULL_CHUNK) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        uint32_t want_checksum = get_u32le(body + 16);
+        uint64_t offset = get_u64le(body + 24);
+        uint32_t len = get_u32le(body + 32);
+        uint32_t i;
+        struct frame_surface_rec *s = NULL;
+        if (hwnd == 0 || seq == 0 ||
+            get_u32le(body + 20) != 0 ||
+            get_u32le(body + 36) != 0)
+            return STATUS_INVALID_PARAMETER;
+        for (i = 0; i < frame_nsurfaces; i++)
+            if (frame_surfaces[i].hwnd == hwnd)
+                s = &frame_surfaces[i];
+        if (!s)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "unknown-surface");
+        if (seq != s->seq ||
+            want_checksum != s->checksum)
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "pixel-drift");
+        if (len == 0 || len > SEAT_FRAME_CHUNK_MAX ||
+            offset > s->pixel_len ||
+            offset + len > s->pixel_len)
+            return frame_refuse(out, out_cap, out_len,
+                                verb,
+                                "chunk-out-of-range");
+        ok = text_append_str(detail, sizeof(detail),
+                &dlen, "pull bound sid=") &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            logon_recorded_sid) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " session=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen,
+                            logon_recorded_session) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " profile=") &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen,
+                            logon_recorded_profile) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                " established=false\npixels hwnd=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, hwnd) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " rail_surface=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, s->rail_surface) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " seq=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, seq) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " geometry=") &&
+            text_append_i32(detail, sizeof(detail),
+                            &dlen, s->x) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, ",") &&
+            text_append_i32(detail, sizeof(detail),
+                            &dlen, s->y) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " ") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, s->w) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, "x") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, s->h) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " format=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, s->format) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " nonzero-pixels=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, frame_nonzero(s)) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " checksum=") &&
+            text_append_hex32(detail, sizeof(detail),
+                              &dlen, s->checksum) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " pixel-bytes=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, s->pixel_len) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            "\nchunk hwnd=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, hwnd) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " seq=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, seq) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " offset=") &&
+            text_append_u64(detail, sizeof(detail),
+                            &dlen, offset) &&
+            text_append_str(detail, sizeof(detail),
+                            &dlen, " chunk-bytes=") &&
+            text_append_u32(detail, sizeof(detail),
+                            &dlen, len);
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_reply(out, out_cap, out_len, 1, verb,
+                           1,
+                           "frame-input verb=pull-chunk",
+                           detail,
+                           s->pixels + (size_t)offset, len);
+    }
+    if (verb == SEAT_FRAME_VERB_CURSOR) {
+        uint64_t hwnd = get_u64le(body);
+        uint64_t seq = get_u64le(body + 8);
+        uint32_t shape = get_u32le(body + 16);
+        const char *name = cursor_shape_name(shape);
+        uint32_t pos, i;
+        if (hwnd == 0 || seq == 0 ||
+            get_u32le(body + 20) != 0 ||
+            get_u32le(body + 24) != 0 ||
+            get_u32le(body + 28) != 0)
+            return STATUS_INVALID_PARAMETER;
+        if (!name)
+            return frame_refuse(out, out_cap, out_len,
+                                verb,
+                                "unknown-cursor-shape");
+        if (!frame_win_find(hwnd, &pos))
+            return frame_refuse(out, out_cap, out_len,
+                                verb, "unknown-window");
+        for (i = 0; i < frame_ncursors; i++)
+            if (frame_cursors[i].hwnd >= hwnd)
+                break;
+        if (i < frame_ncursors &&
+            frame_cursors[i].hwnd == hwnd) {
+            if (seq < frame_cursors[i].seq)
+                return frame_refuse(out, out_cap, out_len,
+                                    verb, "stale-cursor-seq");
+            if (seq == frame_cursors[i].seq) {
+                if (shape != frame_cursors[i].shape)
+                    return frame_refuse(out, out_cap,
+                        out_len, verb,
+                        "duplicate-cursor-seq-conflict");
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        "cursor-duplicate hwnd=") &&
+                    text_append_u64(detail, sizeof(detail),
+                                    &dlen, hwnd) &&
+                    text_append_str(detail, sizeof(detail),
+                                    &dlen, " seq=") &&
+                    text_append_u64(detail, sizeof(detail),
+                                    &dlen, seq) &&
+                    text_append_str(detail, sizeof(detail),
+                                    &dlen, " shape=") &&
+                    text_append_u32(detail, sizeof(detail),
+                                    &dlen, shape) &&
+                    text_append_str(detail, sizeof(detail),
+                                    &dlen, " name=") &&
+                    text_append_str(detail, sizeof(detail),
+                                    &dlen, name) &&
+                    text_append_str(detail, sizeof(detail),
+                                    &dlen, " reapplied=0");
+                if (!ok)
+                    return STATUS_BUFFER_TOO_SMALL;
+                return frame_accept(out, out_cap, out_len,
+                                    verb, 1, detail);
+            }
+            frame_cursors[i].seq = seq;
+            frame_cursors[i].shape = shape;
+        } else {
+            if (frame_ncursors >= SEAT_FRAME_MAX_SURFACES)
+                return frame_refuse(out, out_cap, out_len,
+                                    verb, "too-many-surfaces");
+            memmove(&frame_cursors[i + 1],
+                    &frame_cursors[i],
+                    (frame_ncursors - i) *
+                        sizeof(frame_cursors[0]));
+            frame_cursors[i].hwnd = hwnd;
+            frame_cursors[i].seq = seq;
+            frame_cursors[i].shape = shape;
+            frame_ncursors++;
+        }
+        ok = text_append_str(detail, sizeof(detail), &dlen,
+                "cursor hwnd=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            hwnd) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " seq=") &&
+            text_append_u64(detail, sizeof(detail), &dlen,
+                            seq) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " shape=") &&
+            text_append_u32(detail, sizeof(detail), &dlen,
+                            shape) &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            " name=") &&
+            text_append_str(detail, sizeof(detail), &dlen,
+                            name);
+        if (!ok)
+            return STATUS_BUFFER_TOO_SMALL;
+        return frame_accept(out, out_cap, out_len, verb, 1,
+                            detail);
+    }
+    /* Snapshot. Close reset: purge cursor truth for
+     * windows no longer in svc86 truth. */
+    {
+        uint32_t i = 0;
+        while (i < frame_ncursors) {
+            uint32_t pos;
+            if (frame_win_find(frame_cursors[i].hwnd,
+                               &pos))
+                i++;
+            else
+                frame_cursor_clear(frame_cursors[i].hwnd);
+        }
+        i = 0;
+        while (i < frame_nkeys) {
+            uint32_t pos;
+            if (frame_win_find(frame_keys[i].hwnd, &pos))
+                i++;
+            else
+                frame_keys_clear(frame_keys[i].hwnd);
+        }
+        i = 0;
+        while (i < frame_nbuttons) {
+            uint32_t pos;
+            if (frame_win_find(frame_buttons[i].hwnd,
+                               &pos))
+                i++;
+            else
+                frame_buttons_clear(
+                    frame_buttons[i].hwnd);
+        }
+    }
+    ok = text_append_str(detail, sizeof(detail), &dlen,
+            "snapshot bound sid=") &&
+        text_append_str(detail, sizeof(detail), &dlen,
+                        logon_recorded_sid) &&
+        text_append_str(detail, sizeof(detail), &dlen,
+                        " session=") &&
+        text_append_u32(detail, sizeof(detail), &dlen,
+                        logon_recorded_session) &&
+        text_append_str(detail, sizeof(detail), &dlen,
+                        " profile=") &&
+        text_append_str(detail, sizeof(detail), &dlen,
+                        logon_recorded_profile) &&
+        text_append_str(detail, sizeof(detail), &dlen,
+                        " established=false");
+    {
+        uint32_t i;
+        for (i = 0; ok && i < frame_nsurfaces; i++) {
+            struct frame_surface_rec *s =
+                &frame_surfaces[i];
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "\nsurface hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, s->hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " rail_surface=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, s->rail_surface) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " seq=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, s->seq) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " geometry=") &&
+                text_append_i32(detail, sizeof(detail),
+                                &dlen, s->x) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, ",") &&
+                text_append_i32(detail, sizeof(detail),
+                                &dlen, s->y) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " ") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, s->w) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, "x") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, s->h) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " format=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, s->format) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " nonzero-pixels=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, frame_nonzero(s)) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " checksum=") &&
+                text_append_hex32(detail, sizeof(detail),
+                                  &dlen, s->checksum) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " frames=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, s->frames) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " duplicates=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, s->duplicates);
+        }
+    }
+    {
+        uint32_t i;
+        for (i = 0; ok && i < frame_ncursors; i++) {
+            struct frame_cursor_rec *cu =
+                &frame_cursors[i];
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "\ncursor hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, cu->hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " seq=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, cu->seq) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " shape=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, cu->shape) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " name=") &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen,
+                                cursor_shape_name(cu->shape));
+        }
+    }
+    {
+        uint32_t i, j;
+        for (i = 0; ok && i < frame_nkeys; i++) {
+            struct frame_keys_rec *kr = &frame_keys[i];
+            if (kr->count == 0)
+                continue;
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "\nkeys-down hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, kr->hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " count=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, kr->count) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " codes=");
+            for (j = 0; ok && j < kr->count; j++)
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        j ? "," : "") &&
+                    text_append_u32(detail,
+                        sizeof(detail), &dlen,
+                        kr->codes[j] & 0xff) &&
+                    (!(kr->codes[j] & 0x100) ||
+                     text_append_str(detail,
+                        sizeof(detail), &dlen, "e"));
+        }
+    }
+    {
+        uint32_t i, j;
+        for (i = 0; ok && i < frame_nbuttons; i++) {
+            struct frame_buttons_rec *br =
+                &frame_buttons[i];
+            if (br->count == 0)
+                continue;
+            ok = text_append_str(detail, sizeof(detail),
+                    &dlen, "\nbuttons-down hwnd=") &&
+                text_append_u64(detail, sizeof(detail),
+                                &dlen, br->hwnd) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " count=") &&
+                text_append_u32(detail, sizeof(detail),
+                                &dlen, br->count) &&
+                text_append_str(detail, sizeof(detail),
+                                &dlen, " codes=");
+            for (j = 0; ok && j < br->count; j++)
+                ok = text_append_str(detail,
+                        sizeof(detail), &dlen,
+                        j ? "," : "") &&
+                    text_append_u32(detail,
+                        sizeof(detail), &dlen,
+                        br->codes[j]);
+        }
+    }
+    if (!ok)
+        return STATUS_BUFFER_TOO_SMALL;
+    return frame_accept(out, out_cap, out_len, verb,
+                        frame_nsurfaces, detail);
 }
 
 /* In-process svc86 origination for the guest shell agent
@@ -5704,6 +8522,214 @@ int seat_shell_drain_intent_ex(char *id_out, size_t cap,
         (shell_npending - 1) * sizeof(shell_pending[0]));
     shell_npending--;
     return (int)kind;
+}
+
+/* Drain one queued svc87 input record FIFO (see
+ * seat_core.h). Same queue wire verb 3 drains, so a
+ * record applies exactly once whichever path takes it.
+ * Bad args leave the queue untouched, fail closed. */
+int seat_frame_drain_input(struct seat_input_event *ev,
+                           uint64_t *seq)
+{
+    if (!ev || !seq)
+        return -1;
+    if (frame_nqueue == 0)
+        return 0;
+    ev->hwnd = frame_queue[0].hwnd;
+    ev->kind = frame_queue[0].kind;
+    ev->x = frame_queue[0].x;
+    ev->y = frame_queue[0].y;
+    ev->code = frame_queue[0].code;
+    ev->flags = frame_queue[0].flags;
+    *seq = frame_queue[0].seq;
+    memmove(&frame_queue[0], &frame_queue[1],
+        (frame_nqueue - 1) * sizeof(frame_queue[0]));
+    frame_nqueue--;
+    return 1;
+}
+
+/* Guest frame origination deposit (see seat_core.h):
+ * build the svc87 verb 1 payload exact and run the
+ * same handler the wire runs. No second state, no
+ * binding shortcut: an unarmed/mismatched/unknown
+ * deposit refuses whole exactly as a wire deposit. */
+int seat_frame_deposit(uint32_t session, const char *sid,
+                       uint64_t hwnd, uint64_t seq,
+                       int32_t x, int32_t y,
+                       uint32_t w, uint32_t h,
+                       const uint8_t *pixels,
+                       size_t pixel_len)
+{
+    static uint8_t payload[SEAT_MAX_FRAME];
+    static uint8_t out[SEAT_MAX_FRAME];
+    size_t sid_len, off, out_len = 0;
+    uint8_t *body;
+    int32_t st;
+    if (!sid || !pixels || session == 0 || hwnd == 0 ||
+        seq == 0 || w == 0 || h == 0 ||
+        w > SEAT_FRAME_NATIVE_MAX_DIM ||
+        h > SEAT_FRAME_NATIVE_MAX_DIM ||
+        pixel_len != (size_t)w * h * 4 ||
+        pixel_len > SEAT_FRAME_NATIVE_MAX_PIXEL_BYTES)
+        return -1;
+    sid_len = strlen(sid);
+    if (sid_len == 0 || sid_len > 128 ||
+        !bytes_valid_sid((const uint8_t *)sid, sid_len))
+        return -1;
+    if (w > SEAT_FRAME_MAX_DIM ||
+        h > SEAT_FRAME_MAX_DIM ||
+        pixel_len > SEAT_FRAME_MAX_PIXEL_BYTES) {
+        /* Native-size: verbs 6-8 chunked in-process,
+         * same handler/gate as the wire; any refusal
+         * aborts staging whole, last good kept. */
+        size_t done = 0;
+        uint8_t *b;
+        put_u32le(payload, SEAT_FRAME_INPUT_VERSION);
+        put_u32le(payload + 4,
+                  SEAT_FRAME_VERB_FRAME_BEGIN);
+        put_u32le(payload + 8, session);
+        put_u32le(payload + 12, (uint32_t)sid_len);
+        memcpy(payload + 16, sid, sid_len);
+        b = payload + 16 + sid_len;
+        put_u32le(b, (uint32_t)hwnd);
+        put_u32le(b + 4, (uint32_t)(hwnd >> 32));
+        put_u32le(b + 8, (uint32_t)seq);
+        put_u32le(b + 12, (uint32_t)(seq >> 32));
+        put_u32le(b + 16, (uint32_t)x);
+        put_u32le(b + 20, (uint32_t)y);
+        put_u32le(b + 24, w);
+        put_u32le(b + 28, h);
+        put_u32le(b + 32, SEAT_FRAME_FORMAT_BGRA8);
+        put_u32le(b + 36, w * 4);
+        put_u32le(b + 40, (uint32_t)pixel_len);
+        put_u32le(b + 44, 0);
+        put_u32le(b + 48,
+                  frame_checksum(pixels, pixel_len));
+        put_u32le(b + 52, 0);
+        st = handle_frame_input(payload,
+                                16 + sid_len + 56, out,
+                                sizeof(out), &out_len);
+        if (st != STATUS_OK ||
+            out_len < SEAT_FRAME_INPUT_HDR_SIZE)
+            return -1;
+        if (!get_u32le(out + 4))
+            return 0;
+        while (done < pixel_len) {
+            size_t chunk = pixel_len - done;
+            if (chunk > SEAT_FRAME_CHUNK_MAX)
+                chunk = SEAT_FRAME_CHUNK_MAX;
+            put_u32le(payload + 4,
+                      SEAT_FRAME_VERB_FRAME_CHUNK);
+            b = payload + 16 + sid_len;
+            put_u32le(b, (uint32_t)hwnd);
+            put_u32le(b + 4, (uint32_t)(hwnd >> 32));
+            put_u32le(b + 8, (uint32_t)seq);
+            put_u32le(b + 12, (uint32_t)(seq >> 32));
+            put_u32le(b + 16, (uint32_t)done);
+            put_u32le(b + 20, 0);
+            memcpy(b + 24, pixels + done, chunk);
+            st = handle_frame_input(
+                payload, 16 + sid_len + 24 + chunk, out,
+                sizeof(out), &out_len);
+            if (st != STATUS_OK ||
+                out_len < SEAT_FRAME_INPUT_HDR_SIZE ||
+                !get_u32le(out + 4)) {
+                put_u32le(payload + 4,
+                          SEAT_FRAME_VERB_FRAME_ABORT);
+                handle_frame_input(
+                    payload, 16 + sid_len + 16, out,
+                    sizeof(out), &out_len);
+                return st == STATUS_OK ? 0 : -1;
+            }
+            done += chunk;
+        }
+        put_u32le(payload + 4,
+                  SEAT_FRAME_VERB_FRAME_FINISH);
+        st = handle_frame_input(payload,
+                                16 + sid_len + 16, out,
+                                sizeof(out), &out_len);
+        if (st != STATUS_OK ||
+            out_len < SEAT_FRAME_INPUT_HDR_SIZE)
+            return -1;
+        return get_u32le(out + 4) ? 1 : 0;
+    }
+    put_u32le(payload, SEAT_FRAME_INPUT_VERSION);
+    put_u32le(payload + 4, SEAT_FRAME_VERB_FRAME);
+    put_u32le(payload + 8, session);
+    put_u32le(payload + 12, (uint32_t)sid_len);
+    memcpy(payload + 16, sid, sid_len);
+    body = payload + 16 + sid_len;
+    put_u32le(body, (uint32_t)hwnd);
+    put_u32le(body + 4, (uint32_t)(hwnd >> 32));
+    put_u32le(body + 8, (uint32_t)seq);
+    put_u32le(body + 12, (uint32_t)(seq >> 32));
+    put_u32le(body + 16, (uint32_t)x);
+    put_u32le(body + 20, (uint32_t)y);
+    put_u32le(body + 24, w);
+    put_u32le(body + 28, h);
+    put_u32le(body + 32, SEAT_FRAME_FORMAT_BGRA8);
+    put_u32le(body + 36, w * 4);
+    put_u32le(body + 40, 1); /* one full-frame dirty rect */
+    put_u32le(body + 44, SEAT_FRAME_PAYLOAD_INLINE);
+    put_u32le(body + 48, 0);
+    put_u32le(body + 52, 0);
+    put_u32le(body + 56, 0);
+    put_u32le(body + 60, 0);
+    put_u32le(body + 64, (uint32_t)pixel_len);
+    put_u32le(body + 68, 0);
+    put_u32le(body + 72, frame_checksum(pixels, pixel_len));
+    put_u32le(body + 76, 0);
+    put_u32le(body + 80, 0);
+    put_u32le(body + 84, 0);
+    put_u32le(body + 88, w);
+    put_u32le(body + 92, h);
+    memcpy(body + 96, pixels, pixel_len);
+    off = 16 + sid_len + 96 + pixel_len;
+    st = handle_frame_input(payload, off, out,
+                            sizeof(out), &out_len);
+    if (st != STATUS_OK || out_len < SEAT_FRAME_INPUT_HDR_SIZE)
+        return -1;
+    return get_u32le(out + 4) ? 1 : 0;
+}
+
+/* Guest cursor origination deposit (see seat_core.h):
+ * exact svc87 verb 11 payload, same handler/gate. */
+int seat_cursor_deposit(uint32_t session, const char *sid,
+                        uint64_t hwnd, uint64_t seq,
+                        uint32_t shape)
+{
+    static uint8_t payload[16 + 128 + 32];
+    static uint8_t out[SEAT_MAX_FRAME];
+    size_t sid_len, out_len = 0;
+    uint8_t *body;
+    int32_t st;
+    if (!sid || session == 0 || hwnd == 0 || seq == 0 ||
+        !cursor_shape_name(shape))
+        return -1;
+    sid_len = strlen(sid);
+    if (sid_len == 0 || sid_len > 128 ||
+        !bytes_valid_sid((const uint8_t *)sid, sid_len))
+        return -1;
+    put_u32le(payload, SEAT_FRAME_INPUT_VERSION);
+    put_u32le(payload + 4, SEAT_FRAME_VERB_CURSOR);
+    put_u32le(payload + 8, session);
+    put_u32le(payload + 12, (uint32_t)sid_len);
+    memcpy(payload + 16, sid, sid_len);
+    body = payload + 16 + sid_len;
+    put_u32le(body, (uint32_t)hwnd);
+    put_u32le(body + 4, (uint32_t)(hwnd >> 32));
+    put_u32le(body + 8, (uint32_t)seq);
+    put_u32le(body + 12, (uint32_t)(seq >> 32));
+    put_u32le(body + 16, shape);
+    put_u32le(body + 20, 0);
+    put_u32le(body + 24, 0);
+    put_u32le(body + 28, 0);
+    st = handle_frame_input(payload, 16 + sid_len + 32,
+                            out, sizeof(out), &out_len);
+    if (st != STATUS_OK ||
+        out_len < SEAT_FRAME_INPUT_HDR_SIZE)
+        return -1;
+    return get_u32le(out + 4) ? 1 : 0;
 }
 
 int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
@@ -6067,18 +9093,21 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
             return STATUS_INVALID_PARAMETER;
         switch (ev.kind) {
         case SEAT_INPUT_MOUSE_MOVE:
+        case SEAT_INPUT_MOUSE_LEAVE:
             if (ev.code != 0 || ev.flags != 0)
                 return STATUS_INVALID_PARAMETER;
             break;
         case SEAT_INPUT_MOUSE_BUTTON:
-            if (ev.code > 2 ||
+            if (ev.code > 4 ||
                 (ev.flags != SEAT_INPUT_FLAG_DOWN &&
                  ev.flags != SEAT_INPUT_FLAG_UP))
                 return STATUS_INVALID_PARAMETER;
             break;
         case SEAT_INPUT_MOUSE_WHEEL: {
             int32_t delta = (int32_t)ev.code;
-            if (ev.flags != 0 || delta == 0 ||
+            if ((ev.flags != 0 &&
+                 ev.flags != SEAT_INPUT_FLAG_HORIZONTAL) ||
+                delta == 0 ||
                 delta < -12000 || delta > 12000)
                 return STATUS_INVALID_PARAMETER;
             break;
@@ -6087,9 +9116,50 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
             if (ev.code < 1 || ev.code > 255 ||
                 (ev.flags & ~(SEAT_INPUT_FLAG_DOWN |
                               SEAT_INPUT_FLAG_UP |
-                              SEAT_INPUT_FLAG_EXTENDED)) != 0 ||
+                              SEAT_INPUT_FLAG_EXTENDED |
+                              SEAT_INPUT_FLAG_REPEAT)) != 0 ||
                 ((ev.flags & SEAT_INPUT_FLAG_DOWN) != 0) ==
-                ((ev.flags & SEAT_INPUT_FLAG_UP) != 0))
+                ((ev.flags & SEAT_INPUT_FLAG_UP) != 0) ||
+                ((ev.flags & SEAT_INPUT_FLAG_REPEAT) &&
+                 !(ev.flags & SEAT_INPUT_FLAG_DOWN)))
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_KEY_RELEASE_ALL:
+        case SEAT_INPUT_BUTTON_RELEASE_ALL:
+            if (ev.x != 0 || ev.y != 0 || ev.code != 0 ||
+                ev.flags != 0)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_CHAR_TEXT:
+            if (ev.x != 0 || ev.y != 0 || ev.flags != 0 ||
+                ev.code < 0x20 || ev.code > 0x10ffff ||
+                ev.code == 0x7f ||
+                (ev.code >= 0xd800 && ev.code <= 0xdfff))
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_FOCUS_REQUEST:
+        case SEAT_INPUT_CLOSE_REQUEST:
+            /* Target required: hwnd 0 = no window to
+             * foreground/close, refuse whole. */
+            if (ev.hwnd == 0 || ev.x != 0 || ev.y != 0 ||
+                ev.code != 0 || ev.flags != 0)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_RESIZE_REQUEST:
+            /* Target + size required: x=width y=height
+             * 1..8192 (frame native max dim). */
+            if (ev.hwnd == 0 || ev.x < 1 || ev.x > 8192 ||
+                ev.y < 1 || ev.y > 8192 || ev.code != 0 ||
+                ev.flags != 0)
+                return STATUS_INVALID_PARAMETER;
+            break;
+        case SEAT_INPUT_MAXIMIZE_REQUEST:
+        case SEAT_INPUT_UNMAXIMIZE_REQUEST:
+        case SEAT_INPUT_FULLSCREEN_REQUEST:
+        case SEAT_INPUT_UNFULLSCREEN_REQUEST:
+            /* Target required, shape pinned 0. */
+            if (ev.hwnd == 0 || ev.x != 0 || ev.y != 0 ||
+                ev.code != 0 || ev.flags != 0)
                 return STATUS_INVALID_PARAMETER;
             break;
         default:
@@ -6102,7 +9172,14 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
         st = input(input_ctx, &ev, &injected);
         if (st != STATUS_OK)
             return st;
-        if (injected == 0 || injected > 16)
+        /* Release-all honest count: 0 pressed = 0
+         * injected success, up to 255 VKs / 5 buttons;
+         * every other kind keeps 1..16 exact. */
+        if (ev.kind == SEAT_INPUT_KEY_RELEASE_ALL
+                ? injected > 255
+            : ev.kind == SEAT_INPUT_BUTTON_RELEASE_ALL
+                ? injected > 5
+                : (injected == 0 || injected > 16))
             return STATUS_BUFFER_TOO_SMALL; /* no fake success */
         put_u32le(out, injected);
         *out_len = 4;
@@ -6952,6 +10029,11 @@ int32_t seat_dispatch(uint32_t service, const uint8_t *payload,
          * no callback, membrane records only. */
         return handle_shell(payload, payload_len,
                             out, out_cap, out_len);
+    case SVC_FRAME_INPUT:
+        /* Service 87: frame/input ring above; no
+         * callback, membrane records only. */
+        return handle_frame_input(payload, payload_len,
+                                  out, out_cap, out_len);
     default:
         return STATUS_NOT_IMPLEMENTED;
     }

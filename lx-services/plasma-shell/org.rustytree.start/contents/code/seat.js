@@ -28,7 +28,8 @@ function parseState(text) {
                         && p.length - 1 !== 12
                         && p.length - 1 !== 13
                         && p.length - 1 !== 14
-                        && p.length - 1 !== 15)
+                        && p.length - 1 !== 15
+                        && p.length - 1 !== 16)
                         || (wr !== "-" && (!wr
                             || wr.length > 128
                             || wr.trim() !== wr
@@ -49,7 +50,8 @@ function parseState(text) {
                 || p.length === 10 || p.length === 12
                 || p.length === 13
                 || p.length === 14
-                || p.length === 15)
+                || p.length === 15
+                || p.length === 16)
                 && !seen[p[1]]) {
             seen[p[1]] = true;
             wins.push({id: p[1], group: p[2], title: p[3],
@@ -60,8 +62,10 @@ function parseState(text) {
                            && p[11] === "1",
                        icon: p.length >= 13 && p[12] !== "-"
                            ? p[12] : "-",
-                       flashing: p.length === 15
+                       flashing: p.length >= 15
                            && p[14] === "flash:1",
+                       fullscreen: p.length === 16
+                           && p[15] === "fs:1",
                        tooltip: wtt,
                        side: p[1].indexOf("linux:") === 0 ? "linux" : "guest"});
         } else if (p[0] === "app" && p.length === 10

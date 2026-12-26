@@ -228,7 +228,7 @@ import shell_bridge as sb
 recs = pc.guest_records()
 check("guest_records exact", recs == [
     "win|hwnd:201|notepad|notes|1|201|-|top|0|-|0|0|-|"
-    "max:0|flash:0",
+    "max:0|flash:0|fs:0",
     "pin-add|notepad|0", "pin-add|steam|1"])
 SID = "S-1-5-21-111-222-333-1001"
 markers = [
@@ -2543,6 +2543,7 @@ check("guest apply drained close exact, copy isolated",
                      "minimized": False,
                      "maximized": False,
                      "flashing": False,
+                     "fullscreen": False,
                      "tooltip": None}
       and cc3.wins["hwnd:941"]["title"] == "Calc")
 check("apply close post-only, window still paintable",
@@ -3689,6 +3690,964 @@ check("live sync roots change swaps again exact",
           == "new-save"
       and yloop.step(ypath, sync_roots=(
           y2host, y2guest, y2base)) == ([], None))
+
+# puller truth into seat paint: stale/unbound puller
+# gates publish whole, pulled change repaints idle
+# (previously puller truth had no consumer at all).
+phost = HostSeatConsumer(session=7)
+phost.apply_payload(env(1, 1, "guest|awake"))
+ppuller = FedoraCachePuller(session=7)
+ppath = os.path.join(yroot, "p-state.txt")
+check("puller session drift refuses exact",
+      refused(lambda: HostSeatPresenter(
+          phost, puller=FedoraCachePuller(session=8))))
+check("puller unbound refuses paint exact",
+      refused(lambda: HostSeatPresenter(
+          phost, puller=ppuller).publish(ppath))
+      and not os.path.exists(ppath))
+ppuller.adopt_epoch(1)
+ppuller.apply_served(
+    b"epoch=1 head=1 established=false\n"
+    b"1\tclip/text\thi\n")
+ploop = HostSeatLiveLoop(
+    HostRingReader(session=7, ring=bytearray(65536)),
+    HostSeatPresenter(phost, puller=ppuller))
+packs, ptext = ploop.step(ppath)
+check("puller truth paints and idles exact",
+      packs == [] and "guest|awake" in ptext
+      and "established=false" in ptext
+      and open(ppath).read() == ptext
+      and ploop.step(ppath) == ([], None))
+ppuller.apply_served(
+    b"epoch=1 head=2 established=false\n"
+    b"2\tclip/text\tbye\n")
+packs, ptext = ploop.step(ppath)
+check("pulled delta repaints idle exact",
+      packs == [] and ptext is not None
+      and open(ppath).read() == ptext
+      and ploop.step(ppath) == ([], None))
+ppuller.apply_served(
+    b"epoch=1 head=3 established=false\n"
+    b"3\tclip/text\t\n")
+check("pulled tombstone repaints idle exact",
+      ppuller.truth == {}
+      and ploop.step(ppath)[1] is not None
+      and ploop.step(ppath) == ([], None))
+ppuller.begin_resync()
+check("stale puller refuses step whole exact",
+      refused(lambda: ploop.step(ppath))
+      and open(ppath).read() == ptext
+      and refused(lambda: ploop.presenter.publish(ppath))
+      and open(ppath).read() == ptext)
+ppuller.apply_served(
+    b"epoch=2 head=1 established=false snapshot=1\n"
+    b"1\tfocus/id\t9\n")
+check("resynced puller repaints then idles exact",
+      not ppuller.stale
+      and ploop.step(ppath)[1] is not None
+      and ploop.step(ppath) == ([], None))
+
+# live loop click joins dispatch to painted truth:
+# state_text/armed no longer hand-fed, unpainted /
+# session-drift / stale-puller clicks send nothing.
+kagent = GuestShellAgent(session=7, epoch=1, bound=BOUND)
+krecs = ["guest|awake",
+         "win|hwnd:981|calc|Calculator|1|981",
+         "win|hwnd:982|notepad|notes|0|982"]
+ktruth = HostSeatConsumer(session=7)
+for lsn, rec in enumerate(
+        kagent.marker_records() + krecs, 1):
+    ktruth.apply_payload(env(1, lsn, rec))
+kintents = GuestSeatIntentConsumer(
+    session=7, truth=ktruth, bound=BOUND)
+kgloop = GuestIntentApplyLoop(kagent, kintents)
+khost = HostSeatConsumer(session=7)
+kring = bytearray(65536)
+kfwd = GuestForwarder(session=7, ring=kring,
+                      seat=HostSeatConsumer(session=7))
+ka, kb = socket.socketpair()
+def kserve():
+    for _ in range(8):
+        kfwd.forward_one(kb, lambda q: q)
+kt = threading.Thread(target=kserve); kt.start()
+kpuller = FedoraCachePuller(session=7)
+kpuller.adopt_epoch(1)
+kloop = HostSeatLiveLoop(
+    HostRingReader(session=7, ring=kring),
+    HostSeatPresenter(khost, armed=BOUND,
+                      puller=kpuller))
+kdispatch = HostSeatIntentDispatch(
+    HostSeatIntentOriginator(session=7, epoch=1))
+kha, khb = socket.socketpair()
+check("live click unpainted/drift refuses exact",
+      refused(lambda: kloop.click(
+          kdispatch, kha,
+          "click hwnd:982 route=guest-focus"))
+      and kdispatch.originator.lsn == 0)
+kagent.send_snapshot(ka, krecs)
+kpath = os.path.join(yroot, "k-state.txt")
+kacks, ktext = kloop.step(kpath)
+check("live click session drift refuses exact",
+      len(kacks) == 6 and kloop.text == ktext
+      and refused(lambda: kloop.click(
+          HostSeatIntentDispatch(
+              HostSeatIntentOriginator(session=8,
+                                       epoch=1)),
+          kha, "click hwnd:982 route=guest-focus"))
+      and kdispatch.originator.lsn == 0
+      and kintents.pending == [])
+def kintent_serve(n=1):
+    t = threading.Thread(
+        target=lambda: [kintents.serve_one(khb)
+                        for _ in range(n)])
+    t.start(); return t
+it = kintent_serve()
+klines, ksent = kloop.click(
+    kdispatch, kha, "click hwnd:982 route=guest-focus")
+it.join(5)
+check("live click crosses painted truth exact",
+      ksent == ["click|hwnd:982"]
+      and kintents.pending == [("focus", "hwnd:982")]
+      and not it.is_alive())
+check("live click apply repaint paints pressed exact",
+      kgloop.step(ka)[1] == ["focus|hwnd:982"]
+      and kloop.step(kpath)[1] is not None
+      and khost.focused_id() == "hwnd:982"
+      and {b["id"]: b["pressed"] for b in
+           sb.plasma_shell.task_buttons(
+               sb.plasma_shell.parse_state(kloop.text))}
+          == {"hwnd:981": False, "hwnd:982": True}
+      and open(kpath).read() == kloop.text)
+kpuller.begin_resync()
+check("live click stale puller refuses exact",
+      refused(lambda: kloop.click(
+          kdispatch, kha,
+          "click hwnd:981 route=guest-focus"))
+      and kdispatch.originator.lsn == 1
+      and kintents.pending == [])
+kpuller.apply_served(
+    b"epoch=1 head=1 established=false snapshot=1\n"
+    b"1\tfocus/id\t982\n")
+it = kintent_serve()
+klines, ksent = kloop.click(
+    kdispatch, kha, "click hwnd:981 route=guest-focus")
+it.join(5)
+check("live click resynced crosses exact",
+      ksent == ["click|hwnd:981"]
+      and kintents.pending == [("focus", "hwnd:981")]
+      and kgloop.step(ka)[1] == ["focus|hwnd:981"]
+      and kloop.step(kpath)[1] is not None
+      and khost.focused_id() == "hwnd:981")
+kt.join(5)
+check("live click forwarder done exact",
+      not kt.is_alive() and kfwd.refused == 0
+      and khost.lsn == 8 and kintents.lsn == 2)
+ka.close(); kb.close(); kha.close(); khb.close()
+
+# open-file guest launch crosses dispatch (2026-12-25
+# weave): sink resolved assoc+svc89 guest truth but
+# emitted no svc86 launch line, so dispatch sent
+# nothing and the guest arm never saw the double-click.
+ocat, oassoc = pb.publish_inputs(
+    "Notepad|C:\\Windows\\notepad.exe||C:\\Windows|"
+    "notepad|txt|text/plain|guest|rail|10|1\n",
+    "profile:mikal")
+oagent = GuestShellAgent(session=7, epoch=1, bound=BOUND)
+orecs = oagent.marker_records() + ["guest|awake"] \
+    + ocat + oassoc
+otruth = HostSeatConsumer(session=7)
+for lsn, rec in enumerate(orecs, 1):
+    otruth.apply_payload(env(1, lsn, rec))
+ointents = GuestSeatIntentConsumer(
+    session=7, truth=otruth, bound=BOUND)
+ogloop = GuestIntentApplyLoop(oagent, ointents)
+ohost = HostSeatConsumer(session=7)
+oring = bytearray(65536)
+ofwd = GuestForwarder(session=7, ring=oring,
+                      seat=HostSeatConsumer(session=7))
+oa, ob = socket.socketpair()
+def oserve():
+    for _ in range(len(orecs)):
+        ofwd.forward_one(ob, lambda q: q)
+ot = threading.Thread(target=oserve); ot.start()
+oagent.send_snapshot(oa, orecs[len(
+    oagent.marker_records()):])
+ot.join(5)
+oloop = HostSeatLiveLoop(
+    HostRingReader(session=7, ring=oring),
+    HostSeatPresenter(ohost, armed=BOUND))
+odispatch = HostSeatIntentDispatch(
+    HostSeatIntentOriginator(session=7, epoch=1))
+opath = os.path.join(yroot, "o-state.txt")
+oacks, otext = oloop.step(opath)
+oha, ohb = socket.socketpair()
+oit = threading.Thread(
+    target=lambda: ointents.serve_one(ohb))
+oit.start()
+olines, osent = oloop.click(
+    odispatch, oha, "open-file notes.txt")
+oit.join(5)
+check("open-file guest launch crosses painted truth",
+      len(oacks) == len(orecs) and not ot.is_alive()
+      and olines[0].startswith("assoc|txt|notepad|")
+      and osent == ["launch|notepad|guest"]
+      and ointents.pending == [("launch", "notepad")]
+      and not oit.is_alive())
+oapplied, orepaint = ogloop.step(oa)
+check("open-file launch applies guest catalog exact",
+      [(k, i) for k, i, _ in oapplied]
+      == [("launch", "notepad")]
+      and oapplied[0][2]["id"] == "notepad"
+      and orepaint == [] and ointents.pending == [])
+check("open-file host side sends nothing exact",
+      HostSeatIntentDispatch.records([
+          "assoc|txt|notepad|text/plain "
+          "established=false",
+          "svc89 launch|notepad|host|instant-local|"
+          "profile:mikal|save:mikal|1|explicit-choice "
+          "established=false",
+          "file|notes.txt"]) == [])
+check("open-file drifted pair refuses whole exact",
+      refused(lambda: HostSeatIntentDispatch.records([
+          "assoc|txt|notepad|text/plain "
+          "established=false",
+          "svc89 launch|calc|guest|warm-guest|"
+          "profile:mikal|save:mikal|1|explicit-choice "
+          "established=false"]))
+      and refused(
+          lambda: HostSeatIntentDispatch.records([
+              "assoc|txt|notepad established=false"])))
+check("launch click still sends exactly once exact",
+      HostSeatIntentDispatch.records(
+          sb.sink(otext, "launch notepad"))
+      == ["launch|notepad|guest"])
+oa.close(); ob.close(); oha.close(); ohb.close()
+
+# frame presenter joins painted seat truth (2026-12-25
+# weave): presenter_loop hwnd/armed were hand-fed and
+# nothing joined it to the live loop, so a frame could
+# paint/input a surface no painted window named.
+import struct as fstruct
+class FFakeSock:
+    def __init__(self, replies):
+        self.replies, self.sent, self.buf = \
+            list(replies), [], b""
+    def sendall(self, data): self.sent.append(data)
+    def recv(self, n):
+        if not self.buf:
+            if not self.replies: return b""
+            self.buf = self.replies.pop(0)
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+def freply(service, accepted, fields, text, tail=b""):
+    hdr = fstruct.pack("<6I", 1, accepted, *fields,
+                       len(text))
+    body = fstruct.pack("<i", 0) + hdr + text.encode() \
+        + tail
+    return fstruct.pack("<II", service, len(body)) + body
+def frender(head, detail, kind):
+    if kind == "shell":
+        return ("%s\n%s\nshell wins=1 tray=3 refused=0 "
+                "gen=3\nshell established=false "
+                "(membrane records only; guest shell "
+                "agent may originate records, no "
+                "established guest session, no PC/VM)\n"
+                % (head, detail))
+    return ("%s\n%s\nframe-input surfaces=1 "
+            "queued-input=0 refused=0 gen=5\n"
+            "frame-input established=false (membrane "
+            "pattern/container payload only; no real "
+            "Windows window, no real IVSHMEM/GPU, no "
+            "Wayland/KWin surface, no PC/VM)\n"
+            % (head, detail))
+fdetail = (
+    "taskbar groups=notepad:[hwnd:7001] "
+    "tray=[tray:identity,tray:profile,tray:start] "
+    "wins=1\n"
+    "win hwnd:7001 group=notepad title=notes "
+    "focused=1 surface=7001\n"
+    f"tray tray:identity tip=sid={SID} session=1\n"
+    "tray tray:profile tip=C:\\Users\\mikal\n"
+    "tray tray:start tip=Start\n"
+    "focus-pending count=0 ids=[]\n"
+    f"shell binding state=armed sid={SID} session=1 "
+    "profile=C:\\Users\\mikal established=false")
+fsnap = frender("shell verb=snapshot", fdetail, "shell")
+fpx = bytes((i * 7 + 3) % 256 or 1
+            for i in range(64 * 48 * 4))
+fsum = "%08x" % sb.frame_checksum(fpx)
+fsurf = ("surface hwnd=7001 rail_surface=7001 seq=3 "
+         "geometry=10,20 64x48 format=1 "
+         "nonzero-pixels=3072 checksum=" + fsum
+         + " frames=3 duplicates=1")
+fframe = frender(
+    "frame-input verb=snapshot",
+    f"snapshot bound sid={SID} session=1 "
+    "profile=C:\\Users\\mikal established=false\n"
+    + fsurf, "frame")
+fpull = frender(
+    "frame-input verb=pull-pixels",
+    f"pull bound sid={SID} session=1 "
+    "profile=C:\\Users\\mikal established=false\n"
+    "pixels hwnd=7001 rail_surface=7001 seq=3 "
+    "geometry=10,20 64x48 format=1 nonzero-pixels=3072 "
+    f"checksum={fsum} pixel-bytes=12288", "frame")
+def floop(records, armed=BOUND, puller=None):
+    host = HostSeatConsumer(session=7)
+    for lsn, rec in enumerate(records, 1):
+        host.apply_payload(env(1, lsn, rec))
+    return HostSeatLiveLoop(
+        HostRingReader(session=7,
+                       ring=bytearray(65536)),
+        HostSeatPresenter(host, armed=armed,
+                          puller=puller))
+fmarkers = [f"tray-add|tray:identity|sid={SID} session=1",
+            "tray-add|tray:profile|C:\\Users\\mikal",
+            "tray-add|tray:start|Start"]
+fwin = "win|hwnd:7001|notepad|notes|1|7001"
+fpuller = FedoraCachePuller(session=7)
+fpuller.adopt_epoch(1)
+floop1 = floop(fmarkers + ["guest|awake", fwin],
+               puller=fpuller)
+fpath = os.path.join(yroot, "f-state.txt")
+fout = os.path.join(yroot, "f-frame.pixels")
+check("frame unpainted refuses exact",
+      refused(lambda: floop1.present_frame(
+          FFakeSock([]), fout))
+      and not os.path.exists(fout))
+floop1.step(fpath)
+fsock = FFakeSock([
+    freply(86, 1, (1, 3, 0), fsnap),
+    freply(87, 1, (4, 0, 1), fframe),
+    freply(86, 1, (1, 3, 0), fsnap),
+    freply(87, 1, (4, 0, 1), fframe),
+    freply(86, 1, (1, 3, 0), fsnap),
+    freply(87, 1, (4, 0, 1), fframe),
+    freply(87, 1, (5, 0, 1), fpull, fpx)])
+fres = floop1.present_frame(fsock, fout)
+fraw = open(fout, "rb").read()
+check("frame focused painted hwnd paints exact",
+      fres["hwnd"] == 7001 and fres["painted"] == 1
+      and fres["refused"] == 0 and fres["seq"] == 3
+      and fres["established"] is False
+      and fraw.split(b"\n", 1)[1] == fpx
+      and b"hwnd=7001" in fraw.split(b"\n")[0]
+      and fsock.replies == [])
+fpuller.begin_resync()
+fsock = FFakeSock([])
+check("frame stale puller refuses exact",
+      refused(lambda: floop1.present_frame(fsock, fout))
+      and fsock.sent == []
+      and open(fout, "rb").read() == fraw)
+fdrift = floop(fmarkers + ["guest|awake",
+               "win|hwnd:7001|notepad|notes|1|9999"])
+fdrift.step(os.path.join(yroot, "f-drift-state.txt"))
+fsock = FFakeSock([freply(86, 1, (1, 3, 0), fsnap),
+                   freply(87, 1, (4, 0, 1), fframe)])
+fdout = os.path.join(yroot, "f-drift.pixels")
+check("frame rail drift refuses before pull exact",
+      refused(lambda: fdrift.present_frame(fsock, fdout))
+      and len(fsock.sent) == 2
+      and not os.path.exists(fdout))
+for name, records, armed in [
+        ("unbound", fmarkers + ["guest|awake", fwin],
+         None),
+        ("asleep", fmarkers + [fwin], BOUND),
+        ("unfocused", fmarkers + ["guest|awake",
+         "win|hwnd:7001|notepad|notes|0|7001"], BOUND),
+        ("bad-hwnd", fmarkers + ["guest|awake",
+         "win|hwnd:07001|notepad|notes|1|7001"], BOUND)]:
+    fl = floop(records, armed=armed)
+    fl.step(os.path.join(yroot, f"f-{name}-state.txt"))
+    fsock = FFakeSock([])
+    check(f"frame {name} refuses exact",
+          refused(lambda fl=fl, fsock=fsock:
+                  fl.present_frame(fsock, fdout))
+          and fsock.sent == []
+          and not os.path.exists(fdout))
+
+# ring demux: cache push/pull frames ride the one ring
+# beside seat records (forwarder writes every frame);
+# previously poll_seat refused any non-seat kind whole,
+# so one WSL push blocked seat paint forever and puller
+# truth never synced from ring pushes.
+qcache = GuestInteropCache()
+qring = bytearray(65536)
+qfwd = GuestForwarder(session=7, ring=qring, cache=qcache,
+                      seat=HostSeatConsumer(session=7))
+qa, qb = socket.socketpair()
+def qserve(n):
+    t = threading.Thread(target=lambda: [
+        qfwd.forward_one(qb, lambda q: q)
+        for _ in range(n)])
+    t.start(); return t
+qwsl = WslVsockClient(session=7, sock=qa).connect()
+qt = qserve(1)
+qwsl.cache_push(1, 1, [("clip/text", "hi")])
+qt.join(5)
+qagent = GuestShellAgent(session=7, epoch=1, bound=BOUND)
+qrecs = ["guest|awake",
+         "win|hwnd:991|calc|Calculator|1|991"]
+qt = qserve(5)
+qagent.send_snapshot(qa, qrecs)
+qt.join(5)
+qpuller = FedoraCachePuller(session=7)
+qpuller.adopt_epoch(1)
+qhost = HostSeatConsumer(session=7)
+qmirror = GuestInteropCache()
+qreader = HostRingReader(session=7, ring=qring)
+qloop = HostSeatLiveLoop(
+    qreader,
+    HostSeatPresenter(qhost, armed=BOUND, puller=qpuller),
+    cache=qmirror)
+qpath = os.path.join(yroot, "q-state.txt")
+qacks, qtext = qloop.step(qpath)
+check("ring demux push+seat paints, puller synced exact",
+      len(qacks) == 5 and "guest|awake" in qtext
+      and qpuller.truth == {"clip/text": (1, "hi")}
+      and qpuller.applied == 1
+      and qmirror.rows == {"clip/text": (1, "hi")}
+      and qreader.offset == qfwd.offset
+      and qloop.step(qpath) == ([], None))
+qt = qserve(1)
+qwsl.cache_push(1, 2, [("clip/text", "bye")])
+qt.join(5)
+qacks, qtext2 = qloop.step(qpath)
+check("ring push-only step repaints then idles exact",
+      qacks == [] and qtext2 is not None
+      and qpuller.truth == {"clip/text": (2, "bye")}
+      and qloop.step(qpath) == ([], None))
+# Puller's own vsock pull echoes a pull frame on the
+# ring; next step routes it grammar-exact, idles.
+qfa, qfb = socket.socketpair()
+qt = threading.Thread(
+    target=lambda: qfwd.forward_one(qfb, lambda q: q))
+qt.start()
+check("puller vsock pull at head exact",
+      qpuller.pull_once(qfa) == 0 and qpuller.applied == 2)
+qt.join(5)
+check("ring pull echo routed, step idles exact",
+      qloop.step(qpath) == ([], None)
+      and qreader.offset == qfwd.offset)
+# Unrouted kinds refuse whole, offset untouched: cache
+# push with no mirror wired, interop call with no
+# handler wired (routed form below).
+uring = bytearray(65536)
+uraw = encode(KIND_CACHE_PUSH, 7, 1,
+              b"epoch=1 lsn=1\nk\tv\n")
+uring[:len(uraw)] = uraw
+ureader = HostRingReader(session=7, ring=uring)
+check("ring cache push unrouted refuses exact",
+      refused(lambda: ureader.poll_seat(
+          HostSeatConsumer(session=7)))
+      and ureader.offset == 0)
+iraw = encode(KIND_INTEROP_CALL, 7, 1, b"launch:x")
+uring[:len(iraw)] = iraw
+check("ring interop unrouted refuses exact",
+      refused(lambda: ureader.poll_seat(
+          HostSeatConsumer(session=7),
+          cache=GuestInteropCache()))
+      and ureader.offset == 0)
+# Epoch drift push: puller marks stale, mirror/offset/
+# file roll back whole; operator adopt resyncs, same
+# ring push retries and repaints.
+qt = qserve(1)
+qwsl.cache_push(2, 1, [("focus/id", "9")])
+qt.join(5)
+qoff = qreader.offset
+check("ring epoch drift refuses whole exact",
+      refused(lambda: qloop.step(qpath))
+      and qpuller.stale and qmirror.epoch == 1
+      and qreader.offset == qoff
+      and open(qpath).read() == qtext2)
+qpuller.adopt_epoch(2)
+qacks, qtext3 = qloop.step(qpath)
+check("ring drift resync retry paints exact",
+      qacks == [] and qtext3 is not None
+      and qpuller.truth == {"focus/id": (1, "9")}
+      and qmirror.epoch == 2
+      and qreader.offset == qfwd.offset
+      and qloop.step(qpath) == ([], None))
+
+# ring interop routing: WSL interop call rides the one
+# ring beside seat records; previously poll_seat
+# refused it unrouted whole, so one interop call
+# blocked seat paint forever and no host handler ran.
+nring = bytearray(65536)
+nfwd = GuestForwarder(session=7, ring=nring,
+                      seat=HostSeatConsumer(session=7))
+na, nb = socket.socketpair()
+def nserve(n):
+    t = threading.Thread(target=lambda: [
+        nfwd.forward_one(nb, lambda p: b"ok:" + p)
+        for _ in range(n)])
+    t.start(); return t
+nwsl = WslVsockClient(session=7, sock=na).connect()
+nt = nserve(1)
+check("interop vsock reply exact",
+      nwsl.interop_call(b"launch:notepad.exe")
+      == b"ok:launch:notepad.exe")
+nt.join(5)
+ncalls = []
+def nhandler(payload):
+    ncalls.append(payload)
+    return b"host:" + payload
+nhost = HostSeatConsumer(session=7)
+nreader = HostRingReader(session=7, ring=nring)
+nloop = HostSeatLiveLoop(
+    nreader, HostSeatPresenter(nhost, armed=BOUND),
+    interop=nhandler)
+npath = os.path.join(yroot, "n-state.txt")
+# Interop-only step before any seat epoch: host call
+# runs, result returns, no guest face painted.
+check("ring interop-only step runs, paints none exact",
+      nloop.step(npath) == ([b"host:launch:notepad.exe"],
+                            None)
+      and ncalls == [b"launch:notepad.exe"]
+      and not os.path.exists(npath)
+      and nloop.step(npath) == ([], None)
+      and ncalls == [b"launch:notepad.exe"])
+# Interleaved interop + seat snapshot paints both.
+nt = nserve(1)
+nwsl.interop_call(b"registry:HKCU")
+nt.join(5)
+nagent = GuestShellAgent(session=7, epoch=1, bound=BOUND)
+nt = nserve(5)
+nagent.send_snapshot(na, ["guest|awake",
+    "win|hwnd:992|calc|Calculator|1|992"])
+nt.join(5)
+nacks, ntext = nloop.step(npath)
+check("ring interop+seat paints, result in acks exact",
+      nacks[0] == b"host:registry:HKCU"
+      and len(nacks) == 6 and "guest|awake" in ntext
+      and ncalls == [b"launch:notepad.exe",
+                     b"registry:HKCU"]
+      and nreader.offset == nfwd.offset
+      and nloop.step(npath) == ([], None)
+      and len(ncalls) == 2)
+# Seq replay refuses before handler runs again.
+rraw = encode(KIND_INTEROP_CALL, 7, 2, b"launch:x")
+rring = bytearray(65536)
+rring[:len(rraw) * 2] = rraw + rraw
+rreader = HostRingReader(session=7, ring=rring)
+rcalls = []
+check("ring interop seq replay refuses exact",
+      refused(lambda: rreader.poll_seat(
+          HostSeatConsumer(session=7),
+          interop=lambda p: rcalls.append(p) or b"r"))
+      and rcalls == [b"launch:x"]
+      and rreader.offset == len(rraw))
+# Handler refusal: offset untouched, retry re-executes
+# (at-least-once labelled), then commits exact.
+hring = bytearray(65536)
+hraw = encode(KIND_INTEROP_CALL, 7, 1, b"launch:y")
+hring[:len(hraw)] = hraw
+hreader = HostRingReader(session=7, ring=hring)
+hcalls = []
+def hflaky(payload):
+    hcalls.append(payload)
+    if len(hcalls) == 1:
+        raise ValueError("host call refused")
+    return b"done"
+check("ring interop handler refusal retries exact",
+      refused(lambda: hreader.poll_seat(
+          HostSeatConsumer(session=7), interop=hflaky))
+      and hreader.offset == 0
+      and hreader.poll_seat(
+          HostSeatConsumer(session=7),
+          interop=hflaky) == [b"done"]
+      and hcalls == [b"launch:y", b"launch:y"]
+      and hreader.offset == len(hraw))
+# Drifted result / non-callable handler refuse whole,
+# offset untouched, nothing consumed.
+dring = bytearray(65536)
+dring[:len(hraw)] = hraw
+dreader = HostRingReader(session=7, ring=dring)
+check("ring interop result drift refuses exact",
+      refused(lambda: dreader.poll_seat(
+          HostSeatConsumer(session=7),
+          interop=lambda p: "not-bytes"))
+      and refused(lambda: dreader.poll_seat(
+          HostSeatConsumer(session=7),
+          interop=lambda p: b"x" * (MAX_PAYLOAD + 1)))
+      and dreader.offset == 0)
+check("ring interop handler drift refuses exact",
+      refused(lambda: dreader.poll_seat(
+          HostSeatConsumer(session=7), interop=42))
+      and dreader.offset == 0
+      and refused(lambda: HostSeatLiveLoop(
+          HostRingReader(session=7, ring=bytearray(64)),
+          HostSeatPresenter(HostSeatConsumer(session=7)),
+          interop=42)))
+
+
+# epoch-restart seq: guest restart = new agent, newer
+# epoch, seq counter reset; previously ring poll refused
+# the restarted snapshot seq replay whole at its first
+# marker and host painted the dead epoch forever.
+xring = bytearray(65536)
+xfwd = GuestForwarder(session=7, ring=xring,
+                      seat=HostSeatConsumer(session=7))
+xa, xb = socket.socketpair()
+def xserve(n):
+    t = threading.Thread(target=lambda: [
+        xfwd.forward_one(xb, lambda q: q)
+        for _ in range(n)])
+    t.start(); return t
+xt = xserve(5)
+GuestShellAgent(session=7, epoch=1, bound=BOUND) \
+    .send_snapshot(xa, ["guest|awake",
+        "win|hwnd:941|calc|Calculator|1|941"])
+xt.join(5)
+xhost = HostSeatConsumer(session=7)
+xreader = HostRingReader(session=7, ring=xring)
+xloop = HostSeatLiveLoop(
+    xreader, HostSeatPresenter(xhost, armed=BOUND))
+xpath = os.path.join(yroot, "x-state.txt")
+xacks, xtext = xloop.step(xpath)
+check("epoch1 snapshot paints exact",
+      len(xacks) == 5 and "hwnd:941" in xtext
+      and xloop.step(xpath) == ([], None))
+# Restart under a drifted profile bound: poll consumes
+# epoch2 markers, publish binding gate refuses, step
+# rolls offset/seq/epoch back whole; retry refuses the
+# same publish gate, never seq replay.
+BOUND2 = (SID, 1, "C:\\Users\\other")
+xt = xserve(5)
+GuestShellAgent(session=7, epoch=2, bound=BOUND2) \
+    .send_snapshot(xa, ["guest|awake",
+        "win|hwnd:942|calc|Calculator|1|942"])
+xt.join(5)
+xoff = xreader.offset
+check("epoch2 drifted bound refuses, rollback exact",
+      refused(lambda: xloop.step(xpath))
+      and xreader.offset == xoff
+      and xreader.last_seat_epoch == 1
+      and xhost.epoch == 1
+      and open(xpath).read() == xtext
+      and refused(lambda: xloop.step(xpath))
+      and xreader.offset == xoff)
+# Operator re-arms the new bound: same ring records
+# paint the restarted epoch, dead-epoch window gone.
+xloop.presenter.armed = BOUND2
+xacks, xtext2 = xloop.step(xpath)
+check("epoch2 restart paints, dead epoch gone exact",
+      len(xacks) == 5 and "hwnd:942" in xtext2
+      and "hwnd:941" not in xtext2
+      and xhost.epoch == 2
+      and xreader.offset == xfwd.offset
+      and xloop.step(xpath) == ([], None))
+# Same-epoch replay and older-epoch frames still refuse
+# whole, offset untouched.
+xraw = encode(KIND_SEAT, 7, 5, env(2, 5, "guest|awake"))
+xring2 = bytearray(65536); xring2[:len(xraw)] = xraw
+xreader2 = HostRingReader(session=7, ring=xring2)
+xreader2.last_seat_seq, xreader2.last_seat_epoch = 5, 2
+check("same-epoch seq replay refuses exact",
+      refused(lambda: xreader2.poll_seat(
+          HostSeatConsumer(session=7)))
+      and xreader2.offset == 0)
+xraw = encode(KIND_SEAT, 7, 99, env(1, 9, "guest|awake"))
+xring2[:len(xraw)] = xraw
+check("older-epoch seat frame refuses stale exact",
+      refused(lambda: xreader2.poll_seat(
+          HostSeatConsumer(session=7)))
+      and xreader2.offset == 0)
+# Stream intake carries the same per-epoch rule.
+xc = HostSeatConsumer(session=7)
+xc.feed_bytes(encode(KIND_SEAT, 7, 5,
+                     env(1, 1, "guest|awake")))
+check("feed_bytes epoch restart seq reset exact",
+      len(xc.feed_bytes(encode(
+          KIND_SEAT, 7, 1, env(2, 1, "guest|awake")))) == 1
+      and xc.epoch == 2
+      and refused(lambda: xc.feed_bytes(encode(
+          KIND_SEAT, 7, 1, env(2, 2, "guest|asleep")))))
+# Cache epoch bump from a restarted WSL client (seq
+# reset): drift refuses + puller stale, operator adopt
+# resyncs, same push retries past the seq gate exact;
+# same-epoch replay still refuses.
+cring = bytearray(65536)
+craw1 = encode(KIND_CACHE_PUSH, 7, 5,
+               b"epoch=1 lsn=1\nk\tv1\n")
+craw2 = encode(KIND_CACHE_PUSH, 7, 1,
+               b"epoch=2 lsn=1\nk\tv2\n")
+cring[:len(craw1) + len(craw2)] = craw1 + craw2
+creader = HostRingReader(session=7, ring=cring)
+cmirror = GuestInteropCache()
+cpuller = FedoraCachePuller(session=7)
+cpuller.adopt_epoch(1)
+check("cache epoch bump drift refuses, stale exact",
+      refused(lambda: creader.poll_seat(
+          HostSeatConsumer(session=7), cache=cmirror,
+          puller=cpuller))
+      and cpuller.stale and cmirror.epoch == 1
+      and creader.offset == len(craw1))
+cpuller.adopt_epoch(2)
+creader.poll_seat(HostSeatConsumer(session=7),
+                  cache=cmirror, puller=cpuller)
+check("cache resync retry paints truth exact",
+      cmirror.epoch == 2
+      and cpuller.truth == {"k": (1, "v2")}
+      and creader.offset == len(craw1) + len(craw2))
+cring[creader.offset:creader.offset + len(craw2)] = craw2
+check("cache same-epoch seq replay refuses exact",
+      refused(lambda: creader.poll_seat(
+          HostSeatConsumer(session=7), cache=cmirror,
+          puller=cpuller))
+      and creader.offset == len(craw1) + len(craw2))
+
+
+# KWin script execution joins dispatch (2026-12-25
+# weave): linux task clicks expanded to kwin-*-script
+# pairs records() dropped whole, no executor existed,
+# and the script compared raw internalId ('{w1}')
+# against the sanitized painted id ('-w1-'), matching
+# nothing. Now dispatch(kwin=executor) validates the
+# pair whole and runs it in sink order; unwired
+# refuses kwin-unbound before any send.
+wagent = GuestShellAgent(session=7, epoch=1, bound=BOUND)
+wrecs = ["guest|awake",
+         "win|hwnd:992|calc|Calculator|0|992"]
+wtruth = HostSeatConsumer(session=7)
+for lsn, rec in enumerate(
+        wagent.marker_records() + wrecs, 1):
+    wtruth.apply_payload(env(1, lsn, rec))
+wintents = GuestSeatIntentConsumer(
+    session=7, truth=wtruth, bound=BOUND)
+whost = HostSeatConsumer(session=7)
+wring = bytearray(65536)
+wfwd = GuestForwarder(session=7, ring=wring,
+                      seat=HostSeatConsumer(session=7))
+wa, wb = socket.socketpair()
+wt = threading.Thread(target=lambda: [
+    wfwd.forward_one(wb, lambda q: q)
+    for _ in range(5)])
+wt.start()
+wagent.send_snapshot(wa, wrecs)
+wt.join(5)
+wloop = HostSeatLiveLoop(
+    HostRingReader(session=7, ring=wring),
+    HostSeatPresenter(whost, armed=BOUND), kwin=False)
+wkwin = [{"internalId": "{w1}", "caption": "Dolphin",
+          "resourceClass": "dolphin", "active": False}]
+wpath = os.path.join(yroot, "w-state.txt")
+wacks, wtext = wloop.step(wpath, kwin_windows=wkwin)
+wha, whb = socket.socketpair()
+wbare = HostSeatIntentDispatch(
+    HostSeatIntentOriginator(session=7, epoch=1))
+check("linux click paints beside guest, unwired refuses",
+      len(wacks) == 5 and "linux:-w1-" in wtext
+      and refused(lambda: wloop.click(
+          wbare, wha, "click linux:-w1- route=kwin-raise"))
+      and wbare.originator.lsn == 0
+      and wintents.pending == [])
+wran = []
+wdispatch = HostSeatIntentDispatch(
+    HostSeatIntentOriginator(session=7, epoch=1),
+    kwin=wran.append)
+wlines, wsent = wloop.click(
+    wdispatch, wha, "click linux:-w1- route=kwin-raise")
+check("linux click runs raise script exact",
+      wsent == [] and len(wran) == 1
+      and wran[0] == sb.weston_nest.KWIN_RAISE_SCRIPT
+          % "-w1-"
+      and ".replace(/[^A-Za-z0-9_.:-]/g, '-')"
+          ".slice(0, 57) === '-w1-'" in wran[0]
+      and "=== '{w1}'" not in wran[0]
+      and wdispatch.originator.lsn == 0)
+# Host focus flip repaints; focused linux click now
+# toggle-minimizes through the same executor.
+wkwin[0]["active"] = True
+check("linux focus flip repaints, click minimizes exact",
+      wloop.step(wpath, kwin_windows=wkwin)[1]
+          is not None
+      and wloop.click(
+          wdispatch, wha,
+          "click linux:-w1- route=kwin-raise")[1] == []
+      and len(wran) == 2
+      and wran[1] == sb.weston_nest.KWIN_MINIMIZE_SCRIPT
+          % "-w1-")
+wlines, wsent = wloop.click(
+    wdispatch, wha, "task close linux:-w1- route=kwin-close")
+check("linux task close runs close script exact",
+      wsent == [] and len(wran) == 3
+      and wran[2] == sb.weston_nest.KWIN_CLOSE_SCRIPT
+          % "-w1-"
+      and "w.closeWindow()" in wran[2])
+# Show-desktop mixes both arms in one dispatch: guest
+# task-minimize crosses env|host, linux minimize
+# script runs host-side, neither half dropped.
+wroute = sb.plasma_shell.taskbar_menu_route(
+    sb.plasma_shell.parse_state(wloop.text),
+    "show-desktop")
+wit = threading.Thread(
+    target=lambda: wintents.serve_one(whb))
+wit.start()
+wlines, wsent = wloop.click(wdispatch, wha, wroute)
+wit.join(5)
+check("show-desktop both arms land exact",
+      wsent == ["task-minimize|hwnd:992"]
+      and wintents.pending
+          == [("minimize", "hwnd:992")]
+      and len(wran) == 4
+      and wran[3] == sb.weston_nest.KWIN_MINIMIZE_SCRIPT
+          % "-w1-"
+      and not wit.is_alive())
+check("kwin script drift refuses whole exact",
+      refused(lambda: HostSeatIntentDispatch.kwin_scripts(
+          ["kwin-raise-script", "evil()"],
+          sb.weston_nest))
+      and refused(lambda:
+          HostSeatIntentDispatch.kwin_scripts(
+              ["kwin-raise-script",
+               sb.weston_nest.KWIN_RAISE_SCRIPT % "{w1}"],
+              sb.weston_nest))
+      and refused(lambda:
+          HostSeatIntentDispatch.kwin_scripts(
+              ["kwin-frobnicate-script", "x"],
+              sb.weston_nest))
+      and refused(lambda:
+          HostSeatIntentDispatch.kwin_scripts(
+              ["kwin-raise-script"], sb.weston_nest))
+      and refused(lambda: HostSeatIntentDispatch(
+          HostSeatIntentOriginator(session=7, epoch=1),
+          kwin="not-callable")))
+def wboom(script):
+    raise ValueError("kwin executor refused")
+check("kwin executor refusal propagates exact",
+      refused(lambda: wloop.click(
+          HostSeatIntentDispatch(
+              HostSeatIntentOriginator(session=7,
+                                       epoch=1),
+              kwin=wboom),
+          wha, "click linux:-w1- route=kwin-raise")))
+# Real KWin executor joins live loop click (2026-12-25
+# weave): loop kwin= lends to a bare dispatch for the
+# one click (restored exact), explicit dispatch kwin=
+# wins, the real make_kwin_executor construction runs
+# load/run/unload through it, default real executor
+# with no session bus refuses kwin-executor whole,
+# drift refuses construction. wkwin active=True here,
+# so the raise route toggle-minimizes exact.
+xran = []
+xloop = HostSeatLiveLoop(wloop.reader, wloop.presenter,
+                         kwin=xran.append)
+xloop.step(wpath, kwin_windows=wkwin)
+xbare = HostSeatIntentDispatch(
+    HostSeatIntentOriginator(session=7, epoch=1))
+xlines, xsent = xloop.click(
+    xbare, wha, "click linux:-w1- route=kwin-raise")
+check("live loop kwin joins bare dispatch exact",
+      xsent == [] and xran == [
+          sb.weston_nest.KWIN_MINIMIZE_SCRIPT % "-w1-"]
+      and xbare.kwin is None
+      and xbare.originator.lsn == 0)
+yran, zran = [], []
+yloop = HostSeatLiveLoop(wloop.reader, wloop.presenter,
+                         kwin=yran.append)
+yloop.step(wpath, kwin_windows=wkwin)
+ylines, ysent = yloop.click(
+    HostSeatIntentDispatch(
+        HostSeatIntentOriginator(session=7, epoch=1),
+        kwin=zran.append),
+    wha, "click linux:-w1- route=kwin-raise")
+check("explicit dispatch kwin wins over loop exact",
+      ysent == [] and yran == [] and zran == [
+          sb.weston_nest.KWIN_MINIMIZE_SCRIPT % "-w1-"])
+kcalls, kbody = [], []
+def krunner(argv):
+    kcalls.append(argv)
+    if argv[6] == "loadScript":
+        kbody.append(open(argv[8]).read())
+        return 0, "i 7", ""
+    if argv[6] == "unloadScript":
+        return 0, "b true", ""
+    return 0, "", ""
+kloop = HostSeatLiveLoop(
+    wloop.reader, wloop.presenter,
+    kwin=sb.make_kwin_executor(
+        runner=krunner,
+        environ={"DBUS_SESSION_BUS_ADDRESS":
+                 "unix:path=/tmp/rt-test"},
+        which=lambda n: "/usr/bin/busctl"
+        if n == "busctl" else None))
+kloop.step(wpath, kwin_windows=wkwin)
+klines, ksent = kloop.click(
+    HostSeatIntentDispatch(
+        HostSeatIntentOriginator(session=7, epoch=1)),
+    wha, "click linux:-w1- route=kwin-raise")
+check("real kwin executor load run unload via loop",
+      ksent == []
+      and [c[6] for c in kcalls]
+          == ["loadScript", "run", "unloadScript"]
+      and kcalls[1][4] == "/Scripting/Script7"
+      and kbody == [
+          sb.weston_nest.KWIN_MINIMIZE_SCRIPT % "-w1-"])
+_saved_bus = os.environ.pop(
+    "DBUS_SESSION_BUS_ADDRESS", None)
+try:
+    dloop = HostSeatLiveLoop(wloop.reader,
+                             wloop.presenter)
+    dloop.step(wpath, kwin_windows=wkwin)
+    dbare = HostSeatIntentDispatch(
+        HostSeatIntentOriginator(session=7, epoch=1))
+    try:
+        dloop.click(dbare, wha,
+                    "click linux:-w1- route=kwin-raise")
+        derr = ""
+    except ValueError as e:
+        derr = str(e)
+finally:
+    if _saved_bus is not None:
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = _saved_bus
+check("default real executor no bus refuses whole",
+      derr.startswith(
+          "refused kwin-executor kwin-no-session-bus")
+      and dbare.kwin is None
+      and dbare.originator.lsn == 0
+      and dloop._kwin_executor.last_error.startswith(
+          "kwin-no-session-bus"))
+check("live loop kwin drift refuses construction",
+      refused(lambda: HostSeatLiveLoop(
+          wloop.reader, wloop.presenter, kwin="x"))
+      and refused(lambda: HostSeatLiveLoop(
+          wloop.reader, wloop.presenter, kwin=True)))
+wa.close(); wb.close(); wha.close(); whb.close()
+
+# Guest fullscreen flip (2026-12-25 weave):
+# fullscreen|id / unfullscreen|id + win |fs:0|1
+# cross vsock truth exact maximize precedent,
+# guest_records paints fs:1 presenter field 16,
+# malformed/owned/minimized fs refuses whole.
+fc = HostSeatConsumer(session=7)
+fc.apply_payload(env(1, 1,
+    "win|hwnd:960|game|Game|1|960|-|top|0|"
+    "0,0,1920,1080|0|0"))
+fc.apply_payload(env(1, 2, "fullscreen|hwnd:960"))
+check("guest fullscreen flip truth",
+      fc.wins["hwnd:960"]["fullscreen"]
+      and any(r.endswith("|max:0|flash:0|fs:1")
+              for r in fc.guest_records()))
+check("guest fullscreen already refused",
+      refused(lambda: fc.apply_payload(
+          env(1, 3, "fullscreen|hwnd:960"))))
+fc.apply_payload(env(1, 3, "unfullscreen|hwnd:960"))
+check("guest unfullscreen flip truth",
+      not fc.wins["hwnd:960"]["fullscreen"])
+check("guest unfullscreen plain refused",
+      refused(lambda: fc.apply_payload(
+          env(1, 4, "unfullscreen|hwnd:960"))))
+check("guest malformed fs refused whole",
+      refused(lambda: fc.apply_payload(env(1, 4,
+          "win|hwnd:961|g|T|0|961|-|top|0|-|0|0|"
+          "max:0|flash:0|fs:2")))
+      and "hwnd:961" not in fc.wins)
+fc.apply_payload(env(1, 4,
+    "win|hwnd:961|game|Game2|0|961|-|top|0|"
+    "0,0,1920,1080|0|0|max:0|flash:0|fs:1"))
+check("guest fs win-add truth",
+      fc.wins["hwnd:961"]["fullscreen"])
 
 print(f"PASS={passes} FAIL={fails}")
 raise SystemExit(1 if fails else 0)

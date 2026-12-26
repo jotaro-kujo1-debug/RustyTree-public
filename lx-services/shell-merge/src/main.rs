@@ -81,6 +81,11 @@ struct Win { id: String, group: String, title: String, side: &'static str,
              // HSHELL_FLASH truth, top+unfocused only;
              // host task button paints attention.
              flashing: bool,
+             // Fullscreen (2026-12-25): guest
+             // style-strip+rcMonitor truth, top only,
+             // never minimized; presenter drives host
+             // fullscreen from fs=, never faked.
+             fullscreen: bool,
              // Task-button tooltip (2026-12-24):
              // trailing tooltip:<text|-> on win, real
              // full-title hover text top only.
@@ -216,7 +221,7 @@ fn parse_win_tooltip(f: &[&str])
         }
         return Ok(None);
     };
-    if !matches!(f.len() - 1, 6 | 8 | 10 | 12 | 13 | 14) {
+    if !matches!(f.len() - 1, 6 | 8 | 10 | 12 | 13 | 14 | 15) {
         return Err(());
     }
     if r == "-" { return Ok(Some(None)); }
@@ -269,17 +274,42 @@ struct Host {
     /// (2026-12-24, svc86 mirror exact): (app,
     /// section, order, label, target).
     jumps: Vec<(String, String, u32, String, String)>,
+    /// Unified catalog apps, guest truth stack order
+    /// (2026-12-25 weave, svc86 mirror exact): (id,
+    /// name, icon-ref, icon-sha256|-, profile-ref,
+    /// save-ref, start), re-add updates in place.
+    apps: Vec<(String, String, String, String,
+               String, String, bool)>,
+    /// File associations, guest truth stack order
+    /// (2026-12-25 weave, svc86 mirror exact): (app
+    /// id, ext, priority canonical, enabled, mime),
+    /// re-add updates in place, cap 512. Enabled must
+    /// name current guest catalog truth; app-remove
+    /// cascades assocs naming it.
+    assocs: Vec<(String, String, String, bool,
+                 String)>,
     /// Pending host->guest intents FIFO, same shape/cap
     /// as svc86: ("focus", win id) / ("start","tray:start").
     pending: Vec<(&'static str, String)>,
+    /// Seat envelope idempotency (2026-12-25 weave,
+    /// vmci-seat/guest C mirror exact): per-origin
+    /// (epoch, last accepted lsn), 0 epoch = none yet.
+    /// env|origin|epoch|lsn|<record> replay/duplicate/
+    /// stale-epoch refuses whole; bare legacy records
+    /// still apply (no replay protection claimed).
+    env_host: (u64, u64),
+    env_guest: (u64, u64),
     gen: u64,
     refused: u32,
 }
 impl Host {
     fn new() -> Self { Host { wins: BTreeMap::new(), tray: BTreeMap::new(),
         pins: BTreeMap::new(), toasts: Vec::new(),
-        jumps: Vec::new(),
-        pending: Vec::new(), gen: 0, refused: 0 } }
+        jumps: Vec::new(), apps: Vec::new(),
+        assocs: Vec::new(),
+        pending: Vec::new(),
+        env_host: (0, 0), env_guest: (0, 0),
+        gen: 0, refused: 0 } }
     // Reserved svc86 markers lifted out of the tray:
     // identity/session/profile/Start are first-class
     // host state, never tray tiles.
@@ -359,6 +389,11 @@ impl Host {
     //   (host menu intents); win 13-field |max:0|1 top-only,
     //   14-field |flash:0|1 after max (flash:1 top +
     //   unfocused only, bad-flashing; attention truth);
+    //   15-field |fs:0|1 after flash (2026-12-25
+    //   weave, fs:1 top only never minimized,
+    //   bad-fullscreen; guest fullscreen|id /
+    //   unfullscreen|id flips reply fs=0|1, snapshot
+    //   fs=1 after flash=1);
     //   trailing |tooltip:<text|-> after any win form
     //   (task-button tooltip 2026-12-24: real full-title
     //   hover text top only, tooltip:- explicit none,
@@ -369,6 +404,82 @@ impl Host {
     // tray-remove|id win-remove|id
     // (old records visible/iconless/tooltip-less)
     fn apply_guest(&mut self, rec: &str) -> Result<String, String> {
+        // Seat envelope (2026-12-25 weave): relevance
+        // plain -- seat ring owns shared truth both
+        // faces paint into, one taskbar; vmci-seat,
+        // guest C seat_core, nested intent arm and
+        // shell_bridge all consume env|origin|epoch|
+        // lsn|<record> with per-origin replay refusal,
+        // but this mirror refused enveloped records
+        // unknown-record, so a replayed guest win or
+        // host click arriving enveloped (the normal
+        // seat wire form) never reached the merged
+        // face at all. Mirror vmci-seat apply exact:
+        // per-origin monotonic lsn inside an epoch,
+        // newer epoch resets lsn, stale epoch /
+        // duplicate-or-older lsn refuses whole state
+        // untouched, lsn commits only when the inner
+        // record is accepted (refused inner may retry
+        // same lsn), snapshot/nested env/malformed =
+        // bad-envelope. Bare records unchanged.
+        if rec == "env" || rec.starts_with("env|") {
+            let mut it = rec.splitn(5, '|');
+            let parsed = (|| {
+                if it.next()? != "env" { return None; }
+                let origin = it.next()?;
+                if origin != "host" && origin != "guest" {
+                    return None;
+                }
+                let num = |s: &str| -> Option<u64> {
+                    if s.is_empty() || s.len() > 19
+                        || !s.bytes().all(|b| b.is_ascii_digit())
+                        || (s.len() > 1 && s.starts_with('0'))
+                    { return None; }
+                    let v: u64 = s.parse().ok()?;
+                    if v == 0 { None } else { Some(v) }
+                };
+                let epoch = num(it.next()?)?;
+                let lsn = num(it.next()?)?;
+                let inner = it.next()?;
+                if inner.is_empty() || inner == "snapshot"
+                    || inner == "env"
+                    || inner.starts_with("env|")
+                { return None; }
+                Some((origin, epoch, lsn, inner.to_string()))
+            })();
+            let Some((origin, epoch, lsn, inner)) = parsed
+            else {
+                self.gen += 1;
+                self.refused += 1;
+                return Err("bad-envelope".into());
+            };
+            let cur = if origin == "host" {
+                self.env_host
+            } else { self.env_guest };
+            if epoch < cur.0 {
+                self.gen += 1;
+                self.refused += 1;
+                return Err(format!(
+                    "stale-epoch {origin} epoch={epoch} \
+                     current={}", cur.0));
+            }
+            if epoch == cur.0 && lsn <= cur.1 {
+                self.gen += 1;
+                self.refused += 1;
+                return Err(format!(
+                    "duplicate-lsn {origin} epoch={epoch} \
+                     lsn={lsn}"));
+            }
+            let out = self.apply_guest(&inner);
+            if out.is_ok() {
+                if origin == "host" {
+                    self.env_host = (epoch, lsn);
+                } else {
+                    self.env_guest = (epoch, lsn);
+                }
+            }
+            return out;
+        }
         let f: Vec<&str> = rec.split('|').collect();
         self.gen += 1;
         let g = self.gen;
@@ -380,7 +491,7 @@ impl Host {
                         .starts_with("tooltip:")
                     { f.len() - 1 } else { f.len() };
                     if matches!(base, 6 | 8 | 10 | 12
-                                | 13 | 14) {
+                                | 13 | 14 | 15) {
                         self.refused += 1;
                         return Err(
                             "bad-win-tooltip".into());
@@ -396,40 +507,46 @@ impl Host {
             ["win", id, group, title, focused, surface] =>
                 Some((*id, *group, *title, *focused, *surface,
                       "-", "top", "0", "-", "0", "0",
-                      "max:0", "flash:0")),
+                      "max:0", "flash:0", "fs:0")),
             ["win", id, group, title, focused, surface,
              owner, kind] =>
                 Some((*id, *group, *title, *focused, *surface,
                       *owner, *kind, "0", "-", "0", "0",
-                      "max:0", "flash:0")),
+                      "max:0", "flash:0", "fs:0")),
             ["win", id, group, title, focused, surface,
              owner, kind, modal, geom] =>
                 Some((*id, *group, *title, *focused, *surface,
                       *owner, *kind, *modal, *geom, "0", "0",
-                      "max:0", "flash:0")),
+                      "max:0", "flash:0", "fs:0")),
             ["win", id, group, title, focused, surface,
              owner, kind, modal, geom, grab, min] =>
                 Some((*id, *group, *title, *focused, *surface,
                       *owner, *kind, *modal, *geom,
-                      *grab, *min, "max:0", "flash:0")),
+                      *grab, *min, "max:0", "flash:0", "fs:0")),
             ["win", id, group, title, focused, surface,
              owner, kind, modal, geom, grab, min, max] =>
                 Some((*id, *group, *title, *focused, *surface,
                       *owner, *kind, *modal, *geom,
-                      *grab, *min, *max, "flash:0")),
+                      *grab, *min, *max, "flash:0", "fs:0")),
             ["win", id, group, title, focused, surface,
              owner, kind, modal, geom, grab, min, max,
              flash] =>
                 Some((*id, *group, *title, *focused, *surface,
                       *owner, *kind, *modal, *geom,
-                      *grab, *min, *max, *flash)),
+                      *grab, *min, *max, *flash, "fs:0")),
+            ["win", id, group, title, focused, surface,
+             owner, kind, modal, geom, grab, min, max,
+             flash, fs] =>
+                Some((*id, *group, *title, *focused, *surface,
+                      *owner, *kind, *modal, *geom,
+                      *grab, *min, *max, *flash, *fs)),
             _ => None,
         };
         match f.as_slice() {
             ["win", ..] if win_fields.is_some() => {
                 let (id, group, title, focused, surface,
                      owner, kind, modal, geom, grab, min, max,
-                     flash) = win_fields.unwrap();
+                     flash, fs) = win_fields.unwrap();
                 if self.wins.contains_key(id) { self.refused += 1; return Err(format!("duplicate-window {id}")); }
                 let surf: u32 = surface.parse().map_err(|_| "bad-surface".to_string())?;
                 if surf == 0 { self.refused += 1; return Err("rail-surface-zero".into()); }
@@ -482,6 +599,13 @@ impl Host {
                     _ => { self.refused += 1;
                         return Err("bad-flashing".into()); }
                 };
+                let fs_flag = match fs {
+                    "fs:0" => false,
+                    "fs:1" if kind_static == "top"
+                        && !min_flag => true,
+                    _ => { self.refused += 1;
+                        return Err("bad-fullscreen".into()); }
+                };
                 let win_tooltip = match win_tooltip {
                     Some(Some(t)) if kind_static == "top" =>
                         Some(t),
@@ -498,7 +622,7 @@ impl Host {
                     owner: owner.to_string(), kind: kind_static,
                     modal: modal_flag, geom: geom_val,
                     grab: grab_flag, minimized: min_flag, maximized: max_flag,
-                    flashing: flash_flag,
+                    flashing: flash_flag, fullscreen: fs_flag,
                     tooltip: win_tooltip.clone() });
                 let mut detail = format!(
                     "win-added {id} group={group} rail_surface={surf}");
@@ -515,6 +639,7 @@ impl Host {
                 if min_flag { detail.push_str(" min=1"); }
                 if max_flag { detail.push_str(" max=1"); }
                 if flash_flag { detail.push_str(" flash=1"); }
+                if fs_flag { detail.push_str(" fs=1"); }
                 if self.hidden(id) {
                     detail.push_str(" hidden=1");
                 }
@@ -550,7 +675,13 @@ impl Host {
                                || *k == "minimize"
                                || *k == "maximize"
                                || *k == "task-restore"
-                               || *k == "close") && i == id));
+                               || *k == "close") && i == id)
+                            // Pending drag order naming the
+                            // closed window is stale whole
+                            // (vmci-seat mirror exact).
+                            && !(*k == "task-order"
+                                 && i.split('|')
+                                     .any(|x| x == *id)));
                         let mut detail =
                             format!("win-removed {id}");
                         if let Some(owner) = focus_return {
@@ -940,7 +1071,7 @@ impl Host {
             | ["jump", app, section, order] => {
                 // Jump List truth + jump intent
                 // (2026-12-24): guest-originated per-app
-                // pinned/recent/task destinations, key
+                // pinned/recent/custom/task destinations, key
                 // (app,section,order 0..15), cap 64,
                 // re-add updates in place; host jump|
                 // queues kind 16 only when the key is
@@ -969,7 +1100,7 @@ impl Host {
                     } else { None };
                 if app_bad
                     || !matches!(*section,
-                        "pinned" | "recent" | "task")
+                        "pinned" | "recent" | "custom" | "task")
                     || order_v.is_none() {
                     return refuse(self, format!("bad-jump {app} {section} {order}"));
                 }
@@ -1158,6 +1289,170 @@ impl Host {
                     self.pins.len()))
             }
             ["launch", id, side] => self.launch_guest(id, side),
+            ["focus", id] => {
+                // Guest-originated focus flip (2026-12-25
+                // weave): relevance plain -- seat ring
+                // owns shared truth both faces paint
+                // into, one taskbar; nested vsock
+                // consumer and vmci-seat accept focus|id,
+                // but this mirror refused it
+                // unknown-record, so the merged face kept
+                // painting the old window pressed after
+                // the guest applied a host click. Mirror
+                // nested _inner/apply_focus exact:
+                // empty-id / field-too-long /
+                // stale-window (linux: ids are host
+                // paint, never guest focus truth) /
+                // already-focused (sole guest focused,
+                // not minimized) refuse whole; target
+                // sole guest focused, minimized clears,
+                // flashing stops on foreground.
+                if id.is_empty() {
+                    self.refused += 1;
+                    Err("empty-id".into())
+                } else if id.len() > 64 {
+                    self.refused += 1;
+                    Err("field-too-long".into())
+                } else if !matches!(self.wins.get(*id),
+                    Some(w) if w.side == "guest")
+                {
+                    self.refused += 1;
+                    Err(format!("stale-window {id}"))
+                } else {
+                    let foc: Vec<&str> = self.wins.values()
+                        .filter(|w| w.side == "guest"
+                            && w.focused)
+                        .map(|w| w.id.as_str()).collect();
+                    if foc == [*id]
+                        && !self.wins[*id].minimized
+                    {
+                        self.refused += 1;
+                        Err(format!("already-focused {id}"))
+                    } else {
+                        for w in self.wins.values_mut() {
+                            if w.side != "guest" { continue; }
+                            w.focused = w.id == *id;
+                            if w.id == *id {
+                                w.minimized = false;
+                                w.flashing = false;
+                            }
+                        }
+                        Ok(format!("focus {id} focused=1"))
+                    }
+                }
+            }
+            ["maximize", id] | ["unmaximize", id] => {
+                // Guest-originated maximized flip
+                // (2026-12-25 weave): relevance plain --
+                // seat ring owns shared truth both faces
+                // paint into, one taskbar; nested vsock
+                // consumer and vmci-seat accept
+                // maximize|id / unmaximize|id, but this
+                // mirror refused them unknown-record, so
+                // the merged face kept painting max=
+                // truth from win-add only after the guest
+                // applied a host task-maximize/restore.
+                // Mirror nested _inner exact: empty-id /
+                // field-too-long / stale-window (linux:
+                // ids are host paint, never guest max
+                // truth) / not-task-window, then
+                // maximize already-minimized before
+                // already-maximized, unmaximize
+                // not-restorable; refusals whole.
+                let verb = f[0];
+                let refuse = |h: &mut Self, r: String| {
+                    h.refused += 1; Err(r)
+                };
+                if id.is_empty() {
+                    refuse(self, "empty-id".into())
+                } else if id.len() > 64 {
+                    refuse(self, "field-too-long".into())
+                } else if !matches!(self.wins.get(*id),
+                    Some(w) if w.side == "guest")
+                {
+                    refuse(self,
+                        format!("stale-window {id}"))
+                } else if self.wins[*id].kind != "top" {
+                    refuse(self,
+                        format!("not-task-window {id}"))
+                } else if verb == "maximize"
+                    && self.wins[*id].minimized
+                {
+                    refuse(self,
+                        format!("already-minimized {id}"))
+                } else if verb == "maximize"
+                    && self.wins[*id].maximized
+                {
+                    refuse(self,
+                        format!("already-maximized {id}"))
+                } else if verb == "unmaximize"
+                    && !self.wins[*id].maximized
+                {
+                    refuse(self,
+                        format!("not-restorable {id}"))
+                } else {
+                    let maximized = verb == "maximize";
+                    self.wins.get_mut(*id).unwrap()
+                        .maximized = maximized;
+                    Ok(format!("{verb} {id} max={}",
+                        maximized as u32))
+                }
+            }
+            ["fullscreen", id] | ["unfullscreen", id] => {
+                // Guest-originated fullscreen flip
+                // (2026-12-25 weave): relevance plain --
+                // seat ring owns shared window truth
+                // both faces paint into, one
+                // root/session/shell/profile; host
+                // kind14/15 asked, but a guest window
+                // going fullscreen itself never told
+                // the host presenter. Mirror maximize
+                // arm exact: empty-id / field-too-long /
+                // stale-window (linux: ids host paint,
+                // never guest fs truth) /
+                // not-task-window, then fullscreen
+                // already-minimized before already-
+                // fullscreen; unfullscreen
+                // not-fullscreen. Reply fs=1 / fs=0.
+                let verb = f[0];
+                let refuse = |h: &mut Self, r: String| {
+                    h.refused += 1; Err(r)
+                };
+                if id.is_empty() {
+                    refuse(self, "empty-id".into())
+                } else if id.len() > 64 {
+                    refuse(self, "field-too-long".into())
+                } else if !matches!(self.wins.get(*id),
+                    Some(w) if w.side == "guest")
+                {
+                    refuse(self,
+                        format!("stale-window {id}"))
+                } else if self.wins[*id].kind != "top" {
+                    refuse(self,
+                        format!("not-task-window {id}"))
+                } else if verb == "fullscreen"
+                    && self.wins[*id].minimized
+                {
+                    refuse(self,
+                        format!("already-minimized {id}"))
+                } else if verb == "fullscreen"
+                    && self.wins[*id].fullscreen
+                {
+                    refuse(self,
+                        format!("already-fullscreen {id}"))
+                } else if verb == "unfullscreen"
+                    && !self.wins[*id].fullscreen
+                {
+                    refuse(self,
+                        format!("not-fullscreen {id}"))
+                } else {
+                    let fullscreen = verb == "fullscreen";
+                    self.wins.get_mut(*id).unwrap()
+                        .fullscreen = fullscreen;
+                    Ok(format!("{verb} {id} fs={}",
+                        fullscreen as u32))
+                }
+            }
             ["minimize", id] | ["restore", id] => {
                 let verb = f[0];
                 if !self.wins.contains_key(*id) {
@@ -1165,11 +1460,449 @@ impl Host {
                     return Err(format!("stale-window {id}"));
                 }
                 let minimized = verb == "minimize";
-                self.wins.get_mut(*id).unwrap().minimized =
-                    minimized;
+                let w = self.wins.get_mut(*id).unwrap();
+                w.minimized = minimized;
+                // Minimized never fullscreen (fs:1 rule).
+                if minimized { w.fullscreen = false; }
                 Ok(format!("{verb} {id} min={} coupled={}",
                     minimized as u32,
                     self.coupled_count(id)))
+            }
+            ["click", id] => {
+                // Record-form host click (2026-12-25
+                // weave): relevance plain -- seat ring
+                // owns shared truth both faces paint
+                // into, one taskbar; vmci-seat, guest C
+                // seat_core, nested intent arm and
+                // shell_bridge sink_to_seat all consume
+                // click|id / tray-click|id records, but
+                // this mirror refused them
+                // unknown-record, so a Start click
+                // (tray-click|tray:start) or task click
+                // arriving as a seat record never queued
+                // its focus/start intent in the merged
+                // face. Delegate to the existing
+                // click_route/tray_* methods exact
+                // (modal redirect, toggle-minimize,
+                // restore chain, marker/stale refuse
+                // whole); id bounds mirror vmci-seat
+                // id_ok (empty-id / field-too-long).
+                if id.is_empty() {
+                    self.refused += 1;
+                    Err("empty-id".into())
+                } else if id.len() > 64 {
+                    self.refused += 1;
+                    Err("field-too-long".into())
+                } else {
+                    self.click_route(id)
+                }
+            }
+            ["tray-click", id] => {
+                if id.is_empty() {
+                    self.refused += 1;
+                    Err("empty-id".into())
+                } else if id.len() > 64 {
+                    self.refused += 1;
+                    Err("field-too-long".into())
+                } else {
+                    self.tray_click(id)
+                }
+            }
+            ["tray-context", id] => {
+                if id.is_empty() {
+                    self.refused += 1;
+                    Err("empty-id".into())
+                } else if id.len() > 64 {
+                    self.refused += 1;
+                    Err("field-too-long".into())
+                } else {
+                    self.tray_context(id)
+                }
+            }
+            ["tray-dblclick", id] => {
+                if id.is_empty() {
+                    self.refused += 1;
+                    Err("empty-id".into())
+                } else if id.len() > 64 {
+                    self.refused += 1;
+                    Err("field-too-long".into())
+                } else {
+                    self.tray_dblclick(id)
+                }
+            }
+            ["tray-middleclick", id] => {
+                if id.is_empty() {
+                    self.refused += 1;
+                    Err("empty-id".into())
+                } else if id.len() > 64 {
+                    self.refused += 1;
+                    Err("field-too-long".into())
+                } else {
+                    self.tray_middleclick(id)
+                }
+            }
+            ["task-order", ..] => {
+                // Drag-reorder order (2026-12-25 weave):
+                // vmci-seat host verb mirror exact -- the
+                // seat ring owns shared truth both faces
+                // paint, so the full painted order queues
+                // kind task-order (guest kind 17) here too
+                // instead of refusing unknown-record while
+                // vmci-seat/guest C consume it. Grammar:
+                // 1..128 ids, no duplicates, linux:/hwnd:
+                // prefixed, clean fields, >=1 hwnd:, else
+                // bad-task-order whole; hwnd ids current
+                // top else stale-window/not-task-window;
+                // linux: ids host paint positions, relative
+                // order only. Newer drag replaces pending
+                // in place latest-wins; win-remove drops a
+                // pending order naming the closed window.
+                let ids = &f[1..];
+                let mut seen: Vec<&str> = Vec::new();
+                let mut bad = ids.is_empty()
+                    || ids.len() > 128
+                    || !ids.iter().any(|x|
+                        x.starts_with("hwnd:"));
+                for x in ids {
+                    if x.len() > 64
+                        || x.trim() != *x
+                        || !(x.starts_with("linux:")
+                             || x.starts_with("hwnd:"))
+                        || seen.contains(x)
+                    {
+                        bad = true;
+                    }
+                    seen.push(x);
+                }
+                if bad {
+                    self.refused += 1;
+                    return Err("bad-task-order".into());
+                }
+                for x in ids {
+                    if !x.starts_with("hwnd:") {
+                        continue;
+                    }
+                    match self.wins.get(*x) {
+                        None => {
+                            self.refused += 1;
+                            return Err(format!(
+                                "stale-window {x}"));
+                        }
+                        Some(w) if w.kind != "top" => {
+                            self.refused += 1;
+                            return Err(format!(
+                                "not-task-window {x}"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let joined = ids.join("|");
+                let n = if let Some(slot) = self.pending
+                    .iter_mut()
+                    .find(|(k, _)| *k == "task-order")
+                {
+                    slot.1 = joined.clone();
+                    self.pending.len()
+                } else {
+                    self.queue_intent("task-order",
+                                      &joined)?
+                };
+                Ok(format!(
+                    "task-order {joined} \
+                     route=guest-task-order \
+                     task-order-pending={n}"))
+            }
+            ["app", ..] | ["app-remove", ..] => {
+                // Unified catalog origination
+                // (2026-12-25 weave): relevance plain --
+                // seat ring owns shared truth both faces
+                // paint into, one Start; vmci-seat, guest
+                // C seat_core and shell_bridge consume
+                // app|/app-remove| guest catalog truth,
+                // but this mirror refused them
+                // unknown-record, so the merged face
+                // never painted the guest Start list the
+                // seat already accepted. Mirror the
+                // vmci-seat arm exact: shape/start
+                // (bad-app-record), id slug capped 64
+                // (bad-id), icon sha '-' or 64 lower hex
+                // (bad-icon-sha256), sides exactly guest
+                // (bad-sides), preferred guest
+                // (preferred-not-in-sides), clean
+                // name/icon-ref/profile-ref/save-ref
+                // (bad-<what>), cap 512 (too-many-apps,
+                // re-add at cap updates in place keeping
+                // paint position); app-remove shape
+                // unknown-record, stale stale-app;
+                // app-remove cascades assocs naming it
+                // (assoc arm below, vmci-seat exact) so
+                // merged truth stays paintable; launch stale
+                // check still none, mirror vmci-seat.
+                let app_id_ok = |id: &str| -> bool {
+                    let mut chars = id.chars();
+                    id.len() <= 64
+                        && matches!(chars.next(),
+                            Some(c) if c.is_ascii_lowercase()
+                                || c.is_ascii_digit())
+                        && chars.all(|c|
+                            c.is_ascii_lowercase()
+                            || c.is_ascii_digit()
+                            || matches!(c, '.' | '_' | '-'))
+                };
+                if f[0] == "app-remove" {
+                    if f.len() != 2 {
+                        self.refused += 1;
+                        return Err(format!(
+                            "unknown-record {rec}"));
+                    }
+                    let id = f[1];
+                    if !app_id_ok(id) {
+                        self.refused += 1;
+                        return Err(format!("bad-id {id}"));
+                    }
+                    match self.apps.iter().position(
+                        |(a, ..)| a == id) {
+                        Some(i) => {
+                            self.apps.remove(i);
+                            self.assocs.retain(
+                                |(a, ..)| a != id);
+                            Ok(format!(
+                                "app-removed {id} apps={}",
+                                self.apps.len()))
+                        }
+                        None => {
+                            self.refused += 1;
+                            Err(format!("stale-app {id}"))
+                        }
+                    }
+                } else {
+                    if f.len() != 10
+                        || !matches!(f[9], "0" | "1") {
+                        self.refused += 1;
+                        return Err(
+                            "bad-app-record".into());
+                    }
+                    let (id, name, icon, sha, sides,
+                         preferred, profile, save, start) =
+                        (f[1], f[2], f[3], f[4], f[5],
+                         f[6], f[7], f[8], f[9]);
+                    if !app_id_ok(id) {
+                        self.refused += 1;
+                        return Err(format!("bad-id {id}"));
+                    }
+                    if sha != "-"
+                        && !(sha.len() == 64
+                            && sha.bytes().all(|b|
+                                b.is_ascii_digit()
+                                || (b'a'..=b'f')
+                                    .contains(&b))) {
+                        self.refused += 1;
+                        return Err(
+                            "bad-icon-sha256".into());
+                    }
+                    if sides != "guest" {
+                        self.refused += 1;
+                        return Err("bad-sides".into());
+                    }
+                    if preferred != "guest" {
+                        self.refused += 1;
+                        return Err(
+                            "preferred-not-in-sides"
+                                .into());
+                    }
+                    for (value, what) in [
+                        (name, "name"),
+                        (icon, "icon-ref"),
+                        (profile, "profile-ref"),
+                        (save, "save-ref"),
+                    ] {
+                        if value.is_empty()
+                            || value.len() > 256
+                            || value.trim() != value {
+                            self.refused += 1;
+                            return Err(format!(
+                                "bad-{what}"));
+                        }
+                    }
+                    let at = self.apps.iter().position(
+                        |(a, ..)| a == id);
+                    if at.is_none()
+                        && self.apps.len() >= 512 {
+                        self.refused += 1;
+                        return Err(
+                            "too-many-apps".into());
+                    }
+                    let entry = (
+                        id.to_string(), name.to_string(),
+                        icon.to_string(), sha.to_string(),
+                        profile.to_string(),
+                        save.to_string(), start == "1");
+                    let updated = at.is_some();
+                    match at {
+                        Some(i) => self.apps[i] = entry,
+                        None => self.apps.push(entry),
+                    }
+                    Ok(format!(
+                        "{} {id} apps={}",
+                        if updated { "app-updated" }
+                        else { "app-added" },
+                        self.apps.len()))
+                }
+            }
+            ["assoc", ..] | ["assoc-remove", ..] => {
+                // Assoc origination mirror
+                // (2026-12-25 weave): relevance plain
+                // -- seat ring owns shared truth both
+                // faces paint into, one catalog;
+                // vmci-seat, guest C seat_core and
+                // shell_bridge consume assoc|/
+                // assoc-remove| guest file-association
+                // truth, but this mirror refused them
+                // unknown-record, so the merged face
+                // never painted the associations the
+                // seat already accepted and host
+                // double-click could not resolve guest
+                // truth here. Mirror the vmci-seat arm
+                // exact: remove shape unknown-record,
+                // bad-id, ext bad-assoc-record,
+                // stale-assoc; add shape/ext/priority
+                // canonical/enabled/mime
+                // bad-assoc-record, bad-id, enabled
+                // naming no guest catalog app
+                // stale-app (disabled may name none),
+                // cap 512 too-many-assocs, re-add
+                // updates in place keeping paint
+                // position. Taskbar paints
+                // assocs=[id:ext] in guest stack order.
+                let id_ok = |id: &str| -> bool {
+                    let mut chars = id.chars();
+                    id.len() <= 64
+                        && matches!(chars.next(),
+                            Some(c) if c.is_ascii_lowercase()
+                                || c.is_ascii_digit())
+                        && chars.all(|c|
+                            c.is_ascii_lowercase()
+                            || c.is_ascii_digit()
+                            || matches!(c, '.' | '_' | '-'))
+                };
+                let ext_ok = |e: &str| -> bool {
+                    let mut chars = e.chars();
+                    (1..=32).contains(&e.len())
+                        && matches!(chars.next(),
+                            Some(c) if c.is_ascii_lowercase()
+                                || c.is_ascii_digit())
+                        && chars.all(|c|
+                            c.is_ascii_lowercase()
+                            || c.is_ascii_digit()
+                            || matches!(c, '.' | '_' | '+'
+                                        | '-'))
+                };
+                if f[0] == "assoc-remove" {
+                    if f.len() != 3 {
+                        self.refused += 1;
+                        return Err(format!(
+                            "unknown-record {rec}"));
+                    }
+                    let (id, ext) = (f[1], f[2]);
+                    if !id_ok(id) {
+                        self.refused += 1;
+                        return Err(format!("bad-id {id}"));
+                    }
+                    if !ext_ok(ext) {
+                        self.refused += 1;
+                        return Err(
+                            "bad-assoc-record".into());
+                    }
+                    match self.assocs.iter().position(
+                        |(a, e, ..)| a == id && e == ext) {
+                        Some(i) => {
+                            self.assocs.remove(i);
+                            Ok(format!(
+                                "assoc-removed {id} {ext} \
+                                 assocs={}",
+                                self.assocs.len()))
+                        }
+                        None => {
+                            self.refused += 1;
+                            Err(format!(
+                                "stale-assoc {id} {ext}"))
+                        }
+                    }
+                } else {
+                    if f.len() != 6 {
+                        self.refused += 1;
+                        return Err(
+                            "bad-assoc-record".into());
+                    }
+                    let (id, ext, prio, enabled, mime) =
+                        (f[1], f[2], f[3], f[4], f[5]);
+                    let digits = prio.strip_prefix('-')
+                        .unwrap_or(prio);
+                    let mime_ok = {
+                        let parts: Vec<&str> =
+                            mime.split('/').collect();
+                        parts.len() == 2 && parts.iter()
+                            .all(|part| {
+                                let mut chars =
+                                    part.chars();
+                                matches!(chars.next(),
+                                    Some(c) if c
+                                        .is_ascii_lowercase()
+                                        || c.is_ascii_digit())
+                                    && chars.all(|c| c
+                                        .is_ascii_lowercase()
+                                        || c.is_ascii_digit()
+                                        || matches!(c, '.'
+                                            | '+' | '-'))
+                            })
+                    };
+                    if !ext_ok(ext)
+                        || digits.is_empty()
+                        || digits.len() > 10
+                        || !digits.bytes().all(
+                            |b| b.is_ascii_digit())
+                        || (digits.len() > 1
+                            && digits.starts_with('0'))
+                        || prio == "-0"
+                        || !matches!(enabled, "0" | "1")
+                        || !mime_ok {
+                        self.refused += 1;
+                        return Err(
+                            "bad-assoc-record".into());
+                    }
+                    if !id_ok(id) {
+                        self.refused += 1;
+                        return Err(format!("bad-id {id}"));
+                    }
+                    if enabled == "1"
+                        && !self.apps.iter().any(
+                            |(a, ..)| a == id) {
+                        self.refused += 1;
+                        return Err(format!(
+                            "stale-app {id}"));
+                    }
+                    let at = self.assocs.iter().position(
+                        |(a, e, ..)| a == id && e == ext);
+                    if at.is_none()
+                        && self.assocs.len() >= 512 {
+                        self.refused += 1;
+                        return Err(
+                            "too-many-assocs".into());
+                    }
+                    let entry = (id.to_string(),
+                        ext.to_string(), prio.to_string(),
+                        enabled == "1", mime.to_string());
+                    let updated = at.is_some();
+                    match at {
+                        Some(i) => self.assocs[i] = entry,
+                        None => self.assocs.push(entry),
+                    }
+                    Ok(format!(
+                        "{} {id} {ext} assocs={}",
+                        if updated { "assoc-updated" }
+                        else { "assoc-added" },
+                        self.assocs.len()))
+                }
             }
             _ => { self.refused += 1; Err(format!("unknown-record {rec}")) }
         }
@@ -1182,7 +1915,8 @@ impl Host {
             owner: "-".into(), kind: "top",
             modal: false, geom: None,
             grab: false, minimized: false, maximized: false,
-            flashing: false, tooltip: None });
+            flashing: false, fullscreen: false,
+            tooltip: None });
         Ok(format!("linux-win-added {id}"))
     }
     fn click_route(&mut self, id: &str) -> Result<String, String> {
@@ -1479,15 +2213,22 @@ impl Host {
         let jump_seg: Vec<String> = self.jumps.iter()
             .map(|(a, s, o, _, _)| format!("{a}:{s}:{o}"))
             .collect();
+        let app_seg: Vec<&str> = self.apps.iter()
+            .map(|(a, ..)| a.as_str()).collect();
+        let assoc_seg: Vec<String> = self.assocs.iter()
+            .map(|(a, e, ..)| format!("{a}:{e}"))
+            .collect();
         format!("taskbar groups={} tray=[{}] wins={} \
                  guest_start={} identity={} profile={} \
                  pinned=[{}] toasts=[{}] jumps=[{}] \
+                 apps=[{}] assocs=[{}] \
                  focus-pending count={} ids=[{}]",
             g.join(" "), t.join(","), self.wins.len(),
             self.guest_start() as u32, ident,
             self.profile().unwrap_or("none"),
             pin_seg.join(","), toast_seg.join(","),
-            jump_seg.join(","),
+            jump_seg.join(","), app_seg.join(","),
+            assoc_seg.join(","),
             self.pending.len(), pend.join(","))
     }
 }
@@ -2424,6 +3165,9 @@ fn main() {
         let seg = h14.taskbar();
         let r1 = h14.apply_guest(
             "jump-remove|wordpad|recent|0").unwrap();
+        let a3 = h14.apply_guest(
+            "jump-add|wordpad|custom|0|Pinned: Doc|\
+             C:\\docs\\a.txt").unwrap();
         check("jump_list_truth",
             a1 == "jump-added wordpad recent 0 jumps=1"
             && a2 == "jump-updated wordpad recent 0 jumps=1"
@@ -2434,8 +3178,538 @@ fn main() {
             && seg.contains(
                 "ids=[jump:wordpad:recent:0]")
             && r1 == "jump-removed wordpad recent 0 jumps=0"
+            && a3 == "jump-added wordpad custom 0 jumps=1"
             && h14.pending.is_empty(),
             format!("{a1} | {j1} | {seg}"));
+    }
+    {
+        // Task-order host verb (2026-12-25 weave):
+        // vmci-seat mirror exact -- drag order queues
+        // kind task-order latest-wins, bad/stale/non-top
+        // refuse whole, win-remove purges it.
+        let mut h15 = Host::new();
+        h15.apply_guest(
+            "win|hwnd:100|notepad|Untitled|1|7").unwrap();
+        h15.apply_guest(
+            "win|hwnd:200|explorer|Documents|0|8")
+            .unwrap();
+        h15.apply_guest(
+            "win|hwnd:300|notepad|Find|0|9|hwnd:100|owned")
+            .unwrap();
+        let a1 = h15.apply_guest(
+            "task-order|linux:-a1-|hwnd:200|hwnd:100")
+            .unwrap();
+        let a2 = h15.apply_guest(
+            "task-order|hwnd:100|hwnd:200").unwrap();
+        let seg = h15.taskbar();
+        let e1 = h15.apply_guest(
+            "task-order|linux:-a1-|linux:-b2-")
+            .unwrap_err();
+        let e2 = h15.apply_guest(
+            "task-order|hwnd:100|hwnd:100").unwrap_err();
+        let e3 = h15.apply_guest(
+            "task-order|tray:start|hwnd:100")
+            .unwrap_err();
+        let e4 = h15.apply_guest("task-order|hwnd:999")
+            .unwrap_err();
+        let e5 = h15.apply_guest("task-order|hwnd:300")
+            .unwrap_err();
+        let kept = h15.pending.len() == 1
+            && h15.pending[0].1 == "hwnd:100|hwnd:200";
+        h15.apply_guest("win-remove|hwnd:200").unwrap();
+        check("task_order_host_verb",
+            a1 == "task-order linux:-a1-|hwnd:200|hwnd:100 \
+                   route=guest-task-order \
+                   task-order-pending=1"
+            && a2.contains("task-order-pending=1")
+            && seg.contains(
+                "ids=[task-order:hwnd:100|hwnd:200]")
+            && e1 == "bad-task-order"
+            && e2 == "bad-task-order"
+            && e3 == "bad-task-order"
+            && e4 == "stale-window hwnd:999"
+            && e5 == "not-task-window hwnd:300"
+            && kept && h15.pending.is_empty(),
+            format!("{a1} | {seg}"));
+    }
+    {
+        // Click/tray record verbs (2026-12-25 weave):
+        // vmci-seat mirror exact -- record-form
+        // click|id queues focus, tray-click|tray:start
+        // queues start, tray context/dbl/middle/click
+        // queue distinct kinds, marker/stale/empty/
+        // bad-shape refuse whole, pending untouched.
+        let mut h16 = Host::new();
+        h16.apply_guest(
+            "win|hwnd:100|notepad|Untitled|0|7").unwrap();
+        h16.apply_guest("tray-add|tray:start|Start")
+            .unwrap();
+        h16.apply_guest(
+            "tray-add|tray:vol|Volume|hwnd:9301|\
+             uid:7|cb:32769|ver:4").unwrap();
+        h16.apply_guest(
+            "tray-add|tray:identity|sid=S-1-5-21-1 \
+             session=1").unwrap();
+        let a1 = h16.apply_guest("click|hwnd:100")
+            .unwrap();
+        let a2 = h16.apply_guest("tray-click|tray:start")
+            .unwrap();
+        let a3 = h16.apply_guest("tray-context|tray:vol")
+            .unwrap();
+        let a4 = h16.apply_guest("tray-dblclick|tray:vol")
+            .unwrap();
+        let a5 = h16.apply_guest(
+            "tray-middleclick|tray:vol").unwrap();
+        let a6 = h16.apply_guest("tray-click|tray:vol")
+            .unwrap();
+        let e1 = h16.apply_guest("tray-context|tray:start")
+            .unwrap_err();
+        let e2 = h16.apply_guest("click|hwnd:999")
+            .unwrap_err();
+        let e3 = h16.apply_guest(
+            "tray-click|tray:identity").unwrap_err();
+        let e4 = h16.apply_guest("click|").unwrap_err();
+        let e5 = h16.apply_guest("tray-click|")
+            .unwrap_err();
+        let e6 = h16.apply_guest("click|hwnd:100|extra")
+            .unwrap_err();
+        let kinds: Vec<&str> = h16.pending.iter()
+            .map(|(k, _)| *k).collect();
+        check("click_tray_record_verbs",
+            a1.contains("route=guest-focus")
+            && a1.contains("focus-pending=1")
+            && a2 == "tray-click tray:start \
+                      route=guest-tray pending=2"
+            && a3.contains("owner=hwnd:9301")
+            && a4.contains("tray-dblclick tray:vol")
+            && a5.contains("tray-middleclick tray:vol")
+            && a6.contains("pending=6")
+            && e1 == "marker-tray tray:start"
+            && e2 == "stale-window hwnd:999"
+            && e3 == "marker-tray tray:identity"
+            && e4 == "empty-id" && e5 == "empty-id"
+            && e6 == "unknown-record click|hwnd:100|extra"
+            && kinds == ["focus", "start",
+                         "tray-context", "tray-dblclick",
+                         "tray-middleclick", "tray"],
+            format!("{a1} | {a2} | {kinds:?}"));
+    }
+    {
+        // Seat envelope (2026-12-25 weave): vmci-seat
+        // mirror exact -- enveloped guest win + host
+        // click apply, replay/older-lsn refuse whole
+        // no double intent, refused inner consumes no
+        // lsn, newer epoch resets, stale epoch and
+        // malformed/nested/snapshot refuse
+        // bad-envelope, bare legacy still applies.
+        let mut h17 = Host::new();
+        let a1 = h17.apply_guest(
+            "env|guest|1|1|win|hwnd:100|notepad|Doc|1|7")
+            .unwrap();
+        let a2 = h17.apply_guest(
+            "env|host|1|1|click|hwnd:100").unwrap();
+        let e1 = h17.apply_guest(
+            "env|host|1|1|click|hwnd:100").unwrap_err();
+        let e2 = h17.apply_guest(
+            "env|guest|1|1|win-remove|hwnd:100")
+            .unwrap_err();
+        let e3 = h17.apply_guest(
+            "env|host|1|2|click|hwnd:999").unwrap_err();
+        let a3 = h17.apply_guest(
+            "env|host|1|2|tray-add|tray:net|Network")
+            .unwrap();
+        let a4 = h17.apply_guest(
+            "env|host|2|1|tray-update|tray:net|Network 2")
+            .unwrap();
+        let e4 = h17.apply_guest(
+            "env|host|1|99|tray-update|tray:net|old")
+            .unwrap_err();
+        let bad: Vec<String> = ["env",
+            "env|bogus|1|1|click|hwnd:100",
+            "env|host|0|1|click|hwnd:100",
+            "env|host|02|1|click|hwnd:100",
+            "env|host|2|0|click|hwnd:100",
+            "env|host|2|2|snapshot",
+            "env|host|2|2|env|host|2|2|click|hwnd:100",
+            "env|host|2|2|"]
+            .iter().map(|r| h17.apply_guest(r)
+                .unwrap_err()).collect();
+        let a5 = h17.apply_guest(
+            "env|host|2|10|tray-update|tray:net|Network 3")
+            .unwrap();
+        let a6 = h17.apply_guest(
+            "tray-update|tray:net|Network bare").unwrap();
+        check("seat_envelope_mirror",
+            a1.contains("win-added hwnd:100")
+            && a2.contains("minimize-pending=1")
+            && e1 == "duplicate-lsn host epoch=1 lsn=1"
+            && e2 == "duplicate-lsn guest epoch=1 lsn=1"
+            && e3 == "stale-window hwnd:999"
+            && a3 == "tray-added tray:net"
+            && a4.contains("tray-updated tray:net")
+            && e4 == "stale-epoch host epoch=1 current=2"
+            && bad.iter().all(|b| b == "bad-envelope")
+            && a5.contains("Network 3")
+            && a6.contains("Network bare")
+            && h17.wins.len() == 1
+            && h17.pending.len() == 1
+            && h17.env_host == (2, 10)
+            && h17.env_guest == (1, 1),
+            format!("{a1} | {a2} | {e1} | {e4}"));
+    }
+    {
+        // Catalog app records (2026-12-25 weave):
+        // vmci-seat mirror exact -- app| adds/updates
+        // in place, taskbar apps=[..] paints guest
+        // Start truth, grammar refusals whole in
+        // vmci order, app-remove/stale exact, enveloped
+        // app record applies, replay refuses.
+        let mut h18 = Host::new();
+        let sha = "a".repeat(64);
+        let a1 = h18.apply_guest(&format!(
+            "app|wordpad|WordPad|wordpad.ico|{sha}|\
+             guest|guest|prof|save|1")).unwrap();
+        let a2 = h18.apply_guest(
+            "app|notepad|Notepad|-|-|guest|guest|\
+             prof|save|0").unwrap();
+        let a3 = h18.apply_guest(
+            "app|wordpad|WordPad 2|-|-|guest|guest|\
+             prof|save|1").unwrap();
+        let seg = h18.taskbar();
+        let errs: Vec<String> = [
+            "app|wordpad|WordPad|-|-|guest|guest|prof|save",
+            "app|wordpad|WordPad|-|-|guest|guest|prof|save|2",
+            "app|Bad|WordPad|-|-|guest|guest|prof|save|1",
+            "app|wordpad|WordPad|-|XYZ|guest|guest|prof|save|1",
+            "app|wordpad|WordPad|-|-|host|guest|prof|save|1",
+            "app|wordpad|WordPad|-|-|guest|host|prof|save|1",
+            "app|wordpad||-|-|guest|guest|prof|save|1",
+            "app|wordpad|WordPad| |-|guest|guest|prof|save|1",
+            "app-remove|wordpad|extra",
+            "app-remove|Bad",
+            "app-remove|ghost",
+        ].iter().map(|r| h18.apply_guest(r)
+            .unwrap_err()).collect();
+        let a4 = h18.apply_guest(
+            "env|guest|1|1|app|paint|Paint|-|-|guest|\
+             guest|prof|save|1").unwrap();
+        let e_env = h18.apply_guest(
+            "env|guest|1|1|app-remove|paint")
+            .unwrap_err();
+        let r1 = h18.apply_guest("app-remove|notepad")
+            .unwrap();
+        check("catalog_app_records",
+            a1 == "app-added wordpad apps=1"
+            && a2 == "app-added notepad apps=2"
+            && a3 == "app-updated wordpad apps=2"
+            && seg.contains("apps=[wordpad,notepad]")
+            && h18.apps[0].1 == "WordPad 2"
+            && h18.apps[0].6
+            && errs == ["bad-app-record",
+                        "bad-app-record",
+                        "bad-id Bad",
+                        "bad-icon-sha256",
+                        "bad-sides",
+                        "preferred-not-in-sides",
+                        "bad-name",
+                        "bad-icon-ref",
+                        "unknown-record \
+                         app-remove|wordpad|extra",
+                        "bad-id Bad",
+                        "stale-app ghost"]
+            && a4 == "app-added paint apps=3"
+            && e_env == "duplicate-lsn guest epoch=1 lsn=1"
+            && r1 == "app-removed notepad apps=2"
+            && h18.taskbar().contains(
+                "apps=[wordpad,paint]")
+            && {
+                let mut h19 = Host::new();
+                for i in 0..512 {
+                    h19.apply_guest(&format!(
+                        "app|app{i}|A|-|-|guest|guest|\
+                         p|s|0")).unwrap();
+                }
+                h19.apply_guest(
+                    "app|overflow|A|-|-|guest|guest|\
+                     p|s|0").unwrap_err()
+                    == "too-many-apps"
+                && h19.apply_guest(
+                    "app|app0|A2|-|-|guest|guest|p|s|1")
+                    .unwrap()
+                    == "app-updated app0 apps=512"
+            },
+            format!("{a1} | {a3} | {seg}"));
+    }
+    {
+        // Assoc records (2026-12-25 weave): vmci-seat
+        // mirror exact -- assoc| adds/updates in
+        // place, taskbar assocs=[id:ext] paints guest
+        // truth, grammar refusals whole in vmci
+        // order, enabled stale-app, disabled may name
+        // no app, assoc-remove/stale exact,
+        // app-remove cascades, enveloped assoc
+        // applies, replay refuses, cap 512.
+        let mut h20 = Host::new();
+        h20.apply_guest(
+            "app|wordpad|WordPad|-|-|guest|guest|\
+             prof|save|1").unwrap();
+        let a1 = h20.apply_guest(
+            "assoc|wordpad|rtf|10|1|text/rtf").unwrap();
+        let a2 = h20.apply_guest(
+            "assoc|ghost|xyz|0|0|application/x-xyz")
+            .unwrap();
+        let a3 = h20.apply_guest(
+            "assoc|wordpad|rtf|-5|1|text/rtf").unwrap();
+        let seg = h20.taskbar();
+        let errs: Vec<String> = [
+            "assoc|wordpad|rtf|10|1",
+            "assoc|wordpad|RTF|10|1|text/rtf",
+            "assoc|wordpad|rtf|010|1|text/rtf",
+            "assoc|wordpad|rtf|-0|1|text/rtf",
+            "assoc|wordpad|rtf|10|2|text/rtf",
+            "assoc|wordpad|rtf|10|1|text",
+            "assoc|Bad|rtf|10|1|text/rtf",
+            "assoc|ghost|rtf|10|1|text/rtf",
+            "assoc-remove|wordpad",
+            "assoc-remove|Bad|rtf",
+            "assoc-remove|wordpad|RTF",
+            "assoc-remove|wordpad|doc",
+        ].iter().map(|r| h20.apply_guest(r)
+            .unwrap_err()).collect();
+        let a4 = h20.apply_guest(
+            "env|guest|1|1|assoc|wordpad|doc|3|1|\
+             application/msword").unwrap();
+        let e_env = h20.apply_guest(
+            "env|guest|1|1|assoc-remove|wordpad|doc")
+            .unwrap_err();
+        let r1 = h20.apply_guest(
+            "assoc-remove|ghost|xyz").unwrap();
+        let r2 = h20.apply_guest(
+            "app-remove|wordpad").unwrap();
+        check("assoc_records",
+            a1 == "assoc-added wordpad rtf assocs=1"
+            && a2 == "assoc-added ghost xyz assocs=2"
+            && a3 == "assoc-updated wordpad rtf assocs=2"
+            && seg.contains(
+                "assocs=[wordpad:rtf,ghost:xyz]")
+            && h20.assocs.is_empty()
+            && errs == ["bad-assoc-record",
+                        "bad-assoc-record",
+                        "bad-assoc-record",
+                        "bad-assoc-record",
+                        "bad-assoc-record",
+                        "bad-assoc-record",
+                        "bad-id Bad",
+                        "stale-app ghost",
+                        "unknown-record \
+                         assoc-remove|wordpad",
+                        "bad-id Bad",
+                        "bad-assoc-record",
+                        "stale-assoc wordpad doc"]
+            && a4 == "assoc-added wordpad doc assocs=3"
+            && e_env == "duplicate-lsn guest epoch=1 lsn=1"
+            && r1 == "assoc-removed ghost xyz assocs=2"
+            && r2 == "app-removed wordpad apps=0"
+            && h20.taskbar().contains("assocs=[]")
+            && {
+                let mut h21 = Host::new();
+                for i in 0..512 {
+                    h21.apply_guest(&format!(
+                        "assoc|ghost|e{i}|0|0|text/x"))
+                        .unwrap();
+                }
+                h21.apply_guest(
+                    "assoc|ghost|overflow|0|0|text/x")
+                    .unwrap_err()
+                    == "too-many-assocs"
+                && h21.apply_guest(
+                    "assoc|ghost|e0|1|0|text/x")
+                    .unwrap()
+                    == "assoc-updated ghost e0 assocs=512"
+            },
+            format!("{a1} | {a3} | {seg}"));
+    }
+    {
+        // Guest focus flip (2026-12-25 weave): focus|id
+        // mirror exact nested/vmci, target sole guest
+        // focused, minimized+flashing clear, linux:
+        // paint never guest focus truth, refusals
+        // whole, enveloped flip applies, replay
+        // refuses.
+        let mut h22 = Host::new();
+        h22.apply_guest(
+            "win|hwnd:100|notepad|Untitled|1|7").unwrap();
+        h22.apply_guest(
+            "win|hwnd:200|explorer|Documents|0|8|-|top|0|-|0|1|max:0|flash:1")
+            .unwrap();
+        h22.add_linux("linux:dolphin", "dolphin",
+            "Files").unwrap();
+        let e_already = h22.apply_guest("focus|hwnd:100")
+            .unwrap_err();
+        let f1 = h22.apply_guest(
+            "env|guest|1|1|focus|hwnd:200").unwrap();
+        let e_replay = h22.apply_guest(
+            "env|guest|1|1|focus|hwnd:100").unwrap_err();
+        let errs: Vec<String> = [
+            "focus|",
+            "focus|hwnd:999",
+            "focus|linux:dolphin",
+            "focus|hwnd:200|extra",
+        ].iter().map(|r| h22.apply_guest(r)
+            .unwrap_err()).collect();
+        let e_long = h22.apply_guest(
+            &format!("focus|{}", "x".repeat(65)))
+            .unwrap_err();
+        check("focus_records",
+            e_already == "already-focused hwnd:100"
+            && f1 == "focus hwnd:200 focused=1"
+            && !h22.wins["hwnd:100"].focused
+            && h22.wins["hwnd:200"].focused
+            && !h22.wins["hwnd:200"].minimized
+            && !h22.wins["hwnd:200"].flashing
+            && e_replay
+                == "duplicate-lsn guest epoch=1 lsn=1"
+            && errs == ["empty-id",
+                        "stale-window hwnd:999",
+                        "stale-window linux:dolphin",
+                        "unknown-record \
+                         focus|hwnd:200|extra"]
+            && e_long == "field-too-long",
+            format!("{f1} | {errs:?}"));
+    }
+    {
+        // Guest maximized flip (2026-12-25 weave):
+        // maximize|id / unmaximize|id mirror exact
+        // nested/vmci, linux: paint never guest max
+        // truth, refusals whole, enveloped flip
+        // applies, replay refuses.
+        let mut h23 = Host::new();
+        h23.apply_guest(
+            "win|hwnd:100|notepad|Untitled|1|7").unwrap();
+        h23.apply_guest(
+            "win|hwnd:200|explorer|Documents|0|8|-|top|0|-|0|1|max:0")
+            .unwrap();
+        h23.apply_guest(
+            "win|hwnd:300|notepad|Save As|0|9|hwnd:100|owned")
+            .unwrap();
+        h23.add_linux("linux:dolphin", "dolphin",
+            "Files").unwrap();
+        let errs: Vec<String> = [
+            "maximize|hwnd:200",
+            "maximize|hwnd:300",
+            "unmaximize|hwnd:300",
+            "unmaximize|hwnd:100",
+            "maximize|linux:dolphin",
+            "maximize|",
+            "maximize|hwnd:999",
+            "maximize|hwnd:100|extra",
+        ].iter().map(|r| h23.apply_guest(r)
+            .unwrap_err()).collect();
+        let m1 = h23.apply_guest(
+            "env|guest|1|1|maximize|hwnd:100").unwrap();
+        let e_again = h23.apply_guest("maximize|hwnd:100")
+            .unwrap_err();
+        let e_replay = h23.apply_guest(
+            "env|guest|1|1|unmaximize|hwnd:100")
+            .unwrap_err();
+        let was_max = h23.wins["hwnd:100"].maximized;
+        let u1 = h23.apply_guest("unmaximize|hwnd:100")
+            .unwrap();
+        let e_long = h23.apply_guest(
+            &format!("unmaximize|{}", "x".repeat(65)))
+            .unwrap_err();
+        check("maximize_records",
+            errs == ["already-minimized hwnd:200",
+                     "not-task-window hwnd:300",
+                     "not-task-window hwnd:300",
+                     "not-restorable hwnd:100",
+                     "stale-window linux:dolphin",
+                     "empty-id",
+                     "stale-window hwnd:999",
+                     "unknown-record \
+                      maximize|hwnd:100|extra"]
+            && m1 == "maximize hwnd:100 max=1"
+            && was_max
+            && e_again == "already-maximized hwnd:100"
+            && e_replay
+                == "duplicate-lsn guest epoch=1 lsn=1"
+            && u1 == "unmaximize hwnd:100 max=0"
+            && !h23.wins["hwnd:100"].maximized
+            && e_long == "field-too-long",
+            format!("{m1} | {errs:?}"));
+    }
+    {
+        // Guest fullscreen flip (2026-12-25 weave):
+        // fullscreen|id / unfullscreen|id + win
+        // |fs:0|1 mirror exact nested/vmci, linux:
+        // paint never guest fs truth, malformed fs
+        // bad-fullscreen, refusals whole, enveloped
+        // flip applies, replay refuses.
+        let mut h24 = Host::new();
+        h24.apply_guest(
+            "win|hwnd:100|notepad|Untitled|1|7").unwrap();
+        h24.apply_guest(
+            "win|hwnd:200|explorer|Documents|0|8|-|top|0|-|0|1|max:0")
+            .unwrap();
+        h24.apply_guest(
+            "win|hwnd:300|notepad|Save As|0|9|hwnd:100|owned")
+            .unwrap();
+        h24.add_linux("linux:dolphin", "dolphin",
+            "Files").unwrap();
+        let errs: Vec<String> = [
+            "fullscreen|hwnd:200",
+            "fullscreen|hwnd:300",
+            "unfullscreen|hwnd:300",
+            "unfullscreen|hwnd:100",
+            "fullscreen|linux:dolphin",
+            "fullscreen|",
+            "fullscreen|hwnd:999",
+            "fullscreen|hwnd:100|extra",
+            "win|hwnd:400|g|T|0|10|-|top|0|-|0|0|max:0|flash:0|fs:2",
+            "win|hwnd:400|g|T|0|10|hwnd:100|owned|0|-|0|0|max:0|flash:0|fs:1",
+        ].iter().map(|r| h24.apply_guest(r)
+            .unwrap_err()).collect();
+        let f1 = h24.apply_guest(
+            "env|guest|1|1|fullscreen|hwnd:100").unwrap();
+        let e_again = h24.apply_guest("fullscreen|hwnd:100")
+            .unwrap_err();
+        let e_replay = h24.apply_guest(
+            "env|guest|1|1|unfullscreen|hwnd:100")
+            .unwrap_err();
+        let was_fs = h24.wins["hwnd:100"].fullscreen;
+        let w1 = h24.apply_guest(
+            "win|hwnd:400|game|Game|0|10|-|top|0|0,0,1920,1080|0|0|max:0|flash:0|fs:1")
+            .unwrap();
+        let stored_fs = h24.wins["hwnd:400"].fullscreen;
+        let u1 = h24.apply_guest("unfullscreen|hwnd:100")
+            .unwrap();
+        let e_long = h24.apply_guest(
+            &format!("unfullscreen|{}", "x".repeat(65)))
+            .unwrap_err();
+        check("fullscreen_records",
+            errs == ["already-minimized hwnd:200",
+                     "not-task-window hwnd:300",
+                     "not-task-window hwnd:300",
+                     "not-fullscreen hwnd:100",
+                     "stale-window linux:dolphin",
+                     "empty-id",
+                     "stale-window hwnd:999",
+                     "unknown-record \
+                      fullscreen|hwnd:100|extra",
+                     "bad-fullscreen",
+                     "bad-fullscreen"]
+            && f1 == "fullscreen hwnd:100 fs=1"
+            && was_fs
+            && e_again == "already-fullscreen hwnd:100"
+            && e_replay
+                == "duplicate-lsn guest epoch=1 lsn=1"
+            && w1.contains("win-added hwnd:400")
+            && w1.contains("fs=1")
+            && stored_fs
+            && u1 == "unfullscreen hwnd:100 fs=0"
+            && !h24.wins["hwnd:100"].fullscreen
+            && e_long == "field-too-long",
+            format!("{f1} | {errs:?}"));
     }
     println!("shell-merge PASS={pass} FAIL={fail} wins={} tray={} refused={}",
         host.wins.len(), host.tray.len(), host.refused);

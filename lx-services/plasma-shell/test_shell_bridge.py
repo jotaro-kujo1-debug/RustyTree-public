@@ -174,6 +174,77 @@ ck('snapshot jump mismatch refused',
    and _snap_refused(SNAP_JUMP.replace(
        'jump wordpad|task|0|New document|/new',
        'jump wordpad|task|1|New document|/new')))
+# Guest catalog origination (2026-12-25 weave): seat
+# snapshot apps segment + app| lines become svc88
+# catalog lines exact, mismatch/host-claim refuses
+# whole; merged with host catalog the same id paints
+# host+guest (sides union presenter-side).
+SNAP_APP=SNAP.replace(
+  'focus-pending count=0 ids=[]',
+  'apps [notepad,steam]\n'
+  'app|notepad|Notepad|notepad|-|guest|guest|'
+  'profile:mikal|save:notepad|1\n'
+  'app|steam|Steam|steam|-|guest|guest|'
+  'profile:mikal|save:steam|1\n'
+  'focus-pending count=0 ids=[]')
+ck('snapshot catalog exact',
+   b.snapshot_catalog(SNAP_APP)==[
+     'app|notepad|Notepad|notepad|-|guest|guest|'
+     'profile:mikal|save:notepad|1',
+     'app|steam|Steam|steam|-|guest|guest|'
+     'profile:mikal|save:steam|1']
+   and b.snapshot_catalog(SNAP)==[])
+ck('snapshot catalog mismatch refused',
+   _snap_refused(SNAP_APP.replace(
+       'apps [notepad,steam]','apps [steam,notepad]'))
+   and _snap_refused(SNAP_APP.replace(
+       'app|steam|Steam|steam|-|guest|guest|',
+       'app|steam|Steam|steam|-|host|host|')))
+_appstate=b.build_state(
+  b.snapshot_records(SNAP_APP),[],True,
+  catalog_records=['app|notepad|Notepad|notepad|-|'
+                   'host|host|profile:mikal|'
+                   'save:notepad|1']
+                  + b.snapshot_catalog(SNAP_APP))
+# Assoc origination (2026-12-25 weave): seat snapshot
+# assocs segment + assoc| lines become rt-publish assoc
+# lines exact, mismatch/enabled-unknown-app refuses
+# whole; merged into build_state assoc_records the
+# guest assoc paints beside the catalog.
+SNAP_ASSOC=SNAP_APP.replace(
+  'focus-pending count=0 ids=[]',
+  'assocs [notepad:txt,ghost:xyz]\n'
+  'assoc|notepad|txt|10|1|text/plain\n'
+  'assoc|ghost|xyz|-5|0|application/x-ghost\n'
+  'focus-pending count=0 ids=[]')
+ck('snapshot assocs exact',
+   b.snapshot_assocs(SNAP_ASSOC)==[
+     'assoc|notepad|txt|10|1|text/plain',
+     'assoc|ghost|xyz|-5|0|application/x-ghost']
+   and b.snapshot_assocs(SNAP)==[]
+   and b.snapshot_assocs(SNAP_APP)==[])
+ck('snapshot assoc mismatch refused',
+   _snap_refused(SNAP_ASSOC.replace(
+       'assocs [notepad:txt,ghost:xyz]',
+       'assocs [ghost:xyz,notepad:txt]'))
+   and _snap_refused(SNAP_ASSOC.replace(
+       'assoc|ghost|xyz|-5|0|',
+       'assoc|ghost|xyz|-5|1|'))
+   and _snap_refused(SNAP_ASSOC.replace(
+       'assoc|notepad|txt|10|1|',
+       'assoc|notepad|txt|010|1|')))
+_astate=b.build_state(
+  b.snapshot_records(SNAP_ASSOC),[],True,
+  catalog_records=b.snapshot_catalog(SNAP_ASSOC),
+  assoc_records=b.snapshot_assocs(SNAP_ASSOC))
+ck('seat assoc paints merged state',
+   'assoc|notepad|txt|10|1|text/plain' in _astate
+   and 'assoc|ghost|xyz|-5|0|application/x-ghost'
+       in _astate)
+ck('seat catalog paints merged host+guest',
+   'app|notepad|Notepad|notepad|-|host+guest|host|'
+   'profile:mikal|save:notepad|1' in _appstate
+   and 'app|steam|Steam|steam|-|guest|guest|' in _appstate)
 _jstate=b.build_state(
   ['tray-add|tray:identity|sid=%s session=1' % SID,
    'tray-add|tray:profile|C:\\Users\\mikal',
@@ -315,6 +386,32 @@ for _snap in (SNAP.replace('focused=0 surface=1',
         _bad_snap_flash += 1
 ck('snapshot win flash contradiction refused',
    _bad_snap_flash == 2)
+# Guest fullscreen truth (2026-12-25 weave): snapshot
+# fs=1 after flash= -> state record field 16 |fs:1
+# exact (flash:0 carried when not flashing);
+# owned/minimized/malformed fs snapshot refuses whole.
+ck('snapshot win fs record exact',
+   b.snapshot_records(SNAP.replace(
+       'focused=0 surface=1', 'focused=0 surface=1 fs=1'))[0]
+   .endswith('|-|top|0|-|0|0|-|max:0|flash:0|fs:1')
+   and b.snapshot_records(SNAP.replace(
+       'focused=0 surface=1',
+       'focused=0 surface=1 flash=1 fs=1'))[0]
+   .endswith('|-|top|0|-|0|0|-|max:0|flash:1|fs:1'))
+_bad_snap_fs = 0
+for _snap in (SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 owner=hwnd:99'
+                           ' kind=owned fs=1'),
+              SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 min=1 fs=1'),
+              SNAP.replace('focused=0 surface=1',
+                           'focused=0 surface=1 fs=2')):
+    try:
+        b.snapshot_records(_snap)
+    except ValueError:
+        _bad_snap_fs += 1
+ck('snapshot win fs contradiction refused',
+   _bad_snap_fs == 3)
 # Task-button tooltip (2026-12-24): snapshot
 # tooltip=<full title> last -> state record trailing
 # |tooltip:<text> exact; owned/malformed tooltip
@@ -508,7 +605,7 @@ out=b.sink_to_seat(tm,'start route=x',fs)
 ck('sink seat start sent', fs.sent_records()==['snapshot','env|host|1|1|tray-click|tray:start'] and out[-1].startswith('seat|svc86|accepted=1'))
 fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click linux:-a1- route=kwin-raise',fs)
-ck('sink linux click snapshot only', fs.sent_records()==['snapshot'] and out[-1]=='seat|none established=false')
+ck('sink linux click kwin unbound refused', fs.sent_records()==['snapshot'] and out[0]=='refused kwin-unbound')
 fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'click hwnd:999 route=guest-focus',fs)
 ck('sink stale no click sent', fs.sent_records()==['snapshot'] and out[0].startswith('refused stale'))
@@ -1082,6 +1179,78 @@ with tempfile.TemporaryDirectory() as d:
        and hdr.startswith('rt-frame-pixels hwnd=7001 ')
        and hdr.endswith('binding=bound source=seat '
                         'established=false'))
+# native chunk pull (2026-12-25 weave): 256x192 surface
+# past inline cap assembles verb 10 slices exact under
+# seat-fetched binding; mid-assembly refusal / offset
+# drift refuse whole, partial pixels never returned.
+NPX=bytes((i*13+7)%256 or 1 for i in range(256*192*4))
+NPX_SUM='%08x' % b.frame_checksum(NPX)
+NSURF=('surface hwnd=7001 rail_surface=7001 seq=3 '
+       'geometry=10,20 256x192 format=1 '
+       'nonzero-pixels=49152 checksum=%s frames=3 '
+       'duplicates=1' % NPX_SUM)
+NFRAME_SNAP=FRAME_SNAP.replace(SURF,NSURF)
+def chunk_reply(offset,tail,detail_off=None):
+    detail=('pull bound sid=%s session=1 '
+      'profile=C:\\Users\\mikal established=false\n'
+      'pixels hwnd=7001 rail_surface=7001 seq=3 '
+      'geometry=10,20 256x192 format=1 '
+      'nonzero-pixels=49152 checksum=%s pixel-bytes=%d\n'
+      'chunk hwnd=7001 seq=3 offset=%d chunk-bytes=%d'
+      % (SID,NPX_SUM,len(NPX),
+         offset if detail_off is None else detail_off,
+         len(tail)))
+    text=frame_render('frame-input verb=pull-chunk',detail)
+    hdr=struct.pack('<6I',1,1,10,0,1,len(text))
+    body=struct.pack('<i',0)+hdr+text.encode()+tail
+    return struct.pack('<II',87,len(body))+body
+def chunk_replies():
+    return [chunk_reply(o,NPX[o:o+61440])
+            for o in range(0,len(NPX),61440)]
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,4,1,NFRAME_SNAP)]+chunk_replies())
+out=b.frame_pixels_from_seat(fs,7001)
+ck('native frame chunk pull assembled exact bytes',
+   out['pixels']==NPX and out['established'] is False
+   and 'pixel-bytes=196608' in out['lines'][0]
+   and sent_svcs(fs)==[86,87,87,87,87,87])
+ck('native chunk wire verb10 offset/len exact',
+   struct.unpack('<4I',sent_frame_payload(fs)[:16])
+       ==(1,10,1,len(SID))
+   and struct.unpack('<QQIIQII',
+       sent_frame_payload(fs)[16+len(SID):])
+       ==(7001,3,int(NPX_SUM,16),0,184320,12288,0))
+ck('native chunk encode bad none',
+   b.encode_frame_pull_chunk_request(SID,1,7001,3,1,0,0)
+       is None
+   and b.encode_frame_pull_chunk_request(
+       SID,1,7001,3,1,0,61441) is None
+   and b.encode_frame_pull_chunk_request(
+       SID,1,7001,3,1,-1,10) is None)
+# second chunk seat refusal: whole pull refuses
+reps=chunk_replies()
+ref_text=frame_render('frame-input refusal: pixel-drift',
+                      'frame-input unchanged')
+hdr=struct.pack('<6I',1,0,10,0,0,len(ref_text))
+body=struct.pack('<i',0)+hdr+ref_text.encode()
+reps[1]=struct.pack('<II',87,len(body))+body
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,4,1,NFRAME_SNAP)]+reps[:2])
+try: b.frame_pixels_from_seat(fs,7001)
+except ValueError as e:
+    ck('native chunk mid refusal whole no partial',
+       str(e)=='refused seat-frame-pixel-drift')
+else: ck('native chunk mid refusal whole no partial',False)
+# offset drift in chunk record refuses whole
+reps=chunk_replies()
+reps[0]=chunk_reply(0,NPX[:61440],detail_off=4)
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+             frame_reply(1,4,1,NFRAME_SNAP)]+reps[:1])
+try: b.frame_pixels_from_seat(fs,7001)
+except ValueError as e:
+    ck('native chunk offset drift refused whole',
+       str(e)=='refused pixel-drift')
+else: ck('native chunk offset drift refused whole',False)
 # bounded live presenter loop (2026-12-24): snapshot per
 # tick under seat-fetched binding, pull+repaint only on
 # seq change, unchanged pulls no pixels, drift/stale keep
@@ -1172,6 +1341,300 @@ with tempfile.TemporaryDirectory() as d:
        and out['input_refused']==2
        and 'stale-seq' in out['lines'][1]
        and open(fp,'rb').read().split(b'\n',1)[1]==PX)
+    # cursor shape: snapshot cursor line parses exact,
+    # presenter header carries it, shape-only change
+    # rewrites header without pixel pull, routed
+    # mouse-leave resets default exact; bad shape/name
+    # refuse whole, encode unknown shape None
+    CUR_TXT=('cursor hwnd=7001 seq=1 shape=2 name=text')
+    SNAP_CUR=FRAME_SNAP_PX.replace(
+        SURF.replace('checksum=deadbeef',
+                     'checksum='+PX_SUM),
+        SURF.replace('checksum=deadbeef',
+                     'checksum='+PX_SUM)+'\n'+CUR_TXT)
+    SNAP_CUR_WAIT=SNAP_CUR.replace(
+        CUR_TXT,'cursor hwnd=7001 seq=2 shape=3 name=wait')
+    LEAVE_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=12 kind=5 x=5 y=6 code=0 '
+        'flags=0 queued=1',queued=1)
+    open(pf,'w').write('')
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,SNAP_CUR),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,SNAP_CUR),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,SNAP_CUR_WAIT),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,LEAVE_OK)])
+    def _leave_after_tick1(line):
+        if 'tick=1' in line:
+            open(pf,'w').write(
+                'frame-pointer hwnd=7001 seq=12 kind=5 '
+                'x=5 y=6 code=0 flags=0 '
+                'established=false\n')
+    out=b.presenter_loop(fs,7001,fp,ticks=2,
+                         pointer_file=pf,
+                         on_tick=_leave_after_tick1)
+    hdr=open(fp,'rb').read().split(b'\n')[0]
+    ck('presenter cursor text wait leave-reset exact',
+       out['painted']==1 and out['unchanged']==1
+       and out['input_queued']==1
+       and out['cursor']=='default'
+       and out['cursor_changes']==3
+       and b'cursor=default' in hdr
+       and 'cursor=default' in out['lines'][-1])
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,SNAP_CUR)])
+    out=b.frame_surfaces_from_seat(fs)
+    ck('frame surfaces cursor line exact',
+       out['cursors']==[{'hwnd':7001,'seq':1,'shape':2,
+                         'name':'text'}]
+       and any(l.startswith('cursor|hwnd:7001|seq=1|'
+                            'shape=2|name=text')
+               for l in out['lines']))
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,SNAP_CUR.replace(
+                     'name=text','name=banana'))])
+    try: b.frame_surfaces_from_seat(fs)
+    except ValueError as e:
+        ck('frame cursor bad name refused whole',
+           str(e)=='refused seat-bad-frame-snapshot')
+    else: ck('frame cursor bad name refused whole',False)
+    ck('cursor encode unknown shape none',
+       b.encode_frame_cursor_request(SID,1,1,7001,99)
+           is None
+       and b.encode_frame_cursor_request(SID,1,1,7001,2)
+           is not None)
+    # key release-all kind=6 + keys-down snapshot line:
+    # parse exact sorted/extended, bad count/unsorted
+    # refuse whole, kind=6 routes, bad shape encodes
+    # None, frame-key kind=6 record routes presenter
+    SNAP_KEYS=SNAP_CUR.replace(CUR_TXT,
+        'keys-down hwnd=7001 count=2 codes=38e,160')
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,SNAP_KEYS)])
+    out=b.frame_surfaces_from_seat(fs)
+    ck('frame surfaces keys-down line exact',
+       out['keys_down']==[{'hwnd':7001,'count':2,
+                           'codes':'38e,160'}]
+       and any(l.startswith('keys-down|hwnd:7001|'
+                            'count=2|codes=38e,160')
+               for l in out['lines']))
+    for bad_keys in ('keys-down hwnd=7001 count=3 '
+                     'codes=38e,160',
+                     'keys-down hwnd=7001 count=2 '
+                     'codes=160,38e',
+                     'keys-down hwnd=7001 count=1 '
+                     'codes=999'):
+        fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                     frame_reply(1,4,1,SNAP_KEYS.replace(
+                         'keys-down hwnd=7001 count=2 '
+                         'codes=38e,160',bad_keys))])
+        try: b.frame_surfaces_from_seat(fs)
+        except ValueError as e:
+            ck('frame keys-down bad refused whole',
+               str(e)=='refused seat-bad-frame-snapshot')
+        else: ck('frame keys-down bad refused whole',False)
+    REL_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=31 kind=6 x=0 y=0 code=0 '
+        'flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,REL_OK)])
+    out=b.route_frame_input_to_seat(fs,7001,31,6,0,0,0,0)
+    ck('key release-all kind6 routes exact',
+       out['queued']==1
+       and 'kind=6' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,32,7001,6,0,0,1,0) is None
+       and b.encode_frame_input_request(
+           SID,1,32,7001,6,0,0,0,0) is not None)
+    # button release-all kind=7 + buttons-down snapshot
+    # line: parse exact sorted, bad count/unsorted/
+    # oversize code refuse whole, kind=7 routes, bad
+    # shape encodes None
+    SNAP_BTN=SNAP_CUR.replace(CUR_TXT,
+        'buttons-down hwnd=7001 count=2 codes=0,4')
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,4,1,SNAP_BTN)])
+    out=b.frame_surfaces_from_seat(fs)
+    ck('frame surfaces buttons-down line exact',
+       out['buttons_down']==[{'hwnd':7001,'count':2,
+                              'codes':'0,4'}]
+       and any(l.startswith('buttons-down|hwnd:7001|'
+                            'count=2|codes=0,4')
+               for l in out['lines']))
+    for bad_btn in ('buttons-down hwnd=7001 count=3 '
+                    'codes=0,4',
+                    'buttons-down hwnd=7001 count=2 '
+                    'codes=4,0',
+                    'buttons-down hwnd=7001 count=1 '
+                    'codes=5'):
+        fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                     frame_reply(1,4,1,SNAP_BTN.replace(
+                         'buttons-down hwnd=7001 count=2 '
+                         'codes=0,4',bad_btn))])
+        try: b.frame_surfaces_from_seat(fs)
+        except ValueError as e:
+            ck('frame buttons-down bad refused whole',
+               str(e)=='refused seat-bad-frame-snapshot')
+        else: ck('frame buttons-down bad refused whole',
+                 False)
+    BREL_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=32 kind=7 x=0 y=0 code=0 '
+        'flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,BREL_OK)])
+    out=b.route_frame_input_to_seat(fs,7001,32,7,0,0,0,0)
+    ck('button release-all kind7 routes exact',
+       out['queued']==1
+       and 'kind=7' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,33,7001,7,5,0,0,0) is None
+       and b.encode_frame_input_request(
+           SID,1,33,7001,7,0,0,0,0) is not None)
+    # key repeat flag 16: down|repeat routes exact,
+    # repeat+up / unknown bit encode None
+    REP_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=33 kind=4 x=0 y=0 code=65 '
+        'flags=17 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,REP_OK)])
+    out=b.route_frame_input_to_seat(fs,7001,33,4,0,0,65,17)
+    ck('key repeat flags17 routes exact',
+       out['queued']==1
+       and 'kind=4' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,34,7001,4,0,0,65,18) is None
+       and b.encode_frame_input_request(
+           SID,1,34,7001,4,0,0,65,17) is not None
+       and b.encode_frame_input_request(
+           SID,1,34,7001,4,0,0,65,33) is None)
+    # char-text kind 8: scalar routes exact,
+    # surrogate/control/flags encode None
+    CHAR_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=35 kind=8 x=0 y=0 code=233 '
+        'flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,CHAR_OK)])
+    out=b.route_frame_input_to_seat(fs,7001,35,8,0,0,233,0)
+    ck('char-text kind8 routes exact',
+       out['queued']==1
+       and 'kind=8' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,36,7001,8,0,0,0xd800,0) is None
+       and b.encode_frame_input_request(
+           SID,1,36,7001,8,0,0,9,0) is None
+       and b.encode_frame_input_request(
+           SID,1,36,7001,8,0,0,128512,0) is not None
+       and b.encode_frame_input_request(
+           SID,1,36,7001,8,0,0,233,1) is None)
+    # focus-request kind 9: routes exact, bad
+    # code/flags/hwnd0 encode None
+    FOC_OK=frame_render('frame-input verb=input',
+        'input hwnd=7002 seq=36 kind=9 x=0 y=0 code=0 '
+        'flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,FOC_OK)])
+    out=b.route_frame_input_to_seat(fs,7002,36,9,0,0,0,0)
+    ck('focus-request kind9 routes exact',
+       out['queued']==1
+       and 'kind=9' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,37,7002,9,0,0,1,0) is None
+       and b.encode_frame_input_request(
+           SID,1,37,7002,9,0,0,0,1) is None
+       and b.encode_frame_input_request(
+           SID,1,37,0,9,0,0,0,0) is None
+       and b._KEY_LINE.match(
+           'frame-key hwnd=7002 seq=36 kind=9 x=0 y=0 '
+           'code=0 flags=0 established=false'))
+    # close-request kind 10: routes exact, bad
+    # code/flags/hwnd0 encode None
+    CLS_OK=frame_render('frame-input verb=input',
+        'input hwnd=7002 seq=37 kind=10 x=0 y=0 code=0 '
+        'flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,CLS_OK)])
+    out=b.route_frame_input_to_seat(fs,7002,37,10,0,0,0,0)
+    ck('close-request kind10 routes exact',
+       out['queued']==1
+       and 'kind=10' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,38,7002,10,0,0,1,0) is None
+       and b.encode_frame_input_request(
+           SID,1,38,7002,10,0,0,0,1) is None
+       and b.encode_frame_input_request(
+           SID,1,38,0,10,0,0,0,0) is None
+       and b._KEY_LINE.match(
+           'frame-key hwnd=7002 seq=37 kind=10 x=0 y=0 '
+           'code=0 flags=0 established=false'))
+    # resize-request kind 11: routes exact x=w y=h,
+    # bad size/code/flags/hwnd0 encode None, key
+    # record grammar carries size exact
+    RSZ_OK=frame_render('frame-input verb=input',
+        'input hwnd=7002 seq=38 kind=11 x=800 y=600 '
+        'code=0 flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,RSZ_OK)])
+    out=b.route_frame_input_to_seat(fs,7002,38,11,800,600,0,0)
+    ck('resize-request kind11 routes exact',
+       out['queued']==1
+       and 'kind=11' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,39,7002,11,0,600,0,0) is None
+       and b.encode_frame_input_request(
+           SID,1,39,7002,11,8193,600,0,0) is None
+       and b.encode_frame_input_request(
+           SID,1,39,7002,11,800,600,1,0) is None
+       and b.encode_frame_input_request(
+           SID,1,39,0,11,800,600,0,0) is None
+       and b._KEY_LINE.match(
+           'frame-key hwnd=7002 seq=38 kind=11 x=800 '
+           'y=600 code=0 flags=0 established=false'))
+    # maximize/unmaximize-request kind 12/13:
+    # routes exact, bad x/code/flags/hwnd0 encode
+    # None, key record grammar exact
+    MX_OK=frame_render('frame-input verb=input',
+        'input hwnd=7002 seq=40 kind=12 x=0 y=0 '
+        'code=0 flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,MX_OK)])
+    out=b.route_frame_input_to_seat(fs,7002,40,12,0,0,0,0)
+    ck('maximize-request kind12 routes exact',
+       out['queued']==1
+       and 'kind=12' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,41,7002,12,1,0,0,0) is None
+       and b.encode_frame_input_request(
+           SID,1,41,7002,13,0,0,1,0) is None
+       and b.encode_frame_input_request(
+           SID,1,41,7002,13,0,0,0,1) is None
+       and b.encode_frame_input_request(
+           SID,1,41,0,13,0,0,0,0) is None
+       and b._KEY_LINE.match(
+           'frame-key hwnd=7002 seq=42 kind=13 x=0 '
+           'y=0 code=0 flags=0 established=false'))
+    # fullscreen/unfullscreen kind 14/15 exact
+    FS_OK=frame_render('frame-input verb=input',
+        'input hwnd=7002 seq=43 kind=14 x=0 y=0 '
+        'code=0 flags=0 queued=1',queued=1)
+    fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED),
+                 frame_reply(1,2,1,FS_OK)])
+    out=b.route_frame_input_to_seat(fs,7002,43,14,0,0,0,0)
+    ck('fullscreen-request kind14 routes exact',
+       out['queued']==1
+       and 'kind=14' in out['lines'][0]
+       and b.encode_frame_input_request(
+           SID,1,44,7002,14,0,1,0,0) is None
+       and b.encode_frame_input_request(
+           SID,1,44,7002,15,0,0,0,1) is None
+       and b.encode_frame_input_request(
+           SID,1,44,0,15,0,0,0,0) is None
+       and b._KEY_LINE.match(
+           'frame-key hwnd=7002 seq=45 kind=15 x=0 '
+           'y=0 code=0 flags=0 established=false'))
     try: b.presenter_loop(fs,7001,fp,ticks=0)
     except ValueError as e:
         ck('presenter bad ticks refused', 'bad-ticks' in str(e))
@@ -1264,6 +1727,98 @@ with tempfile.TemporaryDirectory() as d:
        out['input_queued']==0
        and out['input_refused']==1
        and 'wheel-file-missing' in out['lines'][0])
+    # horizontal wheel: flags=8 routes kind=3 delta
+    # positive=right exact; flags=1 record refuses
+    # bad-wheel-record, queues nothing
+    open(wf,'w').write(
+        'frame-wheel hwnd=7001 seq=36 kind=3 x=32 y=24 '
+        'code=120 flags=8 established=false\n'
+        'frame-wheel hwnd=7001 seq=37 kind=3 x=32 y=24 '
+        'code=120 flags=1 established=false\n')
+    HWHEEL_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=36 kind=3 x=32 y=24 '
+        'code=120 flags=8 queued=1',queued=1)
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,HWHEEL_OK)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,wheel_file=wf)
+    ck('presenter horizontal wheel flags=8 queued exact',
+       out['input_queued']==1
+       and out['input_refused']==1
+       and 'input-queued=1|input-refused=1' in out['lines'][0])
+    # XBUTTON2: pointer code=4 routes kind=2 exact;
+    # code=5 record refuses, queues nothing
+    open(pf,'w').write(
+        'frame-pointer hwnd=7001 seq=38 kind=2 x=5 y=6 '
+        'code=4 flags=2 established=false\n'
+        'frame-pointer hwnd=7001 seq=39 kind=2 x=5 y=6 '
+        'code=5 flags=1 established=false\n')
+    XBTN_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=38 kind=2 x=5 y=6 '
+        'code=4 flags=2 queued=1',queued=1)
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,XBTN_OK)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,pointer_file=pf)
+    ck('presenter XBUTTON2 code=4 queued exact code5 refused',
+       out['input_queued']==1
+       and out['input_refused']==1
+       and 'input-queued=1|input-refused=1' in out['lines'][0])
+    # mouse-leave kind=5 routes exact; code=1 refuses
+    open(pf,'w').write(
+        'frame-pointer hwnd=7001 seq=40 kind=5 x=5 y=6 '
+        'code=0 flags=0 established=false\n'
+        'frame-pointer hwnd=7001 seq=41 kind=5 x=5 y=6 '
+        'code=1 flags=0 established=false\n')
+    LEAVE_OK=frame_render('frame-input verb=input',
+        'input hwnd=7001 seq=40 kind=5 x=5 y=6 '
+        'code=0 flags=0 queued=1',queued=1)
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,LEAVE_OK)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,pointer_file=pf)
+    ck('presenter mouse-leave kind=5 queued exact code1 refused',
+       out['input_queued']==1
+       and out['input_refused']==1
+       and 'input-queued=1|input-refused=1' in out['lines'][0])
+    # hover move kind=1 routes exact; seat coalesced
+    # reply counts queued, flags=1 refuses whole
+    open(pf,'w').write(
+        'frame-pointer hwnd=7001 seq=42 kind=1 x=7 y=8 '
+        'code=0 flags=0 established=false\n'
+        'frame-pointer hwnd=7001 seq=43 kind=1 x=7 y=8 '
+        'code=0 flags=1 established=false\n')
+    MOVE_OK=frame_render('frame-input verb=input',
+        'input-coalesced hwnd=7001 seq=42 kind=1 x=7 y=8 '
+        'queued=1',queued=1)
+    fs=FakeSock([
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,4,1,FRAME_SNAP_PX),
+        pull_reply(1,1,PULL_OK,PX),
+        shell_reply(1,1,4,SNAP_ARMED),
+        frame_reply(1,2,1,MOVE_OK)])
+    out=b.presenter_loop(fs,7001,fp,ticks=1,pointer_file=pf)
+    ck('presenter hover move kind=1 coalesced queued flags1 refused',
+       out['input_queued']==1
+       and out['input_refused']==1
+       and 'input-queued=1|input-refused=1' in out['lines'][0])
 # sink-side seat fetch: click sink resolves armed tuple from
 # svc86 snapshot binding line before gating (same
 # snapshot_binding helper as writer/frame paths). Seat armed
@@ -1881,10 +2436,9 @@ ck('task seat modal-open sends nothing',
    and fs.sent_records()==['snapshot'])
 fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
 out=b.sink_to_seat(tt,'task close linux:-a1- route=kwin-close',fs)
-ck('task seat linux close seat none',
+ck('task seat linux close kwin unbound refused',
    fs.sent_records()==['snapshot']
-   and 'seat|none established=false' in out
-   and 'kwin-close-script' in out)
+   and out[0]=='refused kwin-unbound')
 # Tray right-click context (2026-12-24): sink routes +
 # forwards svc86 tray-context under bound gate; marker/
 # start/stale refuse whole, nothing sent.
@@ -2156,11 +2710,14 @@ ck('taskbar show-desktop none refused',
           'targets=[]')[0]
    == 'refused no-windows-to-minimize')
 fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,SNAP)])
+_sd_ran=[]
 out=b.sink_to_seat(tm,'taskbar-menu show-desktop '
                    'route=seat-show-desktop '
-                   'targets=[hwnd:100,linux:-a1-,linux:-b2-]',fs)
+                   'targets=[hwnd:100,linux:-a1-,linux:-b2-]',fs,
+                   kwin=_sd_ran.append)
 ck('taskbar show-desktop seat forwards guest minimize',
    fs.sent_records()==['snapshot','env|host|1|1|task-minimize|hwnd:100']
+   and len(_sd_ran)==2
    and out[-1].startswith('seat|svc86|accepted=1'))
 fs=FakeSock([shell_reply(1,1,4,SNAP)])
 out=b.sink_to_seat(tm,'taskbar-menu taskbar-settings '
@@ -2491,7 +3048,8 @@ ck('all-programs qml paints seat truth',
 # truth into the state file atomic, refusal leaves
 # it untouched, writer carries order across
 # publishes (closed drops, new paints after),
-# seat path sends no click (no guest verb faked).
+# seat path forwards task-order env|host
+# (2026-12-25 vmci task-order arm).
 DRAG = ('task-reorder linux:-b2- index=0 '
         'route=seat-task-order '
         'order=[linux:-b2-,hwnd:100,linux:-a1-]')
@@ -2553,14 +3111,21 @@ ck('task-order sink bad shapes refused',
                    'route=seat-task-order '
                    'order=[hwnd:999]') ==
    ['refused stale-window hwnd:999'])
-fs = FakeSock([shell_reply(1, 1, 4, SNAP)])
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(1, 1, 4, render(
+                 'shell verb=task-order',
+                 'task-order hwnd:200|linux:a|hwnd:100 '
+                 'route=guest-task-order '
+                 'task-order-pending=1', 1, 4))])
 out = b.sink_to_seat(
     ATB, 'task-reorder hwnd:200 index=0 '
          'route=seat-task-order '
          'order=[hwnd:200,linux:a,hwnd:100]', fs)
-ck('task-order seat sends no click',
-   fs.sent_records() == ['snapshot']
-   and out[-1] == 'seat|none established=false'
+ck('task-order seat sends order not click',
+   fs.sent_records() == ['snapshot',
+                         'env|host|1|1|task-order|'
+                         'hwnd:200|linux:a|hwnd:100']
+   and out[-1].startswith('seat|svc86|accepted=1')
    and 'task-order|hwnd:200|linux:a|hwnd:100' in out)
 
 # Toast click-through (2026-12-24): sink recomputes
@@ -2616,13 +3181,99 @@ with tempfile.TemporaryDirectory() as d:
     ck('toast-dismiss-persist-removes',
        out[-1] == 'toast-remove|toast:dl'
        and 'toast-add' not in open(p).read())
+# Toast-remove crosses the vmci seat (2026-12-25 weave):
+# sink_to_seat forwards the toast-remove line env|host
+# in sink order (svc86 seat accepts that host verb
+# exact; dropping it resurrected the toast next
+# snapshot publish, nested dispatch precedent).
+TOAST_RM_OK = render('shell verb=toast-remove',
+  'toast-removed toast:save toasts=0', 1, 4)
 fs = FakeSock([shell_reply(1, 1, 4, SNAP),
-               shell_reply(1, 1, 4, CLICK_OK)])
+               shell_reply(1, 1, 4, CLICK_OK),
+               shell_reply(1, 1, 4, TOAST_RM_OK)])
 out = b.sink_to_seat(TOAST, 'toast-click|toast:save', fs)
-ck('toast-seat-sends-svc86-click',
+ck('toast-seat-sends-click-then-remove',
    fs.sent_records() == ['snapshot',
-                         'env|host|1|1|click|hwnd:100']
+                         'env|host|1|1|click|hwnd:100',
+                         'env|host|1|2|toast-remove|toast:save']
+   and out[-1].startswith('seat|svc86|accepted=1')
+   and 'env=host:1:2' in out[-1])
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(1, 1, 4, TOAST_RM_OK)])
+out = b.sink_to_seat(TOAST, 'toast-dismiss|toast:save', fs)
+ck('toast-seat-dismiss-sends-remove-only',
+   fs.sent_records() == ['snapshot',
+                         'env|host|1|1|toast-remove|toast:save']
    and out[-1].startswith('seat|svc86|accepted=1'))
+ran = []
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(1, 1, 4, render(
+                 'shell verb=toast-remove',
+                 'toast-removed toast:dl toasts=1', 1, 4))])
+out = b.sink_to_seat(TOAST, 'toast-click|toast:dl', fs,
+                     kwin=ran.append)
+ck('toast-seat-linux-raise-then-remove',
+   len(ran) == 1 and 'activeWindow' in ran[0]
+   and fs.sent_records() == ['snapshot',
+                             'env|host|1|1|toast-remove|toast:dl']
+   and 'kwin|executed=1 established=false' in out
+   and out[-1].startswith('seat|svc86|accepted=1'))
+fs = FakeSock([shell_reply(1, 1, 4, SNAP)])
+out = b.sink_to_seat(TOAST, 'toast-click|toast:dl', fs)
+ck('toast-seat-linux-unbound-remove-unsent',
+   fs.sent_records() == ['snapshot']
+   and out[0] == 'refused kwin-unbound')
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(0, 1, 4, render(
+                 'shell refusal: stale-toast toast:save',
+                 'shell unchanged', 1, 4))])
+out = b.sink_to_seat(TOAST, 'toast-dismiss|toast:save', fs)
+ck('toast-seat-stale-remove-refused-no-success',
+   out[0] == 'refused seat-stale-toast toast:save'
+   and not any(l.startswith('seat|svc86') for l in out))
+
+# sink_to_seat forwards the task-order line env|host
+# when it names a hwnd: id (vmci-seat task-order arm
+# queues it for the guest face; dropping it left the
+# order host-file-only, nested dispatch precedent).
+# Linux-only order is host paint: seat|none, no send.
+ORDER_OK = render('shell verb=task-order',
+  'task-order hwnd:200|linux:a|hwnd:100 '
+  'route=guest-task-order task-order-pending=1', 1, 4)
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(1, 1, 4, ORDER_OK)])
+out = b.sink_to_seat(
+    ATB, 'task-reorder hwnd:200 index=0 '
+         'route=seat-task-order '
+         'order=[hwnd:200,linux:a,hwnd:100]', fs)
+ck('task-order-seat-sends-order',
+   fs.sent_records() == ['snapshot',
+                         'env|host|1|1|task-order|'
+                         'hwnd:200|linux:a|hwnd:100']
+   and out[-1].startswith('seat|svc86|accepted=1')
+   and 'env=host:1:1' in out[-1])
+LIN_ONLY = ('win|linux:a|dolphin|Home|0|none\n'
+            'win|linux:b|brave|Web|0|none\n'
+            'guest|awake\nestablished=false\n')
+fs = FakeSock([shell_reply(1, 1, 4, SNAP)])
+out = b.sink_to_seat(
+    LIN_ONLY, 'task-reorder linux:b index=0 '
+              'route=seat-task-order '
+              'order=[linux:b,linux:a]', fs)
+ck('task-order-seat-linux-only-none',
+   fs.sent_records() == ['snapshot']
+   and out[-1] == 'seat|none established=false')
+fs = FakeSock([shell_reply(1, 1, 4, SNAP),
+               shell_reply(0, 1, 4, render(
+                 'shell refusal: stale-window hwnd:200',
+                 'shell unchanged', 1, 4))])
+out = b.sink_to_seat(
+    ATB, 'task-reorder hwnd:200 index=0 '
+         'route=seat-task-order '
+         'order=[hwnd:200,linux:a,hwnd:100]', fs)
+ck('task-order-seat-stale-refused-no-success',
+   out[0] == 'refused seat-stale-window hwnd:200'
+   and not any(l.startswith('seat|svc86') for l in out))
 
 
 # svc89 route-badge writer (2026-12-24): presenter
@@ -2662,6 +3313,228 @@ ck('route-badge dispatch would-run only',
    and rb_out[2].startswith('argv ["rt-host-launch"')
    and not any(x.startswith('svc86 launch')
                for x in rb_out))
+
+# KWin executor on sink_to_seat (2026-12-25 weave): linux
+# script pairs execute via kwin= in sink line order beside
+# guest sends; unbound/drift/executor refusal fail closed,
+# no silent seat|none drop (nested dispatch precedent).
+ran=[]
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'click linux:-b2- route=kwin-raise',fs,
+                   kwin=ran.append)
+ck('kwin seat linux raise executed',
+   fs.sent_records()==['snapshot'] and len(ran)==1
+   and "'-b2-'" in ran[0] and 'activeWindow' in ran[0]
+   and 'kwin|executed=1 established=false' in out
+   and out[-1]=='seat|none established=false')
+ran=[]
+fs=FakeSock([shell_reply(1,1,4,SNAP_ARMED)])
+out=b.sink_to_seat(tt,'task close linux:-a1- route=kwin-close',
+                   fs,kwin=ran.append)
+ck('kwin seat linux close executed bound',
+   fs.sent_records()==['snapshot'] and len(ran)==1
+   and 'closeWindow' in ran[0]
+   and 'binding-source|seat established=false' in out)
+# show-desktop mixed: guest minimize sent, both linux
+# minimize scripts executed, order guest-then-scripts exact
+# as sink emitted; unbound refuses whole, guest not sent.
+MIN_OK=render('shell verb=task-minimize',
+  'task-minimize hwnd:100 route=guest-minimize pending=1',1,4)
+ran=[]
+fs=FakeSock([shell_reply(1,1,4,SNAP),shell_reply(1,1,4,MIN_OK)])
+out=b.sink_to_seat(tbar,'taskbar-menu show-desktop '
+  'route=seat-show-desktop '
+  'targets=[hwnd:100,linux:-a1-,linux:-b2-]',fs,
+  kwin=ran.append)
+ck('kwin seat show-desktop mixed lands both arms',
+   fs.sent_records()==['snapshot',
+     'env|host|1|1|task-minimize|hwnd:100']
+   and len(ran)==2 and "'-a1-'" in ran[0]
+   and "'-b2-'" in ran[1]
+   and 'kwin|executed=2 established=false' in out
+   and out[-1].startswith('seat|svc86|accepted=1'))
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tbar,'taskbar-menu show-desktop '
+  'route=seat-show-desktop '
+  'targets=[hwnd:100,linux:-a1-,linux:-b2-]',fs)
+ck('kwin seat show-desktop unbound sends nothing',
+   fs.sent_records()==['snapshot']
+   and out[0]=='refused kwin-unbound')
+# drifted body / unknown marker refuse whole, executor
+# never handed drift; non-callable executor refuses before
+# any seat traffic; executor refusal labelled.
+for bad in (['kwin-raise-script','evil()'],
+            ['kwin-raise-script',
+             b.weston_nest.KWIN_RAISE_SCRIPT % '{a1}'],
+            ['kwin-bogus-script','x'],
+            ['kwin-close-script']):
+    try:
+        b.kwin_scripts(bad); ck('kwin drift refused',False)
+    except ValueError as e:
+        ck('kwin drift refused',
+           str(e).startswith('kwin-script-drift'))
+fs=FakeSock([])
+out=b.sink_to_seat(tm,'click linux:-b2- route=kwin-raise',fs,
+                   kwin='nope')
+ck('kwin executor drift no traffic',
+   out==['refused kwin-drift'] and fs.sent_records()==[])
+def boom(_s): raise RuntimeError('kwin down')
+fs=FakeSock([shell_reply(1,1,4,SNAP)])
+out=b.sink_to_seat(tm,'click linux:-b2- route=kwin-raise',fs,
+                   kwin=boom)
+ck('kwin executor refusal labelled',
+   out[0]=='refused kwin-executor'
+   and fs.sent_records()==['snapshot'])
+
+# Real KWin executor construction (2026-12-25 weave):
+# make_kwin_executor load/run/unload over session bus via
+# busctl (gdbus fallback), fail closed plain reason, CLI
+# --click-seat wires it (linux click no longer kwin-unbound
+# rc2-with-no-reason; no session bus = kwin-executor rc2).
+def kwin_fake(replies, calls, bodies=None):
+    def run(argv):
+        calls.append(argv)
+        method=argv[6] if argv[0].endswith('busctl') else argv[8]
+        if bodies is not None and method.rsplit('.',1)[-1]=='loadScript':
+            path=[a.strip("'") for a in argv
+                  if 'rustytree-kwin-' in a][0]
+            bodies.append((path,open(path).read()))
+        return replies[method.rsplit('.',1)[-1]
+                       if '.' in method else method]
+    return run
+BUS={'DBUS_SESSION_BUS_ADDRESS':'unix:path=/run/user/1000/bus'}
+calls=[]; bodies=[]
+ex=b.make_kwin_executor(
+  runner=kwin_fake({'loadScript':(0,'i 7\n',''),
+                    'run':(0,'',''),
+                    'unloadScript':(0,'b true\n','')},
+                   calls,bodies),
+  environ=BUS, which=lambda n:'/usr/bin/'+n)
+ex(b.weston_nest.KWIN_RAISE_SCRIPT % '-b2-')
+ck('kwin executor busctl load run unload exact',
+   [c[3:6] for c in calls]==[
+     ['org.kde.KWin','/Scripting','org.kde.kwin.Scripting'],
+     ['org.kde.KWin','/Scripting/Script7','org.kde.kwin.Script'],
+     ['org.kde.KWin','/Scripting','org.kde.kwin.Scripting']]
+   and calls[0][6:] == ['loadScript','ss',bodies[0][0],
+                        calls[0][-1]]
+   and calls[0][-1].startswith('rustytree-seat-')
+   and calls[2][6:]==['unloadScript','s',calls[0][-1]]
+   and "'-b2-'" in bodies[0][1]
+   and not os.path.exists(bodies[0][0])
+   and ex.last_error is None)
+# no session bus / no tool / empty: refuse before any call
+for env,which,body,why in (
+    ({},lambda n:'/usr/bin/'+n,'x','kwin-no-session-bus'),
+    (BUS,lambda n:None,'x','kwin-no-dbus-tool'),
+    (BUS,lambda n:'/usr/bin/'+n,'  ','kwin-empty-script')):
+    calls=[]
+    ex=b.make_kwin_executor(runner=kwin_fake({},calls),
+                            environ=env,which=which)
+    try:
+        ex(body); ck('kwin executor fail closed '+why,False)
+    except RuntimeError as e:
+        ck('kwin executor fail closed '+why,
+           str(e).startswith(why) and calls==[]
+           and ex.last_error.startswith(why))
+# loadScript failure: no run/unload attempted
+calls=[]
+ex=b.make_kwin_executor(
+  runner=kwin_fake({'loadScript':(1,'','ServiceUnknown')},
+                   calls),
+  environ=BUS,which=lambda n:'/usr/bin/'+n)
+try:
+    ex('x'); ck('kwin executor load failure',False)
+except RuntimeError as e:
+    ck('kwin executor load failure',
+       'kwin-dbus-failed loadScript rc=1' in str(e)
+       and len(calls)==1)
+# bad load reply / unload false refuse plain
+for replies,why in (
+    ({'loadScript':(0,'i -1\n','')},
+     'kwin-loadscript-bad-reply'),
+    ({'loadScript':(0,'i 3\n',''),'run':(0,'',''),
+      'unloadScript':(0,'b false\n','')},
+     'kwin-unloadscript-false')):
+    calls=[]
+    ex=b.make_kwin_executor(runner=kwin_fake(replies,calls),
+                            environ=BUS,
+                            which=lambda n:'/usr/bin/'+n)
+    try:
+        ex('x'); ck('kwin executor '+why,False)
+    except RuntimeError as e:
+        ck('kwin executor '+why,str(e).startswith(why))
+# KDE6 run path fails, KDE5 /<id> succeeds; both fail ->
+# refuse, unload still attempted exactly once
+def run_seq(fail_paths,calls):
+    def run(argv):
+        calls.append(argv)
+        if argv[6]=='loadScript': return (0,'i 9\n','')
+        if argv[6]=='unloadScript': return (0,'b true\n','')
+        return (1,'','no object') if argv[4] in fail_paths \
+            else (0,'','')
+    return run
+calls=[]
+ex=b.make_kwin_executor(
+  runner=run_seq({'/Scripting/Script9'},calls),
+  environ=BUS,which=lambda n:'/usr/bin/'+n)
+ex('x')
+ck('kwin executor kde5 run path fallback',
+   [c[4] for c in calls]==['/Scripting',
+                           '/Scripting/Script9','/9',
+                           '/Scripting'])
+calls=[]
+ex=b.make_kwin_executor(
+  runner=run_seq({'/Scripting/Script9','/9'},calls),
+  environ=BUS,which=lambda n:'/usr/bin/'+n)
+try:
+    ex('x'); ck('kwin executor run both paths fail',False)
+except RuntimeError as e:
+    ck('kwin executor run both paths fail',
+       'kwin-dbus-failed run' in str(e)
+       and [c[6] for c in calls]==['loadScript','run','run',
+                                   'unloadScript'])
+# gdbus fallback: quoted string args, tuple replies parsed
+calls=[]
+ex=b.make_kwin_executor(
+  runner=kwin_fake({'loadScript':(0,'(7,)\n',''),
+                    'run':(0,'()\n',''),
+                    'unloadScript':(0,'(true,)\n','')},
+                   calls),
+  environ=BUS,
+  which=lambda n:'/usr/bin/gdbus' if n=='gdbus' else None)
+ex('x')
+ck('kwin executor gdbus fallback exact',
+   calls[0][1:9]==['call','--session','--dest','org.kde.KWin',
+                   '--object-path','/Scripting','--method',
+                   'org.kde.kwin.Scripting.loadScript']
+   and calls[0][9].startswith("'/") and calls[0][9].endswith(".js'")
+   and calls[1][6]=='/Scripting/Script7')
+# CLI --click-seat linux click wires executor: no session
+# bus in env -> rc2 refused kwin-executor + plain reason,
+# snapshot only on wire, never kwin-unbound/silent success
+with tempfile.TemporaryDirectory() as d:
+    sp=os.path.join(d,'state.txt'); open(sp,'w').write(tm)
+    got=[]
+    addr,th=serve_replies([shell_reply(1,1,4,SNAP)],got)
+    env={k:v for k,v in os.environ.items()
+         if not k.startswith('RT_ARMED_')
+         and k!='DBUS_SESSION_BUS_ADDRESS'}
+    r=subprocess.run([sys.executable,'shell_bridge.py',
+                      '--state',sp,'--seat',addr,
+                      '--click-seat',
+                      'click linux:-b2- route=kwin-raise'],
+                     capture_output=True,text=True,env=env,
+                     cwd=os.path.dirname(
+                         os.path.abspath(__file__)))
+    th.join(timeout=5)
+    ck('kwin cli click-seat executor wired fail closed',
+       r.returncode==2
+       and 'refused kwin-executor' in r.stdout
+       and 'kwin-executor-error|kwin-no-session-bus' \
+           in r.stdout
+       and 'kwin-unbound' not in r.stdout
+       and got==['snapshot'])
 
 print(f'PASS={P} FAIL={F}')
 sys.exit(1 if F else 0)

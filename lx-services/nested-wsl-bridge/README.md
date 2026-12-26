@@ -1009,15 +1009,290 @@ Membrane, established=false, container dirs +
 socketpair-originated truth, no PC/VM run, not
 driver-ready, not fully built.
 
+Puller truth into seat paint (2026-12-25 weave):
+HostSeatPresenter takes puller=FedoraCachePuller, joining
+cache truth to the paint path the way svc90 sync joined
+it. Previously puller truth had no consumer anywhere: a
+stale interop cache painted over whole and a pulled
+change never repainted until an unrelated guest record
+landed. Now session drift refuses at construction, no
+epoch adopted refuses puller-unbound, stale refuses
+puller-stale whole before write_state (old state file
+untouched exact), and puller_signature() (epoch, applied,
+sorted truth items) rides the live loop's remembered
+painted inputs -- a pulled delta, tombstone, or resync
+snapshot repaints on the idle step, identical truth idles
+exact, stale refuses the step whole retryable after
+resync. Cache values themselves are not painted: no
+cache-key paint grammar exists in tree, so none is
+invented; gate + repaint trigger is the honest join.
+Test: test_seat_vsock.py PASS=612 FAIL=0 (605+7 puller
+legs), plasma 320/0, shell_bridge 393/0, bridge suite
+34+31+16+24+22+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, no PC/VM run, not
+driver-ready, not fully built.
+
+Live loop click on painted truth (2026-12-25 weave):
+HostSeatLiveLoop remembers the exact text it last
+published (rolled back with the step on refusal) and
+click(dispatch, sock, click_record) routes host
+clicks only against that text, under presenter.armed.
+Previously dispatch took state_text and armed
+hand-fed by the caller, so a focus/taskbar intent
+could cross on a stale snapshot or a binding tuple
+the presenter never painted under. No paint yet
+refuses click-unpainted, dispatch originator session
+drift refuses click-session-drift, stale/unbound
+puller refuses whole -- all before any send, lsn
+untouched. Sink refusal/no-intent pass through
+exact; guest apply + next-step repaint unchanged.
+E2E in test: unpainted/drift/stale refuse exact,
+click crosses to guest pending, apply repaint paints
+pressed exact, resynced click crosses back. Test:
+test_seat_vsock.py PASS=619 FAIL=0 (612+7 live-click
+legs), plasma 320/0, shell_bridge 393/0, bridge suite
+34+22+31+16+24+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, socketpair-originated
+truth, no PC/VM run, not driver-ready, not fully
+built.
+
+Open-file guest launch crosses dispatch (2026-12-25
+weave): sink open-file resolved painted assoc truth +
+svc89 guest decision but emitted no svc86 launch line
+(unlike a Start launch click), so HostSeatIntentDispatch
+sent nothing, records=[] indistinguishable from a host
+launch, and the guest arm never saw the double-click.
+records() now derives launch|<id>|guest from the
+agreeing assoc + svc89 pair exact (ids must match,
+side guest/host only, malformed/drifted pair refuses
+unknown-sink-intent whole before any send); host side
+stays host (argv carries --file), launch click still
+sends exactly once. File path itself has no guest verb
+field yet and stays on the sink file| line, labelled
+limit (jump target precedent). E2E in test: painted
+assoc/catalog truth, live-loop open-file crosses to
+guest pending launch, apply returns catalog entry, no
+repaint faked. Test: test_seat_vsock.py PASS=624
+FAIL=0 (619+5 open-file legs). Membrane,
+established=false, socketpair-originated truth, no
+PC/VM run, not driver-ready, not fully built.
+
+Frame presenter on painted truth (2026-12-25
+weave): HostSeatLiveLoop.present_frame(sock,
+out_path) derives the frame hwnd from the
+consumer's sole focused window and armed from
+presenter.armed, joining shell_bridge.
+presenter_loop as-is (previously hwnd/armed were
+hand-fed and nothing joined the frame/input
+presenter to seat truth, so a frame could paint/
+input a surface no painted window named while the
+focused guest window's frame dead-ended).
+Unpainted/unbound/stale-puller/asleep/unfocused/
+minimized/non-canonical-hwnd refuse whole before
+any svc87 traffic; a svc87 snapshot pre-check must
+name that hwnd with rail_surface equal to the
+focused window's surface truth or
+frame-surface-drift refuses before any pull.
+hwnd fixed at call time, rail drift between
+pre-check and tick is presenter_loop's own gate,
+labelled limits. E2E in test: focused hwnd:7001
+paints exact pixels, stale puller and rail drift
+refuse exact, unbound/asleep/unfocused/bad-hwnd
+send nothing. Test: test_seat_vsock.py PASS=632
+FAIL=0 (624+8 frame legs), plasma 320/0,
+shell_bridge 393/0, bridge suite
+34+22+24+16+31+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, stub seat replies,
+no PC/VM run, not driver-ready, not fully built.
+
+Ring demux cache/seat (2026-12-25 weave): the
+forwarder writes every forwarded frame to the one
+ring (cache push/pull beside seat, kinds [10,10,11]
+pinned), but poll_seat refused any non-seat kind
+whole, so one WSL cache push in the ring blocked
+seat paint forever and puller truth only synced
+over a separate vsock pull nobody joined to the
+loop. poll_seat(consumer, cache=, puller=) routes
+each kind to its truth: seat as before, cache-push
+into a host mirror (push grammar exact, seq replay
+per kind family) then puller sync from the mirror
+delta, cache-pull grammar-validated routed with no
+truth (own request echoed). No mirror wired or any
+other kind (interop handler routing later, labelled)
+refuses ring-kind-unrouted whole, offset untouched;
+puller unbound/stale refuses before the mirror push;
+mirror epoch drift marks puller stale and refuses
+with mirror/offset/file rolled back, same push
+retries after the operator resync decision.
+HostSeatLiveLoop(cache=) joins it into the step,
+post-poll puller signature remembered so a
+push-only step repaints once then idles exact.
+E2E in test: interleaved push+snapshot paints with
+puller synced, push-only repaint/idle, pull echo
+routed idle, unrouted push/interop refuse exact,
+epoch drift stale + adopt retry paints. Test:
+test_seat_vsock.py PASS=640 FAIL=0 (632+8 demux
+legs), plasma 320/0, shell_bridge 393/0, bridge
+suite 34+22+31+16+24 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, socketpair-originated
+truth, ring bytearray not IVSHMEM, no PC/VM run,
+not driver-ready, not fully built.
+
+Ring interop routing (2026-12-25 weave): the
+forwarder also writes KIND_INTEROP_CALL to the one
+ring (WSL interop calls become host calls), but
+poll_seat refused it ring-kind-unrouted whole, so
+one WSL interop call blocked seat paint forever and
+no host handler ever executed it.
+poll_seat(..., interop=handler) routes it: seq
+replay refuses per kind family before the handler
+runs, handler(payload) executes the host call, its
+bytes result (<=64KiB else result drift) joins the
+returned reply payloads in ring order beside seat
+acks, offset commits only after the handler
+returns. No handler wired refuses unrouted exact;
+non-callable handler refuses before any consume.
+Handler refusal propagates offset-untouched, same
+call retries (at-least-once labelled, handlers
+idempotent). Result stays host-side: ring one-way,
+WSL reply remains the forwarder vsock result, no
+return ring claimed. HostSeatLiveLoop(interop=)
+joins it into the step; interop-only step before
+any seat epoch returns (results, None), host call
+ran, no guest face painted; interop seq rolls back
+with offset on step refusal. E2E in test: interop
+before snapshot runs/paints none, interleaved
+interop+snapshot paints result in acks, replay/
+handler-refusal-retry/result-drift/handler-drift
+refuse exact. Test: test_seat_vsock.py PASS=647
+FAIL=0 (640+7 interop legs), plasma 320/0,
+shell_bridge 393/0, bridge suite
+34+22+24+16+31+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, socketpair-originated
+truth, ring bytearray not IVSHMEM, no PC/VM run,
+not driver-ready, not fully built.
+
+Epoch-restart seq (2026-12-25 weave): a guest restart
+is a new shell agent at a newer epoch with its seq
+counter reset (agent epoch restart re-originates
+markers, consumer epoch reset clears truth), and a
+cache epoch bump from a restarted WSL client resets
+that seq too -- but ring poll_seat compared seq
+against the dead epoch's high-water mark whole, so
+the restarted snapshot refused ring seat seq replay
+at its first marker, every later record blocked
+behind it, and the host painted the dead epoch
+forever; the cache resync-adopted retry refused seq
+replay the same way. Seq replay is now per epoch
+for seat and cache-push in poll_seat and in stream
+feed_bytes/serve_one: newer envelope/header epoch
+routes with its reset seq, same epoch seq must
+strictly increase, older seat epoch refuses stale
+exact, epoch marks advance only on commit and roll
+back with offset/seq on live-loop step refusal, so
+drift/publish refusals retry under the same bypass.
+Interop payloads name no epoch, so a restarted
+interop client must rotate session, labelled limit.
+E2E in test: epoch1 paints, epoch2 restart under a
+drifted bound refuses publish with rollback exact
+(retry refuses publish gate, never seq replay),
+re-armed bound paints epoch2 with dead-epoch window
+gone, same-epoch replay/older-epoch/feed_bytes
+restart/cache drift-adopt-retry/replay refuse or
+land exact. Test: test_seat_vsock.py PASS=656
+FAIL=0 (647+9 epoch legs), plasma 320/0,
+shell_bridge 393/0, bridge suite
+34+22+31+16+24+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, socketpair-originated
+truth, ring bytearray not IVSHMEM, no PC/VM run,
+not driver-ready, not fully built.
+
+KWin script execution joins dispatch (2026-12-25
+weave): a linux task-button click / task-menu
+action / alt-tab / toast-click / show-desktop
+expands in sink() to a kwin-<action>-script marker
++ script body pair, but dispatch records() dropped
+both lines whole and no executor existed anywhere
+in tree, so the host half of the one taskbar
+dead-ended -- guest clicks crossed env|host, linux
+clicks silently did nothing. The script also
+compared raw KWin internalId ('{uuid}') against
+the sanitized painted linux: id ('-uuid-'),
+matching no window even where an executor might
+run it. weston_nest templates now sanitize
+String(w.internalId) the exact linux_id way (same
+char class, same 57 slice; duplicate sanitized ids
+refuse whole at paint, so the match is unique).
+HostSeatIntentDispatch(kwin=executor) validates
+each pair whole before any effect (known marker,
+body exactly the marker's template with a
+sanitized id, else kwin-script-drift), then guest
+sends and script executions run in sink line order
+(show-desktop mixes both arms, assoc launch last);
+scripts with no executor wired refuse kwin-unbound
+whole before any send, executor refusal propagates
+with earlier effects landed. E2E in test: painted
+linux window beside guest truth, unwired refuses,
+raise/toggle-minimize/close scripts exact,
+show-desktop lands guest minimize + linux script.
+Test: test_seat_vsock.py PASS=663 FAIL=0 (656+7
+kwin legs), weston-nest 33/0, plasma 320/0,
+shell_bridge 393/0, bridge suite
+34+22+31+16+24+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, executor is a wired
+callable only (real host KWin loadScript/run over
+D-Bus not run), vmci sink_to_seat still drops linux
+scripts host-side, no PC/VM run, not driver-ready,
+not fully built.
+
+Real KWin executor joins live loop click (2026-12-25
+weave): relevance plain -- seat ring owns shared truth
+both sides paint into, one taskbar; linux clicks on
+painted truth must act on the host arm (KDE/XPlasma
+Olive shell), not refuse kwin-unbound because the
+caller hand-built a bare dispatch (the vmci CLI
+--click-seat path wires shell_bridge.
+make_kwin_executor, this live-loop path had no such
+construction anywhere). HostSeatLiveLoop(kwin=):
+default None lazily builds that same real executor
+(loadScript/run/unloadScript over the session bus,
+fail closed) and lends it to a dispatch with no
+executor of its own for the one click, dispatch.kwin
+restored exact after even on refusal; explicit
+dispatch kwin= wins exact, kwin=callable used as-is,
+kwin=False is explicit unbound (linux click refuses
+kwin-unbound before any send, as before), other
+values refuse construction drift. Executor
+RuntimeError (no session bus / D-Bus failure /
+unload not true) refuses kwin-executor with the
+plain reason; ValueError refusal passes through
+exact. E2E in test: loop callable joins bare
+dispatch (minimize script exact, restored None),
+explicit dispatch wins, real executor construction
+load/run/unload argv + script body exact via fake
+D-Bus runner, default real executor with no session
+bus refuses kwin-executor kwin-no-session-bus whole
+nothing sent, drift refuses. Test:
+test_seat_vsock.py PASS=668 FAIL=0 (663+5 kwin-loop
+legs), shell_bridge 414/0, plasma 320/0,
+weston-nest 33/0, bridge suite
+34+24+16+31+22+21 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, not run against live
+KWin (no session bus in container; host Plasma run
+is Mikal PC proof), no PC/VM run, not driver-ready,
+not fully built.
+
 Limits: stub transport, python forwarder model not guest service,
 ring is bytearray/mmap-file not IVSHMEM BAR2, no custom WSL
-kernel, no interop handler, cache/puller/seat truth are
+kernel, interop handler is a wired callable only (no host
+interop service, no return ring), cache/puller/seat truth are
 in-memory python models (no guest service, no persistence,
-puller truth not yet wired to plasma-shell paint), no live
+puller values gate/trigger paint but are not themselves
+painted -- no cache-key paint grammar), no live
 guest/WSL/Fedora run.
 Next: guest forwarder service + WSL client run between guest and
-WSL (allowed 2026-12-24), puller truth into seat paint, then
-host ring reader on a real IVSHMEM device node.
+WSL (allowed 2026-12-24), then host ring reader on a real
+IVSHMEM device node.
 
 ## dotnet_sandwich.py — .NET sandwich channel (membrane)
 
@@ -1029,3 +1304,13 @@ reverse-callback shape. Session/seq/checksum/torn/oversize/malformed
 refuse whole, nothing written. C# twin:
 `lx-services/mono-split/SandwichChannel.cs`, golden frames byte-exact
 in `test_dotnet_sandwich.py`. Membrane only, established=false.
+
+Guest fullscreen truth fs= (2026-12-25 weave):
+vsock consumer accepts win |fs:0|1 field 15 and
+fullscreen|id / unfullscreen|id flips exact
+maximize precedent (bad-fullscreen /
+already-fullscreen / not-fullscreen whole),
+guest_records paints presenter field 16 fs:0|1.
+Proof: seat_vsock PASS=674 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built.

@@ -471,6 +471,16 @@ def _seat_num(s):
     v = int(s)
     return v if v else None
 
+def _env_epoch(payload: bytes):
+    """Epoch from an env|<origin>|<epoch>|<lsn>| payload,
+    or None when the envelope shape does not parse (the
+    consumer's own bad-envelope refusal then decides)."""
+    try: parts = payload.decode("ascii").split("|", 4)
+    except UnicodeDecodeError: return None
+    if len(parts) != 5 or parts[0] != "env":
+        return None
+    return _seat_num(parts[2])
+
 class GuestSeatOriginator:
     """Guest shell-agent shape (membrane, established=false).
 
@@ -675,7 +685,8 @@ class HostSeatConsumer:
     unknown-record whole -- never silently dropped, never
     half-applied. Truth:
     wins id -> dict(group,title,focused,surface,owner,kind,
-    modal,geom,grab,minimized,maximized,flashing,tooltip),
+    modal,geom,grab,minimized,maximized,flashing,
+    fullscreen,tooltip),
     tray id -> dict(tip,owner,hidden,icon,px,tooltip)
     insertion-ordered, toasts id -> dict(owner,title)
     stack-ordered, jumps (app,section,order) ->
@@ -955,6 +966,7 @@ class HostSeatConsumer:
             raise ValueError(f"already-minimized {wid}")
         w = dict(w)
         w["minimized"] = True
+        w["fullscreen"] = False
         self.wins[wid] = w
         return wid
     def apply_maximize(self, wid):
@@ -1145,7 +1157,7 @@ class HostSeatConsumer:
             or not all(c.islower() or c.isdigit()
                        or c in "._-" for c in app[1:])
         if app_bad or section not in ("pinned", "recent",
-                                      "task") \
+                                      "custom", "task") \
                 or order_v is None:
             raise ValueError(
                 f"bad-jump {app} {section} {order}")
@@ -1427,6 +1439,8 @@ class HostSeatConsumer:
                 raise ValueError(f"stale-window {f[1]}")
             w = dict(wins[f[1]])
             w["minimized"] = f[0] == "minimize"
+            if w["minimized"]:
+                w["fullscreen"] = False
             wins[f[1]] = w
         elif f[0] == "focus" and len(f) == 2:
             # Guest-originated focus flip (2026-12-25
@@ -1483,6 +1497,35 @@ class HostSeatConsumer:
                     f"not-restorable {f[1]}")
             w = dict(w)
             w["maximized"] = f[0] == "maximize"
+            wins[f[1]] = w
+        elif f[0] in ("fullscreen", "unfullscreen") \
+                and len(f) == 2:
+            # Guest-originated fullscreen flip
+            # (2026-12-25 weave), maximize pair
+            # precedent exact: fs truth crossed only
+            # on win-add, so a guest window going
+            # fullscreen itself never painted host-side
+            # and the presenter never followed. Refusals
+            # mirror seat exact.
+            id_ok(f[1])
+            if f[1] not in wins:
+                raise ValueError(f"stale-window {f[1]}")
+            w = wins[f[1]]
+            if w["kind"] != "top":
+                raise ValueError(
+                    f"not-task-window {f[1]}")
+            if f[0] == "fullscreen":
+                if w["minimized"]:
+                    raise ValueError(
+                        f"already-minimized {f[1]}")
+                if w["fullscreen"]:
+                    raise ValueError(
+                        f"already-fullscreen {f[1]}")
+            elif not w["fullscreen"]:
+                raise ValueError(
+                    f"not-fullscreen {f[1]}")
+            w = dict(w)
+            w["fullscreen"] = f[0] == "fullscreen"
             wins[f[1]] = w
         elif f[0] == "task-order" and len(f) > 1:
             # Guest-originated applied drag order
@@ -1869,7 +1912,7 @@ class HostSeatConsumer:
                 and int(order) < 16:
             order_v = int(order)
         if app_bad or section not in ("pinned", "recent",
-                                      "task") \
+                                      "custom", "task") \
                 or order_v is None:
             raise ValueError(
                 f"bad-jump {app} {section} {order}")
@@ -2065,7 +2108,8 @@ class HostSeatConsumer:
                 "1" if w["grab"] else "0",
                 "1" if w["minimized"] else "0", "-",
                 "max:1" if w["maximized"] else "max:0",
-                "flash:1" if w["flashing"] else "flash:0"])
+                "flash:1" if w["flashing"] else "flash:0",
+                "fs:1" if w["fullscreen"] else "fs:0"])
             if w["tooltip"] is not None:
                 rec += "|tooltip:" + w["tooltip"]
             out.append(rec)
@@ -2114,7 +2158,7 @@ class HostSeatConsumer:
         # Trailing tooltip: strip, svc86 parse_win_tooltip.
         tooltip = None
         if f[-1].startswith("tooltip:"):
-            if len(f) - 1 not in (6, 8, 10, 12, 13, 14):
+            if len(f) - 1 not in (6, 8, 10, 12, 13, 14, 15):
                 raise ValueError("bad-win-tooltip")
             r = f[-1][len("tooltip:"):]
             if r == "-":
@@ -2128,12 +2172,13 @@ class HostSeatConsumer:
                                 for x in f[4:]):
             raise ValueError("bad-win-tooltip")
         defaults = ["-", "top", "0", "-", "0", "0",
-                    "max:0", "flash:0"]
-        if len(f) not in (6, 8, 10, 12, 13, 14):
+                    "max:0", "flash:0", "fs:0"]
+        if len(f) not in (6, 8, 10, 12, 13, 14, 15):
             raise ValueError("unknown-record")
         fields = f[1:] + defaults[len(f) - 6:]
         (wid, group, title, focused, surface, owner, kind,
-         modal, geom, grab, minf, maxf, flashf) = fields
+         modal, geom, grab, minf, maxf, flashf,
+         fsf) = fields
         id_ok(wid)
         if len(group) > SEAT_MAX_GROUP \
                 or len(title) > SEAT_MAX_TITLE:
@@ -2170,6 +2215,10 @@ class HostSeatConsumer:
                                     or focused != "0") \
                 or flashf not in ("flash:0", "flash:1"):
             raise ValueError("bad-flashing")
+        if fsf == "fs:1" and (kind != "top"
+                              or minf != "0") \
+                or fsf not in ("fs:0", "fs:1"):
+            raise ValueError("bad-fullscreen")
         if tooltip is not None and kind != "top":
             raise ValueError("bad-win-tooltip")
         if len(wins) >= SEAT_MAX_WINS:
@@ -2182,6 +2231,7 @@ class HostSeatConsumer:
             "grab": grab == "1", "minimized": minf == "1",
             "maximized": maxf == "max:1",
             "flashing": flashf == "flash:1",
+            "fullscreen": fsf == "fs:1",
             "tooltip": tooltip,
         }
     @staticmethod
@@ -2224,7 +2274,15 @@ class HostSeatConsumer:
                     raise ValueError("seat stream bad kind")
                 if session != self.session:
                     raise ValueError("seat stream session drift")
-                if seq <= self.last_seq:
+                # Epoch restart resets the originator seq
+                # counter with the epoch (new agent/host
+                # instance): a newer envelope epoch is not
+                # a replay, same/older epoch seq must
+                # strictly increase as before.
+                ep = _env_epoch(payload)
+                if seq < 1 or (seq <= self.last_seq
+                        and not (ep is not None
+                                 and ep > self.epoch)):
                     raise ValueError("seat stream seq replay")
             except ValueError:
                 self.refused += 1
@@ -2729,7 +2787,7 @@ class GuestSeatIntentConsumer:
                                or c in "._-"
                                for c in app[1:])
                 if app_bad or section not in (
-                        "pinned", "recent", "task") \
+                        "pinned", "recent", "custom", "task") \
                         or order_v is None:
                     raise ValueError(
                         f"bad-jump {app} {section} {order}")
@@ -2836,7 +2894,15 @@ class GuestSeatIntentConsumer:
                 if session != self.session:
                     raise ValueError(
                         "seat stream session drift")
-                if seq <= self.last_seq:
+                # Epoch restart resets the originator seq
+                # counter with the epoch (new agent/host
+                # instance): a newer envelope epoch is not
+                # a replay, same/older epoch seq must
+                # strictly increase as before.
+                ep = _env_epoch(payload)
+                if seq < 1 or (seq <= self.last_seq
+                        and not (ep is not None
+                                 and ep > self.epoch)):
                     raise ValueError("seat stream seq replay")
             except ValueError:
                 self.refused += 1
@@ -2865,7 +2931,10 @@ class GuestSeatIntentConsumer:
             raise ValueError("seat stream bad kind")
         if session != self.session:
             raise ValueError("seat stream session drift")
-        if seq <= self.last_seq:
+        ep = _env_epoch(payload)
+        if seq < 1 or (seq <= self.last_seq
+                and not (ep is not None
+                         and ep > self.epoch)):
             raise ValueError("seat stream seq replay")
         ack = self.apply_payload(payload)
         self.last_seq = seq
@@ -3257,15 +3326,46 @@ class HostSeatIntentDispatch:
     validated per record. An svc86 line outside the
     table refuses unknown-sink-intent whole before
     any send -- a future sink verb must not silently
-    drop. No intent (linux click, asleep start, host
-    launch) sends nothing and returns records=[].
+    drop. Open-file guest launch joins too: sink
+    emits assoc + svc89 lines but no svc86 launch
+    line, so records() derives launch|<id>|guest
+    from the agreeing pair (host side stays host,
+    file path stays host-side labelled, drifted
+    pair refuses whole). No intent (linux click,
+    asleep start, host launch) sends nothing and
+    returns records=[].
     Guest refusal mid-send (show-desktop multi-record)
     propagates: earlier records really landed and
     acked, originator lsn is the landed count, never
     a partial-success claim. Construction refuses a
     guest-origin originator (env|guest intents would
     refuse guest-side whole). Returns (sink_lines,
-    records_sent)."""
+    records_sent).
+    KWin script execution (2026-12-25 weave): a linux
+    task-button click / task-menu action / alt-tab /
+    toast-click / show-desktop expands in sink() to a
+    kwin-<action>-script marker + script body pair,
+    but records() dropped both lines whole and no
+    executor existed anywhere in tree, so the host
+    half of the one taskbar dead-ended: guest clicks
+    crossed, linux clicks silently did nothing and
+    pressed/focus paint never flipped host-side.
+    kwin=executor joins it: script pairs are
+    validated whole before any effect (marker known,
+    body exactly a weston_nest template instantiated
+    with a sanitized linux id -- a drifted body
+    refuses kwin-script-drift, never handed to an
+    executor), then guest sends and script executions
+    run in sink line order (show-desktop mixes both;
+    assoc-derived launch still last, records() exact).
+    Scripts present with no executor wired refuse
+    kwin-unbound whole before any send -- the silent
+    drop is gone, fail closed. Executor refusal
+    mid-way propagates with earlier effects landed
+    (guest-refusal precedent, labelled). The executor
+    is a wired callable only (real host: KWin
+    scripting loadScript/run over D-Bus); no KWin
+    run is claimed here."""
     established = False
     _PREFIX = (
         ("svc86-click|", "click|"),
@@ -3282,10 +3382,60 @@ class HostSeatIntentDispatch:
         ("svc86 pin|", "pin|"),
         ("svc86 unpin|", "unpin|"),
         ("svc86 jump|", "jump|"))
-    def __init__(self, originator):
+    _KWIN = ("kwin-raise-script", "kwin-minimize-script",
+             "kwin-maximize-script", "kwin-restore-script",
+             "kwin-close-script")
+    def __init__(self, originator, kwin=None):
         if getattr(originator, "ORIGIN", None) != "host":
             raise ValueError("dispatch origin not host")
+        if kwin is not None and not callable(kwin):
+            raise ValueError("dispatch kwin drift")
         self.originator = originator
+        self.kwin = kwin
+    @classmethod
+    def kwin_scripts(cls, lines, weston_nest):
+        """Validated (marker, body) pairs in line order.
+
+        Body must be exactly the marker's weston_nest
+        template instantiated with one sanitized linux
+        id (linux_id shape: id chars only, <=57, never
+        empty) -- anything else is drift and refuses
+        whole, so an executor only ever runs script
+        text this tree generated from painted truth."""
+        templates = {
+            "kwin-raise-script":
+                weston_nest.KWIN_RAISE_SCRIPT,
+            "kwin-minimize-script":
+                weston_nest.KWIN_MINIMIZE_SCRIPT,
+            "kwin-maximize-script":
+                weston_nest.KWIN_MAXIMIZE_SCRIPT,
+            "kwin-restore-script":
+                weston_nest.KWIN_RESTORE_SCRIPT,
+            "kwin-close-script":
+                weston_nest.KWIN_CLOSE_SCRIPT}
+        out = []
+        for i, line in enumerate(lines):
+            if line not in cls._KWIN:
+                if line.startswith("kwin-") \
+                        and line.endswith("-script"):
+                    raise ValueError(
+                        f"kwin-script-drift {line}")
+                continue
+            body = lines[i + 1] if i + 1 < len(lines) \
+                else None
+            head, _, tail = templates[line].partition("%s")
+            ident = body[len(head):len(body) - len(tail)] \
+                if isinstance(body, str) \
+                and body.startswith(head) \
+                and body.endswith(tail) \
+                and len(body) >= len(head) + len(tail) \
+                else None
+            if not ident or len(ident) > 57 \
+                    or weston_nest.ID_RE.search(ident):
+                raise ValueError(
+                    f"kwin-script-drift {line}")
+            out.append((line, body))
+        return out
     @classmethod
     def records(cls, lines):
         out = []
@@ -3307,6 +3457,44 @@ class HostSeatIntentDispatch:
             elif line.startswith("svc86"):
                 raise ValueError(
                     f"unknown-sink-intent {line}")
+        # Open-file (assoc) guest launch: sink resolves
+        # the painted assoc truth + svc89 side decision
+        # but, unlike a Start launch click, emits no
+        # svc86 launch line, so a guest-side double-click
+        # dead-ended here sending nothing, records=[]
+        # indistinguishable from a host launch. The
+        # assoc + svc89 pair is the intent: ids must
+        # agree exact, side guest crosses as the
+        # existing launch|<id>|guest verb (guest apply
+        # re-checks catalog truth whole), side host
+        # stays host (argv carries --file host-side).
+        # The file path itself has no guest verb field
+        # yet and stays on the sink file| line, labelled
+        # limit (jump target precedent: key crosses,
+        # target never does). A malformed/drifted pair
+        # refuses whole before any send.
+        assoc = [l for l in lines
+                 if l.startswith("assoc|")]
+        if assoc:
+            svc89 = [l for l in lines
+                     if l.startswith("svc89 launch|")]
+            ok = len(assoc) == 1 and len(svc89) == 1 \
+                and assoc[0].endswith(
+                    " established=false") \
+                and svc89[0].endswith(
+                    " established=false")
+            af = assoc[0][:-len(" established=false")] \
+                .split("|") if ok else []
+            lf = svc89[0][:-len(" established=false")] \
+                .split("|") if ok else []
+            if len(af) != 4 or len(lf) != 8 \
+                    or af[2] != lf[1] \
+                    or lf[2] not in ("guest", "host"):
+                raise ValueError(
+                    "unknown-sink-intent %s" % assoc[0])
+            if lf[2] == "guest" and \
+                    f"launch|{lf[1]}|guest" not in out:
+                out.append(f"launch|{lf[1]}|guest")
         for record in out:
             if not record or record == "snapshot" \
                     or record == "env" \
@@ -3331,8 +3519,43 @@ class HostSeatIntentDispatch:
         if lines and lines[0].startswith("refused"):
             return lines, []
         records = self.records(lines)
-        for record in records:
-            self.originator.send(sock, record)
+        scripts = self.kwin_scripts(
+            lines, shell_bridge.weston_nest)
+        if scripts and self.kwin is None:
+            raise ValueError("refused kwin-unbound")
+        # Effects in sink line order: guest record sends
+        # and KWin script executions interleaved as
+        # sink emitted them (show-desktop mixes both,
+        # toast-click raises then removes). The
+        # assoc-derived launch has no sink line and
+        # stays last, records() exact.
+        actions, ran = [], 0
+        for line in lines:
+            if line in self._KWIN:
+                actions.append(("kwin", scripts[ran][1]))
+                ran += 1
+                continue
+            hit = next(
+                (verb + line[len(prefix):]
+                 for prefix, verb in self._PREFIX
+                 if line.startswith(prefix)), None)
+            if hit is None and (
+                    line.startswith("task-order|")
+                    or line.startswith("toast-remove|")):
+                hit = line
+            if hit is not None:
+                actions.append(("guest", hit))
+        guest = [r for kind, r in actions
+                 if kind == "guest"]
+        if records[:len(guest)] != guest:
+            raise ValueError("dispatch order drift")
+        actions += [("guest", r)
+                    for r in records[len(guest):]]
+        for kind, payload in actions:
+            if kind == "kwin":
+                self.kwin(payload)
+            else:
+                self.originator.send(sock, payload)
         return lines, records
 
 class HostSeatPresenter:
@@ -3408,9 +3631,29 @@ class HostSeatPresenter:
     then apply is two watcher passes; a file moving
     between them is caught by apply preflight hash
     refusal, not silently copied. Membrane:
-    container dirs, established=false."""
+    container dirs, established=false.
+    Puller truth joins paint the same way svc90 sync
+    did: previously FedoraCachePuller truth dead-ended
+    in the puller (README Next, no consumer anywhere),
+    so a stale interop cache painted over whole and a
+    pulled change never repainted until some unrelated
+    guest record landed. puller= wires it in as a
+    paint gate + repaint trigger, exact: session must
+    match the consumer session, no epoch adopted
+    refuses puller-unbound, stale (resync pending)
+    refuses puller-stale whole before write_state,
+    old state file untouched. puller_signature() is
+    (epoch, applied, sorted truth items) -- the live
+    loop remembers it with the painted inputs, so a
+    pulled delta/tombstone/snapshot repaints on the
+    idle step and identical truth idles exact. Cache
+    values themselves are not painted: no cache-key
+    paint grammar exists in tree (keys are generic
+    interop state), so none is invented here; the
+    gate/trigger is the honest join, established=
+    false. No puller keeps publish exact as before."""
     established = False
-    def __init__(self, consumer, armed=None):
+    def __init__(self, consumer, armed=None, puller=None):
         if armed is not None:
             sid, sess, profile = armed
             if not _valid_sid(sid) \
@@ -3424,7 +3667,34 @@ class HostSeatPresenter:
                                for c in profile):
                 raise ValueError("bad armed tuple")
             armed = (sid, sess, profile)
+        if puller is not None and (
+                getattr(puller, "session", None)
+                != consumer.session
+                or not isinstance(
+                    getattr(puller, "truth", None), dict)
+                or not isinstance(
+                    getattr(puller, "epoch", None), int)
+                or isinstance(
+                    getattr(puller, "epoch", None), bool)
+                or not isinstance(
+                    getattr(puller, "applied", None), int)
+                or isinstance(
+                    getattr(puller, "applied", None), bool)
+                or not isinstance(
+                    getattr(puller, "stale", None), bool)):
+            raise ValueError("puller session drift")
         self.consumer, self.armed = consumer, armed
+        self.puller = puller
+    def puller_signature(self):
+        p = self.puller
+        if p is None:
+            return None
+        if p.epoch < 1:
+            raise ValueError("refused puller-unbound")
+        if p.stale:
+            raise ValueError("refused puller-stale")
+        return (p.epoch, p.applied,
+                tuple(sorted(p.truth.items())))
     def _shell_bridge(self):
         # Glue plasma-shell presenter as-is; sibling
         # import shape mirrors test_seat_vsock.
@@ -3509,8 +3779,10 @@ class HostSeatPresenter:
         if c.epoch < 1:
             raise ValueError("no-seat-truth")
         shell_bridge = self._shell_bridge()
-        # Stale svc90 sync refuses whole before paint.
+        # Stale svc90 sync / stale puller truth refuse
+        # whole before paint.
         self.sync_intents(host_catalog_records)
+        self.puller_signature()
         return shell_bridge.write_state(
             path, c.guest_records(), list(kwin_windows),
             c.guest_awake,
@@ -3539,18 +3811,93 @@ class HostRingReader:
     returned a tuple nobody applied, so guest seat truth
     the forwarder wrote to the ring never painted
     host-side). Offset commits only after the consumer
-    accepts: a refused inner, a non-seat kind (never
-    silently dropped -- route it elsewhere first), a seq
-    replay, or a session mismatch leaves offset and truth
-    untouched, fail closed. Returns ack payloads in ring
-    order; zero tail returns []. Ring is one-way, so acks
-    stay host-side here -- the vsock ack path is the
-    forwarder's, unchanged."""
+    accepts: a refused inner, a seq replay, or a session
+    mismatch leaves offset and truth untouched, fail
+    closed. Returns ack payloads in ring order; zero tail
+    returns []. Ring is one-way, so acks stay host-side
+    here -- the vsock ack path is the forwarder's,
+    unchanged.
+    Ring demux (2026-12-25 weave): the forwarder writes
+    every forwarded frame to the one ring (cache push/
+    pull kinds ride it beside seat, ring kinds [10,10,11]
+    pinned in test_interop_cache), but poll_seat refused
+    any non-seat kind whole -- one WSL cache push in the
+    ring blocked seat paint forever, offset stuck on a
+    record no consumer routed, and puller truth only ever
+    synced over a separate vsock pull nobody joined to
+    the loop. poll_seat(consumer, cache=, puller=) now
+    routes each kind to its truth: KIND_SEAT as before;
+    KIND_CACHE_PUSH into a host cache mirror (the
+    GuestInteropCache shape, push grammar exact, seq
+    replay refuses per kind family -- seat/cache/pull
+    originators keep independent seq counters) and then
+    syncs the puller from the mirror delta
+    (epoch=adopted since=applied served exact), so a
+    ring push repaints through the puller signature the
+    live loop already remembers; KIND_CACHE_PULL is the
+    puller's own request echoed on the ring, grammar
+    validated (epoch/since shape) and routed with no
+    truth to apply, never silently dropped. A cache
+    push with no mirror wired, or any other kind,
+    refuses ring-kind-unrouted whole, offset
+    untouched. Puller unbound/stale refuses
+    before the mirror push lands; mirror epoch drift
+    from the puller's adopted epoch marks the puller
+    stale (paint gate then refuses whole) and refuses
+    the record with mirror and offset rolled back, so
+    the same push retries after the operator resync
+    decision -- resync stays a decision, never silent.
+    Interop routing (2026-12-25 weave): the forwarder
+    writes KIND_INTEROP_CALL to the same ring (WSL
+    interop calls become host calls), but poll_seat
+    refused it unrouted whole -- one WSL interop call
+    in the ring blocked seat paint forever, offset
+    stuck on a call no host handler ever executed.
+    poll_seat(..., interop=handler) routes it: seq
+    replay refuses per kind family before the handler
+    runs, handler(payload) executes the host call and
+    its bytes result (<= MAX_PAYLOAD, else result
+    drift refuses) joins the returned reply payloads
+    in ring order beside seat acks, offset commits
+    only after the handler returns. No handler wired
+    refuses ring-kind-unrouted kind=1 exact as before;
+    a non-callable handler refuses before any record
+    is consumed. Handler refusal propagates with
+    offset untouched, so the same call retries -- a
+    handler that acted then raised re-executes on
+    retry (at-least-once, labelled; handlers must be
+    idempotent). The result stays host-side here: the
+    ring is one-way, the WSL reply remains the
+    forwarder's vsock result, no return ring claimed.
+    Epoch-restart seq (2026-12-25 weave): a guest
+    restart is a new shell agent at a newer epoch with
+    its seq counter reset, and a cache epoch bump from
+    a restarted WSL client resets that seq too, but
+    poll_seat compared seq against the dead epoch's
+    high-water mark whole -- the restarted snapshot
+    refused ring seat seq replay at its first marker
+    and every later record blocked behind it, host
+    painting the dead epoch forever (consumer epoch
+    reset never reached). Seq replay is now per
+    epoch for seat and cache-push: newer envelope/
+    header epoch routes with its reset seq, same
+    epoch seq must strictly increase, older seat
+    epoch refuses stale exact, epoch advances only
+    on commit so drift/publish refusals retry under
+    the same bypass (live-loop rollback restores the
+    epoch marks with offset/seq). Stream feed_bytes/
+    serve_one carry the same per-epoch rule. Interop
+    payloads name no epoch, so a restarted interop
+    client must rotate session -- labelled limit."""
     established = False
     def __init__(self, session, ring):
         self.session, self.ring, self.offset = session, ring, 0
         self._file = None
         self.last_seat_seq = 0
+        self.last_cache_seq = 0
+        self.last_interop_seq = 0
+        self.last_seat_epoch = 0
+        self.last_cache_epoch = 0
     @classmethod
     def open(cls, session, path):
         f = open(path, "r+b")
@@ -3583,21 +3930,122 @@ class HostRingReader:
         kind, seq, payload, end = got
         self.offset = end
         return kind, seq, payload
-    def poll_seat(self, consumer):
+    def poll_seat(self, consumer, cache=None, puller=None,
+                  interop=None):
         if consumer.session != self.session:
             raise ValueError("ring seat session drift")
+        if puller is not None and puller.session != self.session:
+            raise ValueError("ring puller session drift")
+        if interop is not None and not callable(interop):
+            raise ValueError("ring interop handler drift")
         acks = []
         while True:
             got = self._peek()
             if got is None: return acks
             kind, seq, payload, end = got
-            if kind != KIND_SEAT:
-                raise ValueError("ring seat bad kind")
-            if seq <= self.last_seat_seq:
-                raise ValueError("ring seat seq replay")
-            ack = consumer.apply_payload(payload)
-            self.offset, self.last_seat_seq = end, seq
-            acks.append(ack)
+            if kind == KIND_SEAT:
+                # Guest restart = new agent, newer epoch,
+                # seq counter resets with it: seq replay
+                # is per epoch, else the restarted
+                # snapshot refuses whole forever and the
+                # host paints the dead epoch. Older epoch
+                # refuses stale before apply; malformed
+                # envelope falls to the consumer refusal.
+                ep = _env_epoch(payload)
+                if ep is not None \
+                        and ep < self.last_seat_epoch:
+                    raise ValueError("ring seat epoch stale")
+                if seq < 1 or (seq <= self.last_seat_seq
+                        and not (ep is not None
+                                 and ep > self.last_seat_epoch)):
+                    raise ValueError("ring seat seq replay")
+                ack = consumer.apply_payload(payload)
+                self.offset, self.last_seat_seq = end, seq
+                if ep is not None:
+                    self.last_seat_epoch = ep
+                acks.append(ack)
+            elif kind == KIND_CACHE_PUSH:
+                if cache is None:
+                    raise ValueError(
+                        "ring-kind-unrouted cache-push")
+                # Cache epoch bump from a restarted WSL
+                # client resets its seq counter too:
+                # replay is per cache epoch, else the
+                # resync-adopted retry still refuses seq
+                # replay whole forever. Epoch advances
+                # only on commit below, so an epoch-drift
+                # refusal retries under the same bypass.
+                m = _re.match(rb"epoch=([0-9]+) ", payload)
+                cep = int(m.group(1)) if m else None
+                if seq < 1 or (seq <= self.last_cache_seq
+                        and not (cep is not None
+                                 and cep > self.last_cache_epoch)):
+                    raise ValueError("ring cache seq replay")
+                if puller is not None:
+                    if puller.epoch < 1:
+                        raise ValueError("ring puller unbound")
+                    if puller.stale:
+                        raise ValueError("ring puller stale")
+                # Mirror push + puller sync atomic per
+                # record: any refusal restores the mirror
+                # whole, offset untouched, same push
+                # retries. Puller stale marking on epoch
+                # drift stands (its truth), puller rows
+                # untouched (apply_served atomic).
+                mirror = copy.deepcopy(cache.__dict__)
+                try:
+                    cache.push(payload)
+                    if puller is not None:
+                        if cache.epoch != puller.epoch:
+                            puller.begin_resync()
+                            raise ValueError(
+                                "ring cache epoch drift")
+                        puller.apply_served(cache.pull(
+                            f"epoch={puller.epoch} "
+                            f"since={puller.applied}\n"
+                            .encode()))
+                except BaseException:
+                    cache.__dict__.clear()
+                    cache.__dict__.update(mirror)
+                    raise
+                self.offset, self.last_cache_seq = end, seq
+                if cep is not None:
+                    self.last_cache_epoch = cep
+            elif kind == KIND_CACHE_PULL:
+                # Own pull request echoed on the ring:
+                # grammar exact (GuestInteropCache.pull
+                # header shape), no truth rides it.
+                try: text = payload.decode("ascii")
+                except UnicodeDecodeError:
+                    raise ValueError("ring pull grammar")
+                if not _re.fullmatch(
+                        r"epoch=([0-9]+) since=([0-9]+)\n?",
+                        text):
+                    raise ValueError("ring pull grammar")
+                self.offset = end
+            elif kind == KIND_INTEROP_CALL:
+                if interop is None:
+                    raise ValueError(
+                        f"ring-kind-unrouted kind={kind}")
+                if seq <= self.last_interop_seq:
+                    raise ValueError(
+                        "ring interop seq replay")
+                # Host call executes here; refusal or a
+                # drifted result leaves offset/seq
+                # untouched, same call retries whole
+                # (at-least-once, see class doc).
+                result = interop(payload)
+                if not isinstance(result,
+                                  (bytes, bytearray)) \
+                        or len(result) > MAX_PAYLOAD:
+                    raise ValueError(
+                        "ring interop result drift")
+                self.offset = end
+                self.last_interop_seq = seq
+                acks.append(bytes(result))
+            else:
+                raise ValueError(
+                    f"ring-kind-unrouted kind={kind}")
 
 class HostSeatLiveLoop:
     """Live publish loop: ring -> consumer -> presenter
@@ -3665,16 +4113,221 @@ class HostSeatLiveLoop:
     inputs/roots back with truth/offset/file, so
     the changed inputs retry whole. No epoch yet
     still idles: host inputs alone never paint a
-    guest face."""
+    guest face. The presenter's puller signature
+    rides the remembered inputs the same way: a
+    pulled cache change repaints on the idle step,
+    and a puller gone stale refuses the step whole
+    (consumer/ring/file rollback exact, retryable
+    after resync) instead of idling over stale
+    interop truth.
+    cache= joins the ring demux into the step: the
+    host cache mirror + presenter puller route ring
+    cache-push/pull frames beside seat records (see
+    HostRingReader demux), so an interleaved WSL push
+    syncs puller truth and repaints instead of
+    blocking seat paint whole. Mirror and cache seq
+    roll back with consumer/offset/file on any step
+    refusal (puller rows already synced stay synced;
+    retry replays the push into the rolled-back
+    mirror and the puller sync is header-only exact).
+    No cache wired keeps the seat-only loop exact --
+    a ring cache push then refuses unrouted whole.
+    click(dispatch, sock, click_record) joins the
+    host click path to the painted truth: previously
+    HostSeatIntentDispatch.dispatch took state_text
+    and armed hand-fed by the caller, so a click
+    could route against a stale state snapshot or a
+    binding tuple the presenter never painted under
+    -- focus/taskbar intent crossing on truth nobody
+    was looking at. The loop now remembers the exact
+    text it last published (rolled back with the
+    step on refusal) and click routes only against
+    that text, under presenter.armed, with the
+    dispatch originator session tied to the consumer
+    session and the puller gate applied (stale
+    interop truth refuses the click whole, nothing
+    sent). No paint yet refuses click-unpainted: a
+    click against a bar that never painted guest
+    truth would fake the guest face. Sink refusal
+    lines and the no-intent empty send pass through
+    exact; guest apply + repaint stay the apply
+    loop / next step, unchanged.
+    present_frame(sock, out_path) joins the frame/
+    input presenter the same way: previously
+    shell_bridge.presenter_loop took hwnd and armed
+    hand-fed by the caller and nothing joined it to
+    seat truth, so the host could paint/input a
+    surface no painted window named, under a binding
+    the presenter never painted under, while the
+    focused guest window's frame dead-ended. The
+    hwnd now derives from the consumer's sole
+    focused window (canonical hwnd:<decimal> only,
+    linux/unfocused/asleep/minimized refuse whole
+    before any svc87 traffic), armed is
+    presenter.armed (unbound refuses frame-unbound,
+    never the seat-fetched fallback), the puller
+    gate applies as paint/click, and a svc87
+    snapshot pre-check must name that hwnd with
+    rail_surface equal to the focused window's
+    surface truth or frame-surface-drift refuses
+    before any pull -- presenter_loop then runs
+    as-is (seq repaint, scripted pointer/key/wheel
+    files, refusal counting exact). hwnd is fixed
+    at call time; a focus flip mid-ticks is the
+    next call's truth, and rail drift between the
+    pre-check and a tick is presenter_loop's own
+    snapshot gate, labelled limits.
+    interop= joins the ring interop routing into the
+    step (see HostRingReader): a WSL interop call in
+    the ring executes the host handler during the
+    poll and its result rides the step acks beside
+    seat acks, instead of refusing the step whole and
+    blocking seat paint. An interop-only step before
+    any seat epoch returns (results, None) -- the host
+    call really ran, no guest face is painted from no
+    seat truth. Interop seq rolls back with offset on
+    any step refusal; a handler that already acted
+    re-executes on retry (at-least-once, labelled).
+    No handler wired keeps the seat/cache loop exact
+    -- a ring interop call then refuses unrouted.
+    kwin= joins the real host KWin executor into
+    click() (2026-12-25 weave): previously the loop
+    took a hand-built dispatch, so a linux task click
+    on painted truth refused kwin-unbound unless the
+    caller remembered kwin=executor -- the vmci CLI
+    path wires shell_bridge.make_kwin_executor, this
+    live-loop path had no such construction anywhere,
+    so the host half of the one taskbar dead-ended
+    here. kwin=None (default) lazily builds that same
+    real executor (loadScript/run/unloadScript over
+    the session bus, fail closed) and lends it to a
+    dispatch with no executor of its own for the one
+    click (dispatch.kwin restored exact after, even
+    on refusal); an explicit dispatch kwin= wins
+    exact, kwin=callable is used as-is, kwin=False
+    is the explicit unbound shape (linux click
+    refuses kwin-unbound before any send, as
+    before), anything else refuses construction
+    drift. Executor RuntimeError (no session bus,
+    D-Bus failure, unload not true) refuses
+    kwin-executor with the plain reason, nothing
+    claimed landed beyond earlier sink-order effects
+    (dispatch precedent); ValueError refusal passes
+    through exact. Membrane: executor not run
+    against live KWin in container (no session
+    bus), established=false."""
     established = False
-    def __init__(self, reader, presenter):
+    def __init__(self, reader, presenter, cache=None,
+                 interop=None, kwin=None):
         if reader.session != presenter.consumer.session:
             raise ValueError("live loop session drift")
+        if cache is not None and (
+                not callable(getattr(cache, "push", None))
+                or not callable(getattr(cache, "pull", None))
+                or not isinstance(
+                    getattr(cache, "epoch", None), int)
+                or isinstance(
+                    getattr(cache, "epoch", None), bool)
+                or not isinstance(
+                    getattr(cache, "head", None), int)
+                or isinstance(
+                    getattr(cache, "head", None), bool)
+                or not isinstance(
+                    getattr(cache, "rows", None), dict)):
+            raise ValueError("live loop cache drift")
+        if interop is not None and not callable(interop):
+            raise ValueError("live loop interop drift")
+        if kwin is not None and kwin is not False \
+                and not callable(kwin):
+            raise ValueError("live loop kwin drift")
         self.reader, self.presenter = reader, presenter
+        self.cache = cache
+        self.interop = interop
+        self.kwin = kwin
+        self._kwin_executor = None
         self.published = False
         self.synced = None
         self.synced_roots = None
         self.painted = None
+        self.text = None
+    def click(self, dispatch, sock, click_record):
+        if not self.published or self.text is None:
+            raise ValueError("refused click-unpainted")
+        originator = getattr(dispatch, "originator", None)
+        if getattr(originator, "session", None) \
+                != self.presenter.consumer.session:
+            raise ValueError("refused click-session-drift")
+        # Stale/unbound puller truth refuses the click
+        # whole before any send, same gate as paint.
+        self.presenter.puller_signature()
+        lent = False
+        if getattr(dispatch, "kwin", None) is None \
+                and self.kwin is not False:
+            if self.kwin is not None:
+                executor = self.kwin
+            else:
+                if self._kwin_executor is None:
+                    self._kwin_executor = \
+                        self.presenter._shell_bridge() \
+                        .make_kwin_executor()
+                executor = self._kwin_executor
+            dispatch.kwin = executor
+            lent = True
+        try:
+            return dispatch.dispatch(
+                sock, self.text, click_record,
+                armed=self.presenter.armed)
+        except RuntimeError as e:
+            raise ValueError(
+                "refused kwin-executor %s" % e)
+        finally:
+            if lent:
+                dispatch.kwin = None
+    def present_frame(self, sock, out_path, ticks=1,
+                      interval=0.0, pointer_file=None,
+                      key_file=None, wheel_file=None):
+        if not self.published or self.text is None:
+            raise ValueError("refused frame-unpainted")
+        if self.presenter.armed is None:
+            raise ValueError("refused frame-unbound")
+        # Stale/unbound puller truth refuses the frame
+        # whole before any send, same gate as paint.
+        self.presenter.puller_signature()
+        consumer = self.presenter.consumer
+        if not consumer.guest_awake:
+            raise ValueError("refused frame-asleep")
+        focused = consumer.focused_id()
+        if focused is None:
+            raise ValueError("refused frame-unfocused")
+        win = consumer.wins[focused]
+        if win["minimized"]:
+            raise ValueError("refused frame-minimized")
+        suffix = focused[len("hwnd:"):] \
+            if focused.startswith("hwnd:") else ""
+        if not suffix.isdigit() \
+                or str(int(suffix)) != suffix \
+                or not 1 <= int(suffix) \
+                <= 0xffffffffffffffff:
+            raise ValueError("refused frame-bad-hwnd")
+        hwnd = int(suffix)
+        shell_bridge = self.presenter._shell_bridge()
+        # Rail agreement pre-check: the svc87 snapshot
+        # must name this hwnd on the rail surface the
+        # focused window truth carries, or the frame
+        # is some other window's pixels.
+        snap = shell_bridge.frame_surfaces_from_seat(
+            sock, armed=self.presenter.armed)
+        record = [s for s in snap["surfaces"]
+                  if s["hwnd"] == hwnd]
+        if len(record) != 1 or record[0]["rail_surface"] \
+                != win["surface"]:
+            raise ValueError("refused frame-surface-drift")
+        return shell_bridge.presenter_loop(
+            sock, hwnd, out_path, ticks=ticks,
+            interval=interval,
+            armed=self.presenter.armed,
+            pointer_file=pointer_file,
+            key_file=key_file, wheel_file=wheel_file)
     def step(self, path, kwin_windows=(),
              host_catalog_records=(), sync_roots=None):
         if sync_roots is not None and (
@@ -3689,25 +4342,51 @@ class HostSeatLiveLoop:
                   list(host_catalog_records))
         consumer = self.presenter.consumer
         truth = copy.deepcopy(consumer.__dict__)
+        mirror = (copy.deepcopy(self.cache.__dict__)
+                  if self.cache is not None else None)
         offset, seq = (self.reader.offset,
                        self.reader.last_seat_seq)
+        cache_seq = self.reader.last_cache_seq
+        interop_seq = self.reader.last_interop_seq
+        seat_epoch = self.reader.last_seat_epoch
+        cache_epoch = self.reader.last_cache_epoch
         published, synced = self.published, self.synced
         synced_roots, painted = (self.synced_roots,
                                  self.painted)
+        text_before = self.text
         prior = None
         if os.path.exists(path):
             with open(path, "rb") as f: prior = f.read()
         try:
-            acks = self.reader.poll_seat(consumer)
+            # Puller gate first: stale/unbound refuses
+            # before any ring record is consumed, and
+            # its signature joins the painted inputs.
+            inputs = inputs + (
+                self.presenter.puller_signature(),)
+            acks = self.reader.poll_seat(
+                consumer, cache=self.cache,
+                puller=self.presenter.puller,
+                interop=self.interop)
+            # Ring cache push synced puller truth during
+            # the poll: remembered signature is the
+            # post-poll truth, so the push repaints this
+            # step and the next step idles exact.
+            inputs = inputs[:-1] + (
+                self.presenter.puller_signature(),)
             sig = (tuple(consumer.sync_records())
                    if sync_roots else None)
             need_sync = bool(sig) and (
                 sig != self.synced
                 or tuple(sync_roots) != self.synced_roots)
+            if consumer.epoch < 1 and not need_sync:
+                # No seat truth yet: acks can only be
+                # interop results (seat acks land an
+                # epoch). Host calls really ran; paint
+                # no guest face from no seat truth.
+                return acks, None
             if not acks and not need_sync and (
-                    consumer.epoch < 1
-                    or (self.published
-                        and inputs == self.painted)):
+                    self.published
+                    and inputs == self.painted):
                 return [], None
             if need_sync:
                 self.presenter.sync_plan(
@@ -3727,11 +4406,19 @@ class HostSeatLiveLoop:
         except BaseException:
             consumer.__dict__.clear()
             consumer.__dict__.update(truth)
+            if mirror is not None:
+                self.cache.__dict__.clear()
+                self.cache.__dict__.update(mirror)
             self.reader.offset = offset
             self.reader.last_seat_seq = seq
+            self.reader.last_cache_seq = cache_seq
+            self.reader.last_interop_seq = interop_seq
+            self.reader.last_seat_epoch = seat_epoch
+            self.reader.last_cache_epoch = cache_epoch
             self.published, self.synced = published, synced
             self.synced_roots = synced_roots
             self.painted = painted
+            self.text = text_before
             if prior is None:
                 if os.path.exists(path): os.unlink(path)
             else:
@@ -3739,6 +4426,7 @@ class HostSeatLiveLoop:
             raise
         self.published = True
         self.painted = inputs
+        self.text = text
         return acks, text
     def run(self, path, max_steps, interval=0,
             kwin_windows=(), host_catalog_records=(),

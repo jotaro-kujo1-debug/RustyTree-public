@@ -47,7 +47,21 @@ for s in RT_FRAME_PIXEL_FILE RT_FRAME_POINTER_FILE \
          queue_seat_input registry-input verb=input \
          record_reg_key evdev_to_vk registry-key \
          RT_WINDOW_HOST_KEY_TEST unmapped-key kbd_win \
-         unknown-surface frame-source registry-frame-seat; do
+         record_reg_wheel registry-wheel RT_WINDOW_HOST_WHEEL_TEST \
+         bad-wheel bad-axis axis-discrete \
+         record_reg_wheel120 axis-value120 \
+         RT_WINDOW_HOST_WHEEL120_TEST \
+         unknown-surface frame-source registry-frame-seat \
+         0x113 0x114 XBUTTON1 WM_MOUSELEAVE ,leave \
+         queue_move hover ,move ptr_hover_suppressed \
+         record_reg_key_release registry-key-release \
+         registry-keys-down keys-down real-enter \
+         registry-buttons-down buttons-down btn_held_count \
+         RT_WINDOW_HOST_BUTTON_RELEASE_TEST ,release-all \
+         xdg_toplevel_set_fullscreen \
+         xdg_toplevel_unset_fullscreen \
+         registry-fullscreen fs_expect_pending \
+         echo-suppressed compositor-refused; do
   grep -q "$s" wl_client.c; ok $? "frame mode uses $s"
 done
 # frame env misuse refuses before any display, rc=1 plain
@@ -64,6 +78,14 @@ out=$(RT_FRAME_PIXEL_FILE=/tmp/x RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y ./build/wl_
 [ $rc = 1 ] && echo "$out" | grep -q "both set"; ok $? "frame+registry modes together refuse"
 out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_POINTER_TEST=7001,1,1 ./build/wl_client --once 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "POINTER_TEST bad"; ok $? "registry pointer hook without pointer file refuses"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_POINTER_TEST=7001,1,1,5 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "POINTER_TEST bad"; ok $? "registry pointer hook code 5 refuses before display"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_POINTER_TEST=7001,1,1,leav ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "POINTER_TEST bad"; ok $? "registry pointer hook bad leave suffix refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_BUTTON_RELEASE_TEST=7001 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "BUTTON_RELEASE_TEST bad"; ok $? "button release hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_BUTTON_RELEASE_TEST=7001x ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "BUTTON_RELEASE_TEST bad"; ok $? "button release hook bad hwnd refuses before display"
 out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 ./build/wl_client --once 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "SEAT_ADDR both set"; ok $? "snapshot file + seat addr together refuse one truth source"
 out=$(RT_WINDOW_HOST_SEAT_ADDR=badaddr ./build/wl_client --once 2>&1); rc=$?
@@ -72,6 +94,38 @@ out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_KEY_TEST=7001,30,1 ./bu
 [ $rc = 1 ] && echo "$out" | grep -q "KEY_TEST bad"; ok $? "key hook without live seat refuses no file sink"
 out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_KEY_TEST=7001,30,2 ./build/wl_client --once 2>&1); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "KEY_TEST bad"; ok $? "key hook bad state refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_CHAR_TEST=7001,233 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "CHAR_TEST bad"; ok $? "char hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_CHAR_TEST=7001 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "CHAR_TEST bad"; ok $? "char hook bad shape refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_FOCUS_TEST=7002 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "FOCUS_TEST bad"; ok $? "focus hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_FOCUS_TEST=7002x ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "FOCUS_TEST bad"; ok $? "focus hook bad hwnd refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_CLOSE_TEST=7002 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "CLOSE_TEST bad"; ok $? "close hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_CLOSE_TEST=7002x ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "CLOSE_TEST bad"; ok $? "close hook bad hwnd refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_RESIZE_TEST=7002,800x600 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "RESIZE_TEST bad"; ok $? "resize hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_RESIZE_TEST=7002,8193x600 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "RESIZE_TEST bad"; ok $? "resize hook oversize refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_MAXIMIZE_TEST=7002:max ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "MAXIMIZE_TEST bad"; ok $? "maximize hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_MAXIMIZE_TEST=7002:bogus ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "MAXIMIZE_TEST bad"; ok $? "maximize hook bad shape refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_FULLSCREEN_TEST=7002:fs ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "FULLSCREEN_TEST bad"; ok $? "fullscreen hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_FULLSCREEN_TEST=7002:bogus ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "FULLSCREEN_TEST bad"; ok $? "fullscreen hook bad shape refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_WHEEL_TEST=7001,10,12,-120 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "WHEEL_TEST bad"; ok $? "wheel hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_WHEEL_TEST=7001,10,12 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "WHEEL_TEST bad"; ok $? "wheel hook bad shape refuses before display"
+out=$(RT_WINDOW_HOST_SNAPSHOT_FILE=/tmp/y RT_WINDOW_HOST_WHEEL120_TEST=7001,10,12,0,30 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "WHEEL120_TEST bad"; ok $? "wheel120 hook without live seat refuses no file sink"
+out=$(RT_WINDOW_HOST_SEAT_ADDR=127.0.0.1:9 RT_WINDOW_HOST_WHEEL120_TEST=7001,10,12,0 ./build/wl_client --once 2>&1); rc=$?
+[ $rc = 1 ] && echo "$out" | grep -q "WHEEL120_TEST bad"; ok $? "wheel120 hook bad shape refuses before display"
 
 # real compositor leg when weston exists: headless backend, no seat
 if command -v weston >/dev/null; then
@@ -319,7 +373,16 @@ wins={'p1':[(7001,'Notepad',1,' geom=100,50,800,600'),
             (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300 grab=1')],
       'p8':[(7001,'Notepad',1,' geom=100,50,800,600'),
             (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
-            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300')]}[mode]
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300')],
+      'p9':[(7001,'Notepad',1,' geom=0,0,1920,1080 fs=1'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300')],
+      'p10':[(7001,'Notepad',1,' geom=100,50,800,600'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300'),
+            (7005,'File menu',0,' owner=hwnd:7001 kind=popup geom=120,80,220,300')],
+      'p11':[(7001,'Notepad',1,' geom=0,0,1920,1080 fs=2')],
+      'p12':[(7001,'Notepad',1,' geom=100,50,800,600'),
+            (7004,'Save As',0,' owner=hwnd:7001 kind=owned modal=1 geom=300,200,400,300 fs=1')]}[mode]
 lines=['shell verb=snapshot','taskbar groups=x tray=[] wins=%d'%len(wins)]
 for hwnd,title,foc,suffix in wins:
   lines.append('win hwnd:%d group=app title=%s focused=%d surface=%d%s'%(hwnd,title,foc,hwnd,suffix))
@@ -336,7 +399,7 @@ PYEOF
   gen_pop p1
   WAYLAND_DISPLAY=wh-test-$$ RT_WINDOW_HOST_SNAPSHOT_FILE="$RT3/snap.txt" \
     RT_FRAME_RELOAD_INTERVAL_MS=50 \
-    timeout 20 ./build/wl_client 12000 > "$RT3/client.log" 2>&1 &
+    timeout 25 ./build/wl_client 18000 > "$RT3/client.log" 2>&1 &
   CPID=$!
   wait_grep "registry-window created hwnd=7004 .*kind=owned owner=7001 parented=1 modal=1 geom=300,200,400,300" "$RT3/client.log"
   ok $? "modal owned dialog created set_parent owner=7001 geom seat truth"
@@ -383,9 +446,32 @@ PYEOF
   gen_pop p8
   wait_grep "registry-window destroyed hwnd=7005 why=grab-change" "$RT3/client.log"
   ok $? "grab end recreates popup no xdg ungrab"
+  # guest fullscreen truth fs=1 (2026-12-25 weave):
+  # snapshot fs flip drives xdg set_fullscreen exact
+  # once, compositor configure ack is echo-suppressed
+  # (no kind14 bounce), fs clear unsets exact,
+  # malformed/owned fs refuses whole last good kept.
+  gen_pop p9
+  wait_grep "registry-fullscreen applied hwnd=7001 fs=1 source=seat-svc86" "$RT3/client.log"
+  ok $? "guest fs=1 drives host set_fullscreen"
+  wait_grep "registry-fullscreen echo-suppressed hwnd=7001 fs=1 configure-fs=1" "$RT3/client.log"
+  ok $? "fullscreen configure ack echo-suppressed no bounce"
+  gen_pop p10
+  wait_grep "registry-fullscreen applied hwnd=7001 fs=0 source=seat-svc86" "$RT3/client.log"
+  ok $? "guest fs clear drives host unset_fullscreen"
+  wait_grep "registry-fullscreen echo-suppressed hwnd=7001 fs=0 configure-fs=0" "$RT3/client.log"
+  ok $? "unfullscreen configure ack echo-suppressed"
+  gen_pop p11
+  wait_grep "registry-snapshot refused reason=seat-bad-snapshot windows=3 snapshot-refused=2" "$RT3/client.log"
+  ok $? "malformed fs=2 snapshot refused whole"
+  gen_pop p12
+  wait_grep "registry-snapshot refused reason=seat-bad-snapshot windows=3 snapshot-refused=3" "$RT3/client.log"
+  ok $? "owned fs=1 snapshot refused whole"
+  [ "$(grep -c 'registry-fullscreen queued\|registry-unfullscreen queued\|source=real-configure' "$RT3/client.log")" = 0 ]
+  ok $? "guest fs apply queues no kind14/15 echo"
   wait $CPID; rc=$?
   grep -E 'registry-' "$RT3/client.log"
-  [ $rc = 0 ] && grep -q "registry-mode done checks=8 windows=3 created=11 destroyed=8 retitled=0 focus-changes=0 snapshot-refused=1 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=7 reparented=3 established=false" "$RT3/client.log"
+  [ $rc = 0 ] && grep -q "registry-mode done checks=12 windows=3 created=13 destroyed=10 retitled=0 focus-changes=0 snapshot-refused=3 frame-commits=0 frame-refused=0 pointer-records=0 pointer-refused=0 popups=1 owned=1 popup-deferred=7 reparented=3 established=false" "$RT3/client.log"
   ok $? "popup/owned/modal/geometry/grab/minimize summary exact created/destroyed/deferred/reparented"
 
   # live seat fetch leg: loopback stub seat speaks svc86
@@ -575,10 +661,49 @@ PYEOF
     ok $? "svc87 deposit hwnd=7001 seq1 nonzero=3072 checksum=$LCK1"
     LCK2=$(deposit_frame 7002 1 90 ok)
     ok $? "svc87 deposit hwnd=7002 seq1 nonzero=3072 checksum=$LCK2"
+    # cursor shape verb 11: standard shape deposit
+    # accepted, unknown/custom refused whole seat-side;
+    # snapshot cursor line parse proven by pull legs
+    # below (torn snapshot would refuse frame gate).
+    # Weston headless has no real pointer enter, so
+    # set_shape apply is unrun live, labelled exact.
+    deposit_cursor(){ LADDR="$LADDR" LSID="$LSID" python3 - \
+        "$1" "$2" "$3" <<'PYEOF'
+import os,socket,struct,sys
+hwnd,seq,shape=int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3])
+sid=os.environ['LSID'].encode()
+body=(struct.pack('<4I',1,11,1,len(sid))+sid
+  +struct.pack('<QQIIII',hwnd,seq,shape,0,0,0))
+host,port=os.environ['LADDR'].rsplit(':',1)
+with socket.create_connection((host,int(port)),timeout=2) as sk:
+  sk.sendall(struct.pack('<II',87,len(body))+body)
+  hdr=b''
+  while len(hdr)<8: hdr+=sk.recv(8-len(hdr))
+  svc,ln=struct.unpack('<II',hdr); data=b''
+  while len(data)<ln: data+=sk.recv(ln-len(data))
+assert svc==87 and struct.unpack('<i',data[:4])[0]==0, data
+sys.stdout.write(data.decode('utf-8','replace'))
+PYEOF
+    }
+    out=$(deposit_cursor 7001 1 2); rc=$?
+    [ $rc = 0 ] && echo "$out" | grep -q 'cursor hwnd=7001 seq=1 shape=2 name=text'
+    ok $? "svc87 cursor verb11 text deposit accepted exact"
+    out=$(deposit_cursor 7001 2 99); rc=$?
+    [ $rc = 0 ] && echo "$out" | grep -q 'frame-input refusal: unknown-cursor-shape'
+    ok $? "svc87 cursor unknown shape refused whole"
     WAYLAND_DISPLAY=wh-test-$$ \
       RT_WINDOW_HOST_SEAT_ADDR="$LADDR" \
-      RT_WINDOW_HOST_POINTER_TEST=7001,10,12 \
-      RT_WINDOW_HOST_KEY_TEST='7001,30,1;7001,30,0;7002,30,1;7001,999,1;7001,42,1;7001,42,0' \
+      RT_WINDOW_HOST_POINTER_TEST=7001,10,12,4 \
+      RT_WINDOW_HOST_KEY_TEST='7001,30,1;7001,30,0;7002,30,1;7001,999,1;7001,42,1;7001,42,0;7001,42,3;7001,0,2;7001,30,1;7001,30,4;7001,31,4;7001,30,0' \
+      RT_WINDOW_HOST_WHEEL_TEST='7001,10,12,-120;7001,10,12,120;7002,10,12,-120;7001,10,12,0' \
+      RT_WINDOW_HOST_WHEEL120_TEST='7001,10,12,0,30;7001,10,12,0,-240;7001,10,12,1,120;7001,10,12,0,0;7001,10,12,2,120' \
+      RT_WINDOW_HOST_BUTTON_RELEASE_TEST=7001 \
+      RT_WINDOW_HOST_CHAR_TEST='7001,233;7001,128512;7002,233;7001,55296' \
+      RT_WINDOW_HOST_FOCUS_TEST='7002;9999' \
+      RT_WINDOW_HOST_CLOSE_TEST='7002;9999' \
+      RT_WINDOW_HOST_RESIZE_TEST='7002,800x600;9999,640x480' \
+      RT_WINDOW_HOST_MAXIMIZE_TEST='7002:max;9999:unmax' \
+      RT_WINDOW_HOST_FULLSCREEN_TEST='7002:fs;9999:unfs' \
       RT_FRAME_RELOAD_INTERVAL_MS=50 \
       timeout 20 ./build/wl_client 14000 > "$LT/client.log" 2>&1 &
     CPID=$!
@@ -595,13 +720,13 @@ PYEOF
     # live input queue: labelled hook on focused 7001 queues
     # svc87 verb2 under bound tuple, no pointer file; guest
     # drain verb3 returns the exact record once, then empty.
-    wait_grep "registry-input queued source=test-hook hwnd=7001 seq=1 frame-seq=1 kind=2 x=10 y=12 code=0 flags=1 queued=1 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
-    ok $? "svc87 verb2 input queued focused hwnd=7001 exact"
+    wait_grep "registry-input queued source=test-hook hwnd=7001 seq=1 frame-seq=1 kind=2 x=10 y=12 code=4 flags=1 queued=1 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 verb2 XBUTTON2 code=4 queued focused hwnd=7001 exact"
     # live keyboard queue: labelled hook A down/up +
     # shift down/up queue kind=4 VKs seq2-5 under bound
     # tuple; unfocused 7002 + unmapped evdev999 refuse
     # exact zero seat traffic. Real wl_keyboard is PC.
-    wait_grep "registry-key-test-hook scripted=1 real=0 keys=6" "$LT/client.log"
+    wait_grep "registry-key-test-hook scripted=1 real=0 keys=12" "$LT/client.log"
     ok $? "registry key hook labelled scripted not real"
     wait_grep "registry-key queued source=test-hook hwnd=7001 seq=2 frame-seq=1 kind=4 evdev=30 vk=65 flags=1 .*queued=2 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
     ok $? "svc87 kind=4 key A down vk=65 flags=1 queued seq=2"
@@ -611,10 +736,124 @@ PYEOF
     ok $? "modifier shift down queues own VK=160 seq=4"
     wait_grep "registry-key queued source=test-hook hwnd=7001 seq=5 .*kind=4 evdev=42 vk=160 flags=2 .*queued=5" "$LT/client.log"
     ok $? "modifier shift up queues VK=160 flags=2 seq=5"
+    wait_grep "registry-key queued source=test-hook-enter hwnd=7001 seq=6 .*kind=4 evdev=42 vk=160 flags=1 .*queued=6" "$LT/client.log"
+    ok $? "enter-sync shift down queues VK=160 seq=6 held"
+    wait_grep "registry-key-release queued source=test-hook hwnd=7001 seq=7 .*kind=6 held=1 queued=7 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=6 release-all queued seq=7 held=1 focus-loss reset"
+    # key repeat flag 16: A down seq8, scripted repeat
+    # state4 queues flags=17 seq9 (seat pressed truth),
+    # S repeat not held refuses local exact, A up seq10.
+    # Real repeat_info timer is PC/KWin.
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=8 .*kind=4 evdev=30 vk=65 flags=1 .*queued=8" "$LT/client.log"
+    ok $? "svc87 kind=4 key A down again vk=65 flags=1 queued seq=8"
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=9 .*kind=4 evdev=30 vk=65 flags=17 .*queued=9" "$LT/client.log"
+    ok $? "svc87 kind=4 key A repeat vk=65 flags=17 queued seq=9"
+    wait_grep "registry-key refused source=test-hook hwnd=7001 evdev=31 reason=repeat-not-held queued=9 input-refused=3" "$LT/client.log"
+    ok $? "repeat of unheld S refused repeat-not-held zero seat traffic"
+    wait_grep "registry-key queued source=test-hook hwnd=7001 seq=10 .*kind=4 evdev=30 vk=65 flags=2 .*queued=10" "$LT/client.log"
+    ok $? "svc87 kind=4 key A up after repeat vk=65 flags=2 queued seq=10"
     wait_grep "registry-key refused source=test-hook hwnd=7002 evdev=30 reason=unfocused-window queued=3 input-refused=1" "$LT/client.log"
     ok $? "key to unfocused hwnd=7002 refused exact"
     wait_grep "registry-key refused source=test-hook hwnd=7001 evdev=999 reason=unmapped-key queued=3 input-refused=2" "$LT/client.log"
     ok $? "unmapped evdev=999 refused never guessed VK"
+    # live wheel queue: labelled hook down/up detents
+    # queue kind=3 signed delta seq6-7 under bound
+    # tuple; unfocused 7002 + zero delta refuse exact
+    # zero seat traffic. Real wl_pointer axis is PC.
+    wait_grep "registry-wheel-test-hook scripted=1 real=0 wheels=4" "$LT/client.log"
+    ok $? "registry wheel hook labelled scripted not real"
+    wait_grep "registry-wheel queued source=test-hook hwnd=7001 seq=11 frame-seq=1 kind=3 x=10 y=12 code=-120 flags=0 queued=11 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=3 wheel down code=-120 queued seq=11"
+    wait_grep "registry-wheel queued source=test-hook hwnd=7001 seq=12 .*kind=3 x=10 y=12 code=120 flags=0 queued=12" "$LT/client.log"
+    ok $? "svc87 kind=3 wheel up code=120 queued seq=12"
+    wait_grep "registry-wheel refused source=test-hook hwnd=7002 delta=-120 reason=unfocused-window queued=12 input-refused=4" "$LT/client.log"
+    ok $? "wheel to unfocused hwnd=7002 refused exact"
+    wait_grep "registry-wheel refused source=test-hook hwnd=7001 delta=0 reason=bad-wheel queued=12 input-refused=5" "$LT/client.log"
+    ok $? "zero wheel delta refused bad-wheel never queued"
+    # hi-res value120: quarter-detent down queues code=-30
+    # seq8, two detents up code=240 seq9, horizontal right
+    # queues code=120 flags=8 seq10 (no sign flip), zero +
+    # bad axis refuse exact. Real axis_value120 is PC/KWin.
+    wait_grep "registry-wheel120-test-hook scripted=1 real=0 wheels=5" "$LT/client.log"
+    ok $? "registry wheel120 hook labelled scripted not real"
+    wait_grep "registry-wheel queued source=test-hook hwnd=7001 seq=13 .*kind=3 x=10 y=12 code=-30 flags=0 queued=13" "$LT/client.log"
+    ok $? "svc87 kind=3 value120=30 sub-detent code=-30 queued seq=13"
+    wait_grep "registry-wheel queued source=test-hook hwnd=7001 seq=14 .*kind=3 x=10 y=12 code=240 flags=0 queued=14" "$LT/client.log"
+    ok $? "svc87 kind=3 value120=-240 code=240 queued seq=14"
+    wait_grep "registry-wheel queued source=test-hook hwnd=7001 seq=15 .*kind=3 x=10 y=12 code=120 flags=8 queued=15" "$LT/client.log"
+    ok $? "svc87 kind=3 horizontal value120=120 code=120 flags=8 queued seq=15"
+    wait_grep "registry-wheel refused source=test-hook hwnd=7001 delta=0 reason=bad-wheel queued=15 input-refused=6" "$LT/client.log"
+    ok $? "zero value120 refused bad-wheel never queued"
+    wait_grep "registry-wheel refused source=test-hook hwnd=7001 delta=0 reason=bad-axis queued=15 input-refused=7" "$LT/client.log"
+    ok $? "value120 axis=2 refused bad-axis exact"
+    # button release-all: XBUTTON2 down seq1 held=1,
+    # labelled hook queues kind=7 seq16 after wheel120;
+    # guest button-ups pressed, never stuck drag.
+    wait_grep "registry-button-release-test-hook scripted=1 real=0 hwnd=7001 held=1" "$LT/client.log"
+    ok $? "registry button release hook labelled scripted held=1"
+    wait_grep "registry-input queued source=test-hook hwnd=7001 seq=16 frame-seq=1 kind=7 x=0 y=0 code=0 flags=0 queued=16 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=7 button release-all queued seq=16 pointer-loss reset"
+    # char-text kind 8: e-acute + non-BMP queue seq17-18
+    # after button release; unfocused + surrogate refuse
+    # exact zero seat traffic. Real xkb/text-input PC.
+    wait_grep "registry-char-test-hook scripted=1 real=0 chars=4" "$LT/client.log"
+    ok $? "registry char hook labelled scripted not real"
+    wait_grep "registry-char queued source=test-hook hwnd=7001 seq=17 frame-seq=1 kind=8 code=233 queued=17 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=8 char-text code=233 queued seq=17"
+    wait_grep "registry-char queued source=test-hook hwnd=7001 seq=18 .*kind=8 code=128512 queued=18" "$LT/client.log"
+    ok $? "svc87 kind=8 char-text non-BMP code=128512 queued seq=18"
+    wait_grep "registry-char refused source=test-hook hwnd=7002 code=233 reason=unfocused-window queued=18 input-refused=8" "$LT/client.log"
+    ok $? "char-text to unfocused hwnd=7002 refused exact"
+    wait_grep "registry-char refused source=test-hook hwnd=7001 code=55296 reason=bad-char queued=18 input-refused=9" "$LT/client.log"
+    ok $? "surrogate char-text refused bad-char never queued"
+    # focus-request kind 9: unfocused known 7002 queues
+    # seat-exempt seq=1 (per-hwnd), unknown 9999 refuses
+    # exact zero seat traffic. Real kbd enter is PC.
+    wait_grep "registry-focus-test-hook scripted=1 real=0 focuses=2" "$LT/client.log"
+    ok $? "registry focus hook labelled scripted not real"
+    wait_grep "registry-focus queued source=test-hook hwnd=7002 seq=1 frame-seq=1 kind=9 queued=19 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=9 focus-request unfocused hwnd=7002 queued"
+    wait_grep "registry-focus refused source=test-hook hwnd=0 reason=unknown-window queued=19 input-refused=10" "$LT/client.log"
+    ok $? "focus-request unknown hwnd refused exact"
+    # close-request kind 10: unfocused known 7002 queues
+    # seat-exempt seq=2 (per-hwnd), unknown 9999 refuses
+    # exact zero seat traffic. Real X button is PC.
+    wait_grep "registry-close-test-hook scripted=1 real=0 closes=2" "$LT/client.log"
+    ok $? "registry close hook labelled scripted not real"
+    wait_grep "registry-close queued source=test-hook hwnd=7002 seq=2 frame-seq=1 kind=10 queued=20 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=10 close-request unfocused hwnd=7002 queued"
+    wait_grep "registry-close refused source=test-hook hwnd=0 reason=unknown-window queued=20 input-refused=11" "$LT/client.log"
+    ok $? "close-request unknown hwnd refused exact"
+    # resize-request kind 11: unfocused known 7002
+    # queues seat-exempt seq=3 x=800 y=600, unknown
+    # 9999 refuses exact zero seat traffic. Real
+    # configure is PC/KWin.
+    wait_grep "registry-resize-test-hook scripted=1 real=0 resizes=2" "$LT/client.log"
+    ok $? "registry resize hook labelled scripted not real"
+    wait_grep "registry-resize queued source=test-hook hwnd=7002 seq=3 frame-seq=1 kind=11 size=800x600 queued=21 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=11 resize-request unfocused hwnd=7002 queued"
+    wait_grep "registry-resize refused source=test-hook hwnd=0 size=640x480 reason=unknown-window queued=21 input-refused=12" "$LT/client.log"
+    ok $? "resize-request unknown hwnd refused exact"
+    # maximize-request kind 12: unfocused known 7002
+    # queues seat-exempt seq=4, unknown 9999 unmax
+    # refuses exact zero seat traffic. Real
+    # configure maximized flip is PC/KWin.
+    wait_grep "registry-maximize-test-hook scripted=1 real=0 maxes=2" "$LT/client.log"
+    ok $? "registry maximize hook labelled scripted not real"
+    wait_grep "registry-maximize queued source=test-hook hwnd=7002 seq=4 frame-seq=1 kind=12 queued=22 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=12 maximize-request unfocused hwnd=7002 queued"
+    wait_grep "registry-unmaximize refused source=test-hook hwnd=0 reason=unknown-window queued=22 input-refused=13" "$LT/client.log"
+    ok $? "unmaximize-request unknown hwnd refused exact"
+    # fullscreen-request kind 14: unfocused known
+    # 7002 queues seat-exempt seq=5, unknown 9999
+    # unfs refuses exact. Real configure fullscreen
+    # flip is PC/KWin.
+    wait_grep "registry-fullscreen-test-hook scripted=1 real=0 fullscreens=2" "$LT/client.log"
+    ok $? "registry fullscreen hook labelled scripted not real"
+    wait_grep "registry-fullscreen queued source=test-hook hwnd=7002 seq=5 frame-seq=1 kind=14 queued=23 verb=input source=seat-svc87 binding=bound" "$LT/client.log"
+    ok $? "svc87 kind=14 fullscreen-request unfocused hwnd=7002 queued"
+    wait_grep "registry-unfullscreen refused source=test-hook hwnd=0 reason=unknown-window queued=23 input-refused=14" "$LT/client.log"
+    ok $? "unfullscreen-request unknown hwnd refused exact"
     LADDR="$LADDR" LSID="$LSID" python3 - <<'PYEOF2'
 import os,socket,struct
 sid=os.environ['LSID'].encode()
@@ -631,19 +870,36 @@ def exch(verb,extra=b''):
   return data
 d=exch(3)
 assert b'frame-input verb=poll-input' in d, d
-assert b'input-record hwnd=7001 seq=1 kind=2 x=10 y=12 code=0 flags=1' in d, d
+assert b'input-record hwnd=7001 seq=1 kind=2 x=10 y=12 code=4 flags=1' in d, d
 assert b'input-record hwnd=7001 seq=2 kind=4 x=0 y=0 code=65 flags=1' in d, d
 assert b'input-record hwnd=7001 seq=3 kind=4 x=0 y=0 code=65 flags=2' in d, d
 assert b'input-record hwnd=7001 seq=4 kind=4 x=0 y=0 code=160 flags=1' in d, d
 assert b'input-record hwnd=7001 seq=5 kind=4 x=0 y=0 code=160 flags=2' in d, d
-assert b'hwnd=7002' not in d, d
-assert struct.unpack('<I',d[4+16:4+20])[0]==5, d
+assert b'input-record hwnd=7001 seq=6 kind=4 x=0 y=0 code=160 flags=1' in d, d
+assert b'input-record hwnd=7001 seq=7 kind=6 x=0 y=0 code=0 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=8 kind=4 x=0 y=0 code=65 flags=1' in d, d
+assert b'input-record hwnd=7001 seq=9 kind=4 x=0 y=0 code=65 flags=17' in d, d
+assert b'input-record hwnd=7001 seq=10 kind=4 x=0 y=0 code=65 flags=2' in d, d
+assert b'input-record hwnd=7001 seq=11 kind=3 x=10 y=12 code=-120 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=12 kind=3 x=10 y=12 code=120 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=13 kind=3 x=10 y=12 code=-30 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=14 kind=3 x=10 y=12 code=240 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=15 kind=3 x=10 y=12 code=120 flags=8' in d, d
+assert b'input-record hwnd=7001 seq=16 kind=7 x=0 y=0 code=0 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=17 kind=8 x=0 y=0 code=233 flags=0' in d, d
+assert b'input-record hwnd=7001 seq=18 kind=8 x=0 y=0 code=128512 flags=0' in d, d
+assert b'input-record hwnd=7002 seq=1 kind=9 x=0 y=0 code=0 flags=0' in d, d
+assert b'input-record hwnd=7002 seq=2 kind=10 x=0 y=0 code=0 flags=0' in d, d
+assert b'input-record hwnd=7002 seq=3 kind=11 x=800 y=600 code=0 flags=0' in d, d
+assert b'input-record hwnd=7002 seq=4 kind=12 x=0 y=0 code=0 flags=0' in d, d
+assert b'input-record hwnd=7002 seq=5 kind=14 x=0 y=0 code=0 flags=0' in d, d
+assert struct.unpack('<I',d[4+16:4+20])[0]==23, d
 d=exch(3)
 assert struct.unpack('<I',d[4+16:4+20])[0]==0, d
 assert b'input-record' not in d, d
-print('poll-input drain exact 5 records once then empty')
+print('poll-input drain exact 23 records once then empty')
 PYEOF2
-    ok $? "svc87 verb3 drain exact pointer+key records once then empty"
+    ok $? "svc87 verb3 drain exact pointer+key+wheel+wheel120+button-release+char+focus+close+resize+maximize+fullscreen records once then empty"
     LCK3=$(deposit_frame 7001 2 70 ok)
     ok $? "svc87 deposit hwnd=7001 seq2 checksum=$LCK3"
     wait_grep "registry-frame committed hwnd=7001 seq=2 .*checksum=$LCK3 commits=2" "$LT/client.log"
@@ -676,8 +932,8 @@ PYEOF2
     ok $? "logoff unarmed frame gate refused whole no paint"
     wait $CPID; rc=$?
     grep -E 'registry-' "$LT/client.log"
-    [ $rc = 0 ] && grep -Eq "registry-mode done checks=[0-9]+ windows=2 created=2 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=[0-9]+ frame-commits=3 frame-refused=2 pointer-records=1 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$LT/client.log" && \
-      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 input-queued=5 input-refused=2 source=seat-svc87 established=false" "$LT/client.log"
+    [ $rc = 0 ] && grep -Eq "registry-mode done checks=[0-9]+ windows=2 created=2 destroyed=0 retitled=0 focus-changes=0 snapshot-refused=[0-9]+ frame-commits=3 frame-refused=2 pointer-records=2 pointer-refused=0 popups=0 owned=0 popup-deferred=0 reparented=0 established=false" "$LT/client.log" && \
+      grep -q "registry-frame-seat done pulls=3 commits=3 refused=2 unchanged=3 input-queued=20 input-refused=11 source=seat-svc87 established=false" "$LT/client.log"
     ok $? "live presenter+pointer+keyboard summary exact pulls/commits/refused/unchanged/queued"
     kill $LPID 2>/dev/null
   else

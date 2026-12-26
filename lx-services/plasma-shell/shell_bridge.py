@@ -9,7 +9,7 @@ records and routes to owning side. Cores glued as-is
 (weston_nest, plasma_shell), no rewrite. established=false.
 No PC/VM run; PC install only Mikal exact yes.
 """
-import json, os, re, socket, struct, sys, tempfile, time
+import json, os, re, shutil, socket, struct, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 '..', 'weston-nest'))
@@ -580,8 +580,9 @@ def sink(state_text, click_record, session=None, armed=None):
         # never trusted. Expansion is the seat
         # record line itself ('task-order|...') for
         # persist_task_order to write back into the
-        # state file atomic; no svc86 guest verb is
-        # faked, sink_to_seat sends no click.
+        # state file atomic; sink_to_seat forwards
+        # the same line env|host when it names a
+        # hwnd: id (vmci-seat task-order arm).
         parts = rec.split()
         index = None
         if len(parts) >= 3 and parts[2].startswith('index='):
@@ -667,10 +668,11 @@ def sink(state_text, click_record, session=None, armed=None):
         return [route, mline, f'svc86-click|{target}',
                 f'toast-remove|{tid}']
     if rec.startswith('toast-dismiss|'):
-        # Toast close: dismiss without raising, no
-        # svc86 guest verb faked -- expansion is the
-        # toast-remove seat line only, persisted
-        # into the state file by persist_toast_remove.
+        # Toast close: dismiss without raising --
+        # expansion is the toast-remove seat line only,
+        # persisted into the state file by
+        # persist_toast_remove and forwarded env|host
+        # by sink_to_seat (exact svc86 host verb).
         tid = rec[len('toast-dismiss|'):].split()[0] \
             if rec[len('toast-dismiss|'):] else ''
         route = plasma_shell.toast_dismiss_route(state, tid)
@@ -1010,7 +1012,8 @@ _WIN_SNAP = re.compile(
     r'surface=(\d+)(?: owner=(\S+) kind=(owned|popup))?'
     r'( modal=1)?(?: geom=(-?\d+,-?\d+,\d+,\d+))?'
     r'( grab=1)?( min=1)?( max=1)?( flash=1)?'
-    r'( hidden=1)?(?: icon=(\S+))?(?: tooltip=(.*))?$')
+    r'( fs=1)?( hidden=1)?(?: icon=(\S+))?'
+    r'(?: tooltip=(.*))?$')
 # Snapshot tray line: tip may carry spaces; hidden=1 /
 # icon=<ref> / px=<16:hex> / tooltip=<text> are seat
 # suffixes only as exact trailing tokens in that
@@ -1138,7 +1141,27 @@ def envelope_record(origin, epoch, lsn, record):
     return 'env|%s|%d|%d|%s' % (origin, epoch, lsn, record)
 
 def snapshot_records(text):
-    """svc86 snapshot render -> guest records for build_state.
+    return _snapshot_parse(text)[0]
+
+def snapshot_catalog(text):
+    """svc86 snapshot render -> svc88 catalog lines the
+    guest originated over the seat (app| records), for
+    build_state catalog_records merge. Same fail-closed
+    parse as snapshot_records; absent apps segment =
+    legacy snapshot, no catalog claimed."""
+    return _snapshot_parse(text)[1]
+
+def snapshot_assocs(text):
+    """svc86 snapshot render -> rt-publish assoc lines
+    the guest originated over the seat (assoc|
+    records), for build_state assoc_records merge.
+    Same fail-closed parse; absent assocs segment =
+    legacy snapshot, no associations claimed."""
+    return _snapshot_parse(text)[2]
+
+def _snapshot_parse(text):
+    """svc86 snapshot render -> (guest records, catalog
+    lines, assoc lines) for build_state.
     Fail closed whole: unknown line, duplicate id, non-hwnd
     window, zero surface, count mismatch, or a group/title/tip
     carrying '|' (cannot ride svc86 grammar) refuse all --
@@ -1153,6 +1176,10 @@ def snapshot_records(text):
     toast_lines = []
     jump_seg, seen_jumps = None, False
     jump_lines = []
+    app_seg, seen_apps = None, False
+    app_lines = []
+    assoc_seg, seen_assocs = None, False
+    assoc_lines = []
     hidden_claims = {}
     counts = None
     seen_pending = seen_binding = False
@@ -1263,7 +1290,7 @@ def snapshot_records(text):
                 for item in seg.split(','):
                     mm = re.match(
                         r'^([a-z0-9][a-z0-9._-]*)'
-                        r':(pinned|recent|task):([0-9]+)$',
+                        r':(pinned|recent|custom|task):([0-9]+)$',
                         item)
                     if (not mm or len(mm.group(1)) > 64
                             or (len(mm.group(3)) > 1
@@ -1294,7 +1321,7 @@ def snapshot_records(text):
                     or not re.match(
                         r'^[a-z0-9][a-z0-9._-]*$', app)
                     or section not in ('pinned',
-                                       'recent', 'task')
+                                       'recent', 'custom', 'task')
                     or not order.isdigit()
                     or (len(order) > 1 and order[0] == '0')
                     or int(order) >= 16
@@ -1307,6 +1334,123 @@ def snapshot_records(text):
                 raise ValueError('refused seat-bad-snapshot')
             jump_lines.append((app, section,
                                int(order), label, target))
+            continue
+        if line.startswith('apps ['):
+            # Catalog segment (2026-12-25 weave): guest-
+            # originated svc88 app ids in seat insertion
+            # order after jump lines, before
+            # focus-pending; absent = legacy snapshot,
+            # no catalog claimed. Per-app pipe lines
+            # follow exact; mismatch refuses whole.
+            if seen_apps or seen_pending or counts:
+                raise ValueError('refused seat-bad-snapshot')
+            seen_apps = True
+            m = re.match(r'^apps \[(.*)\]$', line)
+            if not m:
+                raise ValueError('refused seat-bad-snapshot')
+            app_seg = []
+            seg = m.group(1)
+            if seg:
+                for item in seg.split(','):
+                    if (len(item) > 64
+                            or not re.match(
+                                r'^[a-z0-9][a-z0-9._-]*$',
+                                item)
+                            or item in app_seg):
+                        raise ValueError(
+                            'refused seat-bad-snapshot')
+                    app_seg.append(item)
+            if len(app_seg) > 512:
+                raise ValueError('refused seat-bad-snapshot')
+            continue
+        if line.startswith('app|'):
+            # Per-app line exact svc88 grammar, guest
+            # authority only (sides/preferred guest);
+            # catalog.py re-validates at merge.
+            if not seen_apps or seen_pending or counts:
+                raise ValueError('refused seat-bad-snapshot')
+            f = line.split('|')
+            if len(f) != 10 or f[9] not in ('0', '1'):
+                raise ValueError('refused seat-bad-snapshot')
+            (_v, app_id, name, icon_ref, sha, sides,
+             preferred, profile, save, _start) = f
+            if (len(app_id) > 64
+                    or not re.match(
+                        r'^[a-z0-9][a-z0-9._-]*$', app_id)
+                    or (sha != '-' and not re.match(
+                        r'^[0-9a-f]{64}$', sha))
+                    or sides != 'guest'
+                    or preferred != 'guest'
+                    or any(not v or len(v) > 256
+                           or v != v.strip()
+                           for v in (name, icon_ref,
+                                     profile, save))):
+                raise ValueError('refused seat-bad-snapshot')
+            app_lines.append(line)
+            continue
+        if line.startswith('assocs ['):
+            # Assoc segment (2026-12-25 weave): guest-
+            # originated rt-publish assoc keys
+            # id:ext in seat insertion order after app
+            # lines, before focus-pending; absent =
+            # legacy snapshot, no assocs claimed.
+            # Per-assoc pipe lines follow exact;
+            # mismatch refuses whole.
+            if seen_assocs or seen_pending or counts:
+                raise ValueError('refused seat-bad-snapshot')
+            seen_assocs = True
+            m = re.match(r'^assocs \[(.*)\]$', line)
+            if not m:
+                raise ValueError('refused seat-bad-snapshot')
+            assoc_seg = []
+            seg = m.group(1)
+            if seg:
+                for item in seg.split(','):
+                    mm = re.match(
+                        r'^([a-z0-9][a-z0-9._-]*)'
+                        r':([a-z0-9][a-z0-9._+-]{0,31})$',
+                        item)
+                    if (not mm or len(mm.group(1)) > 64
+                            or (mm.group(1), mm.group(2))
+                            in assoc_seg):
+                        raise ValueError(
+                            'refused seat-bad-snapshot')
+                    assoc_seg.append((mm.group(1),
+                                      mm.group(2)))
+            if len(assoc_seg) > 512:
+                raise ValueError('refused seat-bad-snapshot')
+            continue
+        if line.startswith('assoc|'):
+            # Per-assoc line exact rt-publish grammar
+            # (publish_bridge re-validates at merge);
+            # priority canonical seat form, enabled
+            # assoc must name a snapshot catalog app
+            # (checked below, paint stays paintable).
+            if not seen_assocs or seen_pending or counts:
+                raise ValueError('refused seat-bad-snapshot')
+            f = line.split('|')
+            if len(f) != 6:
+                raise ValueError('refused seat-bad-snapshot')
+            (_v, app_id, ext, prio, enabled, mime) = f
+            digits = prio[1:] if prio.startswith('-') \
+                else prio
+            if (len(app_id) > 64
+                    or not re.match(
+                        r'^[a-z0-9][a-z0-9._-]*$', app_id)
+                    or not re.match(
+                        r'^[a-z0-9][a-z0-9._+-]{0,31}$',
+                        ext)
+                    or not digits.isdigit()
+                    or len(digits) > 10
+                    or (len(digits) > 1
+                        and digits[0] == '0')
+                    or prio == '-0'
+                    or enabled not in ('0', '1')
+                    or not re.match(
+                        r'^[a-z0-9][a-z0-9.+-]*/'
+                        r'[a-z0-9][a-z0-9.+-]*$', mime)):
+                raise ValueError('refused seat-bad-snapshot')
+            assoc_lines.append(line)
             continue
         if line.startswith('focus-pending count='):
             seen_pending = True
@@ -1346,7 +1490,7 @@ def snapshot_records(text):
         if m:
             (wid, group, title, focused, surface, owner,
              kind, modal, geom, grab, minf, maxf, flashf,
-             hiddenf, icon, wtooltip) = \
+             fsf, hiddenf, icon, wtooltip) = \
                 m.groups()
             # group/title split is first ' title=' by regex
             # backtracking; a group containing that token or a
@@ -1368,6 +1512,8 @@ def snapshot_records(text):
                     or (maxf is not None and owner is not None)
                     or (flashf is not None and
                         (owner is not None or focused == '1'))
+                    or (fsf is not None and
+                        (owner is not None or minf))
                     or (hiddenf is not None and owner is None)
                     or (icon is not None and (len(icon) > 256
                         or '|' in icon))
@@ -1385,32 +1531,41 @@ def snapshot_records(text):
             rec = ('win|%s|%s|%s|%s|%s'
                    % (wid, group, title, focused, surface))
             if owner is not None or modal or geom \
-                    or grab or minf or maxf or flashf:
+                    or grab or minf or maxf or flashf \
+                    or fsf:
                 rec += '|%s|%s' % (owner or '-',
                                    kind or 'top')
             if modal or geom or grab or minf or maxf \
-                    or flashf:
+                    or flashf or fsf:
                 rec += '|%s|%s' % ('1' if modal else '0',
                                    geom or '-')
-            if grab or minf or maxf or flashf:
+            if grab or minf or maxf or flashf or fsf:
                 rec += '|%s|%s' % ('1' if grab else '0',
                                    '1' if minf else '0')
-            if icon or maxf or flashf:
+            if icon or maxf or flashf or fsf:
                 # full prefix so icon lands in field 13
-                # exact, max in field 14, flash field 15
+                # exact, max in field 14, flash field 15,
+                # fs field 16 (2026-12-25 weave: guest
+                # fullscreen truth fs=1 rides to host
+                # taskbar state, never dropped)
                 if not (owner is not None or modal or geom
-                        or grab or minf or maxf or flashf):
+                        or grab or minf or maxf or flashf
+                        or fsf):
                     rec += '|-|top|0|-|0|0'
                 elif not (modal or geom or grab or minf
-                          or maxf or flashf):
+                          or maxf or flashf or fsf):
                     rec += '|0|-|0|0'
-                elif not (grab or minf or maxf or flashf):
+                elif not (grab or minf or maxf or flashf
+                          or fsf):
                     rec += '|0|0'
                 rec += '|%s' % (icon or '-')
-            if maxf or flashf:
+            if maxf or flashf or fsf:
                 rec += '|max:%s' % ('1' if maxf else '0')
-            if flashf:
-                rec += '|flash:1'
+            if flashf or fsf:
+                rec += '|flash:%s' % ('1' if flashf
+                                      else '0')
+            if fsf:
+                rec += '|fs:1'
             if wtooltip:
                 # Task-button tooltip trailing exact
                 # (2026-12-24): seat hover truth rides
@@ -1491,6 +1646,36 @@ def snapshot_records(text):
                               label, target))
     elif jump_lines:
         raise ValueError('refused seat-bad-snapshot')
+    catalog_lines = []
+    if seen_apps:
+        # Segment and pipe lines must agree exact
+        # (ids, insertion order); emit the app lines
+        # as catalog_records so host Start paints
+        # guest-originated catalog truth merged with
+        # the host catalog (sides union presenter-side).
+        if [l.split('|')[1] for l in app_lines] != app_seg:
+            raise ValueError('refused seat-bad-snapshot')
+        catalog_lines = app_lines
+    elif app_lines:
+        raise ValueError('refused seat-bad-snapshot')
+    seat_assoc_lines = []
+    if seen_assocs:
+        # Segment and pipe lines must agree exact
+        # (keys, insertion order); enabled assoc
+        # naming no snapshot catalog app refuses
+        # whole (seat truth unpaintable, never a
+        # guessed association). Disabled may name
+        # none (disabled-only refusal truth).
+        if [(l.split('|')[1], l.split('|')[2])
+                for l in assoc_lines] != assoc_seg:
+            raise ValueError('refused seat-bad-snapshot')
+        for l in assoc_lines:
+            f = l.split('|')
+            if f[4] == '1' and f[1] not in (app_seg or []):
+                raise ValueError('refused seat-bad-snapshot')
+        seat_assoc_lines = assoc_lines
+    elif assoc_lines:
+        raise ValueError('refused seat-bad-snapshot')
     # hidden=1 is derived seat truth: claim must match
     # the minimized-owner chain exact, else torn snapshot
     # refuses whole (never paint a lying surface state).
@@ -1503,7 +1688,7 @@ def snapshot_records(text):
         for wid, claim in hidden_claims.items():
             if plasma_shell.hidden(st, wid) != claim:
                 raise ValueError('refused seat-bad-snapshot')
-    return records
+    return records, catalog_lines, seat_assoc_lines
 
 def _seat_refusal_reason(text):
     m = re.search(r'^shell refusal: (.+)$', text, re.M)
@@ -1521,7 +1706,19 @@ def _seat_state_text(sock, kwin_windows, guest_awake,
     if not result['accepted']:
         raise SeatRefused('refused seat-snapshot %s'
                           % _seat_refusal_reason(result['text']))
-    records = snapshot_records(result['text'])
+    records, seat_catalog, seat_assocs = \
+        _snapshot_parse(result['text'])
+    # Guest-originated catalog truth off the seat merges
+    # with the caller host catalog (catalog.merge unions
+    # sides, conflict refuses whole); host first, guest
+    # second, nested sync_intents order exact.
+    catalog_records = (list(catalog_records)
+                       + seat_catalog)
+    # Guest-originated assoc truth off the seat merges
+    # with caller assoc records the same way (host
+    # first, guest second; duplicate key refuses whole
+    # at build_state parse, never a silent flip).
+    assoc_records = (list(assoc_records) + seat_assocs)
     # Seat-side armed-record fetch: seat svc82 truth is
     # authority, env/armed copy must match exact or refuse
     # armed-record-drift whole. No binding line = labelled
@@ -1756,8 +1953,185 @@ def _resolve_sink_binding(sock, armed):
         _resolve_sink_binding_full(sock, armed)
     return armed, source
 
+# KWin script execution on the vmci seat path (2026-12-25
+# weave): relevance plain -- seat ring owns shared truth
+# both sides paint into; one taskbar, guest clicks cross
+# env|host and linux clicks must act on the host arm, not
+# silently seat|none. sink() expands a linux task click /
+# task-menu action / alt-tab / toast-click / show-desktop
+# to a kwin-<action>-script marker + body pair, but
+# sink_to_seat dropped both lines whole (the nested-wsl
+# dispatch executor wired last beat left this path named
+# as still dropping). kwin=executor joins it with the
+# dispatch validation as-is: pairs validated whole before
+# any effect (known marker, body exactly the marker's
+# weston_nest template with a sanitized linux id, else
+# kwin-script-drift), guest sends and script executions
+# run in sink line order, scripts with no executor wired
+# refuse kwin-unbound whole before any send. Executor is
+# a wired callable; make_kwin_executor below is the real
+# host construction the CLI --click-seat path wires
+# (2026-12-25 weave, membrane: not run against a live
+# KWin here, no session bus in container);
+# established=false.
+_KWIN_SCRIPTS = {
+    'kwin-raise-script': 'KWIN_RAISE_SCRIPT',
+    'kwin-minimize-script': 'KWIN_MINIMIZE_SCRIPT',
+    'kwin-maximize-script': 'KWIN_MAXIMIZE_SCRIPT',
+    'kwin-restore-script': 'KWIN_RESTORE_SCRIPT',
+    'kwin-close-script': 'KWIN_CLOSE_SCRIPT'}
+
+def kwin_scripts(lines):
+    """Validated (marker, body) pairs in line order, same
+    rules as nested HostSeatIntentDispatch.kwin_scripts.
+    Raises ValueError('kwin-script-drift <marker>')."""
+    out = []
+    for i, line in enumerate(lines):
+        if line not in _KWIN_SCRIPTS:
+            if line.startswith('kwin-') \
+                    and line.endswith('-script'):
+                raise ValueError('kwin-script-drift ' + line)
+            continue
+        template = getattr(weston_nest, _KWIN_SCRIPTS[line])
+        body = lines[i + 1] if i + 1 < len(lines) else None
+        head, _, tail = template.partition('%s')
+        ident = body[len(head):len(body) - len(tail)] \
+            if isinstance(body, str) \
+            and body.startswith(head) \
+            and body.endswith(tail) \
+            and len(body) >= len(head) + len(tail) \
+            else None
+        if not ident or len(ident) > 57 \
+                or weston_nest.ID_RE.search(ident):
+            raise ValueError('kwin-script-drift ' + line)
+        out.append((line, body))
+    return out
+
+_KWIN_SEQ = [0]
+
+def make_kwin_executor(runner=None, environ=None, which=None):
+    """Real host KWin script executor for sink_to_seat
+    kwin= (2026-12-25 weave): relevance plain -- seat
+    ring owns shared truth, linux task clicks must act
+    on the host arm (KDE/XPlasma Olive shell) instead of
+    refusing kwin-unbound at the CLI. Writes the already
+    validated script body to a temp .js file (absolute
+    path, KWin loadScript needs one), then over the
+    session bus: org.kde.KWin /Scripting
+    org.kde.kwin.Scripting.loadScript(path, name) -> id,
+    org.kde.kwin.Script.run on /Scripting/Script<id>
+    (KDE 6; legacy /<id> KDE 5 path tried if that call
+    fails), unloadScript(name) must answer true.
+    Transport busctl --user call, gdbus call fallback
+    (string args GVariant-quoted). API shape primary
+    source KDE kwin scripting.h v6.6.4
+    (raw.githubusercontent.com/KDE/kwin/v6.6.4/src/
+    scripting/scripting.h, confidence high); KDE5/6
+    script object path split cross-checked kdotool
+    D-Bus layer notes. Fail closed whole: no
+    DBUS_SESSION_BUS_ADDRESS, no busctl/gdbus, empty
+    body, any D-Bus call rc!=0, bad loadScript reply,
+    run failing on both paths, or unloadScript not
+    true raises RuntimeError with the plain reason
+    (also kept on execute.last_error for the CLI line);
+    sink_to_seat labels it refused kwin-executor, rc2.
+    No fake success: success means load+run+unload all
+    answered. Membrane: not run against live KWin in
+    container (no session bus), established=false.
+    runner(argv)->(rc,stdout,stderr) injectable for
+    tests; default subprocess, 10s timeout per call."""
+    env = os.environ if environ is None else environ
+    find = which or shutil.which
+    def _run(argv):
+        if runner is not None:
+            return runner(argv)
+        try:
+            r = subprocess.run(argv, capture_output=True,
+                               text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError('kwin-dbus-spawn-failed %s' % e)
+        return r.returncode, r.stdout, r.stderr
+    def execute(body):
+        execute.last_error = None
+        try:
+            _execute(body)
+        except RuntimeError as e:
+            execute.last_error = str(e)
+            raise
+    execute.last_error = None
+    def _execute(body):
+        if not isinstance(body, str) or not body.strip():
+            raise RuntimeError('kwin-empty-script')
+        if not env.get('DBUS_SESSION_BUS_ADDRESS'):
+            raise RuntimeError(
+                'kwin-no-session-bus '
+                'DBUS_SESSION_BUS_ADDRESS unset')
+        busctl, gdbus = find('busctl'), find('gdbus')
+        if not busctl and not gdbus:
+            raise RuntimeError('kwin-no-dbus-tool '
+                               'busctl/gdbus missing')
+        def call(obj, iface, method, args):
+            # args: list of strings (load/unload) or []
+            if busctl:
+                argv = [busctl, '--user', 'call',
+                        'org.kde.KWin', obj, iface, method]
+                if args:
+                    argv += ['s' * len(args)] + list(args)
+            else:
+                argv = [gdbus, 'call', '--session',
+                        '--dest', 'org.kde.KWin',
+                        '--object-path', obj,
+                        '--method', iface + '.' + method]
+                argv += ["'%s'" % a for a in args]
+            rc, out, err = _run(argv)
+            if rc != 0:
+                raise RuntimeError(
+                    'kwin-dbus-failed %s rc=%d %s'
+                    % (method, rc,
+                       (err or out).strip()[:200]))
+            return out.strip()
+        _KWIN_SEQ[0] += 1
+        name = 'rustytree-seat-%d-%d' % (os.getpid(),
+                                         _KWIN_SEQ[0])
+        fd, path = tempfile.mkstemp(
+            prefix='rustytree-kwin-', suffix='.js')
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write(body)
+            out = call('/Scripting', 'org.kde.kwin.Scripting',
+                       'loadScript', [path, name])
+            m = re.fullmatch(r'i\s+(-?\d+)', out) if busctl \
+                else re.fullmatch(r'\(\s*(-?\d+)\s*,\)', out)
+            if not m or int(m.group(1)) < 0:
+                raise RuntimeError(
+                    'kwin-loadscript-bad-reply ' + out[:120])
+            sid = m.group(1)
+            try:
+                try:
+                    call('/Scripting/Script' + sid,
+                         'org.kde.kwin.Script', 'run', [])
+                except RuntimeError:
+                    # KDE 5 script object path
+                    call('/' + sid, 'org.kde.kwin.Script',
+                         'run', [])
+            finally:
+                out = call('/Scripting',
+                           'org.kde.kwin.Scripting',
+                           'unloadScript', [name])
+                ok = (out == 'b true') if busctl else \
+                    out in ('(true,)', '(true, )')
+                if not ok:
+                    raise RuntimeError(
+                        'kwin-unloadscript-false ' + out[:120])
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return execute
+
 def sink_to_seat(state_text, click_record, sock, session=None,
-                 armed=None):
+                 armed=None, kwin=None):
     """Sink + seat: fetch the armed record from the seat
     first (_resolve_sink_binding; drift/unarmed+env/
     incomplete/malformed/marker mismatch refuse whole, no
@@ -1770,20 +2144,39 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     dismiss|<id> / launch|<app-id>|guest / pin|<app-id> /
     unpin|<app-id> / jump|<app>|<section>|<order>
     for a guest-side
-    Start choice, right-click or preferred)
+    Start choice, right-click or preferred, plus the
+    toast-remove|<id> line sink() emits on toast click/
+    dismiss, forwarded as-is in sink line order -- the
+    vmci svc86 seat accepts that host verb exact
+    (vmci-seat toast-remove arm), and dropping it here
+    left guest toast truth standing so the next snapshot
+    publish resurrected the dismissed toast on the Olive
+    shell (nested dispatch already forwarded it; this
+    path was the labelled difference), plus the
+    task-order|<id>... line sink() emits on drag
+    reorder when it names a hwnd: id (vmci-seat
+    task-order arm queues it for the guest face;
+    linux-only order is host paint, stays seat|none))
     over the seat. Accepted output carries
     a binding-source line (seat|seat-unarmed|env-fallback|
     legacy-unbound) before the seat line. Seat refusal/
     transport failure on the click returns refusal + marker
     line only, never a partial success claim; snapshot
     fetch failure returns the single refusal line. No svc86
-    intent (linux click, asleep start, host launch,
+    intent (asleep start, host launch,
     clock-click host-calendar, clock-context/
     clock-menu host-taskbar-menu, taskbar-context/
     taskbar-settings host-taskbar-menu, profile-sync;
     taskbar show-desktop forwards each guest
     task-minimize intent in target order)
-    sends no click and says seat|none exact. No-seat sink()
+    sends no click and says seat|none exact. Linux kwin
+    script pairs run through kwin=executor in sink line
+    order interleaved with guest sends (kwin|executed=N
+    line); no executor wired refuses kwin-unbound whole
+    before any send, drifted pair refuses
+    kwin-script-drift, executor refusal returns
+    refused kwin-executor with earlier effects landed
+    (seat-refusal precedent). No-seat sink()
     path unchanged (env copy gate, same rc/shape).
     open-file rides svc91 instead (see below): host asks
     the seat, seat answer is the only association/side
@@ -1797,6 +2190,8 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     if click_record.strip().startswith('place '):
         return _place_to_seat(state_text, click_record, sock,
                               session=session, armed=armed)
+    if kwin is not None and not callable(kwin):
+        return ['refused kwin-drift']
     try:
         armed, source, _recs, env = \
             _resolve_sink_binding_full(sock, armed)
@@ -1807,58 +2202,103 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     if out[0].startswith('refused'):
         return out
     mline = out[1]
-    records = []
+    try:
+        scripts = kwin_scripts(out)
+    except ValueError as e:
+        return ['refused ' + str(e), mline]
+    if scripts and kwin is None:
+        return ['refused kwin-unbound', mline]
+    # Effects in sink line order: guest record sends and
+    # KWin script executions interleaved as sink emitted
+    # them (show-desktop mixes both arms).
+    actions, ran = [], 0
     for line in out:
-        if line.startswith('svc86-click|'):
-            records.append('click|' + line[len('svc86-click|'):])
+        if line in _KWIN_SCRIPTS:
+            actions.append(('kwin', scripts[ran][1]))
+            ran += 1
+        elif line.startswith('svc86-click|'):
+            actions.append(
+                ('guest', 'click|' + line[len('svc86-click|'):]))
         elif line.startswith('svc86 tray-click|'):
-            records.append('tray-click|'
-                           + line[len('svc86 tray-click|'):])
+            actions.append(('guest', 'tray-click|'
+                            + line[len('svc86 tray-click|'):]))
         elif line.startswith('svc86 tray-context|'):
-            records.append('tray-context|'
-                           + line[len('svc86 tray-context|'):])
+            actions.append(('guest', 'tray-context|'
+                            + line[len('svc86 tray-context|'):]))
         elif line.startswith('svc86 tray-dblclick|'):
-            records.append('tray-dblclick|'
-                           + line[len('svc86 tray-dblclick|'):])
+            actions.append(
+                ('guest', 'tray-dblclick|'
+                 + line[len('svc86 tray-dblclick|'):]))
         elif line.startswith('svc86 tray-middleclick|'):
-            records.append('tray-middleclick|'
-                           + line[len('svc86 tray-middleclick|'):])
+            actions.append(
+                ('guest', 'tray-middleclick|'
+                 + line[len('svc86 tray-middleclick|'):]))
         elif line.startswith('svc86 task-restore|'):
-            records.append(
-                'task-restore|'
-                + line[len('svc86 task-restore|'):])
+            actions.append(
+                ('guest', 'task-restore|'
+                 + line[len('svc86 task-restore|'):]))
         elif line.startswith('svc86 task-minimize|'):
-            records.append(
-                'task-minimize|'
-                + line[len('svc86 task-minimize|'):])
+            actions.append(
+                ('guest', 'task-minimize|'
+                 + line[len('svc86 task-minimize|'):]))
         elif line.startswith('svc86 task-maximize|'):
-            records.append(
-                'task-maximize|'
-                + line[len('svc86 task-maximize|'):])
+            actions.append(
+                ('guest', 'task-maximize|'
+                 + line[len('svc86 task-maximize|'):]))
         elif line.startswith('svc86 task-close|'):
-            records.append(
-                'task-close|'
-                + line[len('svc86 task-close|'):])
+            actions.append(
+                ('guest', 'task-close|'
+                 + line[len('svc86 task-close|'):]))
         elif line.startswith('svc86 dismiss|'):
-            records.append(
-                'dismiss|'
-                + line[len('svc86 dismiss|'):])
+            actions.append(
+                ('guest', 'dismiss|'
+                 + line[len('svc86 dismiss|'):]))
         elif line.startswith('svc86 launch|'):
-            records.append(
-                'launch|'
-                + line[len('svc86 launch|'):])
+            actions.append(
+                ('guest', 'launch|'
+                 + line[len('svc86 launch|'):]))
         elif line.startswith('svc86 pin|'):
-            records.append(
-                'pin|' + line[len('svc86 pin|'):])
+            actions.append(
+                ('guest', 'pin|' + line[len('svc86 pin|'):]))
         elif line.startswith('svc86 unpin|'):
-            records.append(
-                'unpin|' + line[len('svc86 unpin|'):])
+            actions.append(
+                ('guest', 'unpin|' + line[len('svc86 unpin|'):]))
         elif line.startswith('svc86 jump|'):
-            records.append(
-                'jump|' + line[len('svc86 jump|'):])
+            actions.append(
+                ('guest', 'jump|' + line[len('svc86 jump|'):]))
+        elif line.startswith('toast-remove|'):
+            # No svc86 prefix on this sink line (persist
+            # precedent); the record itself is the exact
+            # svc86 host verb, seat validates slug/stale
+            # whole. Toast click sends click then remove
+            # in sink order; dismiss sends remove only,
+            # never seat|none.
+            actions.append(('guest', line))
+        elif line.startswith('task-order|'):
+            # Drag-reorder seat line (persist precedent,
+            # toast-remove shape): the record itself is
+            # the exact svc86 host verb, seat validates
+            # grammar/stale/not-task whole and queues
+            # kind task-order for the guest face. An
+            # order naming no hwnd: id is host paint
+            # only -- nothing for the guest to apply,
+            # never queue a no-op (nested intent arm
+            # exact), so it stays seat|none and the
+            # persist path still owns the file order.
+            if any(x.startswith('hwnd:')
+                   for x in line.split('|')[1:]):
+                actions.append(('guest', line))
     sline = 'binding-source|%s established=false' % source
-    if not records:
-        return out + [sline, 'seat|none established=false']
+    kline = (['kwin|executed=%d established=false' % len(scripts)]
+             if scripts else [])
+    if not any(kind == 'guest' for kind, _p in actions):
+        for _kind, payload in actions:
+            try:
+                kwin(payload)
+            except Exception:
+                return ['refused kwin-executor', mline]
+        return out + [sline] + kline \
+            + ['seat|none established=false']
     # Host envelope stream allocated from seat snapshot
     # truth: same epoch, lsn+1 per record in order.
     # No host line yet = epoch 1 lsn 1 (fresh/legacy
@@ -1867,10 +2307,16 @@ def sink_to_seat(state_text, click_record, sock, session=None,
     # no click is applied twice.
     epoch, lsn = env.get('host', (1, 0))
     try:
-        for record in records:
+        for kind, payload in actions:
+            if kind == 'kwin':
+                try:
+                    kwin(payload)
+                except Exception:
+                    return ['refused kwin-executor', mline]
+                continue
             lsn += 1
             wrapped = envelope_record('host', epoch, lsn,
-                                      record)
+                                      payload)
             if wrapped is None:
                 return ['refused seat-bad-envelope', mline]
             result = seat_shell(sock, wrapped)
@@ -1880,7 +2326,7 @@ def sink_to_seat(state_text, click_record, sock, session=None,
                         mline]
     except SeatRefused as e:
         return [str(e), mline]
-    return out + [sline,
+    return out + [sline] + kline + [
                   'seat|svc86|accepted=1|wins=%d|tray=%d '
                   'env=host:%d:%d established=false'
                   % (result['wins'], result['tray'],
@@ -2601,8 +3047,28 @@ FRAME_INPUT_VERSION = 1
 FRAME_VERB_INPUT = 2
 FRAME_VERB_SNAPSHOT = 4
 FRAME_VERB_PULL_PIXELS = 5
+FRAME_VERB_PULL_CHUNK = 10
+FRAME_VERB_CURSOR = 11
+# Cursor shape codes (2026-12-25 weave, mirror vmci-seat
+# cursor_shape_name): standard IDC_* only, unknown
+# refuses whole seat-side and here, never guessed.
+CURSOR_SHAPES = {
+    0: 'hidden', 1: 'default', 2: 'text', 3: 'wait',
+    4: 'crosshair', 5: 'vertical-text', 6: 'nwse-resize',
+    7: 'nesw-resize', 8: 'ew-resize', 9: 'ns-resize',
+    10: 'all-scroll', 11: 'not-allowed', 12: 'pointer',
+    13: 'progress', 14: 'help'}
 FRAME_MAX_DIM = 1024
 FRAME_MAX_PIXEL_BYTES = 61440
+# Native mirror (2026-12-25 weave): vmci-seat verbs 6-10
+# carry native frames chunked; this bridge + dwm_top were
+# the last faces capped at the inline 61440, so a native
+# guest frame refused snapshot/pull before paint. Caps
+# mirror vmci-seat exact; verb 5 stays for inline surfaces,
+# verb 10 pull-chunk assembles native ones slice by slice.
+FRAME_NATIVE_MAX_DIM = 8192
+FRAME_NATIVE_MAX_PIXEL_BYTES = 33177600
+FRAME_CHUNK_MAX = 61440
 FRAME_MAX_SURFACES = 128
 
 def _frame_common(verb, sid, session):
@@ -2632,16 +3098,37 @@ def _valid_input_event(hwnd, kind, x, y, code, flags):
             or not (-32768 <= x <= 65535
                     and -32768 <= y <= 65535):
         return False
-    if kind == 1:
+    if kind in (1, 5):  # move / mouse-leave (WM_MOUSELEAVE)
         return code == 0 and flags == 0
     if kind == 2:
-        return code <= 2 and flags in (1, 2)
+        return code <= 4 and flags in (1, 2)  # 3/4 XBUTTON1/2
     if kind == 3:
         d = code - 0x100000000 if code >= 0x80000000 else code
-        return flags == 0 and d != 0 and -12000 <= d <= 12000
+        return flags in (0, 8) and d != 0 and -12000 <= d <= 12000
     if kind == 4:
-        return (1 <= code <= 255 and not flags & ~7
-                and bool(flags & 1) != bool(flags & 2))
+        # flags: 1 down / 2 up exclusive, 4 extended,
+        # 16 repeat (down only, pressed VK seat-checked)
+        return (1 <= code <= 255 and not flags & ~23
+                and bool(flags & 1) != bool(flags & 2)
+                and (not flags & 16 or flags & 1))
+    if kind in (6, 7):  # key/button release-all
+        return x == 0 and y == 0 and code == 0 \
+            and flags == 0
+    if kind in (9, 10):  # focus/close-request
+        return (hwnd != 0 and x == 0 and y == 0
+                and code == 0 and flags == 0)
+    if kind == 11:  # resize-request x=w y=h
+        return (hwnd != 0 and 1 <= x <= 8192
+                and 1 <= y <= 8192 and code == 0
+                and flags == 0)
+    if kind in (12, 13, 14, 15):  # max/unmax/full/unfull-req
+        return (hwnd != 0 and x == 0 and y == 0
+                and code == 0 and flags == 0)
+    if kind == 8:  # char-text Unicode scalar
+        return (x == 0 and y == 0 and flags == 0
+                and 0x20 <= code <= 0x10ffff
+                and code != 0x7f
+                and not 0xd800 <= code <= 0xdfff)
     return False
 
 def encode_frame_input_request(sid, session, seq, hwnd, kind,
@@ -2661,6 +3148,26 @@ def encode_frame_input_request(sid, session, seq, hwnd, kind,
             + struct.pack('<6I', kind, x & 0xffffffff,
                           y & 0xffffffff, code, flags, 0))
 
+def encode_frame_cursor_request(sid, session, seq, hwnd,
+                                shape):
+    """Mirror vmci-seat encode_frame_cursor_request
+    (guest->host verb 11; bridge encodes for tests/
+    stub deposits, presenter consumes snapshot cursor
+    lines). None = cannot ride wire, fail closed."""
+    if (not _valid_sid(sid) or not isinstance(session, int)
+            or isinstance(session, bool) or session < 1
+            or not isinstance(seq, int)
+            or isinstance(seq, bool) or seq < 1
+            or seq > 0x7fffffffffffffff
+            or not isinstance(hwnd, int)
+            or isinstance(hwnd, bool)
+            or not 1 <= hwnd <= 0xffffffffffffffff
+            or shape not in CURSOR_SHAPES):
+        return None
+    return (_frame_common(FRAME_VERB_CURSOR, sid, session)
+            + struct.pack('<QQIIII', hwnd, seq, shape,
+                          0, 0, 0))
+
 def parse_frame_input_result(data):
     """Mirror vmci-seat parse_frame_input_result exactly:
     header must agree with render, established=true is a lie,
@@ -2670,10 +3177,12 @@ def parse_frame_input_result(data):
         return None
     f = struct.unpack('<6I', data[:SHELL_HDR_SIZE])
     if (f[0] != FRAME_INPUT_VERSION or f[1] > 1
-            or not 1 <= f[2] <= 5 or f[3] != 0
-            # accepted pull-pixels has a binary tail;
-            # parse_frame_pull_result owns those exact
-            or (f[1] == 1 and f[2] == FRAME_VERB_PULL_PIXELS)
+            or not 1 <= f[2] <= FRAME_VERB_CURSOR
+            or f[3] != 0
+            # accepted pull-pixels/pull-chunk have a binary
+            # tail; their own parsers own those exact
+            or (f[1] == 1 and f[2] in (FRAME_VERB_PULL_PIXELS,
+                                       FRAME_VERB_PULL_CHUNK))
             or len(data) != SHELL_HDR_SIZE + f[5]):
         return None
     try:
@@ -2788,6 +3297,9 @@ def parse_frame_snapshot(text, armed):
     if not lines or lines[0] != 'frame-input verb=snapshot':
         raise bad
     surfaces, seen, queued, counts = [], set(), None, None
+    cursors, cursor_seen = [], set()
+    keys_down, keys_seen = [], set()
+    buttons_down, buttons_seen = [], set()
     bound_seen = False
     for line in lines[1:]:
         if line.startswith('snapshot bound '):
@@ -2811,8 +3323,9 @@ def parse_frame_snapshot(text, armed):
             frames, dups = int(frames), int(dups)
             if (hwnd < 1 or hwnd in seen or rail < 1
                     or seq < 1 or w < 1 or h < 1
-                    or w > FRAME_MAX_DIM or h > FRAME_MAX_DIM
-                    or w * h * 4 > FRAME_MAX_PIXEL_BYTES
+                    or w > FRAME_NATIVE_MAX_DIM
+                    or h > FRAME_NATIVE_MAX_DIM
+                    or w * h * 4 > FRAME_NATIVE_MAX_PIXEL_BYTES
                     or fmt not in (1, 2) or nonzero > w * h
                     or frames < 1
                     or len(surfaces) >= FRAME_MAX_SURFACES):
@@ -2823,6 +3336,78 @@ def parse_frame_snapshot(text, armed):
                 'x': x, 'y': y, 'w': w, 'h': h, 'format': fmt,
                 'nonzero_pixels': nonzero, 'checksum': checksum,
                 'frames': frames, 'duplicates': dups})
+            continue
+        m = re.match(r'^cursor hwnd=(\d+) seq=(\d+) '
+                     r'shape=(\d+) name=([a-z-]+)$', line)
+        if m:
+            if not bound_seen:
+                raise bad
+            ch, cs, cshape, cname = m.groups()
+            ch, cs, cshape = int(ch), int(cs), int(cshape)
+            if (ch < 1 or ch in cursor_seen or cs < 1
+                    or CURSOR_SHAPES.get(cshape) != cname
+                    or len(cursors) >= FRAME_MAX_SURFACES):
+                raise bad
+            cursor_seen.add(ch)
+            cursors.append({'hwnd': ch, 'seq': cs,
+                            'shape': cshape, 'name': cname})
+            continue
+        m = re.match(r'^keys-down hwnd=(\d+) count=(\d+) '
+                     r'codes=([0-9e,]+)$', line)
+        if m:
+            if not bound_seen:
+                raise bad
+            kh, kcount, kcodes = m.groups()
+            kh, kcount = int(kh), int(kcount)
+            parts = kcodes.split(',')
+            parsed = []
+            for part in parts:
+                ext = part.endswith('e')
+                num = part[:-1] if ext else part
+                if not num.isdigit() \
+                        or str(int(num)) != num:
+                    raise bad
+                parsed.append((int(num), ext))
+            if (kh < 1 or kh in keys_seen
+                    or kcount < 1
+                    or kcount != len(parsed)
+                    or kcount > 255
+                    or len(keys_down) >= FRAME_MAX_SURFACES
+                    or any(not 1 <= vk <= 255
+                           for vk, _e in parsed)
+                    or parsed != sorted(set(parsed))):
+                raise bad
+            keys_seen.add(kh)
+            keys_down.append({'hwnd': kh,
+                              'count': kcount,
+                              'codes': kcodes})
+            continue
+        m = re.match(r'^buttons-down hwnd=(\d+) '
+                     r'count=(\d+) codes=([0-9,]+)$', line)
+        if m:
+            if not bound_seen:
+                raise bad
+            bh, bcount, bcodes = m.groups()
+            bh, bcount = int(bh), int(bcount)
+            parts = bcodes.split(',')
+            if any(str(int(part)) != part
+                   for part in parts):
+                raise bad
+            parsed = [int(part) for part in parts]
+            if (bh < 1 or bh in buttons_seen
+                    or bcount < 1
+                    or bcount != len(parsed)
+                    or bcount > 5
+                    or len(buttons_down)
+                        >= FRAME_MAX_SURFACES
+                    or any(not 0 <= code <= 4
+                           for code in parsed)
+                    or parsed != sorted(set(parsed))):
+                raise bad
+            buttons_seen.add(bh)
+            buttons_down.append({'hwnd': bh,
+                                 'count': bcount,
+                                 'codes': bcodes})
             continue
         m = re.match(r'^frame-input surfaces=(\d+) '
                      r'queued-input=(\d+) refused=\d+ '
@@ -2836,7 +3421,8 @@ def parse_frame_snapshot(text, armed):
     if not bound_seen or counts != len(surfaces) \
             or queued is None:
         raise bad
-    return surfaces, queued
+    return (surfaces, queued, cursors, keys_down,
+            buttons_down)
 
 def frame_surfaces_from_seat(sock, armed=None):
     """Live presenter consumer: seat-fetched binding, then
@@ -2852,8 +3438,9 @@ def frame_surfaces_from_seat(sock, armed=None):
                           % _frame_refusal_reason(result['text']))
     if result['verb'] != FRAME_VERB_SNAPSHOT:
         raise SeatRefused('refused seat-malformed-reply')
-    surfaces, queued = parse_frame_snapshot(result['text'],
-                                            armed)
+    (surfaces, queued, cursors, keys_down,
+     buttons_down) = parse_frame_snapshot(
+        result['text'], armed)
     if result['count'] != len(surfaces):
         raise ValueError('refused seat-bad-frame-snapshot')
     lines = [
@@ -2864,14 +3451,31 @@ def frame_surfaces_from_seat(sock, armed=None):
            s['y'], s['w'], s['h'], s['format'],
            s['nonzero_pixels'], s['checksum'], s['frames'])
         for s in surfaces]
+    lines += [
+        'cursor|hwnd:%d|seq=%d|shape=%d|name=%s '
+        'binding=bound established=false'
+        % (c['hwnd'], c['seq'], c['shape'], c['name'])
+        for c in cursors]
+    lines += [
+        'keys-down|hwnd:%d|count=%d|codes=%s '
+        'binding=bound established=false'
+        % (k['hwnd'], k['count'], k['codes'])
+        for k in keys_down]
+    lines += [
+        'buttons-down|hwnd:%d|count=%d|codes=%s '
+        'binding=bound established=false'
+        % (b['hwnd'], b['count'], b['codes'])
+        for b in buttons_down]
     lines.append(
         'frame-surfaces count=%d queued-input=%d '
         'binding=bound source=%s established=false'
         % (len(surfaces), queued, source))
     return {'binding': 'bound', 'binding_source': source,
             'armed': armed, 'surfaces': surfaces,
-            'queued_input': queued, 'established': False,
-            'lines': lines}
+            'queued_input': queued, 'cursors': cursors,
+            'keys_down': keys_down,
+            'buttons_down': buttons_down,
+            'established': False, 'lines': lines}
 
 def encode_frame_pull_request(sid, session, hwnd, seq,
                               checksum):
@@ -2977,8 +3581,118 @@ def parse_frame_pull_result(data):
                         'nonzero_pixels': nonzero,
                         'checksum': checksum}}
 
-def seat_frame_pull(sock, payload):
-    """One svc87 pull-pixels record -> result dict.
+def encode_frame_pull_chunk_request(sid, session, hwnd, seq,
+                                    checksum, offset, length):
+    """Mirror vmci-seat encode_frame_pull_chunk_request:
+    one native slice by hwnd+seq+checksum+offset+len.
+    None = cannot ride wire, fail closed before sending."""
+    if (not _valid_sid(sid) or not isinstance(session, int)
+            or isinstance(session, bool) or session < 1
+            or not isinstance(hwnd, int)
+            or isinstance(hwnd, bool)
+            or not 1 <= hwnd <= 0xffffffffffffffff
+            or not isinstance(seq, int)
+            or isinstance(seq, bool)
+            or not 1 <= seq <= 0x7fffffffffffffff
+            or not isinstance(checksum, int)
+            or isinstance(checksum, bool)
+            or not 0 <= checksum <= 0xffffffff
+            or not isinstance(offset, int)
+            or isinstance(offset, bool) or offset < 0
+            or not isinstance(length, int)
+            or isinstance(length, bool)
+            or not 1 <= length <= FRAME_CHUNK_MAX):
+        return None
+    return (_frame_common(FRAME_VERB_PULL_CHUNK, sid, session)
+            + struct.pack('<QQIIQII', hwnd, seq, checksum, 0,
+                          offset, length, 0))
+
+_CHUNK_LINE = re.compile(
+    r'^chunk hwnd=(\d+) seq=(\d+) offset=(\d+) '
+    r'chunk-bytes=(\d+)$')
+
+def parse_frame_pull_chunk_result(data):
+    """Mirror vmci-seat parse_frame_chunk_result, strict:
+    header + render + chunk tail; accepted render names
+    the pixels record (native caps) and chunk record
+    exact, tail length == chunk-bytes, refusals no tail.
+    Whole-frame checksum/nonzero is the assembler's.
+    None = torn/drifted/lying reply, never painted."""
+    if len(data) < SHELL_HDR_SIZE:
+        return None
+    f = struct.unpack('<6I', data[:SHELL_HDR_SIZE])
+    if (f[0] != FRAME_INPUT_VERSION or f[1] > 1
+            or f[2] != FRAME_VERB_PULL_CHUNK or f[3] != 0
+            or len(data) < SHELL_HDR_SIZE + f[5]):
+        return None
+    try:
+        text = data[SHELL_HDR_SIZE:
+                    SHELL_HDR_SIZE + f[5]].decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    pixels = data[SHELL_HDR_SIZE + f[5]:]
+    if ('frame-input established=false' not in text
+            or 'membrane pattern/container payload only'
+            not in text
+            or 'no real Windows window' not in text):
+        return None
+    accepted = f[1] == 1
+    if not accepted:
+        if (f[4] != 0 or pixels
+                or 'frame-input refusal: ' not in text
+                or 'frame-input verb=' in text):
+            return None
+        return {'accepted': False, 'verb': f[2],
+                'count': f[4], 'established': False,
+                'text': text, 'pixels': b''}
+    if (f[4] != 1
+            or 'frame-input verb=pull-chunk' not in text
+            or 'frame-input refusal' in text):
+        return None
+    m = cm = None
+    for line in text.splitlines():
+        mm = _PIXELS_LINE.match(line)
+        if mm:
+            if m is not None:
+                return None
+            m = mm
+        cc = _CHUNK_LINE.match(line)
+        if cc:
+            if cm is not None:
+                return None
+            cm = cc
+    if m is None or cm is None:
+        return None
+    (hwnd, rail, seq, x, y, w, h, fmt, nonzero,
+     checksum, pixel_bytes) = m.groups()
+    w, h, fmt = int(w), int(h), int(fmt)
+    nonzero, pixel_bytes = int(nonzero), int(pixel_bytes)
+    c_hwnd, c_seq, offset, chunk_bytes = (
+        int(v) for v in cm.groups())
+    if (w < 1 or h < 1 or w > FRAME_NATIVE_MAX_DIM
+            or h > FRAME_NATIVE_MAX_DIM or fmt not in (1, 2)
+            or pixel_bytes != w * h * 4
+            or pixel_bytes > FRAME_NATIVE_MAX_PIXEL_BYTES
+            or c_hwnd != int(hwnd) or c_seq != int(seq)
+            or chunk_bytes < 1
+            or chunk_bytes > FRAME_CHUNK_MAX
+            or offset + chunk_bytes > pixel_bytes
+            or len(pixels) != chunk_bytes):
+        return None
+    return {'accepted': True, 'verb': f[2], 'count': f[4],
+            'established': False, 'text': text,
+            'pixels': pixels, 'offset': offset,
+            'chunk_bytes': chunk_bytes,
+            'surface': {'hwnd': int(hwnd),
+                        'rail_surface': int(rail),
+                        'seq': int(seq), 'x': int(x),
+                        'y': int(y), 'w': w, 'h': h,
+                        'format': fmt,
+                        'nonzero_pixels': nonzero,
+                        'checksum': checksum}}
+
+def seat_frame_pull(sock, payload, parser=None):
+    """One svc87 pull-pixels/pull-chunk record -> result.
     Transport/status/malformed/lying reply raises
     SeatRefused whole; accepted=false returned as-is."""
     if payload is None:
@@ -3006,7 +3720,7 @@ def seat_frame_pull(sock, payload):
     if status != STATUS_OK:
         raise SeatRefused('refused seat-status=0x%08x'
                           % (status & 0xffffffff))
-    result = parse_frame_pull_result(body[4:])
+    result = (parser or parse_frame_pull_result)(body[4:])
     if result is None:
         raise SeatRefused('refused seat-bad-frame-pixels')
     return result
@@ -3031,30 +3745,70 @@ def frame_pixels_from_seat(sock, hwnd, armed=None):
                           % _frame_refusal_reason(result['text']))
     if result['verb'] != FRAME_VERB_SNAPSHOT:
         raise SeatRefused('refused seat-malformed-reply')
-    surfaces, _queued = parse_frame_snapshot(result['text'],
-                                             armed)
+    surfaces, _queued, cursors, _keys, _buttons = \
+        parse_frame_snapshot(result['text'], armed)
     if result['count'] != len(surfaces):
         raise ValueError('refused seat-bad-frame-snapshot')
     record = [s for s in surfaces if s['hwnd'] == hwnd]
     if len(record) != 1:
         raise ValueError('refused unknown-surface')
     record = record[0]
-    pulled = seat_frame_pull(
-        sock, encode_frame_pull_request(
-            armed[0], armed[1], hwnd, record['seq'],
-            int(record['checksum'], 16)))
-    if not pulled['accepted']:
-        raise SeatRefused('refused seat-frame-%s'
-                          % _frame_refusal_reason(pulled['text']))
     want_bound = ('pull bound sid=%s session=%d '
                   'profile=%s established=false' % armed)
-    if want_bound not in pulled['text'].splitlines():
-        raise ValueError('refused armed-record-drift')
-    got = pulled['surface']
-    if any(got[k] != record[k] for k in
-           ('hwnd', 'rail_surface', 'seq', 'x', 'y', 'w', 'h',
-            'format', 'nonzero_pixels', 'checksum')):
-        raise ValueError('refused pixel-drift')
+    total = record['w'] * record['h'] * 4
+    if total <= FRAME_MAX_PIXEL_BYTES:
+        pulled = seat_frame_pull(
+            sock, encode_frame_pull_request(
+                armed[0], armed[1], hwnd, record['seq'],
+                int(record['checksum'], 16)))
+        if not pulled['accepted']:
+            raise SeatRefused('refused seat-frame-%s'
+                              % _frame_refusal_reason(
+                                  pulled['text']))
+        if want_bound not in pulled['text'].splitlines():
+            raise ValueError('refused armed-record-drift')
+        got = pulled['surface']
+        if any(got[k] != record[k] for k in
+               ('hwnd', 'rail_surface', 'seq', 'x', 'y', 'w',
+                'h', 'format', 'nonzero_pixels', 'checksum')):
+            raise ValueError('refused pixel-drift')
+    else:
+        # Native surface: verb 5 refuses past the inline
+        # cap seat-side, so assemble verb 10 slices exact
+        # sequential; any refusal/drift mid-assembly
+        # refuses whole, partial pixels never returned.
+        pixels = bytearray()
+        while len(pixels) < total:
+            want = min(FRAME_CHUNK_MAX, total - len(pixels))
+            part = seat_frame_pull(
+                sock, encode_frame_pull_chunk_request(
+                    armed[0], armed[1], hwnd, record['seq'],
+                    int(record['checksum'], 16),
+                    len(pixels), want),
+                parser=parse_frame_pull_chunk_result)
+            if not part['accepted']:
+                raise SeatRefused('refused seat-frame-%s'
+                                  % _frame_refusal_reason(
+                                      part['text']))
+            if want_bound not in part['text'].splitlines():
+                raise ValueError('refused armed-record-drift')
+            got = part['surface']
+            if any(got[k] != record[k] for k in
+                   ('hwnd', 'rail_surface', 'seq', 'x', 'y',
+                    'w', 'h', 'format', 'nonzero_pixels',
+                    'checksum')) \
+                    or part['offset'] != len(pixels) \
+                    or part['chunk_bytes'] != want:
+                raise ValueError('refused pixel-drift')
+            pixels += part['pixels']
+        if ('%08x' % frame_checksum(pixels)
+                != record['checksum']
+                or sum(1 for i in range(0, len(pixels), 4)
+                       if pixels[i] or pixels[i + 1]
+                       or pixels[i + 2])
+                != record['nonzero_pixels']):
+            raise ValueError('refused pixel-drift')
+        pulled = {'pixels': bytes(pixels)}
     lines = [
         'frame-pixels|hwnd:%d|rail=%d|seq=%d|geometry=%d,%d '
         '%dx%d|format=%d|nonzero=%d|checksum=%s|'
@@ -3065,28 +3819,35 @@ def frame_pixels_from_seat(sock, hwnd, armed=None):
            record['w'], record['h'], record['format'],
            record['nonzero_pixels'], record['checksum'],
            len(pulled['pixels']), source)]
+    cursor = [c['name'] for c in cursors
+              if c['hwnd'] == hwnd]
     return {'binding': 'bound', 'binding_source': source,
             'armed': armed, 'surface': record,
             'pixels': pulled['pixels'],
+            'cursor': cursor[0] if cursor else 'default',
             'established': False, 'lines': lines}
 
-def write_frame_pixel_file(path, pulled):
+def write_frame_pixel_file(path, pulled, cursor=None):
     """Atomic header+raw pixel file for dwm_top paint.
     Header names the bound surface record exact; dwm_top
     revalidates length/checksum/nonzero before painting,
     so a torn/drifted file paints REFUSED, never pixels."""
     s = pulled['surface']
+    if cursor is None:
+        cursor = pulled.get('cursor', 'default')
     if pulled.get('established') is not False \
-            or pulled.get('binding') != 'bound':
+            or pulled.get('binding') != 'bound' \
+            or cursor not in CURSOR_SHAPES.values():
         raise ValueError('refused pixel-drift')
     header = ('rt-frame-pixels hwnd=%d rail=%d seq=%d '
               'geometry=%d,%d %dx%d format=%d nonzero=%d '
-              'checksum=%s pixel-bytes=%d binding=bound '
+              'checksum=%s pixel-bytes=%d cursor=%s '
+              'binding=bound '
               'source=%s established=false\n'
               % (s['hwnd'], s['rail_surface'], s['seq'],
                  s['x'], s['y'], s['w'], s['h'], s['format'],
                  s['nonzero_pixels'], s['checksum'],
-                 len(pulled['pixels']),
+                 len(pulled['pixels']), cursor,
                  pulled['binding_source']))
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
@@ -3126,19 +3887,31 @@ def route_frame_input_to_seat(sock, hwnd, seq, kind, x, y,
                           % _frame_refusal_reason(result['text']))
     if result['verb'] != FRAME_VERB_INPUT:
         raise SeatRefused('refused seat-malformed-reply')
+    # input-coalesced (hover tail move / tail resize
+    # replaced in seat queue) carries kind/x/y only;
+    # code/flags pinned 0 by kind=1/11 shape,
+    # validated exact below.
     m = re.search(
-        r'^input(?:-duplicate)? hwnd=(\d+) seq=(\d+)'
-        r'(?: kind=(\d+) x=(-?\d+) y=(-?\d+) code=(\d+) '
-        r'flags=(\d+))? (?:requeued=0 )?queued=(\d+)$',
+        r'^input(-duplicate|-coalesced)? hwnd=(\d+) seq=(\d+)'
+        r'(?: kind=(\d+) x=(-?\d+) y=(-?\d+)'
+        r'(?: code=(\d+) flags=(\d+))?)?'
+        r' (?:requeued=0 )?queued=(\d+)$',
         result['text'], re.M)
-    if (not m or int(m.group(1)) != hwnd
-            or int(m.group(2)) != seq
-            or int(m.group(8)) != result['count']
-            or (m.group(3) is not None
-                and (int(m.group(3)), int(m.group(4)),
-                     int(m.group(5)), int(m.group(6)),
-                     int(m.group(7)))
-                != (kind, x, y, code, flags))):
+    if (not m or int(m.group(2)) != hwnd
+            or int(m.group(3)) != seq
+            or int(m.group(9)) != result['count']
+            or (m.group(1) == '-coalesced'
+                and (kind not in (1, 11)
+                     or code != 0 or flags != 0))
+            or (m.group(4) is not None
+                and (int(m.group(4)), int(m.group(5)),
+                     int(m.group(6)))
+                != (kind, x, y))
+            or (m.group(7) is not None
+                and (int(m.group(7)), int(m.group(8)))
+                != (code, flags))
+            or (m.group(1) == '-coalesced'
+                and m.group(7) is not None)):
         raise SeatRefused('refused seat-malformed-reply')
     line = ('frame-input|hwnd:%d|seq=%d|kind=%d|queued=%d '
             'binding=bound source=%s established=false'
@@ -3158,9 +3931,40 @@ _POINTER_LINE = re.compile(
 # reached the guest window. frame-key is the exact mirror:
 # VK code 1..255, flags down(1)/up(2) exclusive (+4 mod),
 # x/y pinned 0 by route validation of kind 4 shape below.
+# Key release-all (2026-12-25 weave): kind=6 record in
+# the same frame-key file (code/flags pinned 0) routes
+# the keyboard focus-loss reset; seat exempts it from
+# the focused gate, guest KEYUPs every pressed VK.
+# Char-text (2026-12-25 weave): kind=8 record in the
+# same frame-key file (code = Unicode scalar, flags 0)
+# routes composed/non-ASCII text; guest
+# KEYEVENTF_UNICODE -> WM_CHAR.
+# Focus-request (2026-12-25 weave): kind=9 record in
+# the same frame-key file (x/y/code/flags 0) routes
+# host focus gain; seat exempts it from the focused
+# gate, guest foregrounds verified, svc86 originates
+# the real flip (intent never fakes focus).
+# Close-request (2026-12-25 weave): kind=10 record in
+# the same frame-key file routes host X button; seat
+# exempts it, guest posts WM_CLOSE (app may refuse),
+# svc86 win-remove is the only closed truth.
+# Resize-request (2026-12-25 weave): kind=11 record
+# in the same frame-key file (x=width y=height
+# 1..8192, code/flags 0) routes host configure size;
+# seat exempts it, guest SetWindowPos no-move/
+# no-zorder/no-activate (app may clamp), frame/
+# svc86 geometry is the only size truth. x/y now
+# capture for every kind; _valid_input_event pins
+# x/y 0 for kinds 4/6/8/9/10 exact as before.
+# Button release-all (2026-12-25 weave): kind=7 record
+# in the frame-pointer file (x/y/code/flags pinned 0)
+# routes the pointer/focus-loss reset the same way;
+# seat exempts it, guest button-ups every pressed
+# button. Snapshot buttons-down lines parse exact.
 _KEY_LINE = re.compile(
-    r'^frame-key hwnd=(\d+) seq=(\d+) kind=4 '
-    r'x=0 y=0 code=(\d+) flags=(\d+) '
+    r'^frame-key hwnd=(\d+) seq=(\d+) '
+    r'kind=(4|6|8|9|10|11|12|13|14|15) '
+    r'x=(\d+) y=(\d+) code=(\d+) flags=(\d+) '
     r'established=false$')
 # Wheel hop (2026-12-25 weave): svc87 kind 3 wheel was
 # valid on the wire (_valid_input_event) but no host
@@ -3169,11 +3973,13 @@ _KEY_LINE = re.compile(
 # so host scroll never reached the guest window.
 # frame-wheel is the exact mirror: signed delta code
 # nonzero -12000..12000 (vmci-seat wheel rule), flags
-# pinned 0, surface-local x/y; delta rides the wire as
-# u32 bits, converted here, never clamped/guessed.
+# 0 vertical / 8 horizontal (INPUT_FLAG_HORIZONTAL,
+# positive delta = right), surface-local x/y; delta
+# rides the wire as u32 bits, converted here, never
+# clamped/guessed. Other flags refuse bad-wheel-record.
 _WHEEL_LINE = re.compile(
     r'^frame-wheel hwnd=(\d+) seq=(\d+) kind=3 '
-    r'x=(-?\d+) y=(-?\d+) code=(-?\d+) flags=0 '
+    r'x=(-?\d+) y=(-?\d+) code=(-?\d+) flags=(0|8) '
     r'established=false$')
 
 def presenter_loop(sock, hwnd, out_path, ticks=1,
@@ -3216,6 +4022,9 @@ def presenter_loop(sock, hwnd, out_path, ticks=1,
             or hwnd < 1):
         raise ValueError('refused bad-hwnd')
     last_seq = None
+    last_cursor = 'default'
+    last_pulled = None
+    cursor_changes = 0
     painted = unchanged = refused = 0
     input_queued = input_refused = 0
     seen_pointer, lines = set(), []
@@ -3228,10 +4037,22 @@ def presenter_loop(sock, hwnd, out_path, ticks=1,
             if len(record) != 1:
                 raise ValueError('refused unknown-surface')
             seq = record[0]['seq']
+            cur = [c['name'] for c in snap['cursors']
+                   if c['hwnd'] == hwnd]
+            cursor = cur[0] if cur else 'default'
             if last_seq is not None and seq < last_seq:
                 raise ValueError('refused stale-seq')
             if seq == last_seq:
                 unchanged += 1
+                if cursor != last_cursor \
+                        and last_pulled is not None:
+                    # Shape-only change: rewrite header
+                    # exact, pixels already pulled exact.
+                    write_frame_pixel_file(
+                        out_path, last_pulled,
+                        cursor=cursor)
+                    last_cursor = cursor
+                    cursor_changes += 1
             else:
                 pulled = frame_pixels_from_seat(
                     sock, hwnd, armed=armed)
@@ -3241,12 +4062,27 @@ def presenter_loop(sock, hwnd, out_path, ticks=1,
                 if pseq == last_seq:
                     unchanged += 1
                 else:
-                    write_frame_pixel_file(out_path, pulled)
+                    write_frame_pixel_file(
+                        out_path, pulled, cursor=cursor)
                     painted += 1
                     last_seq = pseq
+                    last_pulled = pulled
+                    if cursor != last_cursor:
+                        cursor_changes += 1
+                    last_cursor = cursor
         except (ValueError, SeatRefused) as e:
             refused += 1
             reason = str(e)
+            if reason == 'refused unknown-surface' \
+                    and last_cursor != 'default' \
+                    and last_pulled is not None:
+                # Close/focus-loss reset: surface gone,
+                # shape must not stick on the kept file.
+                write_frame_pixel_file(
+                    out_path, last_pulled,
+                    cursor='default')
+                last_cursor = 'default'
+                cursor_changes += 1
         for in_file, in_re, in_name in (
                 (pointer_file, _POINTER_LINE, 'pointer'),
                 (key_file, _KEY_LINE, 'key'),
@@ -3276,15 +4112,19 @@ def presenter_loop(sock, hwnd, out_path, ticks=1,
                     continue
                 if in_name == 'key':
                     vals = [int(m.group(1)),
-                            int(m.group(2)), 4, 0, 0,
+                            int(m.group(2)),
                             int(m.group(3)),
-                            int(m.group(4))]
+                            int(m.group(4)),
+                            int(m.group(5)),
+                            int(m.group(6)),
+                            int(m.group(7))]
                 elif in_name == 'wheel':
                     vals = [int(m.group(1)),
                             int(m.group(2)), 3,
                             int(m.group(3)),
                             int(m.group(4)),
-                            int(m.group(5)) & 0xffffffff, 0]
+                            int(m.group(5)) & 0xffffffff,
+                            int(m.group(6))]
                 else:
                     vals = [int(v) for v in m.groups()]
                 try:
@@ -3293,17 +4133,27 @@ def presenter_loop(sock, hwnd, out_path, ticks=1,
                         vals[3], vals[4], vals[5], vals[6],
                         armed=armed)
                     input_queued += 1
+                    if vals[2] == 5 \
+                            and last_cursor != 'default' \
+                            and last_pulled is not None:
+                        # Leave reset exact.
+                        write_frame_pixel_file(
+                            out_path, last_pulled,
+                            cursor='default')
+                        last_cursor = 'default'
+                        cursor_changes += 1
                 except (ValueError, SeatRefused) as e:
                     input_refused += 1
                     if reason == 'none':
                         reason = str(e)
         line = ('frame-presenter|tick=%d|hwnd:%d|seq=%d|'
                 'painted=%d|unchanged=%d|refused=%d|'
-                'input-queued=%d|input-refused=%d|reason=%s '
+                'input-queued=%d|input-refused=%d|'
+                'cursor=%s|reason=%s '
                 'binding=bound established=false'
                 % (n, hwnd, last_seq or 0, painted, unchanged,
                    refused, input_queued, input_refused,
-                   reason))
+                   last_cursor, reason))
         lines.append(line)
         if on_tick is not None:
             on_tick(line)
@@ -3312,7 +4162,10 @@ def presenter_loop(sock, hwnd, out_path, ticks=1,
     return {'hwnd': hwnd, 'seq': last_seq or 0,
             'painted': painted, 'unchanged': unchanged,
             'refused': refused, 'input_queued': input_queued,
-            'input_refused': input_refused, 'ticks': ticks,
+            'input_refused': input_refused,
+            'cursor': last_cursor,
+            'cursor_changes': cursor_changes,
+            'ticks': ticks,
             'established': False, 'lines': lines}
 
 if __name__ == '__main__':
@@ -3444,13 +4297,24 @@ if __name__ == '__main__':
             if out[0].startswith('refused'):
                 sys.exit(2)
         elif '--click-seat' in args:
+            # Real host KWin executor wired: linux clicks
+            # load/run/unload via session bus, fail closed
+            # rc2 + plain kwin-executor-error reason when
+            # bus/KWin/script fails, no fake success.
             state = open(_arg('--state')).read()
+            kwin_exec = make_kwin_executor()
             with connect_seat(_arg('--seat')) as sock:
                 out = sink_to_seat(state, _arg('--click-seat'),
                                    sock, session=_session(),
-                                   armed=_armed())
+                                   armed=_armed(),
+                                   kwin=kwin_exec)
             for line in out:
                 print(line)
+            if out[0] == 'refused kwin-executor' \
+                    and kwin_exec.last_error:
+                print('kwin-executor-error|%s '
+                      'established=false'
+                      % kwin_exec.last_error)
             if out[0].startswith('refused'):
                 sys.exit(2)
         elif '--frame-surfaces' in args:

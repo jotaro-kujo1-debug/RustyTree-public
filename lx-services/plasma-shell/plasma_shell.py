@@ -10,7 +10,10 @@ State file shape (one record per line, svc86 grammar):
   win|<linux:id|hwnd:id>|<group>|<title>|<focused 0/1>|<surface>
       [|<owner>|<owned|popup>[|<modal 0/1>|<geom>
       [|<grab 0/1>|<min 0/1>[|<icon-ref|->[|max:0|1
-      [|flash:0|1]]]]]]][|tooltip:<text|->]
+      [|flash:0|1[|fs:0|1]]]]]]][|tooltip:<text|->]
+      (fs:1 = guest fullscreen truth 2026-12-25,
+      top only never minimized, bad-win-fullscreen
+      otherwise, task button carries fullscreen)
       (icon-ref: seat/task icon truth 2026-12-24, '-'
       or absent = catalog app icon by group, else '-';
       flash:1 = guest attention/flashing truth
@@ -140,8 +143,8 @@ State file shape (one record per line, svc86 grammar):
       restart clears routes at the consumer, so no
       badge line paints. Nothing launches from paint;
       sink dispatch stays would-run argv only)
-  jump-add|<app-id>|<pinned|recent|task>|<order>|<label>|<target>
-  jump-remove|<app-id>|<pinned|recent|task>|<order>
+  jump-add|<app-id>|<pinned|recent|custom|task>|<order>|<label>|<target>
+  jump-remove|<app-id>|<pinned|recent|custom|task>|<order>
       (taskbar Jump List 2026-12-24: per-app pinned/
       recent destinations + app tasks are guest
       profile truth originated by the guest shell
@@ -326,7 +329,7 @@ def parse_state(text):
             # (any win form, svc86 mirror exact).
             win_tooltip=None
             if p[-1].startswith('tooltip:'):
-                if len(p)-1 not in (6,8,10,12,13,14,15):
+                if len(p)-1 not in (6,8,10,12,13,14,15,16):
                     raise ValueError('bad-win-tooltip '+line)
                 r=p[-1][8:]
                 if r!='-' and (not r or len(r)>128
@@ -338,13 +341,13 @@ def parse_state(text):
             elif any(x.startswith('tooltip:')
                      for x in p[4:]):
                 raise ValueError('bad-win-tooltip '+line)
-            if len(p) not in (6,8,10,12,13,14,15) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
+            if len(p) not in (6,8,10,12,13,14,15,16) or p[4] not in ('0','1'): raise ValueError('bad-win '+line)
             owner,kind=('-','top') if len(p)==6 else (p[6],p[7])
             if kind not in ('top','owned','popup') or \
                (kind=='top') != (owner=='-') or owner==p[1] or \
                not owner or len(owner)>64:
                 raise ValueError('bad-win-owner '+line)
-            modal,geom,grab,minimized,icon,maximized,flashing=False,None,False,False,None,False,False
+            modal,geom,grab,minimized,icon,maximized,flashing,fullscreen=False,None,False,False,None,False,False,False
             if len(p)>=10:
                 if p[8] not in ('0','1') or \
                    (p[8]=='1' and kind!='owned'):
@@ -373,7 +376,7 @@ def parse_state(text):
                    (p[13]=='max:1' and kind!='top'):
                     raise ValueError('bad-win-maximized '+line)
                 maximized=p[13]=='max:1'
-            if len(p)==15:
+            if len(p)>=15:
                 # Field 15 flash:0|1 guest attention
                 # truth (svc86 14-field flash after max;
                 # flash:1 top+unfocused only exact --
@@ -383,6 +386,16 @@ def parse_state(text):
                     (kind!='top' or p[4]=='1')):
                     raise ValueError('bad-win-flashing '+line)
                 flashing=p[14]=='flash:1'
+            if len(p)==16:
+                # Field 16 fs:0|1 guest fullscreen
+                # truth (svc86 15-field fs after flash,
+                # 2026-12-25 weave; fs:1 top only,
+                # never minimized exact).
+                if p[15] not in ('fs:0','fs:1') or \
+                   (p[15]=='fs:1' and
+                    (kind!='top' or minimized)):
+                    raise ValueError('bad-win-fullscreen '+line)
+                fullscreen=p[15]=='fs:1'
             if win_tooltip not in (None,'-') and kind!='top':
                 raise ValueError('bad-win-tooltip '+line)
             if p[1] in seen: raise ValueError('duplicate-window '+p[1])
@@ -395,6 +408,7 @@ def parse_state(text):
                          'modal':modal,'geom':geom,
                          'grab':grab,'minimized':minimized,
                          'maximized':maximized,'flashing':flashing,
+                         'fullscreen':fullscreen,
                          'tooltip':win_tooltip,
                          'icon_ref':icon,
                          'side':'linux' if p[1].startswith('linux:') else 'guest'})
@@ -594,7 +608,7 @@ def parse_state(text):
                            'tray:profile') \
                or len(p[1])>64 or not re.match(
                     r'^[a-z0-9][a-z0-9._-]*$',p[1]) \
-               or p[2] not in ('pinned','recent','task') \
+               or p[2] not in ('pinned','recent','custom','task') \
                or not p[3].isdigit() \
                or (len(p[3])>1 and p[3][0]=='0') \
                or int(p[3])>=16:
@@ -783,6 +797,7 @@ def task_buttons(state):
              'pressed':(w['focused'] or w['id'] in focused_owner)
                        and not w.get('minimized'),
              'flashing':bool(w.get('flashing')),
+             'fullscreen':bool(w.get('fullscreen')),
              'tooltip':w.get('tooltip') or '-',
              'side':w['side']} for w in state['windows']
             if w.get('kind','top')=='top']
@@ -862,6 +877,7 @@ def alt_tab(state):
                     'current':rid==current,
                     'observed':rid in observed,
                     'minimized':bool(w.get('minimized')),
+                    'fullscreen':bool(w.get('fullscreen')),
                     'flashing':bool(w.get('flashing'))})
     return out
 
@@ -1533,11 +1549,11 @@ def task_click_kind(button,shift):
         return 'menu'
     return 'click'
 
-JUMP_SECTIONS=('pinned','recent','task')
+JUMP_SECTIONS=('pinned','recent','custom','task')
 def jump_list(state,app_id):
     """Taskbar Jump List paint model (2026-12-24):
     guest-originated per-app destinations/tasks in
-    classic section order Pinned, Recent, Tasks, then
+    classic section order Pinned, Recent, Custom, Tasks, then
     guest order exact. Guest profile truth: markers
     absent/bad paint nothing whole (like pinned row);
     guest asleep paints disabled, never a faked

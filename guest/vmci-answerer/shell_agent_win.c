@@ -10,8 +10,12 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
+#include <objidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <propsys.h>
+#include <propkey.h>
 #include <userenv.h>
 #include <sddl.h>
 #include <stdio.h>
@@ -287,6 +291,37 @@ static BOOL CALLBACK enum_cb(HWND hwnd, LPARAM lparam)
             win->gh = (uint32_t)(rc.bottom - rc.top);
         }
     }
+    /* Fullscreen truth (2026-12-25 weave): top only,
+     * not minimized, caption+thickframe stripped and
+     * rect covering MonitorFromWindow rcMonitor exact
+     * -- the same shape kind14 apply produces and
+     * borderless-fullscreen apps use, so a guest
+     * window going fullscreen itself originates fs
+     * truth next poll. Captioned maximized (work-area
+     * rect, caption kept) and borderless smaller than
+     * the monitor never read fullscreen. Any query
+     * miss = not fullscreen, never guessed. Guest
+     * run unproven. */
+    if (win->kind == SHELL_AGENT_KIND_TOP &&
+        !win->minimized && win->has_geom) {
+        LONG style = GetWindowLongA(hwnd, GWL_STYLE);
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        win->fullscreen =
+            !(style & WS_CAPTION) &&
+            !(style & WS_THICKFRAME) &&
+            GetMonitorInfoA(
+                MonitorFromWindow(
+                    hwnd, MONITOR_DEFAULTTONEAREST),
+                &mi) &&
+            win->gx == mi.rcMonitor.left &&
+            win->gy == mi.rcMonitor.top &&
+            win->gw == (uint32_t)(mi.rcMonitor.right -
+                                  mi.rcMonitor.left) &&
+            win->gh == (uint32_t)(mi.rcMonitor.bottom -
+                                  mi.rcMonitor.top);
+    }
     return TRUE;
 }
 
@@ -472,7 +507,52 @@ struct launch_ctx {
      * pin_order = name-sorted shortcut index. */
     int pinned;
     uint32_t pin_order;
+    /* Catalog start truth (2026-12-25): Programs walk
+     * entries start=1, pinned-folder entries start=0. */
+    int start;
 };
+
+/* Explicit AppUserModelID read (2026-12-25):
+ * System.AppUserModel.ID (PKEY_AppUserModel_ID,
+ * propkey.h) from the shortcut's IPropertyStore --
+ * Microsoft: the shell groups windows/shortcuts and
+ * names the Jump List by this ID when an app sets
+ * it explicitly instead of the exe-path form.
+ * VT_LPWSTR only, fits 1..128 exact or left empty
+ * (never truncated into a wrong AutomaticDestina-
+ * tions hash); core re-validates shape. Any failure
+ * = none known, the launch entry still stands.
+ * Research: Microsoft Learn MsiShortcutProperty /
+ * System.AppUserModel.ID on shortcuts
+ * (learn.microsoft.com/en-us/archive/blogs/
+ * windows_installer_team/windows-7-taskbar-support-
+ * with-the-msishortcutproperty-table), confidence
+ * high on the property contract; Wine shortcut
+ * property persistence + real-guest read unproven. */
+static void read_link_aumid(IShellLinkA *link,
+                            struct shell_agent_launch *ent)
+{
+    IPropertyStore *store = NULL;
+    PROPVARIANT pv;
+    if (link->lpVtbl->QueryInterface(
+            link, &IID_IPropertyStore,
+            (void **)&store) != S_OK)
+        return;
+    PropVariantInit(&pv);
+    if (store->lpVtbl->GetValue(
+            store, &PKEY_AppUserModel_ID, &pv) == S_OK &&
+        pv.vt == VT_LPWSTR && pv.pwszVal) {
+        size_t len = wcslen(pv.pwszVal);
+        if (len >= 1 && len <= 128 &&
+            WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal,
+                -1, ent->app_user_model_id,
+                sizeof(ent->app_user_model_id),
+                NULL, NULL) == 0)
+            ent->app_user_model_id[0] = '\0';
+    }
+    PropVariantClear(&pv);
+    store->lpVtbl->Release(store);
+}
 
 static void resolve_lnk(const char *lnk_path,
                         const char *name,
@@ -516,9 +596,11 @@ static void resolve_lnk(const char *lnk_path,
     memset(ent, 0, sizeof(*ent));
     ent->pinned = lc->pinned;
     ent->pin_order = lc->pin_order;
+    ent->start = lc->start;
     snprintf(ent->name, sizeof(ent->name), "%s", name);
     snprintf(ent->target, sizeof(ent->target), "%s",
              expanded);
+    read_link_aumid(link, ent);
     link->lpVtbl->GetArguments(link, ent->args,
                                sizeof(ent->args));
     link->lpVtbl->GetWorkingDirectory(
@@ -664,6 +746,7 @@ static void read_launch(struct shell_agent_launch *launch,
     lc.count = 0;
     lc.pinned = 0;
     lc.pin_order = 0;
+    lc.start = 1; /* Programs walk; pinned resets it */
     *nlaunch = 0;
     hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
@@ -675,10 +758,342 @@ static void read_launch(struct shell_agent_launch *launch,
                              dir) == S_OK)
             walk_programs(dir, 0, &lc);
     }
+    lc.start = 0; /* pinned-folder only: start=0 */
     read_pinned(&lc);
     if (hr == S_OK)
         CoUninitialize();
     *nlaunch = lc.count;
+}
+
+/* Assoc enumeration (2026-12-25): per-user FileExts
+ * truth -- HKCU\Software\Microsoft\Windows\
+ * CurrentVersion\Explorer\FileExts\<.ext>\UserChoice
+ * ProgId (Microsoft UserChoice shape), fallback the
+ * HKCR\<.ext> default ProgId; ProgId shell-open
+ * command HKCR\<ProgId>\shell\open\command default and
+ * mime HKCR\<.ext> "Content Type", env-expanded,
+ * mapped through shell_agent_assoc_map against this
+ * poll's launch registry. Any missing/bad/unmapped
+ * entry skips exact -- one bad registry entry never
+ * refuses the poll and no association is invented.
+ * Extensions the user never touched (no FileExts key)
+ * do not originate: bounded per-user truth, labelled
+ * exact. Registry read failure = zero assocs this
+ * poll (assoc-remove diff then speaks that truth).
+ * Guest run unproven, established=false. */
+static int reg_sz(HKEY root, const char *sub,
+                  const char *value, char *out,
+                  DWORD cap)
+{
+    HKEY key;
+    DWORD type = 0, n = cap;
+    LONG rc;
+    out[0] = '\0';
+    if (RegOpenKeyExA(root, sub, 0, KEY_READ, &key)
+            != ERROR_SUCCESS)
+        return -1;
+    rc = RegQueryValueExA(key, value, NULL, &type,
+                          (BYTE *)out, &n);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        n == 0 || n > cap)
+        return -1;
+    out[cap - 1] = '\0';
+    return out[0] ? 0 : -1;
+}
+
+static void read_assocs(
+    const struct shell_agent_launch *launch,
+    uint32_t nlaunch,
+    struct shell_agent_assoc *assoc,
+    uint32_t assoc_cap, uint32_t *nassoc)
+{
+    HKEY exts;
+    DWORD i;
+    *nassoc = 0;
+    if (nlaunch > SHELL_AGENT_MAX_LAUNCH)
+        nlaunch = SHELL_AGENT_MAX_LAUNCH;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER,
+            "Software\\Microsoft\\Windows\\"
+            "CurrentVersion\\Explorer\\FileExts",
+            0, KEY_READ, &exts) != ERROR_SUCCESS)
+        return;
+    for (i = 0; *nassoc < assoc_cap; i++) {
+        char ext[64], sub[512], progid[256];
+        char cmd[SHELL_AGENT_MAX_TARGET + 1];
+        char expanded[SHELL_AGENT_MAX_TARGET + 1];
+        char mime[129];
+        DWORD n = sizeof(ext), k;
+        int dup = 0;
+        struct shell_agent_assoc one;
+        if (RegEnumKeyExA(exts, i, ext, &n, NULL, NULL,
+                          NULL, NULL) != ERROR_SUCCESS)
+            break;
+        if (ext[0] != '.' || !ext[1])
+            continue;
+        if (snprintf(sub, sizeof(sub),
+                "Software\\Microsoft\\Windows\\"
+                "CurrentVersion\\Explorer\\FileExts\\"
+                "%s\\UserChoice", ext)
+                >= (int)sizeof(sub))
+            continue;
+        if (reg_sz(HKEY_CURRENT_USER, sub, "ProgId",
+                   progid, sizeof(progid)) != 0 &&
+            reg_sz(HKEY_CLASSES_ROOT, ext, NULL,
+                   progid, sizeof(progid)) != 0)
+            continue;
+        if (strchr(progid, '\\') || strchr(progid, '|'))
+            continue;
+        if (snprintf(sub, sizeof(sub),
+                "%s\\shell\\open\\command", progid)
+                >= (int)sizeof(sub) ||
+            reg_sz(HKEY_CLASSES_ROOT, sub, NULL,
+                   cmd, sizeof(cmd)) != 0)
+            continue;
+        n = ExpandEnvironmentStringsA(cmd, expanded,
+                                     sizeof(expanded));
+        if (n == 0 || n > sizeof(expanded))
+            continue;
+        if (reg_sz(HKEY_CLASSES_ROOT, ext,
+                   "Content Type", mime,
+                   sizeof(mime)) != 0)
+            continue;
+        if (!shell_agent_assoc_map(ext, expanded, mime,
+                                   launch, nlaunch,
+                                   &one))
+            continue;
+        for (k = 0; k < *nassoc; k++)
+            if (strcmp(assoc[k].app, one.app) == 0 &&
+                strcmp(assoc[k].ext, one.ext) == 0)
+                dup = 1;
+        if (!dup)
+            assoc[(*nassoc)++] = one;
+    }
+    RegCloseKey(exts);
+}
+
+/* Jump List enumeration (2026-12-25): per-user
+ * %AppData%\Microsoft\Windows\Recent\
+ * AutomaticDestinations\<AppID>.
+ * automaticDestinations-ms compound files. Filename
+ * AppID maps to catalog truth through
+ * shell_agent_jump_appid_map against this poll's
+ * launch registry (unmapped/ambiguous files skip
+ * exact, never invented; explicit-AppUserModelID
+ * files map through the shortcut property read in
+ * resolve_lnk, 2026-12-25);
+ * the DestList stream is read through structured
+ * storage (StgOpenStorage, Microsoft MS-CFB) and
+ * parsed by shell_agent_jump_destlist_parse. One
+ * locked/corrupt/unmapped file skips that file only,
+ * never the poll (assoc precedent); duplicate
+ * app+section+target across files (32/64-bit lists
+ * for one catalog app) dedupes, orders renumber
+ * sequential per app+section cap 16. Missing folder
+ * = zero jumps, honest. Guest run unproven,
+ * established=false.
+ * CustomDestinations beside it (2026-12-25): same
+ * AppID filename mapping, flat file read whole
+ * (1MiB cap) and parsed by
+ * shell_agent_jump_custom_parse into task entries;
+ * one bad file skips that file only. Missing
+ * Automatic folder no longer skips Custom. */
+static void read_jumps(
+    const struct shell_agent_launch *launch,
+    uint32_t nlaunch,
+    struct shell_agent_jump *jump,
+    uint32_t jump_cap, uint32_t *njump)
+{
+    char appdata[MAX_PATH], dir[MAX_PATH];
+    char pattern[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE find;
+    HRESULT hr;
+    uint32_t i, kept;
+    *njump = 0;
+    if (nlaunch > SHELL_AGENT_MAX_LAUNCH)
+        nlaunch = SHELL_AGENT_MAX_LAUNCH;
+    if (SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL,
+                         SHGFP_TYPE_CURRENT,
+                         appdata) != S_OK)
+        return;
+    if (snprintf(dir, sizeof(dir),
+            "%s\\Microsoft\\Windows\\Recent"
+            "\\AutomaticDestinations", appdata)
+            >= (int)sizeof(dir) ||
+        snprintf(pattern, sizeof(pattern),
+            "%s\\*.automaticDestinations-ms", dir)
+            >= (int)sizeof(pattern))
+        return;
+    find = FindFirstFileA(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        goto custom_jumps; /* Custom may still exist */
+    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+        FindClose(find);
+        goto custom_jumps;
+    }
+    do {
+        char app[SHELL_AGENT_MAX_ID + 1];
+        char path[MAX_PATH];
+        WCHAR wide[MAX_PATH];
+        IStorage *storage = NULL;
+        IStream *stream = NULL;
+        STATSTG stat;
+        unsigned char *buf = NULL;
+        struct shell_agent_jump one[SHELL_AGENT_MAX_JUMPS];
+        uint32_t none = 0, k;
+        if (fd.dwFileAttributes &
+                FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        if (!shell_agent_jump_appid_map(fd.cFileName,
+                launch, nlaunch, app, sizeof(app)))
+            continue;
+        if (snprintf(path, sizeof(path), "%s\\%s",
+                     dir, fd.cFileName)
+                >= (int)sizeof(path) ||
+            MultiByteToWideChar(CP_ACP, 0, path, -1,
+                                wide, MAX_PATH) == 0)
+            continue;
+        if (StgOpenStorage(wide, NULL,
+                STGM_READ | STGM_SHARE_DENY_NONE,
+                NULL, 0, &storage) != S_OK)
+            continue;
+        if (storage->lpVtbl->OpenStream(storage,
+                L"DestList", NULL,
+                STGM_READ | STGM_SHARE_EXCLUSIVE,
+                0, &stream) == S_OK &&
+            stream->lpVtbl->Stat(stream, &stat,
+                                 STATFLAG_NONAME) == S_OK &&
+            stat.cbSize.QuadPart <= (1024 * 1024)) {
+            DWORD want = (DWORD)stat.cbSize.QuadPart;
+            DWORD got = 0;
+            buf = malloc(want ? want : 1);
+            if (buf && (want == 0 ||
+                    stream->lpVtbl->Read(stream, buf,
+                                         want, &got)
+                        == S_OK) &&
+                got == want &&
+                shell_agent_jump_destlist_parse(buf, want,
+                    app, one, SHELL_AGENT_MAX_JUMPS,
+                    &none) != 0)
+                none = 0; /* malformed file skips exact */
+        }
+        free(buf);
+        if (stream)
+            stream->lpVtbl->Release(stream);
+        storage->lpVtbl->Release(storage);
+        for (k = 0; k < none && *njump < jump_cap; k++) {
+            uint32_t j;
+            int dup = 0;
+            for (j = 0; j < *njump; j++)
+                if (strcmp(jump[j].app, one[k].app) == 0 &&
+                    strcmp(jump[j].section,
+                           one[k].section) == 0 &&
+                    _stricmp(jump[j].target,
+                             one[k].target) == 0)
+                    dup = 1;
+            if (!dup)
+                jump[(*njump)++] = one[k];
+        }
+    } while (FindNextFileA(find, &fd));
+    FindClose(find);
+    if (hr == S_OK)
+        CoUninitialize();
+custom_jumps:
+    /* CustomDestinations tasks (2026-12-25): flat
+     * per-app files, same AppID mapping, whole-file
+     * read capped 1MiB, portable parse. */
+    if (snprintf(dir, sizeof(dir),
+            "%s\\Microsoft\\Windows\\Recent"
+            "\\CustomDestinations", appdata)
+            < (int)sizeof(dir) &&
+        snprintf(pattern, sizeof(pattern),
+            "%s\\*.customDestinations-ms", dir)
+            < (int)sizeof(pattern) &&
+        (find = FindFirstFileA(pattern, &fd)) !=
+            INVALID_HANDLE_VALUE) {
+        do {
+            char app[SHELL_AGENT_MAX_ID + 1];
+            char path[MAX_PATH];
+            HANDLE file;
+            DWORD size, got = 0;
+            unsigned char *buf = NULL;
+            struct shell_agent_jump
+                one[SHELL_AGENT_MAX_JUMPS];
+            uint32_t none = 0, k;
+            if (fd.dwFileAttributes &
+                    FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            if (!shell_agent_jump_appid_map(
+                    fd.cFileName, launch, nlaunch,
+                    app, sizeof(app)))
+                continue;
+            if (snprintf(path, sizeof(path),
+                    "%s\\%s", dir, fd.cFileName)
+                    >= (int)sizeof(path))
+                continue;
+            file = CreateFileA(path, GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE |
+                FILE_SHARE_DELETE, NULL,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                NULL);
+            if (file == INVALID_HANDLE_VALUE)
+                continue;
+            size = GetFileSize(file, NULL);
+            if (size != INVALID_FILE_SIZE &&
+                size <= (1024 * 1024)) {
+                buf = malloc(size ? size : 1);
+                if (buf && (size == 0 ||
+                        (ReadFile(file, buf, size,
+                                  &got, NULL) &&
+                         got == size)) &&
+                    shell_agent_jump_custom_parse(
+                        buf, size, app, one,
+                        SHELL_AGENT_MAX_JUMPS,
+                        &none) != 0)
+                    none = 0; /* bad file skips exact */
+            }
+            free(buf);
+            CloseHandle(file);
+            for (k = 0; k < none &&
+                        *njump < jump_cap; k++) {
+                uint32_t j;
+                int dup = 0;
+                for (j = 0; j < *njump; j++)
+                    if (strcmp(jump[j].app,
+                               one[k].app) == 0 &&
+                        strcmp(jump[j].section,
+                               one[k].section) == 0 &&
+                        _stricmp(jump[j].target,
+                                 one[k].target) == 0 &&
+                        strcmp(jump[j].label,
+                               one[k].label) == 0)
+                        dup = 1;
+                if (!dup)
+                    jump[(*njump)++] = one[k];
+            }
+        } while (FindNextFileA(find, &fd));
+        FindClose(find);
+    }
+    /* Renumber per app+section (merged files), drop
+     * past order 15 exact. */
+    kept = 0;
+    for (i = 0; i < *njump; i++) {
+        uint32_t j, order = 0;
+        for (j = 0; j < kept; j++)
+            if (strcmp(jump[j].app, jump[i].app) == 0 &&
+                strcmp(jump[j].section,
+                       jump[i].section) == 0)
+                order++;
+        if (order >= 16)
+            continue;
+        jump[kept] = jump[i];
+        jump[kept].order = order;
+        kept++;
+    }
+    *njump = kept;
 }
 
 int shell_agent_win_launch(
@@ -695,6 +1110,45 @@ int shell_agent_win_launch(
                            ? launch->workdir : NULL,
                        SW_SHOWNORMAL);
     return (INT_PTR)rc > 32 ? 0 : -1;
+}
+
+/* Pin write-back (2026-12-25): a pinned shortcut
+ * created for an explicit-AUMID app must carry the
+ * same System.AppUserModel.ID or the pin groups
+ * under the exe-path identity and its Jump List
+ * splits from the Start shortcut's. Set + Commit
+ * before IPersistFile::Save; failure refuses the
+ * pin whole (never a silently split identity).
+ * No AUMID known = nothing set, exact old shape. */
+static int write_link_aumid(
+    IShellLinkA *link,
+    const struct shell_agent_launch *launch)
+{
+    IPropertyStore *store = NULL;
+    PROPVARIANT pv;
+    WCHAR wide[129];
+    int rc = -1;
+    if (!launch->app_user_model_id[0])
+        return 0;
+    if (MultiByteToWideChar(CP_UTF8, 0,
+            launch->app_user_model_id, -1, wide,
+            129) == 0)
+        return -1;
+    if (link->lpVtbl->QueryInterface(
+            link, &IID_IPropertyStore,
+            (void **)&store) != S_OK)
+        return -1;
+    PropVariantInit(&pv);
+    pv.vt = VT_LPWSTR;
+    pv.pwszVal = wide;
+    if (store->lpVtbl->SetValue(
+            store, &PKEY_AppUserModel_ID, &pv) == S_OK &&
+        store->lpVtbl->Commit(store) == S_OK)
+        rc = 0;
+    /* pv.pwszVal is stack-owned here: do not
+     * PropVariantClear (it would CoTaskMemFree it). */
+    store->lpVtbl->Release(store);
+    return rc;
 }
 
 int shell_agent_win_pin(
@@ -734,6 +1188,7 @@ int shell_agent_win_pin(
             (!launch->workdir[0] ||
              link->lpVtbl->SetWorkingDirectory(
                  link, launch->workdir) == S_OK) &&
+            write_link_aumid(link, launch) == 0 &&
             MultiByteToWideChar(CP_ACP, 0, path, -1,
                                 wide, MAX_PATH) != 0 &&
             file->lpVtbl->Save(file, wide, TRUE) == S_OK)
@@ -817,14 +1272,15 @@ int shell_agent_win_read(void *ctx,
                          uint32_t *ntoast,
                          struct shell_agent_jump *jump,
                          uint32_t jump_cap,
-                         uint32_t *njump)
+                         uint32_t *njump,
+                         struct shell_agent_assoc *assoc,
+                         uint32_t assoc_cap,
+                         uint32_t *nassoc)
 {
     struct shell_agent_win *w = ctx;
     struct enum_ctx c;
     (void)toast;
     (void)toast_cap;
-    (void)jump;
-    (void)jump_cap;
     *nwins = 0;
     *ntray = 0;
     *nlaunch = 0;
@@ -832,15 +1288,21 @@ int shell_agent_win_read(void *ctx,
      * no owner truth available to this source yet, so
      * zero toasts originate, never invented. */
     *ntoast = 0;
-    /* AutomaticDestinations seam (shell_agent_win.h):
-     * no proven app-id mapping yet, zero jumps
-     * originate, never invented. */
-    *njump = 0;
+    *njump = 0; /* filled after launch registry */
+    *nassoc = 0; /* filled after launch registry */
     if (read_identity(w, identity) != 0)
         return -1;
     if (read_tray(tray, tray_cap, ntray) != 0)
         return -1;
     read_launch(launch, launch_cap, nlaunch);
+    read_assocs(launch,
+                *nlaunch < launch_cap ? *nlaunch
+                                      : launch_cap,
+                assoc, assoc_cap, nassoc);
+    read_jumps(launch,
+               *nlaunch < launch_cap ? *nlaunch
+                                     : launch_cap,
+               jump, jump_cap, njump);
     flash_pump(w);
     c.wins = wins;
     c.cap = cap;
@@ -1005,7 +1467,153 @@ int shell_agent_win_jump(
     (void)ctx;
     if (!jump || !jump->target[0])
         return -1;
+    /* Task targets with arguments ride as
+     * "\"<path>\" <args>" (CustomDestinations
+     * parse); split exe/args exact, a malformed
+     * quoted shape refuses whole, never executes
+     * a guessed path. Plain targets (pinned/
+     * recent destinations) open as before. */
+    if (jump->target[0] == '"') {
+        char exe[257];
+        const char *close =
+            strchr(jump->target + 1, '"');
+        size_t n;
+        if (!close || close == jump->target + 1 ||
+            (close[1] != ' ' && close[1] != '\0'))
+            return -1;
+        n = (size_t)(close - (jump->target + 1));
+        if (n >= sizeof(exe))
+            return -1;
+        memcpy(exe, jump->target + 1, n);
+        exe[n] = '\0';
+        rc = ShellExecuteA(NULL, "open", exe,
+            close[1] == ' ' && close[2]
+                ? close + 2 : NULL,
+            NULL, SW_SHOWNORMAL);
+        return (INT_PTR)rc > 32 ? 0 : -1;
+    }
     rc = ShellExecuteA(NULL, "open", jump->target,
                        NULL, NULL, SW_SHOWNORMAL);
     return (INT_PTR)rc > 32 ? 0 : -1;
+}
+
+/* Frame capture (shell_agent_win.h): PrintWindow
+ * PW_RENDERFULLCONTENT into a reusable DIB section.
+ * One capture at a time on the agent thread; the
+ * portable core downscales before the next call. */
+int shell_agent_win_capture(void *ctx, uint64_t hwnd,
+                            int32_t *x, int32_t *y,
+                            uint32_t *w, uint32_t *h,
+                            const uint8_t **pixels,
+                            uint32_t *stride)
+{
+    static HDC memdc;
+    static HBITMAP dib;
+    static uint8_t *bits;
+    static uint32_t dib_w, dib_h;
+    HWND win = (HWND)(uintptr_t)hwnd;
+    RECT rect;
+    BITMAPINFO bi;
+    HGDIOBJ old;
+    (void)ctx;
+    if (!x || !y || !w || !h || !pixels || !stride ||
+        !win || !IsWindow(win) ||
+        !IsWindowVisible(win) || IsIconic(win) ||
+        !GetWindowRect(win, &rect))
+        return -1;
+    *x = rect.left;
+    *y = rect.top;
+    *w = (uint32_t)(rect.right - rect.left);
+    *h = (uint32_t)(rect.bottom - rect.top);
+    if (*w == 0 || *h == 0 || *w > 8192u ||
+        *h > 8192u ||
+        (uint64_t)*w * *h > 16777216u)
+        return -1;
+    if (!memdc) {
+        memdc = CreateCompatibleDC(NULL);
+        if (!memdc)
+            return -1;
+    }
+    if (!dib || dib_w != *w || dib_h != *h) {
+        if (dib) {
+            DeleteObject(dib);
+            dib = NULL;
+            bits = NULL;
+        }
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = (LONG)*w;
+        bi.bmiHeader.biHeight = -(LONG)*h; /* top-down */
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS,
+                               (void **)&bits, NULL, 0);
+        if (!dib || !bits)
+            return -1;
+        dib_w = *w;
+        dib_h = *h;
+    }
+    old = SelectObject(memdc, dib);
+    if (!old || old == HGDI_ERROR)
+        return -1;
+    /* PW_RENDERFULLCONTENT = 2 (Win8.1+). */
+    if (!PrintWindow(win, memdc, 2)) {
+        SelectObject(memdc, old);
+        return -1;
+    }
+    SelectObject(memdc, old);
+    *pixels = bits;
+    *stride = *w * 4u;
+    return 0;
+}
+
+/* Cursor read (shell_agent_win.h): standard IDC_*
+ * handle match only; custom cursors fail closed. */
+int shell_agent_win_cursor(void *ctx, uint64_t *hwnd,
+                           uint32_t *shape)
+{
+    /* seat shape code -> IDC_* resource id */
+    static const uint32_t idc[] = {
+        0, 32512, /* default IDC_ARROW */
+        32513,    /* text IDC_IBEAM */
+        32514,    /* wait IDC_WAIT */
+        32515,    /* crosshair IDC_CROSS */
+        32516,    /* vertical-text IDC_UPARROW */
+        32642,    /* nwse-resize IDC_SIZENWSE */
+        32643,    /* nesw-resize IDC_SIZENESW */
+        32644,    /* ew-resize IDC_SIZEWE */
+        32645,    /* ns-resize IDC_SIZENS */
+        32646,    /* all-scroll IDC_SIZEALL */
+        32648,    /* not-allowed IDC_NO */
+        32649,    /* pointer IDC_HAND */
+        32650,    /* progress IDC_APPSTARTING */
+        32651,    /* help IDC_HELP */
+    };
+    CURSORINFO ci;
+    HWND under, root;
+    uint32_t i;
+    (void)ctx;
+    if (!hwnd || !shape)
+        return -1;
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci))
+        return -1;
+    under = WindowFromPoint(ci.ptScreenPos);
+    root = under ? GetAncestor(under, GA_ROOT) : NULL;
+    *hwnd = (uint64_t)(uintptr_t)root;
+    if (!(ci.flags & CURSOR_SHOWING) || !ci.hCursor) {
+        *shape = 0; /* hidden */
+        return 0;
+    }
+    for (i = 1; i < sizeof(idc) / sizeof(idc[0]); i++) {
+        HCURSOR std_cur = LoadCursorA(
+            NULL, MAKEINTRESOURCEA(idc[i]));
+        if (std_cur && std_cur == ci.hCursor) {
+            *shape = i;
+            return 0;
+        }
+    }
+    return -1; /* custom/unknown: fail closed */
 }

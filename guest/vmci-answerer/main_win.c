@@ -459,7 +459,8 @@ static int shell_sink(void *ctx, const char *record)
  * never applied by a stopped agent, never faked. */
 static void shell_agent_drain_intents(void)
 {
-    char id[97];
+    /* 4096: kind 17 id is the joined task-order. */
+    char id[4096];
     int kind;
     uint64_t ohwnd = 0;
     uint32_t ouid = 0, ocb = 0, over = 0;
@@ -492,6 +493,59 @@ static void shell_agent_drain_intents(void)
     }
 }
 
+/* Drain + apply queued svc87 host input FIFO through
+ * the real guest SendInput path (input_win_inject,
+ * same injector svc74 uses). Agent off = records stay
+ * queued exact (snapshot shows them), never applied
+ * by a stopped agent, never faked. A refused record
+ * (dead hwnd, short SendInput) logs exact and does
+ * not block the rest of the queue; it is not retried
+ * or replayed. */
+static void frame_input_drain_apply(void)
+{
+    struct seat_input_event ev;
+    uint64_t seq = 0;
+    if (!shell_ag_on)
+        return;
+    while (seat_frame_drain_input(&ev, &seq) == 1) {
+        uint32_t injected = 0;
+        int32_t st = input_win_inject(NULL, &ev,
+                                      &injected);
+        printf("frame input apply hwnd=%llu seq=%llu "
+               "kind=%u code=%u flags=%u injected=%u "
+               "status=0x%08x established=false\n",
+               (unsigned long long)ev.hwnd,
+               (unsigned long long)seq, ev.kind,
+               ev.code, ev.flags, injected,
+               (unsigned)st);
+        fflush(stdout);
+    }
+}
+
+/* Frame origination sink: seat_frame_deposit runs
+ * the same svc87 binding gate as the wire. */
+static int frame_sink(void *ctx, uint32_t session,
+                      const char *sid, uint64_t hwnd,
+                      uint64_t seq, int32_t x, int32_t y,
+                      uint32_t w, uint32_t h,
+                      const uint8_t *pixels,
+                      size_t pixel_len)
+{
+    (void)ctx;
+    return seat_frame_deposit(session, sid, hwnd, seq,
+                              x, y, w, h, pixels,
+                              pixel_len);
+}
+
+static int cursor_sink(void *ctx, uint32_t session,
+                       const char *sid, uint64_t hwnd,
+                       uint64_t seq, uint32_t shape)
+{
+    (void)ctx;
+    return seat_cursor_deposit(session, sid, hwnd, seq,
+                               shape);
+}
+
 static void shell_agent_poll_now(const char *when)
 {
     struct shell_agent_result res;
@@ -499,17 +553,49 @@ static void shell_agent_poll_now(const char *when)
     if (!shell_ag_on)
         return;
     shell_agent_drain_intents();
+    frame_input_drain_apply();
     rc = shell_agent_poll(&shell_ag, shell_agent_win_read,
                           &shell_ag_win, shell_sink, NULL,
                           &res);
+    /* Frames originate only off a landed shell poll:
+     * identity/window truth current, then capture +
+     * deposit changed windows into svc87 for the
+     * host presenter pull. Refused poll = no capture,
+     * never paint from stale truth. */
+    if (rc == 0) {
+        struct shell_agent_frame_result fres;
+        int frc = shell_agent_frame_poll(
+            &shell_ag, shell_agent_win_capture, NULL,
+            frame_sink, NULL, &fres);
+        printf("shell agent frames %s rc=%d "
+               "deposited=%u unchanged=%u refused=%u "
+               "skipped=%u established=false\n",
+               when, frc, fres.deposited, fres.unchanged,
+               fres.refused, fres.skipped);
+        fflush(stdout);
+        {
+            struct shell_agent_cursor_result cres;
+            int crc = shell_agent_cursor_poll(
+                &shell_ag, shell_agent_win_cursor, NULL,
+                cursor_sink, NULL, &cres);
+            printf("shell agent cursor %s rc=%d "
+                   "deposited=%u unchanged=%u refused=%u "
+                   "reset=%u established=false\n",
+                   when, crc, cres.deposited,
+                   cres.unchanged, cres.refused,
+                   cres.reset);
+            fflush(stdout);
+        }
+    }
     printf("shell agent poll %s rc=%d originated=%u "
            "refused=%u skipped=%u clipped=%u "
            "launch=%u launch_skipped=%u pins=%u "
-           "established=false\n",
+           "apps=%u assocs=%u established=false\n",
            when, rc, res.originated, res.refused,
            res.skipped, res.clipped,
            res.launch_registered, res.launch_skipped,
-           res.pins_registered);
+           res.pins_registered, res.apps_registered,
+           res.assocs_registered);
     fflush(stdout);
 }
 

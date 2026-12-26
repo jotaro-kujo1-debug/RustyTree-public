@@ -123,24 +123,57 @@
  * with owner truth feeds this set, labelled exact,
  * never an invented owner; fixture/harness sources
  * prove the origination path container-side), plus
- * jump-add|<app>|<pinned|recent|task>|<order>|
+ * jump-add|<app>|<pinned|recent|custom|task>|<order>|
  * <label>|<target> / jump-remove|<app>|<section>|
  * <order> (2026-12-24 taskbar Jump List: per-app
- * pinned/recent destinations + app tasks are guest
+ * pinned/recent destinations + custom categories + app tasks are guest
  * profile truth, seat ring owns the shared list,
  * host Olive right-click paints it above the classic
  * window menu; order 0..15 per app+section, cap 64,
  * label 1..128 / target 1..256 sanitized + trimmed,
  * re-add same key updates in place, gone originates
  * jump-remove, markers land earlier in the same
- * poll. Source seam in shell_agent_win.c: real
- * destinations live in per-app AutomaticDestinations
- * compound files keyed by an AppUserModelID hash this
- * agent cannot yet map to a catalog app id, so the
- * Win32 source honestly originates zero jumps until
- * that mapping is proven, labelled exact, never an
- * invented destination; fixture/harness sources
- * prove the origination path container-side).
+ * poll. Source in shell_agent_win.c (2026-12-25):
+ * per-app AutomaticDestinations compound files, the
+ * filename AppID CRC-64 mapped back to a catalog id
+ * through shell_agent_jump_appid_map against the
+ * launch registry (unmapped/ambiguous files skip
+ * exact, never invented; explicit-AppUserModelID
+ * files map when a shortcut carries that exact
+ * System.AppUserModel.ID, 2026-12-25),
+ * DestList stream parsed by
+ * shell_agent_jump_destlist_parse into pinned/recent
+ * entries, CustomDestinations flat files parsed by
+ * shell_agent_jump_custom_parse into task entries
+ * (2026-12-25); harness proves mapper+parsers
+ * container-side, guest run unproven), plus
+ * app|<id>|<name>|<id>|-|guest|guest|<profile dir>|
+ * save:<id>|<start 0|1> / app-remove|<id> and
+ * assoc|<app>|<ext>|<prio>|<enabled 0|1>|<mime> /
+ * assoc-remove|<app>|<ext> (2026-12-25 catalog+assoc
+ * live origination: seat ring owns shared truth both
+ * faces paint into, one catalog; svc86 accepted guest
+ * app|/assoc| on all three faces but this agent never
+ * originated them, so host Start painted a list the
+ * guest never said. Catalog diffs from the real Start
+ * enumeration launch registry already held (id from
+ * target exe basename, shortcut name trimmed nonempty
+ * or the entry does not originate, start = Programs
+ * truth, pinned-only start=0, icon-ref id fallback,
+ * sha '-' none known, profile-ref the sanitized
+ * profile directory, save-ref save:<id> naming
+ * convention only). Assoc diffs from the source assoc
+ * set exact seat grammar; enabled naming an app
+ * outside the current catalog refuses whole poll.
+ * Order after identity/profile markers + pins:
+ * assoc-remove gone, app-remove gone (seat cascade
+ * drops its assocs, prev mirrors it), app add/update,
+ * assoc add/update; unchanged repoll silent. Win32
+ * assoc source enumerates per-user FileExts/UserChoice
+ * (fallback HKCR ext default ProgId), maps ProgId
+ * shell-open command exe + HKCR Content Type through
+ * shell_agent_assoc_map below; unmapped/bad entries
+ * skip, never invented, labelled exact).
  * Identity
  * and the Start marker ride as reserved tray records so
  * the byte-exact taskbar reconstruction the presenter
@@ -222,6 +255,7 @@ struct shell_agent_window {
     int grab; /* 1 only when kind popup */
     int minimized; /* IsIconic truth */
     int maximized; /* IsZoomed truth, top only */
+    int fullscreen; /* style-strip+rcMonitor, top only */
     int flashing; /* HSHELL_FLASH truth, top+unfocused */
     int has_geom; /* rect below is real guest truth */
     int32_t gx, gy;
@@ -343,6 +377,24 @@ struct shell_agent_launch {
      * bad entries skip counted like launch. */
     int pinned;
     uint32_t pin_order;
+    /* Start-menu truth (2026-12-25 catalog live
+     * origination): 1 = enumerated from Start Menu
+     * Programs, 0 = pinned-folder only. Core merges
+     * duplicates with OR, validates 0|1, and carries
+     * it as the app| start field exact. */
+    int start;
+    /* Explicit AppUserModelID truth (2026-12-25):
+     * System.AppUserModel.ID (PKEY_AppUserModel_ID)
+     * read from the shortcut property store in
+     * shell_agent_win.c, empty = none known. This is
+     * the string AutomaticDestinations filenames hash
+     * for explicit-ID apps (not a path), so the jump
+     * mapper hashes it as one more candidate. Core
+     * keeps it only when exact AUMID shape (1..128
+     * printable ASCII, no spaces -- Microsoft
+     * AppUserModelIDs); a bad value reads as none,
+     * never truncated into a wrong hash. */
+    char app_user_model_id[129];
 };
 #define SHELL_AGENT_MAX_PINS 64u
 #define SHELL_AGENT_MAX_TOASTS 8u /* plasma toast cap */
@@ -360,7 +412,7 @@ struct shell_agent_toast {
 };
 #define SHELL_AGENT_MAX_JUMPS 64u
 /* One Jump List destination/task: app catalog id,
- * section pinned/recent/task, order 0..15, label
+ * section pinned/recent/custom/task, order 0..15, label
  * paint text, target guest-local path/verb argument
  * the kind-16 apply executes -- target originates
  * guest->seat as truth but never crosses back from
@@ -375,6 +427,41 @@ struct shell_agent_jump {
 struct shell_agent_pin_prev {
     char id[SHELL_AGENT_MAX_ID + 1];
     uint32_t order;
+};
+#define SHELL_AGENT_MAX_ASSOCS 512u /* svc86 assoc cap */
+/* One guest file association (2026-12-25 catalog+assoc
+ * live origination): app catalog id, ext slug, priority
+ * (canonical decimal on the wire), enabled 0|1, mime
+ * type/subtype exact seat grammar. Enabled naming an
+ * app outside the current catalog set refuses the
+ * whole poll (seat stale-app, never originate a record
+ * the seat refuses); disabled may name none. Source
+ * seam in shell_agent_win.c: real associations live in
+ * per-user UserChoice/ProgId registry truth, mapped by
+ * shell_agent_assoc_map (command exe basename derived
+ * exact as catalog id, must name a named launch entry,
+ * Content Type mime exact seat grammar or skip).
+ * Never an invented association; harness proves the
+ * mapper container-side, guest run unproven. */
+struct shell_agent_assoc {
+    char app[SHELL_AGENT_MAX_ID + 1];
+    char ext[33];
+    int32_t prio;
+    int enabled;
+    char mime[129];
+};
+/* Catalog truth last accepted (app|/app-remove| diff):
+ * id + trimmed name + profile-ref + start, the fields
+ * that can change under one id. Icon-ref is the id
+ * (app-catalog fallback precedent), sha '-' none
+ * known, sides/preferred guest, save-ref save:<id>
+ * seat naming convention (no save location verified,
+ * established=false). */
+struct shell_agent_app_prev {
+    char id[SHELL_AGENT_MAX_ID + 1];
+    char name[SHELL_AGENT_MAX_TITLE + 1];
+    char profile[SHELL_AGENT_MAX_TITLE + 1];
+    int start;
 };
 
 /* Source read: fill identity + up to cap windows.
@@ -397,7 +484,9 @@ typedef int (*shell_agent_read_fn)(
     struct shell_agent_toast *toast, uint32_t toast_cap,
     uint32_t *ntoast,
     struct shell_agent_jump *jump, uint32_t jump_cap,
-    uint32_t *njump);
+    uint32_t *njump,
+    struct shell_agent_assoc *assoc, uint32_t assoc_cap,
+    uint32_t *nassoc);
 
 /* Sink: one svc86 record, no version prefix.
  * Returns 1 accepted, 0 refused by svc86 state,
@@ -416,6 +505,8 @@ struct shell_agent_result {
     uint32_t pins_registered; /* pinned truth now */
     uint32_t toasts_registered; /* toast truth now */
     uint32_t jumps_registered; /* jump truth now */
+    uint32_t apps_registered; /* catalog truth now */
+    uint32_t assocs_registered; /* assoc truth now */
     int established; /* always 0 */
 };
 
@@ -431,6 +522,7 @@ struct shell_agent_win_prev {
     uint32_t grab;
     uint32_t minimized;
     uint32_t maximized;
+    uint32_t fullscreen;
     uint32_t flashing;
     /* Task-button tooltip hover text (full title,
      * top only), empty = tooltip:- on the wire. */
@@ -474,6 +566,42 @@ struct shell_agent {
     struct shell_agent_jump
         prev_jump[SHELL_AGENT_MAX_JUMPS];
     uint32_t nprev_jump;
+    /* Catalog truth, last accepted set (app re-add
+     * updates in place, position kept both sides;
+     * app-remove cascades assocs seat-side exact). */
+    struct shell_agent_app_prev
+        prev_app[SHELL_AGENT_MAX_LAUNCH];
+    uint32_t nprev_app;
+    /* Assoc truth, last accepted set (assoc re-add
+     * updates in place, position kept both sides). */
+    struct shell_agent_assoc
+        prev_assoc[SHELL_AGENT_MAX_ASSOCS];
+    uint32_t nprev_assoc;
+    /* Frame truth last deposited (svc87 origination,
+     * 2026-12-25): per-hwnd seq + checksum/geometry
+     * of the last accepted deposit, so an unchanged
+     * capture deposits nothing and seq only advances
+     * on a real change. Entries for gone windows are
+     * kept (hwnd reuse must not restart seq under a
+     * seat surface that already holds a higher one). */
+    struct shell_agent_frame_prev {
+        uint64_t hwnd;
+        uint64_t seq;
+        uint32_t checksum;
+        int32_t x, y;
+        uint32_t w, h;
+    } prev_frame[SHELL_AGENT_MAX_WINS];
+    uint32_t nprev_frame;
+    /* Cursor truth last deposited (svc87 verb 11,
+     * 2026-12-25): one guest pointer, seq monotonic
+     * agent-global so per-hwnd seat seq never rewinds
+     * when the pointer crosses windows. */
+    struct shell_agent_cursor_prev {
+        uint64_t hwnd;
+        uint64_t seq;
+        uint32_t shape;
+        int present;
+    } prev_cursor;
     uint64_t polls;
     uint64_t originated_total;
     uint64_t refused_total;
@@ -590,6 +718,7 @@ void shell_agent_init(struct shell_agent *a);
 #define SHELL_AGENT_INTENT_PIN 14
 #define SHELL_AGENT_INTENT_UNPIN 15
 #define SHELL_AGENT_INTENT_JUMP 16
+#define SHELL_AGENT_INTENT_TASK_ORDER 17
 typedef int (*shell_agent_apply_fn)(void *ctx, int kind,
                                     uint64_t hwnd,
                                     uint32_t uid,
@@ -650,6 +779,242 @@ int shell_agent_apply_jump(struct shell_agent *a,
                            const char *id,
                            shell_agent_jump_fn jump_fn,
                            void *jump_ctx);
+
+/* Frame origination (2026-12-25 weave): relevance
+ * plain -- seat ring owns shared truth both sides
+ * paint into; svc87 deposit/pull-pixels + presenter
+ * paint + drained-input SendInput all existed, but
+ * nothing in the guest originated a frame, so the
+ * host Olive face only ever painted stub deposits.
+ * After a shell poll lands, this captures each
+ * current non-minimized window through the injected
+ * capture fn (Win32: PrintWindow PW_RENDERFULLCONTENT
+ * into a 32bpp top-down DIB, shell_agent_win.c),
+ * deposits native size through svc87 chunked
+ * transport (verbs 6-8; no real IVSHMEM surface in
+ * tree) at the real window x/y, downscaling BGRA
+ * nearest-neighbour to the inline cap only past the
+ * native cap (labelled membrane), through
+ * the sink (seat_frame_deposit, same svc87 binding
+ * gate as the wire) under the identity SID/session
+ * this agent originated. Unchanged capture (same
+ * checksum/geometry) deposits nothing; seq advances
+ * only on accepted change; blank all-zero capture
+ * refuses that window (PrintWindow failure shape,
+ * never a zero placeholder); minimized windows
+ * skip; one window's capture/sink refusal never
+ * blocks the rest and never advances its seq, so
+ * the next poll retries it exact. No identity
+ * originated = whole frame poll refused, zero
+ * captures. Alpha is forced opaque (PrintWindow
+ * alpha is not window transparency truth).
+ * established=false always; guest run Mikal exact
+ * yes. */
+#define SHELL_AGENT_FRAME_MAX_BYTES 61440u
+#define SHELL_AGENT_FRAME_MAX_DIM 1024u
+/* Native chunked cap (svc87 verbs 6-8 mirror). */
+#define SHELL_AGENT_FRAME_NATIVE_MAX_BYTES 33177600u
+#define SHELL_AGENT_FRAME_NATIVE_MAX_DIM 8192u
+/* Capture one window: 0 ok with rect + BGRA
+ * top-down pixels (stride >= w*4) valid until the
+ * next capture call, -1 refused whole. */
+typedef int (*shell_agent_capture_fn)(
+    void *ctx, uint64_t hwnd, int32_t *x, int32_t *y,
+    uint32_t *w, uint32_t *h, const uint8_t **pixels,
+    uint32_t *stride);
+/* Deposit one fitted frame: 1 accepted, 0 refused
+ * by seat state, -1 malformed (seat_frame_deposit
+ * shape). */
+typedef int (*shell_agent_frame_sink_fn)(
+    void *ctx, uint32_t session, const char *sid,
+    uint64_t hwnd, uint64_t seq, int32_t x, int32_t y,
+    uint32_t w, uint32_t h, const uint8_t *pixels,
+    size_t pixel_len);
+struct shell_agent_frame_result {
+    uint32_t deposited;
+    uint32_t unchanged;
+    uint32_t refused; /* capture/blank/sink, per window */
+    uint32_t skipped; /* minimized */
+    int established;  /* always 0 */
+};
+/* Fit native w/h into the svc87 inline cap by an
+ * integer divisor (aspect kept, never upscale).
+ * 0 ok, -1 bad dims. */
+int shell_agent_frame_fit(uint32_t w, uint32_t h,
+                          uint32_t *out_w,
+                          uint32_t *out_h);
+/* Downscale/copy BGRA into dst (cap bytes) at the
+ * fitted size, alpha forced 255. Returns fitted
+ * pixel bytes, 0 refused whole. */
+size_t shell_agent_frame_downscale(
+    const uint8_t *src, uint32_t w, uint32_t h,
+    uint32_t stride, uint8_t *dst, size_t cap,
+    uint32_t *out_w, uint32_t *out_h);
+/* Poll frames once. 0 = ran (per-window outcomes in
+ * result), 1 = whole poll refused before any
+ * capture (no/bad identity, bad args). */
+int shell_agent_frame_poll(
+    struct shell_agent *a,
+    shell_agent_capture_fn capture_fn, void *capture_ctx,
+    shell_agent_frame_sink_fn sink_fn, void *sink_ctx,
+    struct shell_agent_frame_result *result);
+
+/* Cursor origination (2026-12-25 weave): relevance
+ * plain -- seat ring owns shared truth both sides
+ * paint into; host hover/input crossed guest-ward but
+ * the guest cursor shape (text/wait/resize/...) never
+ * crossed back, so the host face always showed its
+ * default arrow over guest windows. After a shell
+ * poll lands, read the one guest pointer (Win32:
+ * GetCursorInfo + WindowFromPoint root, standard
+ * IDC_* handle match only, shell_agent_win.c) and
+ * deposit shape changes through svc87 verb 11 under
+ * the originated identity. Unknown/custom cursor =
+ * refused whole, nothing deposited, never guessed.
+ * Pointer over no originated window deposits a
+ * default reset for the previous hwnd (leave/close
+ * reset guest-side). Unchanged deposits nothing.
+ * established=false always; guest run Mikal exact
+ * yes. Shape codes mirror seat_core SEAT_CURSOR_*. */
+/* Read pointer: 0 ok (hwnd root under pointer or 0,
+ * shape 0..14), -1 unknown/custom/unreadable. */
+typedef int (*shell_agent_cursor_fn)(
+    void *ctx, uint64_t *hwnd, uint32_t *shape);
+typedef int (*shell_agent_cursor_sink_fn)(
+    void *ctx, uint32_t session, const char *sid,
+    uint64_t hwnd, uint64_t seq, uint32_t shape);
+struct shell_agent_cursor_result {
+    uint32_t deposited;
+    uint32_t unchanged;
+    uint32_t refused; /* unknown/custom/sink */
+    uint32_t reset;   /* default reset deposited */
+    int established;  /* always 0 */
+};
+int shell_agent_cursor_poll(
+    struct shell_agent *a,
+    shell_agent_cursor_fn cursor_fn, void *cursor_ctx,
+    shell_agent_cursor_sink_fn sink_fn, void *sink_ctx,
+    struct shell_agent_cursor_result *result);
+
+/* UserChoice/ProgId assoc mapping (2026-12-25):
+ * portable half of the Win32 assoc enumeration.
+ * ext (leading dot optional) + ProgId shell-open
+ * command + Content Type mime -> one enabled prio-0
+ * (the default handler) assoc, only when the command
+ * exe basename derives (sanitize_group exact, same as
+ * catalog id derivation) to a launch entry whose name
+ * is trimmed-nonempty (so core catalog will carry it;
+ * enabled naming no catalog app would refuse the
+ * whole poll). Quoted command path taken exact;
+ * unquoted taken through the first .exe. Ext/mime
+ * lowercased, exact seat grammar or skip. Returns 1
+ * mapped into *out, 0 skip (never invented, never a
+ * whole-poll refusal for one bad registry entry). */
+int shell_agent_assoc_map(const char *ext,
+                          const char *command,
+                          const char *mime,
+                          const struct shell_agent_launch *launch,
+                          uint32_t nlaunch,
+                          struct shell_agent_assoc *out);
+
+/* AutomaticDestinations app-id mapping (2026-12-25):
+ * portable half of the Win32 Jump List enumeration.
+ * The .automaticDestinations-ms filename is a 16-hex
+ * AppID: CRC-64 (poly 0x92C64265D32139A4 used as the
+ * reflected table poly, init all-ones, no final xor)
+ * over the uppercase UTF-16LE AppUserModelID string
+ * or exe path after KNOWNFOLDERID normalization
+ * (Hexacorn appid_calc research; verified here
+ * against the published Notepad x64/x86 and explicit
+ * AppUserModelID values). This maps a filename (or
+ * bare 16-hex id) back to catalog truth by hashing
+ * candidate forms of every named launch-registry
+ * target (raw path + known-folder GUID forms for
+ * System/SystemX86/Windows/ProgramFiles(+Common)/
+ * ProgramData/Public/Roaming/Local/LocalLow/Profile
+ * roots) plus each entry's explicit
+ * app_user_model_id string when exact AUMID shape,
+ * and requiring exactly one distinct catalog id to
+ * match (the same explicit ID on two catalog apps
+ * is ambiguous and skips). Unmapped and ambiguous
+ * ids skip (return 0, never invented, never
+ * whole-poll refusal). Returns 1 with the catalog
+ * id in out. */
+int shell_agent_jump_appid_map(
+    const char *filename,
+    const struct shell_agent_launch *launch,
+    uint32_t nlaunch, char *out, size_t cap);
+
+/* DestList stream parse (2026-12-25): the index
+ * stream inside an AutomaticDestinations compound
+ * file (libyal Jump lists format: 32-byte header,
+ * version 1..4, entry count; variable entries, pin
+ * status i32 at 108 (-1 unpinned, >=0 pinned), path
+ * UTF-16LE at 114 v1 / 130 v2+ with u16 char count
+ * just before it, 4-byte trailer v2+). Emits jump
+ * entries for app: section pinned/recent from pin
+ * status, order sequential per section in DestList
+ * order (cap 16/section, extras skip), label the
+ * path basename, target the path exact (flattened
+ * printable ASCII like tray text). Entries whose
+ * target/label do not fit skip exact, never
+ * truncated into a wrong path. Empty stream = zero
+ * entries ok. Malformed/truncated/count-mismatch
+ * refuses whole (-1, *nout=0): a half-parsed list
+ * never originates. Task entries live in
+ * CustomDestinations, not here, labelled exact. */
+int shell_agent_jump_destlist_parse(
+    const unsigned char *data, size_t len,
+    const char *app, struct shell_agent_jump *out,
+    uint32_t cap, uint32_t *nout);
+
+/* CustomDestinations parse (2026-12-25): relevance
+ * plain -- seat ring owns shared truth both faces
+ * paint into, one catalog; AutomaticDestinations
+ * pinned/recent originated but the app's own Tasks
+ * (CustomDestinations, ICustomDestinationList::
+ * AddUserTasks) never did, so host Olive right-click
+ * painted no guest task verbs. Flat file (libyal
+ * Jump lists format section 3): header version 2 +
+ * category count + unknown-empty, then categories
+ * (type 0 custom: u16 name chars + UTF-16LE name +
+ * entry count + entries; type 1 known: identifier
+ * 1 frequent / 2 recent, no entries; type 2 user
+ * tasks: entry count + entries), each category
+ * closed by footer 0xbabffbab. Entry is a shell
+ * object: Shell Link CLSID + MS-SHLLINK shortcut
+ * (bare shortcut also accepted, both framings
+ * documented; anything else refuses whole). The
+ * shortcut is walked exact (header/IDList/LinkInfo/
+ * StringData/ExtraData sizes) to find its end --
+ * there is no per-entry length. Type-0 custom
+ * categories emit section custom (2026-12-25 custom
+ * section: order sequential across custom
+ * categories cap 16, label "<category>: <title or
+ * target basename>", unnamed/oversize/indirect
+ * skips exact, never mapped to recent). Type-2
+ * tasks emit (section task, order sequential cap 16):
+ * label is the System.Title (PKEY_Title) property-
+ * store string, the display name Microsoft requires
+ * on task links (description is tooltip only, never
+ * the label; no title = separator, skipped exact;
+ * indirect "@dll,-id" title skipped, unresolved in
+ * portable core, never painted raw); target is the
+ * LinkInfo local path, with arguments carried as
+ * "\"<path>\" <args>" when present so kind-16 apply
+ * splits exe/args exact. Type-1 known categories
+ * carry no entries.
+ * Entries with no local target or oversize
+ * label/target skip exact, never truncated.
+ * Malformed/truncated/bad-footer/count-mismatch
+ * refuses whole (-1, *nout=0). Empty file = zero
+ * ok. Filename AppID mapping is the same
+ * shell_agent_jump_appid_map (now accepting the
+ * .customDestinations-ms suffix too). */
+int shell_agent_jump_custom_parse(
+    const unsigned char *data, size_t len,
+    const char *app, struct shell_agent_jump *out,
+    uint32_t cap, uint32_t *nout);
 
 int shell_agent_poll(struct shell_agent *a,
                      shell_agent_read_fn read_fn,

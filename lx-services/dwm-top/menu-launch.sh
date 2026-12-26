@@ -2264,7 +2264,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
         # refuses whole snapshot, never fake placement.
         wkind = "top"; wowner = "-"; wmodal = 0
         wgrab = 0; wmin = 0; wmax = 0; whidden = 0
-        wflash = 0; wtooltip = ""
+        wflash = 0; wfs = 0; wtooltip = ""
         # Task-button tooltip suffix last (2026-12-24):
         # tooltip=<full title> seat hover truth, top
         # only (checked below), validate + strip so
@@ -2276,6 +2276,15 @@ if [ "$MODE" = list-shell-taskbar ]; then
         }
         if (match(rest, / hidden=1$/)) {
           whidden = 1
+          rest = substr(rest, 1, RSTART - 1)
+        }
+        # Guest fullscreen truth fs=1 after flash=1
+        # (2026-12-25 weave): validate + strip so the
+        # presenter never refuses a true snapshot;
+        # malformed fs= leaves rest unmatched below
+        # and refuses whole exact.
+        if (match(rest, / fs=1$/)) {
+          wfs = 1
           rest = substr(rest, 1, RSTART - 1)
         }
         if (match(rest, / flash=1$/)) {
@@ -2323,6 +2332,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (whidden && wkind == "top") bad()
         if (wmax && wkind != "top") bad()
         if (wflash && wkind != "top") bad()
+        if (wfs && (wkind != "top" || wmin)) bad()
         if (wtooltip != "" && wkind != "top") bad()
         if (!match(rest, / focused=[01] surface=[0-9]+$/)) bad()
         foc = substr(rest, RSTART + 9, 1)
@@ -2467,7 +2477,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
           njump = split(seg, jarr, ",")
           if (njump > 64) bad()
           for (k = 1; k <= njump; k++) {
-            if (jarr[k] !~ /^[a-z0-9][a-z0-9._-]*:(pinned|recent|task):[0-9]+$/) bad()
+            if (jarr[k] !~ /^[a-z0-9][a-z0-9._-]*:(pinned|recent|custom|task):[0-9]+$/) bad()
             split(jarr[k], jf, ":")
             if (length(jf[1]) > 64) bad()
             if (length(jf[3]) > 1 && substr(jf[3], 1, 1) == "0") bad()
@@ -2486,7 +2496,7 @@ if [ "$MODE" = list-shell-taskbar ]; then
         if (nf2 != 5) bad()
         if (jf[1] !~ /^[a-z0-9][a-z0-9._-]*$/) bad()
         if (length(jf[1]) > 64) bad()
-        if (jf[2] != "pinned" && jf[2] != "recent" && jf[2] != "task") bad()
+        if (jf[2] != "pinned" && jf[2] != "recent" && jf[2] != "custom" && jf[2] != "task") bad()
         if (jf[3] !~ /^[0-9]+$/) bad()
         if (length(jf[3]) > 1 && substr(jf[3], 1, 1) == "0") bad()
         if (jf[3] + 0 >= 16) bad()

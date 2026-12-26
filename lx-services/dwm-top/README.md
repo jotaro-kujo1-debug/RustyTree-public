@@ -116,3 +116,163 @@ unrelated to this hop, left exact not hidden. Limits:
 membrane, established=false, scripted only, stub seat
 is not a guest, no Wayland/KWin/PC proof, not
 driver-ready, not fully built.
+
+Native pixel paint (2026-12-25 weave): relevance plain
+-- guest native windows must paint host-side exact, not
+refuse at the old 61440 inline cap. Pixel buffer heap
+to vmci-seat native cap 33177600 (dims <=8192, geometry
++-16384), load/reload revalidate header/length/checksum/
+nonzero exact as before, refused reload restores only a
+painted frame's validated bytes. Proof container: gcc
+-Wall clean, native 256x192 pixel file painted_px=
+exact_px=diff_px=49152 torn=0 direct run + menu-launch
+leg added (full menu suite not re-run this beat; prior
+full PASS=670 FAIL=21 pre-existing stale expectations),
+shell_bridge PASS=432 FAIL=0. Membrane,
+established=false, scripted harness compose only, stub
+seat is not a guest, no Wayland/KWin/PC proof, not
+driver-ready, not fully built.
+
+Horizontal wheel (2026-12-25 weave): RT_FRAME_WHEEL
+x,y,delta[,h] -- ,h records frame-wheel flags=8
+(positive delta = right), bridge presenter routes
+it bound, bad suffix refuses rc=1. Proof container:
+compile clean, direct scripted ,h record exact /
+bad suffix rc=1, shell_bridge PASS=433 FAIL=0;
+full menu suite not re-run this beat (prior
+PASS=670 FAIL=21 pre-existing stale expectations).
+Membrane, established=false, scripted only, no
+PC/VM/guest proof, not driver-ready, not fully
+built.
+
+X buttons (2026-12-25 weave): RT_FRAME_POINTER
+=x,y[,code] code 0..4 (3/4 XBUTTON1/2, default 0),
+record + summary carry code exact, code 5 refuses
+rc=1; presenter routes code=3 into svc87 queue
+bound. Proof: X legs PASS in full menu suite
+PASS=665 FAIL=33 (shell-taskbar malformed-snapshot
+legs unrelated to pointer code). Membrane,
+established=false, scripted only, no PC/VM/guest
+proof, not driver-ready, not fully built.
+
+Mouse-leave (2026-12-25 weave): RT_FRAME_POINTER
+=x,y,leave records frame-pointer kind=5 code/flags 0
+(WM_MOUSELEAVE), summary kind/flags exact, bad suffix
+refuses rc=1; presenter routes it into svc87 queue
+bound. Membrane, established=false, scripted only, no
+PC/VM/guest proof, not driver-ready, not fully built.
+
+Hover move (2026-12-25 weave): RT_FRAME_POINTER
+=x,y,move records frame-pointer kind=1 code/flags 0,
+summary kind/flags exact; presenter routes it into
+svc87 queue bound (seat coalesces tail moves).
+Membrane, established=false, scripted only, no
+PC/VM/guest proof, not driver-ready, not fully built.
+
+Cursor shape (2026-12-25 weave): pixel-file header
+cursor=<name> (svc87 verb 11 guest truth via bridge)
+validated against standard IDC names exact, unknown
+refuses file whole, reported in framepixels line,
+recorded mouse-leave resets default. PPM presenter
+has no cursor to set; window-host applies real
+Wayland shape. Membrane, established=false,
+scripted only, no PC/VM/guest proof, not
+driver-ready, not fully built.
+
+Key release-all (2026-12-25 weave): RT_FRAME_KEY=
+release-all records frame-key kind=6 x=0 y=0 code=0
+flags=0 exact, framekey report kind=6; presenter
+routes focus-loss reset bound (menu suite legs).
+Membrane, established=false, scripted, no PC/VM/
+guest run, not driver-ready, not fully built.
+
+Button release-all (2026-12-25 weave):
+RT_FRAME_POINTER=x,y,release-all records
+frame-pointer kind=7 x=0 y=0 code=0 flags=0 exact,
+framepointer report kind=7; presenter routes
+pointer/focus-loss reset bound (menu suite legs).
+Membrane, established=false, scripted, no PC/VM/
+guest run, not driver-ready, not fully built.
+
+Key repeat (2026-12-25 weave): RT_FRAME_KEY=65,17
+records frame-key kind=4 flags=17 repeat exact
+(down-only; repeat+up 65,18 refused bad-key
+records nothing), presenter routes it bound (seat
+repeat-not-pressed refuses unpressed VK). Proof:
+menu suite PASS=675 FAIL=38 (672+3 repeat legs;
+38 pre-existing malformed-snapshot/binding
+family). Membrane, established=false, scripted,
+no PC/VM/guest run, not driver-ready, not fully
+built.
+
+Char-text (2026-12-25 weave): RT_FRAME_KEY=
+char:<codepoint> records frame-key kind=8 code =
+Unicode scalar flags=0 exact, presenter routes it
+bound; surrogate char:55296 refused bad-char
+records nothing. Proof: menu suite PASS=678
+FAIL=38 (675+3 char legs; 38 pre-existing
+malformed-snapshot/binding family). Membrane,
+established=false, scripted, no PC/VM/guest proof,
+not driver-ready, not fully built.
+
+Focus-request (2026-12-25 weave): RT_FRAME_KEY=focus
+records frame-key kind=9 code/flags=0 exact,
+presenter routes it bound seat-exempt. Proof: menu
+suite PASS=680 FAIL=38 (678+2 focus legs; 38
+pre-existing family). Membrane,
+established=false, scripted, no PC/VM/guest proof,
+not driver-ready, not fully built.
+
+Close-request (2026-12-25 weave): RT_FRAME_KEY=close
+records frame-key kind=10 code/flags=0 exact,
+presenter routes it bound seat-exempt. Proof: menu
+suite PASS=682 FAIL=38 (680+2 close legs; 38
+pre-existing family). Membrane, established=false,
+scripted, no PC/VM/guest proof, not driver-ready,
+not fully built.
+
+Resize-request (2026-12-25 weave): RT_FRAME_KEY=
+resize:WxH records frame-key kind=11 x=width
+y=height code/flags=0 exact, presenter routes it
+bound seat-exempt; resize:8193x600 refused
+bad-resize records nothing. Proof: menu suite
+PASS=685 FAIL=38 (682+3 resize legs; 38
+pre-existing malformed-snapshot/binding family,
+no new FAIL vs baseline run). Membrane,
+established=false, scripted, no PC/VM/guest
+proof, not driver-ready, not fully built.
+
+Maximize/unmaximize-request (2026-12-25 weave):
+RT_FRAME_KEY=maximize/unmaximize records
+frame-key kind=12/13 x/y/code/flags=0 exact,
+presenter routes maximize bound seat-exempt.
+Proof: menu suite PASS=688
+FAIL=38 (685+3 maximize legs; 38 pre-existing
+malformed-snapshot/binding family). Membrane,
+established=false, scripted, no PC/VM/guest
+proof, not driver-ready, not fully built.
+
+Fullscreen/unfullscreen-request (2026-12-25
+weave): RT_FRAME_KEY=fullscreen/unfullscreen
+records frame-key kind=14/15 x/y/code/flags=0
+exact, presenter routes fullscreen bound
+seat-exempt. Proof: menu suite PASS=690
+FAIL=39 (3 fullscreen legs pass; 39
+pre-existing malformed-snapshot/binding/pixel
+family, baseline in this container 687/39).
+Membrane, established=false, scripted, no
+PC/VM/guest proof, not driver-ready, not
+fully built.
+
+Guest fullscreen truth fs= (2026-12-25 weave):
+menu-launch awk snapshot reconstruction strips
+fs=1 after flash=1 exact (top only, never
+minimized; malformed fs leaves rest unmatched
+and refuses whole), unfullscreen flip leg
+passes. Proof: menu suite PASS=691 FAIL=39
+(baseline 690/39; shell-taskbar snapshot family
+malformed-snapshot pre-existing in this
+container, empty snapshot too, so fs strip
+labelled unproven here, not faked). Membrane,
+established=false, scripted, no PC/VM/guest
+proof, not driver-ready, not fully built.

@@ -469,6 +469,130 @@
  *                      no guest session is established,
  *                      established=false always, guest
  *                      run unproven.
+ *   87  SVC_FRAME_INPUT payload = version u32 LE (1), verb
+ *                      u32 (1 frame / 2 input / 3 poll-input /
+ *                      4 snapshot / 5 pull-pixels), session
+ *                      u32, sid_len u32, sid bytes, verb body.
+ *                      Relevance plain: seat ring owns shared
+ *                      truth both sides paint into; guest
+ *                      frames copy to the host presenter and
+ *                      host input routes back to the focused
+ *                      guest window, both bound to the one
+ *                      svc82-armed session + svc86 identity/
+ *                      profile markers + window/focus truth
+ *                      (binding gate exact mirror Rust
+ *                      shell_session_binding, sid/session on
+ *                      every record, refused whole, no
+ *                      session-0 fallback). Frame body: hwnd/
+ *                      seq u64, x/y i32, w/h, format (1 BGRA8
+ *                      2 RGBA8), stride=w*4, dirty_count,
+ *                      payload_kind (1 inline, 2 IVSHMEM-
+ *                      shaped descriptor buffer_id/offset/
+ *                      len u64, pixel bytes still ride the
+ *                      container payload -- no real IVSHMEM/
+ *                      GPU), FNV-1a32 checksum, reserved 0,
+ *                      dirty rects, pixel bytes w*h*4 exact
+ *                      (<=61440). Torn/stale/duplicate-
+ *                      conflict refused exact; duplicate seq
+ *                      identical idempotent. Input body:
+ *                      hwnd/seq u64 + svc74 kind/x/y/code/
+ *                      flags + reserved 0, focused bound
+ *                      window only, queued for poll-input
+ *                      drain. Pull-pixels: hwnd/seq +
+ *                      expected checksum + reserved 0, reply
+ *                      header+render+deposited bytes exact,
+ *                      drift/unknown refuse whole empty tail.
+ *                      Cursor verb 11 (guest->host shape):
+ *                      hwnd/seq u64, shape u32 (standard
+ *                      IDC_* codes SEAT_CURSOR_* only),
+ *                      flags/reserved/reserved 0; unknown
+ *                      shape refuses unknown-cursor-shape
+ *                      whole, known window only, seq rules
+ *                      as input; snapshot renders cursor
+ *                      lines for live windows (closed
+ *                      purged), accepted mouse-leave input
+ *                      clears that hwnd's cursor. Key
+ *                      release-all input kind 6 (x/y/code/
+ *                      flags 0, keyboard focus-loss reset):
+ *                      pressed VKs tracked per hwnd from
+ *                      accepted kind=4 down/up, snapshot
+ *                      keys-down lines (sorted codes, e =
+ *                      extended, closed purged); kind 6 and
+ *                      a tracked kind=4 up queue to a known
+ *                      unfocused window (focus already
+ *                      left), kind 6 clears pressed truth,
+ *                      guest agent SendInput KEYUP all,
+ *                      never foregrounds. Button release-
+ *                      all input kind 7 (x/y/code/flags 0,
+ *                      pointer/focus-loss reset): pressed
+ *                      buttons tracked per hwnd from
+ *                      accepted kind=2 down/up, snapshot
+ *                      buttons-down lines (sorted codes
+ *                      0..4, closed purged); kind 7 and a
+ *                      tracked kind=2 up queue to a known
+ *                      unfocused window, kind 7 clears
+ *                      pressed truth (kind=5 leave alone
+ *                      does not), guest agent SendInput
+ *                      button-up all, never foregrounds. Key
+ *                      repeat flag 16 (kind 4 down only,
+ *                      host wl_keyboard repeat_info timer):
+ *                      seat queues only for a VK already in
+ *                      pressed truth (else refusal repeat-
+ *                      not-pressed), pressed set unchanged,
+ *                      guest SendInputs another KEYDOWN so
+ *                      Windows raises WM_KEYDOWN repeat +
+ *                      WM_CHAR; repeat+up shape refuses. Char-
+                      text input kind 8 (code = Unicode
+                      scalar 0x20..0x10FFFF except 0x7F and
+                      surrogates, x/y/flags 0): composed/
+                      non-ASCII text no VK carries, focused
+                      gate exact, no pressed truth; guest
+                      SendInputs KEYEVENTF_UNICODE down/up
+                      per UTF-16 unit (wVk 0, wScan unit)
+                      so Windows raises VK_PACKET/WM_CHAR.
+ *                      Focus-request input kind 9
+ *                      (x/y/code/flags 0, host wl_keyboard
+ *                      enter / alt-tab focus gain): queues
+ *                      to a known unfocused window (exempt
+ *                      from focused gate like release-all;
+ *                      unknown refuses), seat focused truth
+ *                      unchanged (guest-originated only,
+ *                      intent never fakes focus), guest
+ *                      restore+raise+SetForegroundWindow
+ *                      verified exact, next svc86 poll
+ *                      originates real focus flip. Close-
+ *                      request input kind 10 (x/y/code/
+ *                      flags 0, host X button): queues
+ *                      to a known unfocused window
+ *                      (exempt like kind 9; unknown
+ *                      refuses), seat window truth
+ *                      unchanged, guest posts WM_CLOSE
+ *                      (ask never force, app may
+ *                      prompt/refuse), next svc86 poll
+ *                      originates win-remove if gone.
+ *                      Resize-request input kind 11
+ *                      (x=width y=height 1..8192,
+ *                      code/flags 0, host configure):
+ *                      queues to a known unfocused
+ *                      window (exempt like kind 9;
+ *                      unknown refuses), seat geometry
+ *                      truth unchanged, guest
+ *                      SetWindowPos no-move/no-zorder/
+ *                      no-activate (app may clamp),
+ *                      frame/svc86 originates real
+ *                      geometry; undrained tail resize
+ *                      coalesces like hover move.
+ *                      Response 24-byte header (version,
+ *                      accepted, verb, established=0, count,
+ *                      text_len) + render byte-exact Rust
+ *                      answer_frame_input_with_state.
+ *                      Malformed = STATUS_INVALID_PARAMETER
+ *                      empty, no state touched (gen counts
+ *                      structurally-valid records only, as
+ *                      Rust). Membrane: container pattern
+ *                      payload only, no real Windows window,
+ *                      no Wayland/KWin surface, established=
+ *                      false always, guest run unproven.
  *   79  SVC_DXG_FENCE payload 32B ver,op signal/wait-check,
  *                      fence_id,value u64,flags/res 0. Resp
  *                      40B completed monotonic, event_id=
@@ -638,8 +762,59 @@
 #define SEAT_SHELL_MAX_PINS 64u
 #define SEAT_SHELL_MAX_TOASTS 8u
 #define SEAT_SHELL_MAX_JUMPS 64u
+#define SEAT_SHELL_MAX_APPS 512u
+#define SEAT_SHELL_MAX_ASSOCS 512u
 /* Tray px payload value "16:<2048 hex>" length. */
 #define SEAT_SHELL_TRAY_PX_LEN 2051u
+#define SVC_FRAME_INPUT 87u
+#define SEAT_FRAME_INPUT_VERSION 1u
+#define SEAT_FRAME_INPUT_HDR_SIZE 24u
+#define SEAT_FRAME_VERB_FRAME 1u
+#define SEAT_FRAME_VERB_INPUT 2u
+#define SEAT_FRAME_VERB_POLL_INPUT 3u
+#define SEAT_FRAME_VERB_SNAPSHOT 4u
+#define SEAT_FRAME_VERB_PULL_PIXELS 5u
+#define SEAT_FRAME_VERB_FRAME_BEGIN 6u
+#define SEAT_FRAME_VERB_FRAME_CHUNK 7u
+#define SEAT_FRAME_VERB_FRAME_FINISH 8u
+#define SEAT_FRAME_VERB_FRAME_ABORT 9u
+#define SEAT_FRAME_VERB_PULL_CHUNK 10u
+#define SEAT_FRAME_VERB_CURSOR 11u
+/* Cursor shape codes: standard IDC_* only (0 hidden,
+ * 1 default/IDC_ARROW, 2 text/IDC_IBEAM, 3 wait,
+ * 4 crosshair, 5 vertical-text/IDC_UPARROW,
+ * 6 nwse-resize, 7 nesw-resize, 8 ew-resize,
+ * 9 ns-resize, 10 all-scroll/IDC_SIZEALL,
+ * 11 not-allowed/IDC_NO, 12 pointer/IDC_HAND,
+ * 13 progress/IDC_APPSTARTING, 14 help/IDC_HELP).
+ * Unknown/custom refuses whole, never guessed. */
+#define SEAT_CURSOR_HIDDEN 0u
+#define SEAT_CURSOR_DEFAULT 1u
+#define SEAT_CURSOR_TEXT 2u
+#define SEAT_CURSOR_WAIT 3u
+#define SEAT_CURSOR_CROSSHAIR 4u
+#define SEAT_CURSOR_VERTICAL_TEXT 5u
+#define SEAT_CURSOR_NWSE_RESIZE 6u
+#define SEAT_CURSOR_NESW_RESIZE 7u
+#define SEAT_CURSOR_EW_RESIZE 8u
+#define SEAT_CURSOR_NS_RESIZE 9u
+#define SEAT_CURSOR_ALL_SCROLL 10u
+#define SEAT_CURSOR_NOT_ALLOWED 11u
+#define SEAT_CURSOR_POINTER 12u
+#define SEAT_CURSOR_PROGRESS 13u
+#define SEAT_CURSOR_HELP 14u
+#define SEAT_FRAME_NATIVE_MAX_DIM 8192u
+#define SEAT_FRAME_NATIVE_MAX_PIXEL_BYTES 33177600u
+#define SEAT_FRAME_CHUNK_MAX 61440u
+#define SEAT_FRAME_FORMAT_BGRA8 1u
+#define SEAT_FRAME_FORMAT_RGBA8 2u
+#define SEAT_FRAME_PAYLOAD_INLINE 1u
+#define SEAT_FRAME_PAYLOAD_IVSHMEM_SHAPED 2u
+#define SEAT_FRAME_MAX_DIM 1024u
+#define SEAT_FRAME_MAX_PIXEL_BYTES 61440u
+#define SEAT_FRAME_MAX_DIRTY 16u
+#define SEAT_FRAME_MAX_SURFACES 128u
+#define SEAT_FRAME_MAX_QUEUED_INPUT 64u
 #define SVC_SEAT_PING 70u
 #define SVC_WINDOW_LIST 71u
 #define SVC_SURFACE_LIST 72u
@@ -659,9 +834,23 @@
 #define SEAT_INPUT_MOUSE_BUTTON 2u
 #define SEAT_INPUT_MOUSE_WHEEL 3u
 #define SEAT_INPUT_KEY 4u
+#define SEAT_INPUT_MOUSE_LEAVE 5u /* WM_MOUSELEAVE; code/flags 0, x/y last inside */
+#define SEAT_INPUT_KEY_RELEASE_ALL 6u /* kbd focus loss; x/y/code/flags 0 */
+#define SEAT_INPUT_BUTTON_RELEASE_ALL 7u /* ptr focus loss; x/y/code/flags 0 */
+#define SEAT_INPUT_CHAR_TEXT 8u /* code=Unicode scalar, x/y/flags 0 */
+#define SEAT_INPUT_FOCUS_REQUEST 9u /* host focus gain; x/y/code/flags 0, hwnd required */
+#define SEAT_INPUT_CLOSE_REQUEST 10u /* host X button; x/y/code/flags 0, hwnd required */
+#define SEAT_INPUT_RESIZE_REQUEST 11u /* host configure; x=w y=h 1..8192, code/flags 0, hwnd required */
+#define SEAT_INPUT_MAXIMIZE_REQUEST 12u /* host configure maximized; x/y/code/flags 0, hwnd required */
+#define SEAT_INPUT_UNMAXIMIZE_REQUEST 13u /* host configure unmaximized; x/y/code/flags 0, hwnd required */
+#define SEAT_INPUT_FULLSCREEN_REQUEST 14u /* host configure fullscreen; x/y/code/flags 0, hwnd required */
+#define SEAT_INPUT_UNFULLSCREEN_REQUEST 15u /* host configure unfullscreen; x/y/code/flags 0, hwnd required */
 #define SEAT_INPUT_FLAG_DOWN 1u
 #define SEAT_INPUT_FLAG_UP 2u
 #define SEAT_INPUT_FLAG_EXTENDED 4u
+#define SEAT_INPUT_FLAG_HORIZONTAL 8u /* wheel only */
+#define SEAT_INPUT_FLAG_REPEAT 16u /* kind 4 down only: host-synthesized key repeat of a pressed VK */
+/* Button code: 0 L 1 R 2 M 3 XBUTTON1 4 XBUTTON2. */
 #define SVC_WINDOW_STATE 75u
 #define SEAT_STATE_VERSION 1u
 #define SEAT_STATE_REQ_SIZE 36u
@@ -891,7 +1080,10 @@ int seat_shell_apply(const char *record);
  * task-maximize|id (kind 12 maximize) /
  * task-close|id (kind 6 close),
  * tray-click|tray:start (kind 2 start, id =
- * "tray:start"), or tray-click|<icon id> (kind 7
+ * "tray:start"), task-order|top-id[|top-id...]
+ * (kind 17 task-order, id = joined drag order,
+ * latest-wins, mirror Rust vmci-seat), or
+ * tray-click|<icon id> (kind 7
  * tray; identity/profile markers refuse marker-tray),
  * FIFO. Returns kind >0 with id copied
  * NUL-terminated into id_out, 0 when none pending, -1
@@ -906,6 +1098,60 @@ int seat_shell_drain_intent_ex(char *id_out, size_t cap,
                                uint32_t *uid,
                                uint32_t *callback,
                                uint32_t *version);
+
+/* Drain one queued svc87 host->guest input record FIFO
+ * for the in-process guest agent to apply (SendInput,
+ * same kind/flags shape as svc74 seat_input_event).
+ * Returns 1 with ev + seq filled exact, 0 when none
+ * queued, -1 bad args (NULL ev/seq; queue untouched).
+ * Shares the one queue with wire verb 3 poll-input:
+ * whichever drains first takes the record, never both,
+ * never replayed. In-process only; established=false
+ * always, membrane, guest run only on Mikal exact yes. */
+int seat_frame_drain_input(struct seat_input_event *ev,
+                           uint64_t *seq);
+
+/* Deposit one guest-originated frame in-process
+ * (2026-12-25 weave): relevance plain -- seat ring
+ * owns shared truth both sides paint into; svc87
+ * frame deposit/pull + drained-input apply existed
+ * but nothing in the guest ever originated a frame,
+ * so the host presenter only painted deposits a
+ * stub/test client made. The guest shell agent
+ * captures real windows (shell_agent frame poll +
+ * PrintWindow in shell_agent_win.c) and deposits
+ * through here, which builds the exact svc87 verb 1
+ * payload (inline BGRA8, full-frame dirty rect,
+ * FNV-1a32 checksum) and runs the same
+ * handle_frame_input binding/validation as the
+ * wire: svc82-armed session + svc86 identity/
+ * profile markers + known window, torn/stale/
+ * duplicate rules unchanged, no side door.
+ * pixel_len must be w*h*4 exact; past the inline
+ * cap (or dim cap) it deposits native-size through
+ * verbs 6-8 chunked in-process (2026-12-25 weave;
+ * no real IVSHMEM surface in tree, existing wire
+ * chunks instead), same gate. Returns 1 accepted (incl.
+ * duplicate-identical idempotent), 0 refused whole
+ * by svc87 state, -1 malformed args (nothing
+ * touched). In-process only; established=false
+ * always, membrane, guest run only Mikal exact yes. */
+int seat_frame_deposit(uint32_t session, const char *sid,
+                       uint64_t hwnd, uint64_t seq,
+                       int32_t x, int32_t y,
+                       uint32_t w, uint32_t h,
+                       const uint8_t *pixels,
+                       size_t pixel_len);
+
+/* Deposit one guest-originated cursor shape in-process
+ * (2026-12-25 weave): builds the exact svc87 verb 11
+ * payload and runs the same handle_frame_input gate as
+ * the wire. Returns 1 accepted (incl. duplicate
+ * idempotent), 0 refused whole, -1 malformed args.
+ * established=false always, membrane. */
+int seat_cursor_deposit(uint32_t session, const char *sid,
+                        uint64_t hwnd, uint64_t seq,
+                        uint32_t shape);
 
 /* In-process rendered-payload read for the host->guest
  * clipboard write (clip_listener.c): copies the recorded

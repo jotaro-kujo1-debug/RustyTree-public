@@ -1778,3 +1778,309 @@ stale shell-taskbar status-format expectations).
 Membrane, scripted input only, no real Wayland wheel
 claim, established=false, no PC/VM/guest run, not
 driver-ready, not fully built.
+
+KWin executor on sink_to_seat (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into, one taskbar; guest clicks crossed
+env|host but linux clicks on the vmci seat path
+silently seat|none, script pair dropped whole (nested
+dispatch wired last beat, this path named still
+dropping). sink_to_seat(kwin=executor) now validates
+each kwin-<action>-script pair whole before any effect
+(known marker, body exactly the weston_nest template
+with a sanitized linux id, else kwin-script-drift),
+runs guest sends and script executions in sink line
+order (show-desktop mixes both arms), kwin|executed=N
+line; no executor wired refuses kwin-unbound whole
+before any send, non-callable refuses kwin-drift
+before seat traffic, executor refusal labelled
+kwin-executor with earlier effects landed. CLI
+--click-seat wires no executor yet, so a linux click
+there now refuses rc2 instead of silent success.
+Proof container: shell_bridge PASS=403 FAIL=0
+(393+10 kwin legs), plasma 320/0, weston-nest 33/0,
+nested seat_vsock 663/0, bridge suite
+34+24+16+31+22 FAIL=0, profile-overlay 33/0.
+Membrane, established=false, executor is a wired
+callable only (real host KWin loadScript/run over
+D-Bus not run), no PC/VM run, not driver-ready, not
+fully built.
+
+Real KWin executor wired into CLI --click-seat
+(2026-12-25 weave): relevance plain -- seat ring owns
+shared truth both sides paint into, one taskbar; linux
+clicks must act on the host arm (KDE/XPlasma Olive
+shell), not refuse kwin-unbound at the CLI.
+make_kwin_executor writes the validated script body to
+a temp .js (absolute path), session-bus org.kde.KWin
+/Scripting org.kde.kwin.Scripting.loadScript(path,name)
+-> id, org.kde.kwin.Script.run on
+/Scripting/Script<id> (KDE 6, legacy /<id> fallback),
+unloadScript(name) must answer true; busctl --user
+call transport, gdbus call fallback (GVariant-quoted
+strings). API primary source KDE kwin scripting.h
+v6.6.4 raw.githubusercontent.com/KDE/kwin/v6.6.4/src/
+scripting/scripting.h (confidence high), KDE5/6 path
+split cross-checked kdotool D-Bus notes. Fail closed
+rc2 refused kwin-executor + plain
+kwin-executor-error|<reason> line: no
+DBUS_SESSION_BUS_ADDRESS, no busctl/gdbus, empty body,
+D-Bus rc!=0, bad loadScript reply, run failing both
+paths, unloadScript not true. No fake success.
+Proof container: shell_bridge PASS=414 FAIL=0
+(403+11 executor/CLI legs, fake runner + real CLI
+no-session-bus leg), plasma 320/0, weston-nest 33/0,
+nested seat_vsock 663/0, nested bridge 34/0,
+profile-overlay 33/0. Membrane, established=false,
+not run against live KWin (no session bus in
+container; host Plasma run is Mikal PC proof), no
+PC/VM run, not driver-ready, not fully built.
+
+Toast-remove crosses vmci seat (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into, one taskbar/toast stack; a dismissed
+toast must leave guest truth or the next snapshot
+publish resurrects it on the Olive shell. sink()
+emitted toast-remove|<id> on toast click/dismiss but
+sink_to_seat dropped the line whole (guest click sent,
+remove never; dismiss seat|none; nested dispatch
+already forwarded it, this path was the labelled
+difference). The vmci svc86 seat accepts toast-remove
+as an exact host verb (vmci-seat toast-remove arm,
+slug/stale validated whole), so sink_to_seat now
+forwards the line env|host in sink order: guest toast
+click sends click then remove (lsn+2), dismiss sends
+remove only, linux toast click runs the KWin raise
+then sends remove, kwin-unbound refuses whole before
+any send, seat stale-toast refusal returns refused
+seat-stale-toast with no success claim. No-seat
+persist_toast_remove path unchanged. Proof container:
+shell_bridge PASS=418 FAIL=0 (414+4 toast-seat legs,
+1 leg updated click-only -> click+remove), plasma
+320/0, nested seat_vsock 668/0. Membrane,
+established=false, fake-sock seat replies (real seat
+verb pre-existing, not re-run against guest), no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: task-order| host verb on vmci svc86 seat
+(drag reorder still seat|none on this path, nested
+dispatch forwards it), then guest shell agent svc86
+live origination (Mikal exact yes).
+
+Task-order crosses vmci seat (2026-12-25 weave):
+relevance plain -- seat ring owns shared truth both
+sides paint into, one taskbar; a drag reorder must
+reach the guest face or the two taskbars paint
+different orders. sink() emitted task-order|<ids> on
+drag but sink_to_seat dropped the line whole
+(seat|none, persist file only; nested dispatch
+already forwarded it, this path was the labelled
+difference). vmci-seat now accepts task-order as an
+exact host verb (grammar mirrors nested intent arm:
+1..128 ids, no duplicates, linux:/hwnd: prefixed,
+>=1 hwnd:, hwnd ids current top else stale-window/
+not-task-window, bad-task-order whole; queues kind
+task-order latest-wins, win-remove drops a pending
+order naming the closed window), so sink_to_seat
+forwards the line env|host when it names a hwnd:
+id; linux-only order is host paint, stays seat|none,
+never queue a no-op. Seat refusal returns refused
+seat-<reason> with no success claim. Guest C
+seat_core mirror not yet wired (Rust seat only).
+Proof container: shell_bridge PASS=421 FAIL=0
+(418+3 task-order-seat legs, 1 leg updated
+seat|none -> sends-order), plasma 320/0, vmci-seat
+cargo 69 passed (54+12+3, +1 task-order test),
+nested seat_vsock 668/0. Membrane,
+established=false, fake-sock seat replies + real
+Rust seat verb in cargo test, no PC/VM/guest run,
+not driver-ready, not fully built. Guest C seat_core task-order mirror landed
+same day (kind 17, harness 619 PASS). Next seam:
+guest shell agent svc86 live origination (Mikal
+exact yes).
+
+Native chunk pull mirror (2026-12-25 weave): relevance
+plain -- seat ring owns shared truth both faces paint
+into; vmci-seat/guest/wl presenter carry native frames
+verbs 6-10, but this bridge capped snapshot at inline
+1024/61440 and pulled verb 5 only, so a native guest
+frame refused before the Olive face could paint it.
+Snapshot caps now mirror vmci-seat native exact
+(8192/33177600), frame_pixels_from_seat keeps verb 5
+inline and assembles native surfaces verb 10 pull-chunk
+sequential (bound line + surface record + chunk
+offset/bytes exact per slice, whole checksum/nonzero
+verified, mid-assembly refusal/drift refuses whole,
+partial pixels never returned); presenter loop inherits
+it unchanged. Proof container: shell_bridge PASS=432
+FAIL=0 (427+5 native 256x192 4-chunk assembly, wire
+verb10 offset/len, encode-bad, mid refusal, offset
+drift), plasma 320/0. Membrane, established=false,
+fake-sock seat replies, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: drained
+guest run (Mikal exact yes).
+
+Horizontal wheel (2026-12-25 weave): relevance plain
+-- seat ring owns shared truth both faces paint into;
+host tilt-wheel scroll refused horizontal-axis on the
+Wayland face and flags pinned 0 on the record face,
+so sideways scroll never reached the guest window.
+svc87/svc74 kind=3 now carries flags=8
+INPUT_FLAG_HORIZONTAL (vmci-seat InputEvent +
+mouse_wheel constructor, guest C seat_core both
+validators, this bridge _valid_input_event + frame-
+wheel record flags 0|8): delta positive = right
+(WM_MOUSEHWHEEL shape; Microsoft Learn WM_MOUSEHWHEEL
+positive = rotated right, MOUSEEVENTF_HWHEEL=0x1000;
+Wayland horizontal axis positive = scroll right,
+value120 same sign -- so no sign flip, unlike
+vertical). window-host axis_discrete/axis_value120
+axis=1 queues code=+steps*120/+value120 flags=8,
+axis>1 refuses bad-axis; dwm_top RT_FRAME_WHEEL
+x,y,delta[,h] records flags=8, bad suffix rc=1;
+guest input_win SendInput MOUSEEVENTF_HWHEEL when
+flags&8. Other flag bits/zero/oversize refuse whole
+every face. Proof container: shell_bridge PASS=433
+FAIL=0 (432+1 horizontal presenter leg), plasma
+320/0, vmci-seat cargo 59+12+3 (roundtrip +1
+horizontal encode), guest C harness 772 PASS
+(769+3 queue/refuse/drain flags=8), window-host
+build clean test PASS=90 FAIL=0 (weston absent,
+live leg SKIP -- horizontal queue unrun live),
+dwm_top compile clean + direct scripted ,h record
+exact flags=8 / bad suffix rc=1 (full menu suite
+not re-run; prior PASS=670 FAIL=21 pre-existing
+stale expectations), input_win stub-header syntax
+clean (mingw absent, guest exe NOT compiled).
+Membrane, established=false, no PC/VM/guest run,
+not driver-ready, not fully built. Next seam:
+drained guest run (Mikal exact yes).
+
+X buttons (2026-12-25 weave): presenter pointer
+validation code<=4 (3/4 XBUTTON1/2), frame-pointer
+code=4 routes svc87 kind=2 exact, code=5 refuses
+queues nothing. Proof: shell_bridge PASS=434
+FAIL=0, plasma PASS=320 FAIL=0. Membrane,
+established=false, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: drained
+guest run (Mikal exact yes).
+
+Mouse-leave (2026-12-25 weave): _valid_input_event
+kind=5 (WM_MOUSELEAVE shape, code/flags 0) routes
+frame-pointer kind=5 records bound exact; code=1
+refuses queues nothing. Guest/window-host/dwm mirrors
+in guest README. Proof: shell_bridge PASS=435 FAIL=0,
+plasma PASS=320 FAIL=0. Membrane, established=false,
+no PC/VM/guest run, not driver-ready, not fully
+built. Next seam: drained guest run (Mikal exact yes).
+
+Hover move (2026-12-25 weave): presenter routes
+kind=1 hover records bound exact; seat input-coalesced
+reply (tail move replaced in queue) validated exact
+kind=1 code/flags 0, flags=1 record refuses. Proof:
+shell_bridge PASS=436 FAIL=0, plasma 320/0. Membrane,
+established=false, fake-sock seat replies, no PC/VM/
+guest run, not driver-ready, not fully built. Next
+seam: drained guest run (Mikal exact yes).
+
+Cursor shape (2026-12-25 weave): svc87 snapshot
+cursor lines parse exact (code/name agree, dup/bad
+refuse whole), frame-surfaces cursor| lines, pixel
+file header cursor=<name>, presenter shape-only
+header rewrite without pixel pull, leave + close
+(unknown-surface) reset default exact. Proof:
+shell_bridge PASS=440 FAIL=0. Membrane,
+established=false, fake-sock seat replies, no
+PC/VM/guest run, not driver-ready, not fully built.
+Next seam: drained guest run (Mikal exact yes).
+
+Key release-all (2026-12-25 weave): _valid_input_event
+kind=6 shape exact, frame-key kind=6 records route
+bound, snapshot keys-down lines parse exact (sorted
+unique codes, count match, dup/bad refuse whole),
+frame-surfaces keys-down| lines. Proof: shell_bridge
+PASS=445 FAIL=0. Membrane, established=false,
+fake-sock seat replies, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: drained
+guest run (Mikal exact yes).
+
+Button release-all (2026-12-25 weave):
+_valid_input_event kind=7 shape exact, frame-pointer
+kind=7 records route bound, snapshot buttons-down
+lines parse exact (sorted unique codes 0..4, count
+match, dup/bad refuse whole), frame-surfaces
+buttons-down| lines. Proof: shell_bridge PASS=450
+FAIL=0. Membrane, established=false, fake-sock seat
+replies, no PC/VM/guest run, not driver-ready, not
+fully built. Next seam: drained guest run (Mikal
+exact yes).
+
+Key repeat (2026-12-25 weave): _valid_input_event
+kind=4 flags 16 repeat down-only exact (repeat+up
+and unknown bits encode None), frame-key flags=17
+records route bound, seat repeat-not-pressed
+refuses unpressed repeats. Proof: shell_bridge
+PASS=451 FAIL=0. Membrane, established=false,
+fake-sock seat replies, no PC/VM/guest run, not
+driver-ready, not fully built. Next seam: drained
+guest run (Mikal exact yes).
+
+Char-text (2026-12-25 weave): _valid_input_event
+kind=8 scalar exact (surrogate/control/flags refuse),
+frame-key kind=8 records route bound. Proof:
+shell_bridge PASS=452 FAIL=0, plasma 320/0.
+Membrane, established=false, fake-sock seat replies,
+no PC/VM/guest run, not driver-ready, not fully
+built. Next seam: drained guest run (Mikal exact
+yes) / real xkb + text-input decode.
+
+Focus-request (2026-12-25 weave): _valid_input_event
+kind=9 exact (code/flags/hwnd0 refuse), frame-key
+kind=9 records route bound seat-exempt. Proof:
+shell_bridge PASS=453 FAIL=0. Membrane,
+established=false, fake-sock seat replies, no
+PC/VM/guest run, not driver-ready, not fully built.
+
+Close-request (2026-12-25 weave): _valid_input_event
+kind=10 exact (code/flags/hwnd0 refuse), frame-key
+kind=10 records route bound seat-exempt. Proof:
+shell_bridge PASS=454 FAIL=0. Membrane,
+established=false, fake-sock seat replies, no
+PC/VM/guest run, not driver-ready, not fully built.
+
+Resize-request (2026-12-25 weave): _valid_input_event
+kind=11 x=w y=h 1..8192 exact (oversize/code/
+flags/hwnd0 refuse), frame-key kind=11 record
+grammar carries size, presenter routes bound
+seat-exempt, coalesced reply kind 11 accepted
+exact. Proof: shell_bridge PASS=455 FAIL=0.
+Membrane, established=false, fake-sock seat
+replies, no PC/VM/guest run, not driver-ready,
+not fully built.
+
+Maximize/unmaximize-request (2026-12-25 weave):
+_valid_input_event kind=12/13 exact (x/code/
+flags/hwnd0 refuse), frame-key kind=12/13 records
+route bound seat-exempt. Proof: shell_bridge
+PASS=456 FAIL=0. Membrane, established=false,
+fake-sock seat replies, no PC/VM/guest run, not
+driver-ready, not fully built.
+
+Fullscreen/unfullscreen-request (2026-12-25
+weave): _valid_input_event kind=14/15 exact
+(y/code/flags/hwnd0 refuse), frame-key
+kind=14/15 records route bound seat-exempt.
+Proof: shell_bridge PASS=457 FAIL=0. Membrane,
+established=false, fake-sock seat replies, no
+PC/VM/guest run, not driver-ready, not fully
+built.
+
+Guest fullscreen truth fs= (2026-12-25 weave):
+snapshot fs=1 after flash= parses exact
+(owned/minimized/malformed refuses whole) into
+state field 16 |fs:1, plasma_shell + tasks
+seat.js task button carries fullscreen with
+pressed following focus exact. Proof:
+shell_bridge PASS=459 FAIL=0, plasma-shell
+PASS=323 FAIL=0. Membrane, established=false,
+no PC/VM/guest run, not driver-ready, not
+fully built.
