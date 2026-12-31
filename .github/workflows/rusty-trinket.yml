@@ -1,0 +1,23 @@
+name: rusty-trinket
+on:
+  push:
+    branches: [rusty-trinket]
+    paths:
+      - 'rusty-trinket/**'
+      - '.github/workflows/rusty-trinket.yml'
+  workflow_dispatch:
+jobs:
+  fixture-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell fixture test (parse, dry-run, bare-metal toggle, zip/manifest, VM restore)
+        shell: powershell
+        run: .\rusty-trinket\tests\Test-RustyTrinket.ps1
+      - name: Package tool zip
+        shell: powershell
+        run: Compress-Archive -Path .\rusty-trinket\* -DestinationPath rusty-trinket.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rusty-trinket
+          path: rusty-trinket.zip
