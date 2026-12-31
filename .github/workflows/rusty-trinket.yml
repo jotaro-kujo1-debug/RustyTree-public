@@ -10,9 +10,18 @@ jobs:
   fixture-test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: rusty-trinket
+      # No actions/checkout: this repo contains Windows-invalid paths elsewhere
+      # (lx-services/.../0000:01:00.0/class) that make git checkout fail on NTFS.
+      # Fetch only the tool files at the exact pushed SHA instead.
+      - name: Fetch rusty-trinket files at pushed SHA
+        shell: powershell
+        run: |
+          $base = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_SHA/rusty-trinket"
+          New-Item -ItemType Directory -Force -Path rusty-trinket\tests | Out-Null
+          foreach ($f in @('RustyTrinket.ps1','RustyTrinket-Gui.ps1','Install-RustyTrinket.ps1','README.md','tests/Test-RustyTrinket.ps1')) {
+            Invoke-WebRequest -Uri "$base/$f" -OutFile "rusty-trinket\$f"
+            Write-Host "fetched $f"
+          }
       - name: PowerShell fixture test (parse, dry-run, bare-metal toggle, zip/manifest, VM restore)
         shell: powershell
         run: .\rusty-trinket\tests\Test-RustyTrinket.ps1
