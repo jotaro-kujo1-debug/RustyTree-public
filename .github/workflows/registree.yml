@@ -1,0 +1,55 @@
+name: registree-heart
+
+on:
+  push:
+    paths:
+      - "registree/**"
+      - ".github/workflows/registree.yml"
+  workflow_dispatch:
+
+jobs:
+  membrane:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Go broker tests
+        working-directory: registree/broker
+        run: |
+          go vet ./...
+          go test -count=1 -v ./...
+          go build -o /tmp/registree-broker .
+
+      - name: Rust worker tests
+        working-directory: registree/rust-worker
+        run: |
+          cargo test -- --nocapture
+          cargo build --release
+          cp target/release/registree-worker /tmp/registree-worker
+
+      - name: C# guest answerer build
+        working-directory: registree/guest-answerer
+        run: dotnet build -c Release
+
+      - name: Integration proof (broker + rust answerer + node client + journal replay)
+        run: python3 registree/scripts/integration.py /tmp/registree-broker /tmp/registree-worker registree/control-client/client.mjs
+
+      - name: Cross-compile broker (linux/windows/arm64)
+        working-directory: registree/broker
+        run: |
+          GOOS=linux   GOARCH=amd64 go build -o /tmp/broker-linux-amd64 .
+          GOOS=linux   GOARCH=arm64 go build -o /tmp/broker-linux-arm64 .
+          GOOS=windows GOARCH=amd64 go build -o /tmp/broker-windows-amd64.exe .
+          ls -lh /tmp/broker-*
