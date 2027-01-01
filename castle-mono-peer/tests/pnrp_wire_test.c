@@ -98,6 +98,7 @@ int main(void){
   CHECK(pnrp_decode(buf,n,&m)==0&&m.type==8&&m.has_acked&&m.acked_id==0xC1
     &&m.has_route&&!memcmp(m.route_id,id1,32)
     &&m.route_cpa.num_addrs==1,"authority roundtrip route");
+  rl=pnrp_encode_route_entry(route,sizeof route,ids,&cpa,opaque,8);
   /* UDP loopback on PNRP port 3540, IPv6 ::1 (link-local simulation) */
   int srv=socket(AF_INET6,SOCK_DGRAM,0), cli=socket(AF_INET6,SOCK_DGRAM,0);
   CHECK(srv>=0&&cli>=0,"ipv6 udp sockets");
