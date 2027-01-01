@@ -19,7 +19,9 @@ jobs:
           LD_LIBRARY_PATH=. mono PeerHost.exe | tee mono-shim-actions.log
       - name: absent-dll exact capture
         working-directory: castle-mono-peer
-        run: mkdir -p /tmp/absent && cp PeerHost.exe PeerHost.exe.config /tmp/absent/ && cd /tmp/absent && mono PeerHost.exe; test $? -eq 2
+        run: |
+          mkdir -p /tmp/absent && cp PeerHost.exe PeerHost.exe.config /tmp/absent/
+          cd /tmp/absent; set +e; mono PeerHost.exe; rc=$?; set -e; test $rc -eq 2
       - uses: actions/upload-artifact@v4
         with:
           name: castle-mono-peer-logs
