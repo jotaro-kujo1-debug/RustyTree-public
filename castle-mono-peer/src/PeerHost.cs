@@ -43,14 +43,17 @@ class PeerHost
         {
             int hr = P2P.PeerPnrpStartup(0x0200); // PNRP v2
             Console.WriteLine("PeerPnrpStartup hr=0x{0:X8}", hr);
+            IntPtr namePtr = Marshal.StringToHGlobalUni("0.CastleTest");
+            IntPtr info = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(info, namePtr);
             IntPtr reg;
-            hr = P2P.PeerPnrpRegister(IntPtr.Zero, out reg);
+            hr = P2P.PeerPnrpRegister(info, out reg);
             Console.WriteLine("PeerPnrpRegister hr=0x{0:X8} handle={1}", hr, reg);
             uint count = 0; IntPtr eps;
-            hr = P2P.PeerPnrpResolve(IntPtr.Zero, IntPtr.Zero, ref count, out eps);
+            hr = P2P.PeerPnrpResolve(namePtr, IntPtr.Zero, ref count, out eps);
             Console.WriteLine("PeerPnrpResolve hr=0x{0:X8} endpoints={1}", hr, count);
             IntPtr grp;
-            hr = P2P.PeerGroupCreate(IntPtr.Zero, out grp);
+            hr = P2P.PeerGroupCreate(info, out grp);
             Console.WriteLine("PeerGroupCreate hr=0x{0:X8} handle={1}", hr, grp);
             hr = P2P.PeerGroupConnect(grp);
             Console.WriteLine("PeerGroupConnect hr=0x{0:X8}", hr);
