@@ -9,11 +9,13 @@ jobs:
       - name: pnrp wire codec + UDP 3540 loopback
         working-directory: castle-mono-peer
         run: |
+          set -o pipefail
           gcc -Wall -Wextra -o /tmp/pnrp_wire_test tests/pnrp_wire_test.c shim/pnrp_wire.c
           /tmp/pnrp_wire_test | tee pnrp-wire-actions.log
       - name: mono harness shim present
         working-directory: castle-mono-peer
         run: |
+          set -o pipefail
           gcc -shared -fPIC -o libp2p.so shim/p2p_shim.c shim/pnrp_wire.c
           mcs -out:PeerHost.exe src/PeerHost.cs
           LD_LIBRARY_PATH=. mono PeerHost.exe | tee mono-shim-actions.log
