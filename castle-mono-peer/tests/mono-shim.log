@@ -1,0 +1,16 @@
+castle-mono-peer harness membrane established=false
+runtime=4.0.30319.42000 os=Unix 7.0.0.58
+[p2p-shim] PeerPnrpStartup ver=0x0200
+PeerPnrpStartup hr=0x00000000
+[p2p-shim] PeerPnrpRegister info=(nil)
+PeerPnrpRegister hr=0x806320A1 handle=0
+[p2p-shim] PeerPnrpResolve name=(nil) cloud=(nil)
+PeerPnrpResolve hr=0x80632091 endpoints=0
+[p2p-shim] PeerGroupCreate props=(nil)
+PeerGroupCreate hr=0x806320A1 handle=0
+[p2p-shim] PeerGroupConnect h=(nil) (no wire engine)
+PeerGroupConnect hr=0x80632091
+[p2p-shim] PeerPnrpShutdown
+PeerPnrpShutdown hr=0x00000000
+RESULT load-ok calls-reached-native-boundary
+exit=0
