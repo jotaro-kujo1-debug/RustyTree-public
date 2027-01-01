@@ -63,6 +63,41 @@ int main(void){
     &&m.flooded[0].addr[15]==1,"flood roundtrip route+cpa+flooded");
   buf[22]=0xFF; /* corrupt validate field length */
   CHECK(pnrp_decode(buf,n,&m)!=0,"corrupt flood rejected");
+  /* SHA-1 known vector + PNRP ID derivation */
+  uint8_t digest[20];
+  pnrp_sha1((const uint8_t*)"abc",3,digest);
+  static const uint8_t abc_sha1[20]={0xa9,0x99,0x3e,0x36,0x47,0x06,0x81,0x6a,
+    0xba,0x3e,0x25,0x71,0x78,0x50,0xc2,0x6c,0x9c,0xd0,0xd8,0x9d};
+  CHECK(!memcmp(digest,abc_sha1,20),"sha1 abc vector");
+  uint8_t loc[16]={0}; loc[15]=1;
+  uint8_t id1[32],id2[32],id3[32];
+  CHECK(pnrp_derive_id("0","CastleTest",loc,id1)==0,"derive unsecured id");
+  CHECK(pnrp_derive_id("0","CastleTest",loc,id2)==0&&!memcmp(id1,id2,32),
+    "derive deterministic");
+  CHECK(pnrp_derive_id("0","Other",loc,id3)==0&&memcmp(id1,id3,16),
+    "classifier changes p2p id");
+  CHECK(!memcmp(id1+16,loc,16),"service location low half");
+  CHECK(pnrp_derive_id("zz","CastleTest",loc,id3)!=0,"bad authority rejected");
+  CHECK(pnrp_derive_id("0123456789abcdef0123456789abcdef01234567",
+    "CastleTest",loc,id3)==0&&memcmp(id1,id3,16),"secure authority changes id");
+  /* CPA -> ID reconstruction matches derivation */
+  pnrp_cpa cpa2={0}; cpa2.flags=0x08; cpa2.has_classifier=1;
+  pnrp_classifier_hash("CastleTest",cpa2.classifier_hash);
+  for(int i=0;i<16;i++)cpa2.service_location[i]=loc[15-i];
+  cpa2.num_addrs=1; cpa2.addrs[0].port=3540; cpa2.addrs[0].addr[15]=1;
+  uint8_t idc[32];
+  CHECK(pnrp_id_from_cpa(&cpa2,idc)==0&&!memcmp(idc,id1,32),
+    "cpa id reconstruction");
+  /* INQUIRE / AUTHORITY codec */
+  n=pnrp_encode_inquire(buf,sizeof buf,0xC1,1,id1,plain);
+  CHECK(n==12+8+36+20&&pnrp_decode(buf,n,&m)==0&&m.type==7&&m.has_flags
+    &&m.flags==1&&m.has_validate_id&&!memcmp(m.validate_id,id1,32)
+    &&m.has_plain_nonce&&!memcmp(m.nonce,plain,16),"inquire roundtrip");
+  rl=pnrp_encode_route_entry(route,sizeof route,id1,&cpa2,0,0);
+  n=pnrp_encode_authority(buf,sizeof buf,0xC2,0xC1,0,route,rl);
+  CHECK(pnrp_decode(buf,n,&m)==0&&m.type==8&&m.has_acked&&m.acked_id==0xC1
+    &&m.has_route&&!memcmp(m.route_id,id1,32)
+    &&m.route_cpa.num_addrs==1,"authority roundtrip route");
   /* UDP loopback on PNRP port 3540, IPv6 ::1 (link-local simulation) */
   int srv=socket(AF_INET6,SOCK_DGRAM,0), cli=socket(AF_INET6,SOCK_DGRAM,0);
   CHECK(srv>=0&&cli>=0,"ipv6 udp sockets");
