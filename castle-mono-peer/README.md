@@ -62,3 +62,23 @@ Network byte order, 4-byte element boundaries.
 SOLICIT->ADVERTISE loopback simulation. Container sandbox blocks UDP send
 (EPERM, logged exact); GitHub Actions run must pass UDP for green.
 Still membrane, established=false: no XP/Windows seat register/resolve yet.
+
+## Wire piece 2 (2027-01-01 continuation)
+REQUEST (0x03, NONCE 0x0093/20B 16-byte nonce + PNRP_ID_ARRAY),
+FLOOD (0x04, FLOOD_CONTROLS 0x0043 len7 D-bit + VALIDATE_PNRP_ID 0x0039
++ ROUTING_ENTRY 0x009A + IPV6_ENDPOINT_ARRAY 0x009E flooded list),
+Encoded CPA encode/decode (little-endian internals, C/A flags, service
+address list 18B entries, payload header, opaque pubkey/signature tail),
+ROUTE_ENTRY = 32B PNRP ID + CPA. Shim PeerPnrpRegister now builds
+CPA/route/FLOOD bytes and logs lengths (no socket, no seat).
+Tests: request/flood/cpa/route roundtrips + corrupt-length rejects.
+XP VM deleted by Mikal 2026-12-31; no seat proof, established=false.
+Next: ACK + LOOKUP/AUTHORITY, then a real Windows 7 seat register/resolve
+capture (XP x64 only had PNRP v1; HomeGroup stack is v4).
+ACK (0x09) + LOOKUP (0x0B controls/target/validate/flagged-path) codec,
+peer cache (insert/find/closest over route entries), and full UDP
+cache-sync conversation test SOLICIT->ADVERTISE->REQUEST->ACK->FLOOD->
+cache insert. Remaining functional gaps: AUTHORITY/INQUIRE, CPA signing
++ validation (pubkey/signature still opaque), PNRP ID derivation from
+peer name, cloud join/leaf-set maintenance, grouping graph records
+(MS-PPGRH/PPSEC), HomeGroup trust (MS-HGRP), real seat register/resolve.

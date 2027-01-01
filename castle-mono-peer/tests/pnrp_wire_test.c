@@ -25,6 +25,44 @@ int main(void){
     &&m.num_ids==2&&!memcmp(m.ids[1],ids+32,32)
     &&!memcmp(m.hashed_nonce,nonce,20),"advertise roundtrip");
   CHECK(pnrp_decode(buf,8,&m)!=0,"truncated rejected");
+  /* REQUEST: NONCE 0x0093/20 + ID array */
+  uint8_t plain[16]; for(int i=0;i<16;i++)plain[i]=0x50+i;
+  n=pnrp_encode_request(buf,sizeof buf,0x99,plain,ids,2);
+  CHECK(n==12+20+12+64,"request len");
+  CHECK(pnrp_decode(buf,n,&m)==0&&m.type==3&&m.has_plain_nonce
+    &&!memcmp(m.nonce,plain,16)&&m.num_ids==2
+    &&!memcmp(m.ids[0],ids,32),"request roundtrip");
+  /* CPA + ROUTE_ENTRY */
+  pnrp_cpa cpa={0}; cpa.flags=0x08; cpa.not_after=0x01DB000000000000ULL;
+  for(int i=0;i<16;i++){cpa.service_location[i]=i;cpa.nonce[i]=plain[i];}
+  for(int i=0;i<20;i++)cpa.classifier_hash[i]=0xC0+i;
+  cpa.num_addrs=1; cpa.addrs[0].port=3540;
+  cpa.addrs[0].addr[15]=1; /* ::1 */
+  uint8_t opaque[8]={1,2,3,4,5,6,7,8};
+  uint8_t route[256];
+  int rl=pnrp_encode_route_entry(route,sizeof route,ids,&cpa,opaque,8);
+  CHECK(rl==32+48+20+4+18+4+8,"route entry len");
+  uint8_t rid[32]; pnrp_cpa dc;
+  CHECK(pnrp_decode_route_entry(route,rl,rid,&dc)==0&&!memcmp(rid,ids,32)
+    &&dc.flags==0x08&&dc.has_classifier&&dc.num_addrs==1
+    &&dc.addrs[0].port==3540&&dc.addrs[0].addr[15]==1
+    &&dc.not_after==cpa.not_after&&dc.opaque_len==8
+    &&!memcmp(dc.opaque,opaque,8),"cpa+route roundtrip");
+  route[32]=0xFF; /* corrupt CPA length */
+  CHECK(pnrp_decode_route_entry(route,rl,rid,&dc)!=0,"bad cpa length rejected");
+  rl=pnrp_encode_route_entry(route,sizeof route,ids,&cpa,opaque,8);
+  /* FLOOD: controls D + validate id + route + flooded list */
+  pnrp_endpoint flooded_ep[1]={{3540,{0}}}; flooded_ep[0].addr[15]=1;
+  n=pnrp_encode_flood(buf,sizeof buf,0x77,1,ids,route,rl,flooded_ep,1);
+  CHECK(n>0,"flood encode");
+  CHECK(pnrp_decode(buf,n,&m)==0&&m.type==4&&m.has_flood_controls&&m.flood_d==1
+    &&m.has_validate_id&&!memcmp(m.validate_id,ids,32)
+    &&m.has_route&&!memcmp(m.route_id,ids,32)
+    &&m.route_cpa.num_addrs==1&&m.route_cpa.addrs[0].port==3540
+    &&m.num_flooded==1&&m.flooded[0].port==3540
+    &&m.flooded[0].addr[15]==1,"flood roundtrip route+cpa+flooded");
+  buf[22]=0xFF; /* corrupt validate field length */
+  CHECK(pnrp_decode(buf,n,&m)!=0,"corrupt flood rejected");
   /* UDP loopback on PNRP port 3540, IPv6 ::1 (link-local simulation) */
   int srv=socket(AF_INET6,SOCK_DGRAM,0), cli=socket(AF_INET6,SOCK_DGRAM,0);
   CHECK(srv>=0&&cli>=0,"ipv6 udp sockets");
@@ -54,6 +92,30 @@ int main(void){
   rn=recvfrom(cli,rb,sizeof rb,0,NULL,NULL);
   CHECK(rn>0&&pnrp_decode(rb,rn,&m)==0&&m.type==2&&m.acked_id==0x11223344
     &&m.num_ids==2,"recv+decode ADVERTISE acked+ids");
+  /* full cache-sync conversation: REQUEST -> ACK -> FLOOD -> cache */
+  n=pnrp_encode_request(buf,sizeof buf,0xA1,plain,ids,1);
+  CHECK(sendto(cli,buf,n,0,(struct sockaddr*)&a,sizeof a)==n,"send REQUEST udp");
+  rn=recvfrom(srv,rb,sizeof rb,0,(struct sockaddr*)&from,&fl);
+  CHECK(rn>0&&pnrp_decode(rb,rn,&m)==0&&m.type==3&&m.num_ids==1,"recv REQUEST");
+  n=pnrp_encode_ack(buf,sizeof buf,0xA2,m.message_id);
+  CHECK(sendto(srv,buf,n,0,(struct sockaddr*)&from,fl)==n,"send ACK udp");
+  rn=recvfrom(cli,rb,sizeof rb,0,NULL,NULL);
+  CHECK(rn>0&&pnrp_decode(rb,rn,&m)==0&&m.type==9&&m.acked_id==0xA1,"recv ACK");
+  n=pnrp_encode_flood(buf,sizeof buf,0xA3,0,ids,route,rl,flooded_ep,1);
+  CHECK(sendto(srv,buf,n,0,(struct sockaddr*)&from,fl)==n,"send FLOOD udp");
+  rn=recvfrom(cli,rb,sizeof rb,0,NULL,NULL);
+  pnrp_cache cache={0};
+  int flood_ok=rn>0&&pnrp_decode(rb,rn,&m)==0&&m.type==4&&m.has_route;
+  CHECK(flood_ok,"recv FLOOD route");
+  if(flood_ok) pnrp_cache_insert(&cache,m.route_id,&m.route_cpa);
+  const pnrp_cache_entry*hit=pnrp_cache_find(&cache,ids);
+  CHECK(hit&&hit->cpa.num_addrs==1&&hit->cpa.addrs[0].port==3540,
+    "cache insert+find from FLOOD");
+  CHECK(pnrp_cache_closest(&cache,ids)==hit,"cache closest");
+  /* ACK + LOOKUP codec */
+  n=pnrp_encode_lookup(buf,sizeof buf,0xB1,128,ids,ids,flooded_ep,1);
+  CHECK(pnrp_decode(buf,n,&m)==0&&m.type==0x0B&&m.has_target
+    &&m.lookup_criteria==128&&m.num_flooded==1,"lookup roundtrip");
   printf("port=%d RESULT %s established=false\n",port,fails?"FAIL":"wire-ok");
   close(srv); close(cli);
   return fails?1:0;
