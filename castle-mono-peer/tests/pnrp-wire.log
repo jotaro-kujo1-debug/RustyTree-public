@@ -1,0 +1,10 @@
+ok solicit len 36 (12 header + 24 hashed-nonce)
+ok solicit header bytes
+ok solicit roundtrip
+ok advertise len
+ok advertise roundtrip
+ok truncated rejected
+ok ipv6 udp sockets
+ok bind ::1:3540
+BLOCKED udp send errno=1 Operation not permitted (container sandbox; Actions must pass)
+port=3540 RESULT wire-ok udp-blocked established=false
