@@ -82,3 +82,17 @@ cache insert. Remaining functional gaps: AUTHORITY/INQUIRE, CPA signing
 + validation (pubkey/signature still opaque), PNRP ID derivation from
 peer name, cloud join/leaf-set maintenance, grouping graph records
 (MS-PPGRH/PPSEC), HomeGroup trust (MS-HGRP), real seat register/resolve.
+
+## Wire piece 3 (2027-01-01 iteration)
+SHA-1 + PNRP ID derivation per [MS-PNRP] 3.1.4.4.1 (authority "0" or
+40-hex, classifier UTF-16LE hash, P2PID formula, service-location low
+half), CPA->ID reconstruction, INQUIRE (0x07 flags/validate-id/nonce)
+and AUTHORITY (0x08 acked/flags/route-entry) codec. Shim now keeps an
+in-process registry/cache + IPv6 UDP socket: PeerPnrpRegister derives
+the ID, builds CPA/FLOOD, sends toward ::1:3540 best-effort;
+PeerPnrpResolve finds the registered name in cache and returns the
+loopback endpoint. PeerHost registers/resolves "0.CastleTest".
+Still membrane established=false: no cloud join/leaf set, no CPA
+signing/validation, no grouping/HomeGroup, no real Windows seat.
+Next: cloud join cache-sync against a second node process, CPA
+signature, grouping records.
