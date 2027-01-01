@@ -1,0 +1,5 @@
+castle-mono-peer harness membrane established=false
+runtime=4.0.30319.42000 os=Unix 7.0.0.58
+RESULT dll-absent exact: libp2p.so assembly:<unknown assembly> type:<unknown type> member:(null)
+boundary: native p2p library missing; shim or user ISO DLL required
+exit=2
