@@ -9,7 +9,7 @@
 #include <errno.h>
 #include <stdlib.h>
 static int fails=0;
-#define CHECK(c,m) do{printf("%s %s\n",(c)?"ok":"FAIL",m); if(!(c))fails++;}while(0)
+#define CHECK(c,m) do{int _c=(c); printf("%s %s\n",_c?"ok":"FAIL",m); if(!_c)fails++;}while(0)
 int main(void){
   uint8_t nonce[20]; for(int i=0;i<20;i++)nonce[i]=0xA0+i;
   uint8_t ids[64]; for(int i=0;i<64;i++)ids[i]=i;
