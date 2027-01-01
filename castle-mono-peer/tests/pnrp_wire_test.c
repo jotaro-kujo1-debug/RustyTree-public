@@ -100,18 +100,24 @@ int main(void){
   n=pnrp_encode_ack(buf,sizeof buf,0xA2,m.message_id);
   CHECK(sendto(srv,buf,n,0,(struct sockaddr*)&from,fl)==n,"send ACK udp");
   rn=recvfrom(cli,rb,sizeof rb,0,NULL,NULL);
-  CHECK(rn>0&&pnrp_decode(rb,rn,&m)==0&&m.type==9&&m.acked_id==0xA1,"recv ACK");
+  int ack_rc=rn>0?pnrp_decode(rb,rn,&m):-9;
+  printf("debug ack rn=%d rc=%d type=%d acked=%x errno=%d\n",rn,ack_rc,m.type,m.acked_id,errno);
+  CHECK(rn>0&&ack_rc==0&&m.type==9&&m.acked_id==0xA1,"recv ACK");
   n=pnrp_encode_flood(buf,sizeof buf,0xA3,0,ids,route,rl,flooded_ep,1);
   CHECK(sendto(srv,buf,n,0,(struct sockaddr*)&from,fl)==n,"send FLOOD udp");
   rn=recvfrom(cli,rb,sizeof rb,0,NULL,NULL);
   pnrp_cache cache={0};
-  int flood_ok=rn>0&&pnrp_decode(rb,rn,&m)==0&&m.type==4&&m.has_route;
+  int flood_rc=rn>0?pnrp_decode(rb,rn,&m):-9;
+  printf("debug flood rn=%d rc=%d type=%d has_route=%d errno=%d\n",rn,flood_rc,m.type,m.has_route,errno);
+  int flood_ok=rn>0&&flood_rc==0&&m.type==4&&m.has_route;
   CHECK(flood_ok,"recv FLOOD route");
   if(flood_ok) pnrp_cache_insert(&cache,m.route_id,&m.route_cpa);
   const pnrp_cache_entry*hit=pnrp_cache_find(&cache,ids);
   CHECK(hit&&hit->cpa.num_addrs==1&&hit->cpa.addrs[0].port==3540,
     "cache insert+find from FLOOD");
   CHECK(pnrp_cache_closest(&cache,ids)==hit,"cache closest");
+  n=pnrp_encode_ack(buf,sizeof buf,0xA2,0xA1);
+  CHECK(n==20&&pnrp_decode(buf,n,&m)==0&&m.type==9&&m.acked_id==0xA1,"ack codec roundtrip");
   /* ACK + LOOKUP codec */
   n=pnrp_encode_lookup(buf,sizeof buf,0xB1,128,ids,ids,flooded_ep,1);
   CHECK(pnrp_decode(buf,n,&m)==0&&m.type==0x0B&&m.has_target
