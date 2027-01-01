@@ -58,6 +58,12 @@ int pnrp_decode(const uint8_t*buf,size_t len,pnrp_msg*out){
       if(pnrp_decode_route_entry(buf+o+4,flen-4,out->route_id,&out->route_cpa)!=0)return -1;
       out->has_route=1;
     }
+    else if(fid==0x0040&&flen>=8){out->flags=get32(buf+o+4);out->has_flags=1;}
+    else if(fid==0x0098&&flen>=12){out->split_size=get32(buf+o+4);
+      out->split_offset=get32(buf+o+8);out->has_split=1;}
+    else if(fid==0x009B&&flen>4){
+      if(pnrp_decode_cpa(buf+o+4,flen-4,&out->validate_cpa)!=0)return -1;
+      out->has_validate_cpa=1;}
     else if(fid==0x009E&&flen>=12){
       uint16_t num=get16(buf+o+4), elen=get16(buf+o+10);
       if(elen!=18||num>PNRP_MAX_FLOODED||12+(size_t)num*18>flen)return -1;
@@ -232,4 +238,117 @@ const pnrp_cache_entry* pnrp_cache_closest(const pnrp_cache*c,const uint8_t*targ
     }
   }
   return best;
+}
+
+/* --- SHA-1 (RFC3174, public-domain style implementation) + ID derivation --- */
+typedef struct{uint32_t h[5];uint64_t len;uint8_t buf[64];size_t n;} sha1_ctx;
+static uint32_t rol32(uint32_t v,int b){return (v<<b)|(v>>(32-b));}
+static void sha1_block(sha1_ctx*c,const uint8_t*p){
+  uint32_t w[80]; for(int i=0;i<16;i++)w[i]=get32(p+i*4);
+  for(int i=16;i<80;i++)w[i]=rol32(w[i-3]^w[i-8]^w[i-14]^w[i-16],1);
+  uint32_t a=c->h[0],b=c->h[1],d=c->h[2],e=c->h[3],f=c->h[4];
+  for(int i=0;i<80;i++){uint32_t k,t;
+    if(i<20){t=(b&d)|((~b)&e);k=0x5A827999;}
+    else if(i<40){t=b^d^e;k=0x6ED9EBA1;}
+    else if(i<60){t=(b&d)|(b&e)|(d&e);k=0x8F1BBCDC;}
+    else{t=b^d^e;k=0xCA62C1D6;}
+    uint32_t tmp=rol32(a,5)+t+f+k+w[i]; f=e;e=d;d=rol32(b,30);b=a;a=tmp;}
+  c->h[0]+=a;c->h[1]+=b;c->h[2]+=d;c->h[3]+=e;c->h[4]+=f;
+}
+static void sha1_init(sha1_ctx*c){c->h[0]=0x67452301;c->h[1]=0xEFCDAB89;
+  c->h[2]=0x98BADCFE;c->h[3]=0x10325476;c->h[4]=0xC3D2E1F0;c->len=0;c->n=0;}
+static void sha1_update(sha1_ctx*c,const uint8_t*p,size_t len){
+  c->len+=len;
+  while(len){size_t take=64-c->n; if(take>len)take=len;
+    memcpy(c->buf+c->n,p,take);c->n+=take;p+=take;len-=take;
+    if(c->n==64){sha1_block(c,c->buf);c->n=0;}}
+}
+static void sha1_final(sha1_ctx*c,uint8_t out[20]){
+  uint64_t bits=c->len*8; uint8_t pad=0x80; sha1_update(c,&pad,1);
+  pad=0; while(c->n!=56)sha1_update(c,&pad,1);
+  uint8_t lb[8]; for(int i=0;i<8;i++)lb[i]=bits>>(56-8*i);
+  /* feed length without counting: manual block tail */
+  memcpy(c->buf+56,lb,8); sha1_block(c,c->buf);
+  for(int i=0;i<5;i++)put32(out+i*4,c->h[i]);
+}
+void pnrp_sha1(const uint8_t*data,size_t len,uint8_t out[20]){
+  sha1_ctx c;sha1_init(&c);sha1_update(&c,data,len);sha1_final(&c,out);
+}
+int pnrp_classifier_hash(const char*classifier,uint8_t out[20]){
+  if(!classifier||!*classifier)return -1;
+  sha1_ctx c;sha1_init(&c);
+  for(const uint8_t*p=(const uint8_t*)classifier;*p;){
+    uint32_t cp; int n;
+    if(*p<0x80){cp=*p;n=1;}
+    else if((*p&0xE0)==0xC0&&(p[1]&0xC0)==0x80){cp=((*p&0x1F)<<6)|(p[1]&0x3F);n=2;}
+    else if((*p&0xF0)==0xE0&&(p[1]&0xC0)==0x80&&(p[2]&0xC0)==0x80){
+      cp=((*p&0x0F)<<12)|((p[1]&0x3F)<<6)|(p[2]&0x3F);n=3;}
+    else if((*p&0xF8)==0xF0&&(p[1]&0xC0)==0x80&&(p[2]&0xC0)==0x80&&(p[3]&0xC0)==0x80){
+      cp=((*p&7)<<18)|((p[1]&0x3F)<<12)|((p[2]&0x3F)<<6)|(p[3]&0x3F);n=4;}
+    else return -1;
+    p+=n;
+    if(cp>0xFFFF){cp-=0x10000;uint16_t hi=0xD800+(cp>>10),lo=0xDC00+(cp&0x3FF);
+      uint8_t b[4]={hi,hi>>8,lo,lo>>8};sha1_update(&c,b,4);}
+    else{uint8_t b[2]={cp,cp>>8};sha1_update(&c,b,2);}
+  }
+  sha1_final(&c,out);return 0;
+}
+static int hexv(char ch){if(ch>='0'&&ch<='9')return ch-'0';
+  if(ch>='a'&&ch<='f')return ch-'a'+10;
+  if(ch>='A'&&ch<='F')return ch-'A'+10;return -1;}
+int pnrp_parse_authority(const char*authority,uint8_t out[20]){
+  if(!authority)return -1; memset(out,0,20);
+  if(!strcmp(authority,"0"))return 0;
+  if(strlen(authority)!=40)return -1;
+  for(int i=0;i<20;i++){int hi=hexv(authority[2*i]),lo=hexv(authority[2*i+1]);
+    if(hi<0||lo<0)return -1; out[i]=(hi<<4)|lo;}
+  return 0;
+}
+static void id_from_hashes(const uint8_t chash[20],const uint8_t authority[20],
+  const uint8_t service_location[16],uint8_t id_out[32]){
+  sha1_ctx c;sha1_init(&c);
+  sha1_update(&c,chash,20);sha1_update(&c,authority,20);
+  sha1_update(&c,chash,20);sha1_update(&c,(const uint8_t*)"PNRP",4);
+  uint8_t digest[20];sha1_final(&c,digest);
+  memcpy(id_out,digest,16);memcpy(id_out+16,service_location,16);
+}
+int pnrp_derive_id(const char*authority,const char*classifier,
+  const uint8_t service_location[16],uint8_t id_out[32]){
+  uint8_t auth[20],chash[20];
+  if(pnrp_parse_authority(authority,auth)!=0)return -1;
+  if(pnrp_classifier_hash(classifier,chash)!=0)return -1;
+  id_from_hashes(chash,auth,service_location,id_out);return 0;
+}
+int pnrp_id_from_cpa(const pnrp_cpa*cpa,uint8_t id_out[32]){
+  if(!cpa->has_classifier)return -1;
+  uint8_t auth[20]={0},loc[16];
+  if(cpa->has_authority)for(int i=0;i<20;i++)auth[i]=cpa->binary_authority[19-i];
+  for(int i=0;i<16;i++)loc[i]=cpa->service_location[15-i];
+  id_from_hashes(cpa->classifier_hash,auth,loc,id_out);return 0;
+}
+/* --- INQUIRE / AUTHORITY --- */
+int pnrp_encode_inquire(uint8_t*buf,size_t cap,uint32_t id,uint32_t flags,
+  const uint8_t*validate_id,const uint8_t*nonce){
+  int o=header(buf,cap,PNRP_MSG_INQUIRE,id);if(o<0)return -1;
+  if(cap-o<8+36+20)return -1;
+  put16(buf+o,0x0040);put16(buf+o+2,0x0008);put32(buf+o+4,flags);o+=8;
+  put16(buf+o,0x0039);put16(buf+o+2,0x0024);
+  memcpy(buf+o+4,validate_id,32);o+=36;
+  put16(buf+o,0x0093);put16(buf+o+2,0x0014);
+  memcpy(buf+o+4,nonce,16);o+=20;
+  return o;
+}
+int pnrp_encode_authority(uint8_t*buf,size_t cap,uint32_t id,uint32_t acked,
+  uint32_t flags,const uint8_t*route,size_t route_len){
+  int o=header(buf,cap,PNRP_MSG_AUTHORITY,id);if(o<0)return -1;
+  if(cap-o<8+8)return -1;
+  put16(buf+o,0x0018);put16(buf+o+2,0x0008);put32(buf+o+4,acked);o+=8;
+  put16(buf+o,0x0040);put16(buf+o+2,0x0008);put32(buf+o+4,flags);o+=8;
+  if(route){
+    if(cap-o<4+(int)route_len)return -1;
+    put16(buf+o,0x009A);put16(buf+o+2,(uint16_t)(4+route_len));
+    memcpy(buf+o+4,route,route_len);o+=4+(int)route_len;
+    while(o%4){if((size_t)o>=cap)return -1;buf[o++]=0;}
+  }
+  return o;
 }
